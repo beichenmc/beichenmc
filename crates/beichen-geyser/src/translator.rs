@@ -21,6 +21,7 @@ use crate::chunk::{translate_java_chunk_to_bedrock_with_entities, JavaChunkBlock
 use crate::config::GeyserConfig;
 use crate::mapping::{BedrockMappings, PLAYER_EYE_HEIGHT};
 use crate::proto::batch::RawBedrockPacket;
+use crate::proto::entities::decode_respawn;
 use crate::proto::inventory::{
     decode_item_stack_request, ItemStackRequestAction, ItemStackRequestEntry,
     ItemStackResponseEntry, ItemStackResponseStatus, StackRequestSlotInfo,
@@ -28,11 +29,16 @@ use crate::proto::inventory::{
 use crate::proto::io::{BedrockBlockPos, Vec3f};
 use crate::proto::packets::{
     decode_command_request, decode_container_close, decode_request_chunk_radius,
-    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_ANIMATE, PKT_CHAT,
-    PKT_COMMAND_REQUEST, PKT_CONTAINER_CLOSE, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST,
-    PKT_MOB_EQUIPMENT, PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT,
-    PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, PKT_REQUEST_CHUNK_RADIUS,
-    PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
+    encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_ANIMATE,
+    PKT_BLOCK_ENTITY_DATA, PKT_CHAT, PKT_COMMAND_REQUEST, PKT_CONTAINER_CLOSE, PKT_EMOTE,
+    PKT_INTERACT, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST, PKT_LECTERN_UPDATE,
+    PKT_MOB_EQUIPMENT, PKT_NETWORK_STACK_LATENCY, PKT_PACKET_VIOLATION_WARNING, PKT_PLAYER_ACTION,
+    PKT_PLAYER_AUTH_INPUT, PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, PKT_REQUEST_CHUNK_RADIUS,
+    PKT_RESPAWN, PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
+};
+use crate::proto::world_ui::{
+    decode_network_stack_latency, decode_packet_violation_warning, encode_network_stack_latency,
+    AIM_ASSIST_ACTION_CLEAR,
 };
 
 /// One encoded Java 26.4 serverbound packet `(packet_id, body_bytes)`.
@@ -64,6 +70,8 @@ pub struct SessionTranslator {
     pub sprinting: bool,
     pub sneaking: bool,
     pub action_sequence: i32,
+    disable_aim_assist: bool,
+    emote_offhand_swap: bool,
     last_player_input: jsb::PlayerInput,
 }
 
@@ -96,6 +104,8 @@ impl SessionTranslator {
             sprinting: false,
             sneaking: false,
             action_sequence: 1,
+            disable_aim_assist: cfg.disable_aim_assist,
+            emote_offhand_swap: cfg.emote_offhand_swap,
             last_player_input: jsb::PlayerInput {
                 forward: false,
                 backward: false,
@@ -146,7 +156,14 @@ impl SessionTranslator {
             return out;
         }
 
-        let res = self.encoder.on_java_packet(packet_id, body);
+        let mut res = self.encoder.on_java_packet(packet_id, body);
+        if packet_id == jc::LOGIN && self.disable_aim_assist {
+            res.to_bedrock.push(
+                self.encoder
+                    .codec
+                    .encode_client_camera_aim_assist("", AIM_ASSIST_ACTION_CLEAR, false),
+            );
+        }
         TranslateOut {
             to_bedrock: res.to_bedrock,
             to_java: res
@@ -441,6 +458,143 @@ impl SessionTranslator {
                     ));
                 }
             }
+            PKT_INTERACT => {
+                if let Ok((action_type, _target_rid)) =
+                    self.encoder.codec.decode_interact(&pkt.body)
+                {
+                    match action_type {
+                        3 => {
+                            // InteractActionLeaveVehicle (3): signal dismount via Java PlayerInput shift.
+                            self.sneaking = true;
+                            let mut next = self.last_player_input;
+                            next.shift = true;
+                            self.last_player_input = next;
+                            out.to_java
+                                .push(JavaOutbound::from_packet(js::PLAYER_INPUT, &next));
+                        }
+                        6 => {
+                            // InteractActionOpenInventory (6): reply with ContainerOpen(window=0, type=-1/0xFF).
+                            out.to_bedrock.push(self.encoder.codec.encode_container_open(
+                                0,
+                                0xFF,
+                                BedrockBlockPos::new(
+                                    self.encoder.pos_x as i32,
+                                    self.encoder.pos_y as i32,
+                                    self.encoder.pos_z as i32,
+                                ),
+                                i64::from(self.encoder.player_entity_id),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            PKT_RESPAWN => {
+                if let Ok((_pos, state, _rid)) = decode_respawn(&pkt.body)
+                    && state == 2
+                {
+                    // RespawnStateClientReadyToSpawn (2): player clicked Respawn.
+                    out.to_java.push(JavaOutbound::from_packet(
+                        js::CLIENT_COMMAND,
+                        &jsb::ClientCommand { action: 0 },
+                    ));
+                }
+            }
+            PKT_BLOCK_ENTITY_DATA => {
+                if let Ok((bpos, nbt)) = self.encoder.codec.decode_block_entity_data(&pkt.body) {
+                    let id = nbt.get_str("id").unwrap_or("");
+                    let front = nbt
+                        .get("FrontText")
+                        .and_then(|t| t.as_compound())
+                        .and_then(|c| c.get_str("Text"))
+                        .or_else(|| nbt.get_str("Text"));
+                    let back = nbt
+                        .get("BackText")
+                        .and_then(|t| t.as_compound())
+                        .and_then(|c| c.get_str("Text"));
+                    if matches!(id, "Sign" | "HangingSign") || front.is_some() || back.is_some() {
+                        let pos = BlockPos::new(bpos.x, bpos.y, bpos.z);
+                        if front.is_some() || back.is_none() {
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::SIGN_UPDATE,
+                                &jsb::SignUpdate {
+                                    pos,
+                                    lines: split_sign_lines(front.unwrap_or("")),
+                                    slot: 1, // SignTextSlot::FRONT
+                                },
+                            ));
+                        }
+                        if let Some(back_text) = back
+                            && !back_text.is_empty()
+                        {
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::SIGN_UPDATE,
+                                &jsb::SignUpdate {
+                                    pos,
+                                    lines: split_sign_lines(back_text),
+                                    slot: 0, // SignTextSlot::BACK
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+            PKT_LECTERN_UPDATE => {
+                if let Ok(lu) = self.encoder.codec.decode_lectern_update(&pkt.body)
+                    && let Some(cid) = self.encoder.open_container_id()
+                {
+                    // Java LecternMenu buttons: 3 = take book, 100 + page = jump to page.
+                    let button_id = if lu.drop_book {
+                        3
+                    } else {
+                        100 + i32::from(lu.page)
+                    };
+                    out.to_java.push(JavaOutbound::from_packet(
+                        js::CONTAINER_BUTTON_CLICK,
+                        &jsb::ContainerButtonClick {
+                            container_id: i32::from(cid),
+                            button_id,
+                        },
+                    ));
+                }
+            }
+            PKT_NETWORK_STACK_LATENCY => {
+                if let Ok((ts, from_server)) = decode_network_stack_latency(&pkt.body)
+                    && !from_server
+                {
+                    out.to_bedrock
+                        .push(encode_network_stack_latency(ts, false));
+                }
+            }
+            PKT_EMOTE => {
+                if self.emote_offhand_swap
+                    && matches!(self.encoder.identity.current_input_mode, 2 | 3)
+                    && self.encoder.codec.decode_emote(&pkt.body).is_ok()
+                {
+                    self.action_sequence = self.action_sequence.wrapping_add(1);
+                    out.to_java.push(JavaOutbound::from_packet(
+                        js::PLAYER_ACTION,
+                        &jsb::PlayerAction {
+                            action: 8, // SWAP_ITEM_WITH_OFFHAND (Java 26.4 ordinal)
+                            pos: BlockPos::new(0, 0, 0),
+                            direction: 0,
+                            sequence: self.action_sequence,
+                        },
+                    ));
+                }
+            }
+            PKT_PACKET_VIOLATION_WARNING => {
+                if let Ok(w) = decode_packet_violation_warning(&pkt.body) {
+                    tracing::warn!(
+                        vtype = w.violation_type,
+                        severity = w.severity,
+                        bad_pkt_id = w.packet_id,
+                        bad_pkt_hex = format!("0x{:02X}", w.packet_id),
+                        context = %w.context,
+                        "Bedrock client reported PacketViolationWarning"
+                    );
+                }
+            }
             PKT_SET_LOCAL_PLAYER_AS_INITIALIZED => {
                 out.to_java
                     .push(JavaOutbound::from_packet(js::PLAYER_LOADED, &jsb::PlayerLoaded));
@@ -682,8 +836,38 @@ impl SessionTranslator {
                     ItemStackRequestAction::CraftRecipe {
                         recipe_network_id,
                         times_crafted,
+                    } => {
+                        let open_type = self.encoder.open_container_type();
+                        if open_type == 3 && (1..=3).contains(recipe_network_id) {
+                            // Enchanting table slot selection (1..=3 -> button 0..=2).
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::CONTAINER_BUTTON_CLICK,
+                                &jsb::ContainerButtonClick {
+                                    container_id: active_cid,
+                                    button_id: (*recipe_network_id - 1) as i32,
+                                },
+                            ));
+                        } else if open_type == 15 && *recipe_network_id > 0 {
+                            // Villager/Merchant trade selection (1-based netId -> 0-based trade index).
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::SELECT_TRADE,
+                                &jsb::SelectTrade {
+                                    item: (*recipe_network_id - 1) as i32,
+                                },
+                            ));
+                        } else {
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::PLACE_RECIPE,
+                                &jsb::PlaceRecipe {
+                                    container_id: active_cid,
+                                    recipe: *recipe_network_id as i32,
+                                    use_max_items: *times_crafted > 1,
+                                },
+                            ));
+                        }
+                        handled_any = true;
                     }
-                    | ItemStackRequestAction::CraftRecipeAuto {
+                    ItemStackRequestAction::CraftRecipeAuto {
                         recipe_network_id,
                         times_crafted,
                         ..
@@ -696,6 +880,48 @@ impl SessionTranslator {
                                 use_max_items: *times_crafted > 1,
                             },
                         ));
+                        handled_any = true;
+                    }
+                    ItemStackRequestAction::CraftRecipeOptional {
+                        recipe_network_id,
+                        filter_string_index,
+                    } => {
+                        let open_type = self.encoder.open_container_type();
+                        if open_type == 3 && (1..=3).contains(recipe_network_id) {
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::CONTAINER_BUTTON_CLICK,
+                                &jsb::ContainerButtonClick {
+                                    container_id: active_cid,
+                                    button_id: (*recipe_network_id - 1) as i32,
+                                },
+                            ));
+                            handled_any = true;
+                        } else if open_type == 5
+                            && let Ok(idx) = usize::try_from(*filter_string_index)
+                            && let Some(name) = req.filter_strings.get(idx)
+                        {
+                            // Anvil rename via filtered string table -> Java RenameItem.
+                            let mut body = Vec::with_capacity(name.len() + 4);
+                            VarInt(name.len() as i32).encode(&mut body);
+                            body.extend_from_slice(name.as_bytes());
+                            out.to_java.push(JavaOutbound {
+                                id: js::RENAME_ITEM,
+                                body,
+                            });
+                            handled_any = true;
+                        } else if open_type == 15 && *recipe_network_id > 0 {
+                            out.to_java.push(JavaOutbound::from_packet(
+                                js::SELECT_TRADE,
+                                &jsb::SelectTrade {
+                                    item: (*recipe_network_id - 1) as i32,
+                                },
+                            ));
+                            handled_any = true;
+                        }
+                    }
+                    ItemStackRequestAction::CraftGrindstone { .. }
+                    | ItemStackRequestAction::CraftLoom { .. } => {
+                        // Workstation craft markers accompanying Take/Place from CreatedOutput.
                         handled_any = true;
                     }
                     ItemStackRequestAction::CraftCreative {
@@ -1087,6 +1313,14 @@ fn extract_java_chunk_data(
     }
 
     Ok((sections, block_entities))
+}
+
+fn split_sign_lines(text: &str) -> [String; 4] {
+    let mut lines = [String::new(), String::new(), String::new(), String::new()];
+    for (i, line) in text.split('\n').take(4).enumerate() {
+        lines[i] = line.trim_end_matches('\r').to_string();
+    }
+    lines
 }
 
 /// Translate a Bedrock player chat/command string (from `PKT_TEXT` or `2259+` `PKT_CHAT`)

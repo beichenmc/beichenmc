@@ -124,6 +124,14 @@ static EFFECT_GLOWING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:glo
 static EFFECT_WEAVING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:weaving"));
 static EFFECT_WATER_BREATHING: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:water_breathing"));
 static EFFECT_CONDUIT_POWER: LazyLock<u16> = LazyLock::new(|| effect_id("minecraft:conduit_power"));
+static ITEM_TURTLE_HELMET: LazyLock<u16> = LazyLock::new(|| {
+    mc_data::item::Item::from_name("minecraft:turtle_helmet")
+        .map(|i| i.0)
+        .unwrap_or(u16::MAX)
+});
+
+/// Ticks of Water Breathing a turtle helmet grants/refreshes (`LivingEntity`).
+const TURTLE_HELMET_BREATHING_TICKS: i32 = 200;
 
 // ---------------------------------------------------------------------------
 // Per-tick vitals (`Player.tick` + `LivingEntity.aiStep` subsets)
@@ -367,10 +375,12 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
     //     which runs before `Entity.baseTick`; wired ahead of the env tick below.
     crate::enchant_effects::run_tick(server, player_id);
     // --- LivingEntity.tickEffects (`LivingEntity`) ---
+    let freezing = server.players().players.get(&player_id)
+        .is_some_and(|p| p.effects.contains_key(&effects::FREEZING));
     tick_effects(server, player_id);
 
     // --- `Entity.baseTick` air supply / drowning / fire / lava ---
-    tick_env(server, player_id, pos, on_ground, creative);
+    tick_env(server, player_id, pos, on_ground, creative, freezing);
 
     // `ServerPlayer.doTick` (`ServerPlayer`): `super.tick()` (which
     // runs `Entity.baseTick` → `lavaHurt` and the fire block) runs FIRST, and
@@ -852,9 +862,88 @@ pub(super) fn player_fire_ignite(server: &mut ServerState, eid: i32) {
     }
 }
 
+/// What a dry turtle-helmet wearer needs for its Water Breathing instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurtleRefresh {
+    /// No instance: grant one (the only path that sends a packet).
+    Apply,
+    /// Our own instance decayed below 200: pin it back without a packet —
+    /// the client already holds this instance; re-sending every dry tick
+    /// would be redundant churn (granting already sent the 200-tick one).
+    Pin,
+    /// A stronger, longer, infinite or differently-flagged instance
+    /// governs; the helmet's amp-0/200 refresh must not shorten or replace it.
+    Leave,
+}
+
+fn turtle_refresh(inst: Option<&MobEffectInstance>) -> TurtleRefresh {
+    match inst {
+        None => TurtleRefresh::Apply,
+        Some(inst)
+            if inst.amplifier == 0
+                && !inst.ambient
+                && !inst.visible
+                && inst.show_icon
+                && !inst.is_infinite()
+                && inst.duration > 0
+                && inst.duration < TURTLE_HELMET_BREATHING_TICKS =>
+        {
+            TurtleRefresh::Pin
+        }
+        _ => TurtleRefresh::Leave,
+    }
+}
+
+/// `LivingEntity.aiStep`'s turtle-helmet refresh (`Items.TURTLE_HELMET` on
+/// the head slot, eyes out of the water): Water Breathing I for 200 ticks,
+/// icon shown, no particles, not ambient. Only called dry from [`tick_env`],
+/// so a submerged wearer gets no free air — the dry-granted instance counts
+/// down underwater through `tick_effects` and expiry resumes the drain.
+fn tick_turtle_helmet(server: &mut ServerState, eid: i32) {
+    let action = {
+        let Some(p) = server.players().players.get(&eid) else { return };
+        let worn = p
+            .inventory
+            .armor(0)
+            .0
+            .as_ref()
+            .is_some_and(|s| s.count > 0 && s.item.0 == *ITEM_TURTLE_HELMET);
+        if !worn {
+            return;
+        }
+        turtle_refresh(p.effects.get(&*EFFECT_WATER_BREATHING))
+    };
+    match action {
+        TurtleRefresh::Leave => {}
+        TurtleRefresh::Pin => {
+            if let Some(p) = server.players_mut().players.get_mut(&eid)
+                && let Some(inst) = p.effects.get_mut(&*EFFECT_WATER_BREATHING)
+            {
+                inst.duration = TURTLE_HELMET_BREATHING_TICKS;
+            }
+        }
+        TurtleRefresh::Apply => {
+            if let Some(effect) = effects::MobEffect::from_name("minecraft:water_breathing") {
+                apply_effect(
+                    server,
+                    eid,
+                    MobEffectInstance::with_details(
+                        effect,
+                        TURTLE_HELMET_BREATHING_TICKS,
+                        0,
+                        false,
+                        false,
+                        true,
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// `LivingEntity.aiStep` — drowning (`airSupply` decays underwater),
 /// fire in lava/fire blocks.
-pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, creative: bool) {
+fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, creative: bool, freezing: bool) {
     // `Entity.applyEffectsFromBlocks` (`Entity`): `wasOnFire` is read
     // BEFORE the inside-block collector runs (powder snow, fire, lava — and a
     // death the lava causes, whose `clearFire` puts it out). The extinguish
@@ -1171,17 +1260,22 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
     }
 
     // `LivingEntity.aiStep`'s freezing section (`LivingEntity`):
-    // Only evaluate `player_can_freeze` (4 armor tag probes) when `ticks > 0 || in_powder`:
-    // when both are false, `freezing_step(0, false, _, _)` always returns `(0, false)`.
+    // Only check armor on a cold player. Expiry still contributes one
+    // frozen tick but no longer suppresses thawing.
     {
-        let (ticks, in_powder, tick_count) = match server.players().players.get(&eid) {
-            Some(p) => (p.ticks_frozen, p.is_in_powder_snow, p.tick_count),
-            None => return,
-        };
-        if ticks > 0 || in_powder {
+        let Some(p) = server.players().players.get(&eid) else { return };
+        let ticks = p.ticks_frozen;
+        if ticks > 0 || p.is_in_powder_snow || freezing {
             let can_freeze = player_can_freeze(server, eid);
-            let (new_ticks, hurt) =
-                beichen_state::entity_util::freezing_step(ticks, in_powder, can_freeze, tick_count);
+            let cold = p.is_in_powder_snow || p.effects.contains_key(&effects::FREEZING);
+            let accumulated = if freezing && can_freeze {
+                (ticks + 1).min(beichen_state::entity_util::BASE_TICKS_REQUIRED_TO_FREEZE)
+            } else {
+                ticks
+            };
+            let (new_ticks, hurt) = beichen_state::entity_util::freezing_step(
+                accumulated, cold, can_freeze, p.tick_count,
+            );
             if let Some(p) = server.players_mut().players.get_mut(&eid) {
                 p.ticks_frozen = new_ticks;
                 p.is_in_powder_snow = false;
@@ -1198,6 +1292,13 @@ pub(super) fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground:
                 hurt_player(server, eid, mk_simple_source("minecraft:freeze"), 1.0, None);
             }
         }
+    }
+
+    // Turtle helmet refresh (`LivingEntity.aiStep`): only while the eyes are
+    // out of the water (the same `in_water` the drain below uses); submerged
+    // wearers just count the dry-granted instance down to expiry.
+    if !in_water {
+        tick_turtle_helmet(server, eid);
     }
 
     // Drowning (`LivingEntity.baseTick` — air -1/tick underwater, gradual +4/tick
@@ -1412,6 +1513,7 @@ pub(super) fn tick_step_on(server: &mut ServerState, eid: i32, pos: Vec3) {
     }
     let (level, delta, sneaking, hidden) =
         (p.level, p.delta, p.input_shift, p.hidden_by_default);
+    let pos = Vec3::new(pos.x, pos.y + p.step_contact_dy, pos.z);
     let on_pos = step_on::on_pos_legacy(pos);
     let state = server.level(level).world.block_state(on_pos);
     let kind = step_on::classify(state);
@@ -1436,6 +1538,7 @@ pub(super) fn tick_step_on(server: &mut ServerState, eid: i32, pos: Vec3) {
         living: true,
         player: true,
         warden: false,
+        entity_type_name: "minecraft:player",
         delta,
         position: pos,
         entity: eid,
@@ -1490,8 +1593,16 @@ pub fn apply_step_on_effect(
 
 pub(super) fn tick_fall(server: &mut ServerState, eid: i32, _delta_y: f64, on_ground: bool, creative: bool) {
     if creative {
+        // `Player.causeFallDamage` returns false under `mayfly`, so a creative
+        // landing deals nothing — but the banked distance is not erased by the
+        // gamemode. Vanilla resets `fallDistance` only on a landing packet
+        // (`Entity.checkFallDamage`, mirrored by `move_player`'s snapshot+zero
+        // for every mode) and every tick while flying (`Player.aiStep`, the
+        // `is_flying` reset above); a creative player who is merely falling
+        // accumulates like anyone else, and a mace smash reads that bank.
+        // Drop only the landing snapshot, so a fall that already landed in
+        // creative cannot be re-spent by a later switch to survival.
         if let Some(p) = server.players_mut().players.get_mut(&eid) {
-            p.fall_distance = 0.0;
             p.last_fall_distance = 0.0;
         }
         return;
@@ -1898,6 +2009,27 @@ mod tests {
         map.insert(regen2_id, regen2);
         map.insert(abs_id, abs);
         assert!(!effect_map_unchanged(&map, &expected));
+    }
+
+    #[test]
+    fn turtle_helmet_refresh_pins_only_its_own_instance() {
+        let eff = effects::MobEffect::from_name("minecraft:water_breathing").expect("known vanilla effect");
+        let turtle =
+            |duration, amplifier| MobEffectInstance::with_details(eff, duration, amplifier, false, false, true);
+        // No instance dry: grant once (packet path).
+        assert_eq!(turtle_refresh(None), TurtleRefresh::Apply);
+        // Its own decayed instance pins back to 200, so submerging after any
+        // dry spell still yields the full 200 ticks of breathing.
+        assert_eq!(turtle_refresh(Some(&turtle(1, 0))), TurtleRefresh::Pin);
+        assert_eq!(turtle_refresh(Some(&turtle(199, 0))), TurtleRefresh::Pin);
+        assert_eq!(turtle_refresh(Some(&turtle(200, 0))), TurtleRefresh::Leave);
+        // Stronger / longer / infinite / differently-flagged instances are
+        // never shortened, downgraded or replaced by the helmet refresh.
+        assert_eq!(turtle_refresh(Some(&turtle(50, 1))), TurtleRefresh::Leave);
+        let potion = MobEffectInstance::with_details(eff, 3600, 0, false, true, true);
+        assert_eq!(turtle_refresh(Some(&potion)), TurtleRefresh::Leave);
+        let infinite = MobEffectInstance::with_details(eff, -1, 0, false, false, true);
+        assert_eq!(turtle_refresh(Some(&infinite)), TurtleRefresh::Leave);
     }
 }
 

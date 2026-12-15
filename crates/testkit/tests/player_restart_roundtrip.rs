@@ -154,6 +154,9 @@ fn saved_state_survives_a_restart() {
         // Entity: exact for what does not tick.
         assert_eq!(p.pos, saved_pos, "Pos");
         assert_eq!((p.y_rot, p.x_rot), (33.5, -12.25), "Rotation");
+        // `fall_distance` banks on descent packets and resets only on a
+        // landing packet or while flying (`Player.aiStep`); the rejoined
+        // player is not flying and no move packet lands it, so it is exact.
         assert_eq!(p.fall_distance, 2.5, "fall_distance");
         // Counters that count down during the join's ticks: the saved value or less, and still running.
         assert!(p.fire_ticks > 0 && p.fire_ticks <= 40, "Fire {}", p.fire_ticks);

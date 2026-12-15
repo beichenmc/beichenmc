@@ -79,7 +79,7 @@ enum Pred {
     /// `tag=` — the scoreboard tags (`EntitySelectorOptions`).
     Tag { tag: String, inverted: bool },
     /// `nbt=` — `NbtUtils.compareNbt(tag, saveWithoutId, true)`.
-    Nbt { expected: Compound, inverted: bool },
+    Nbt { expected: Tag, inverted: bool },
     /// `scores={objective=range,…}`.
     Scores(Vec<(String, Bounds<i32>)>),
     /// `advancements={id=bool | id={criterion=bool}}`.
@@ -323,6 +323,9 @@ impl<'a> Reader<'a> {
         tok.parse().map_err(|_| lang_msg("parsing.int.invalid", &[tok]))
     }
     /// `Identifier.read`: `namespace:path`, `minecraft` when the namespace is absent.
+    /// No identifier characters read the empty identifier `minecraft:` (26.4 `Identifier.read` accepts an
+    /// empty path), so the caller's own lookup reports it — an unknown entity type, an options-end error
+    /// at the following character — never `argument.id.invalid`.
     fn read_identifier(&mut self) -> Result<String, String> {
         let s: &'a str = self.s;
         let start = self.pos;
@@ -330,18 +333,21 @@ impl<'a> Reader<'a> {
             self.skip();
         }
         let raw = &s[start..self.pos];
-        if raw.is_empty() {
+        if crate::parser::identifier_arg(raw, start).is_err() {
+            self.pos = start;
             return Err(lang_msg("argument.id.invalid", &[]));
         }
         Ok(if raw.contains(':') { raw.to_string() } else { format!("minecraft:{raw}") })
     }
-    /// `readBoolean`.
+    /// `readBoolean` (`StringReader.readBoolean`): an empty word is `parsing.bool.expected`, any other
+    /// word `parsing.bool.invalid` naming it.
     fn read_bool(&mut self) -> Result<bool, String> {
         let word = self.read_unquoted();
         match word.as_str() {
             "true" => Ok(true),
             "false" => Ok(false),
-            _ => Err("Invalid bool, expected true or false".into()),
+            "" => Err(lang_msg("parsing.bool.expected", &[])),
+            other => Err(lang_msg("parsing.bool.invalid", &[other])),
         }
     }
     /// `MinMaxBounds.Bounds.fromReader`: `N`, `N..`, `..N`, `N..M`.
@@ -373,42 +379,21 @@ impl<'a> Reader<'a> {
         }
         parse(tok).map(Some).ok_or_else(|| format!("Invalid number '{tok}'"))
     }
-    /// `TagParser.parseCompoundAsArgument`: the brace-balanced `{…}` at the cursor, parsed as SNBT.
-    fn read_compound(&mut self) -> Result<Compound, String> {
-        if self.peek() != Some('{') {
-            return Err("Expected '{'".into());
-        }
+    /// `TagParser.parseCompoundAsArgument`: the SNBT value at the cursor (the grammar stops where the
+    /// value ends, so the selector's `]` stays unread), which must read as a compound. The error is the
+    /// SNBT grammar's own message with the byte offset it stopped at; a non-compound value is
+    /// `argument.nbt.expected.compound` ("Expected compound tag") at the value's end.
+    fn read_compound(&mut self) -> Result<Compound, (String, usize)> {
         let start = self.pos;
-        let (mut depth, mut quote, mut esc) = (0i32, None::<char>, false);
-        let mut end = None;
-        for (i, c) in self.rest().char_indices() {
-            if let Some(q) = quote {
-                if esc {
-                    esc = false;
-                } else if c == '\\' {
-                    esc = true;
-                } else if c == q {
-                    quote = None;
-                }
-                continue;
+        let (tag, used) = mc_nbt::snbt::parse_prefix(&self.s[start..])
+            .map_err(|e| (e.message, start + e.pos))?;
+        match tag {
+            mc_nbt::Tag::Compound(compound) => {
+                self.pos = start + used;
+                Ok(compound)
             }
-            match c {
-                '"' | '\'' => quote = Some(c),
-                '{' | '[' => depth += 1,
-                '}' | ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(start + i + c.len_utf8());
-                        break;
-                    }
-                }
-                _ => {}
-            }
+            _ => Err(("Expected compound tag".to_string(), start + used)),
         }
-        let end = end.ok_or_else(|| "Expected end of compound tag".to_string())?;
-        let compound = mc_nbt::snbt::parse_compound(&self.s[start..end]).map_err(|e| format!("Invalid NBT: {e}"))?;
-        self.pos = end;
-        Ok(compound)
     }
 }
 
@@ -451,6 +436,30 @@ pub fn token_count(tokens: &[&str]) -> usize {
     }
     // Unclosed block: take everything so `parse` reports the missing `]`.
     tokens.len()
+}
+
+/// The first malformed selector in `text` (a `minecraft:message` argument's body) as
+/// `(message, byte offset)`, or `None` when every selector in it reads.
+/// `MessageArgument` treats an `@` that does not open a selector variable
+/// (`@x`, a trailing `@`) as literal text, but once a variable char
+/// (`a e n p r s`) follows, the selector is parsed for real and its error
+/// (`@e[`, `@a[limit=0]`, `@e[type=nope]`) is the argument's parse error.
+pub fn message_error(text: &str) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && matches!(bytes.get(i + 1), Some(b'a' | b'e' | b'n' | b'p' | b'r' | b's')) {
+            match EntitySelector::parse_at_len(&text[i..]) {
+                Ok((_, used)) => {
+                    i += used.max(1);
+                    continue;
+                }
+                Err((message, at)) => return Some((message, i + at)),
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Vanilla gamemode names (`GameType.CODEC`).
@@ -510,6 +519,9 @@ impl<'a> Parser<'a> {
         let Some(kind) = self.r.peek() else {
             return Err(lang_msg("argument.entity.selector.missing", &[]));
         };
+        // An unknown type's error sits on the type character itself (`rollbackAndThrow` at the
+        // cursor the type was read from), not past it.
+        let kind_at = self.r.pos;
         self.r.skip();
         match kind {
             'a' => {
@@ -543,6 +555,7 @@ impl<'a> Parser<'a> {
                 self.current_entity = true;
             }
             other => {
+                self.fault.get_or_insert(kind_at);
                 return Err(lang_msg("argument.entity.selector.unknown", &[&format!("@{other}")]));
             }
         }
@@ -563,8 +576,22 @@ impl<'a> Parser<'a> {
             self.r.skip_ws();
             let key_at = self.r.pos;
             let key = self.r.read_string()?;
-            // `rollbackAndThrow(parser, start, …)` (`EntitySelectorOptions`) and `setCursor(start)` before
+            // `EntitySelectorParser.parseOptions` reads the key, then demands `=` before it
+            // looks the key up: `@e[ x` is "Expected value for option 'x'", not "unknown
+            // option", even though `x` alone is a key. `rollbackAndThrow(parser, start, …)`
+            // (`EntitySelectorOptions`) and `setCursor(start)` before
             // `ERROR_EXPECTED_OPTION_VALUE` (`EntitySelectorParser`): an option-key error sits at the key.
+            self.r.skip_ws();
+            if !self.r.eat('=') {
+                self.fault.get_or_insert(key_at);
+                // An empty key (`@e[,]`): dispatching it fails as an unknown option before
+                // any `=` is demanded, unlike a named key (`@e[team]`, `@e[ x`).
+                return Err(if key.is_empty() {
+                    lang_msg("argument.entity.options.unknown", &[&key])
+                } else {
+                    lang_msg("argument.entity.options.valueless", &[&key])
+                });
+            }
             if !self.can_use(&key) {
                 self.fault.get_or_insert(key_at);
                 return Err(if is_known_option(&key) {
@@ -572,11 +599,6 @@ impl<'a> Parser<'a> {
                 } else {
                     lang_msg("argument.entity.options.unknown", &[&key])
                 });
-            }
-            self.r.skip_ws();
-            if !self.r.eat('=') {
-                self.fault.get_or_insert(key_at);
-                return Err(lang_msg("argument.entity.options.valueless", &[&key]));
             }
             self.r.skip_ws();
             let value_at = self.r.pos;
@@ -647,7 +669,14 @@ impl<'a> Parser<'a> {
         match key {
             "name" => {
                 let inverted = self.invert();
-                let name = self.r.read_string()?;
+                let name = match self.r.read_string() {
+                    Ok(name) => name,
+                    Err(message) => {
+                        // The string reader's own error (an unclosed quote) sits where it stopped.
+                        self.fault.get_or_insert(self.r.pos);
+                        return Err(message);
+                    }
+                };
                 if !self.name_state.can_parse_element(inverted) {
                     return Err(lang_msg("argument.entity.options.inapplicable", &[key]));
                 }
@@ -734,17 +763,24 @@ impl<'a> Parser<'a> {
             }
             "nbt" => {
                 let inverted = self.invert();
-                let expected = self.r.read_compound()?;
-                self.predicates.push(Pred::Nbt { expected, inverted });
+                let expected = match self.r.read_compound() {
+                    Ok(compound) => compound,
+                    Err((message, at)) => {
+                        self.fault.get_or_insert(at);
+                        return Err(message);
+                    }
+                };
+                self.predicates.push(Pred::Nbt { expected: Tag::Compound(expected), inverted });
             }
             "scores" => self.scores_option()?,
             "advancements" => self.advancements_option()?,
             "predicate" => {
                 let inverted = self.invert();
                 let raw = self.r.read_identifier()?;
-                let id: mc_protocol::Identifier = raw
-                    .parse()
-                    .map_err(|_| lang_msg("argument.id.invalid", &[]))?;
+                let id = match raw.split_once(':') {
+                    Some((ns, path)) => mc_protocol::Identifier::new(ns, path),
+                    None => mc_protocol::Identifier::vanilla(raw),
+                };
                 self.predicates.push(Pred::Predicate { id, inverted });
             }
             other => return Err(lang_msg("argument.entity.options.unknown", &[other])),
@@ -791,22 +827,36 @@ impl<'a> Parser<'a> {
 
     /// `scores={objective=range,…}` (`EntitySelectorOptions`).
     fn scores_option(&mut self) -> Result<(), String> {
-        let r = &mut self.r;
-        r.expect('{')?;
-        r.skip_ws();
+        self.r.expect('{')?;
+        self.r.skip_ws();
         let mut expected = Vec::new();
-        while r.can_read() && r.peek() != Some('}') {
-            r.skip_ws();
-            let name = r.read_unquoted();
-            r.skip_ws();
-            r.expect('=')?;
-            r.skip_ws();
-            let bounds = r.read_bounds(parse_i32)?;
+        while self.r.can_read() && self.r.peek() != Some('}') {
+            self.r.skip_ws();
+            let name = self.r.read_unquoted();
+            self.r.skip_ws();
+            // A missing `=` sits where the reader stopped (after the name), not at the `{`.
+            self.fault = Some(self.r.pos);
+            self.r.expect('=')?;
+            self.fault = None;
+            self.r.skip_ws();
+            // `Bounds.fromReader` resets its cursor to the bounds' start, so a bad range sits
+            // where its value was expected, not where the option value began.
+            let bounds_at = self.r.pos;
+            let bounds = match self.r.read_bounds(parse_i32) {
+                Ok(bounds) => bounds,
+                Err(message) => {
+                    self.fault.get_or_insert(bounds_at);
+                    return Err(message);
+                }
+            };
             expected.push((name, bounds));
-            r.skip_ws();
-            r.eat(',');
+            self.r.skip_ws();
+            self.r.eat(',');
         }
-        r.expect('}')?;
+        // A missing `}` sits where the reader stopped, not at the `{`.
+        self.fault = Some(self.r.pos);
+        self.r.expect('}')?;
+        self.fault = None;
         if !expected.is_empty() {
             self.predicates.push(Pred::Scores(expected));
         }
@@ -816,41 +866,51 @@ impl<'a> Parser<'a> {
 
     /// `advancements={…}` (`EntitySelectorOptions`).
     fn advancements_option(&mut self) -> Result<(), String> {
-        let r = &mut self.r;
-        r.expect('{')?;
-        r.skip_ws();
+        self.r.expect('{')?;
+        self.r.skip_ws();
         let mut expected = Vec::new();
-        while r.can_read() && r.peek() != Some('}') {
-            r.skip_ws();
-            let id = r.read_identifier()?;
-            r.skip_ws();
-            r.expect('=')?;
-            r.skip_ws();
-            if r.peek() == Some('{') {
-                r.skip();
-                r.skip_ws();
+        while self.r.can_read() && self.r.peek() != Some('}') {
+            self.r.skip_ws();
+            let id = self.r.read_identifier()?;
+            self.r.skip_ws();
+            // A missing `=` sits where the reader stopped; a bad boolean value sits at the
+            // value itself (just past the `=`), per `rollbackAndThrow` over `readBoolean`.
+            let eq_at = self.r.pos;
+            self.fault.get_or_insert(eq_at);
+            self.r.expect('=')?;
+            self.r.skip_ws();
+            if self.r.peek() == Some('{') {
+                self.r.skip();
+                self.r.skip_ws();
                 let mut criteria = Vec::new();
-                while r.can_read() && r.peek() != Some('}') {
-                    r.skip_ws();
-                    let criterion = r.read_unquoted();
-                    r.skip_ws();
-                    r.expect('=')?;
-                    r.skip_ws();
-                    criteria.push((criterion, r.read_bool()?));
-                    r.skip_ws();
-                    r.eat(',');
+                while self.r.can_read() && self.r.peek() != Some('}') {
+                    self.r.skip_ws();
+                    let criterion = self.r.read_unquoted();
+                    self.r.skip_ws();
+                    self.fault = Some(self.r.pos);
+                    self.r.expect('=')?;
+                    self.r.skip_ws();
+                    self.fault = Some(self.r.pos);
+                    let value = self.r.read_bool()?;
+                    criteria.push((criterion, value));
+                    self.fault = None;
+                    self.r.skip_ws();
+                    self.r.eat(',');
                 }
-                r.skip_ws();
-                r.expect('}')?;
-                r.skip_ws();
+                self.r.skip_ws();
+                self.r.expect('}')?;
+                self.r.skip_ws();
                 expected.push((id, AdvancementExpect::Criteria(criteria)));
             } else {
-                expected.push((id, AdvancementExpect::Done(r.read_bool()?)));
+                self.fault = Some(self.r.pos);
+                let value = self.r.read_bool()?;
+                expected.push((id, AdvancementExpect::Done(value)));
             }
-            r.skip_ws();
-            r.eat(',');
+            self.fault = None;
+            self.r.skip_ws();
+            self.r.eat(',');
         }
-        r.expect('}')?;
+        self.r.expect('}')?;
         if !expected.is_empty() {
             self.predicates.push(Pred::Advancements(expected));
             self.includes_entities = false;
@@ -1055,6 +1115,19 @@ impl EntitySelector {
         Ok(p.finish())
     }
 
+    /// [`EntitySelector::parse_at`] without the trailing-data error: the selector and the byte
+    /// offset it consumed, so a caller whose own checks run between the selector's parse and the
+    /// dispatcher's separator check (the players-only / single-target guards of `EntityArgument`)
+    /// can order its errors as vanilla does.
+    pub fn parse_at_len(tok: &str) -> Result<(Self, usize), (String, usize)> {
+        let mut p = Parser::new(tok);
+        if let Err(message) = p.parse_selector() {
+            return Err((message, p.fault.unwrap_or(p.r.pos)));
+        }
+        let used = p.r.pos;
+        Ok((p.finish(), used))
+    }
+
     /// `EntitySelectorParser.parse` for the runtime resolvers: on a parse error it also returns the
     /// selector offset the context cursor should point at. An unknown `type=` renders its context
     /// after the whole selector (`/kill @e[type=minecraft:nope]<--[HERE]`, oracle), every other error
@@ -1194,7 +1267,7 @@ impl EntitySelector {
                 return Ok(false);
             }
         }
-        let mut cached_nbt: Option<mc_nbt::Compound> = None;
+        let mut cached_nbt = None;
         for p in &self.predicates {
             if !p.test(server, t, &mut cached_nbt)? {
                 return Ok(false);
@@ -1222,7 +1295,7 @@ impl Pred {
         &self,
         server: &dyn CommandHost,
         t: &Target,
-        cached_nbt: &mut Option<mc_nbt::Compound>,
+        cached_nbt: &mut Option<Tag>,
     ) -> Result<bool, String> {
         Ok(match self {
             Pred::IsAlive => t.alive(),
@@ -1251,17 +1324,15 @@ impl Pred {
                 is != *inverted
             }
             Pred::Nbt { expected, inverted } => {
-                let actual = match t {
-                    Target::Mob(e) => cached_nbt.get_or_insert_with(|| {
+                let actual = cached_nbt.get_or_insert_with(|| Tag::Compound(match t {
+                    Target::Mob(e) => {
                         let mut c = beichen_player::entity::nbt::entity_to_nbt(e);
                         c.remove("id");
                         c
-                    }),
-                    Target::Player(..) => {
-                        return Err("nbt= on players is not supported: player NBT is not modeled by this port".into())
                     }
-                };
-                mc_nbt::compare::compare_nbt(&Tag::Compound(expected.clone()), Some(&Tag::Compound(actual.clone()))) != *inverted
+                    Target::Player(eid, _) => crate::data_cmds::player_data(server, *eid),
+                }));
+                mc_nbt::compare::compare_nbt(expected, Some(actual)) != *inverted
             }
             Pred::Scores(expected) => {
                 let holder = t.holder();
@@ -1383,15 +1454,73 @@ mod tests {
         // `Identifier.read` accepts any valid id, and the option returns false for a predicate
         // that is not registered (EntitySelectorOptions, "predicate"): not a parse error.
         assert!(EntitySelector::parse("@e[predicate=minecraft:x]").is_ok());
-        // A malformed id is a parse error.
+        // The uppercase B ends the path; a second colon invalidates the ID itself.
         let err = EntitySelector::parse("@e[predicate=minecraft:Bad]").unwrap_err();
-        assert!(err.contains("Invalid ID"), "{err}");
+        assert_eq!(err, "Expected end of options");
+        let err = EntitySelector::parse("@e[predicate=minecraft:a:b]").unwrap_err();
+        assert_eq!(err, "Invalid ID");
     }
 
     #[test]
     fn unknown_option_errors() {
         let err = EntitySelector::parse("@e[bogus=1]").unwrap_err();
         assert!(err.contains("bogus"), "{err}");
+        // No `=`: the valueless error wins over the unknown-option one (`@e[ x` in a message).
+        let (err, at) = EntitySelector::parse_at("@e[ bogus").unwrap_err();
+        assert!(err.contains("Expected value for option 'bogus'"), "{err}");
+        assert_eq!(at, 4);
+    }
+
+    #[test]
+    fn message_error_scans_only_real_selector_variables() {
+        // Unknown variables and a bare `@` are literal message text.
+        assert_eq!(message_error("hi @x there @"), None);
+        assert_eq!(message_error("@a hello @p"), None);
+        assert_eq!(message_error("hi @e[type=pig] there"), None);
+        // A recognized variable's malformed selector is the parse error, at its cursor.
+        let (err, at) = message_error("say @e[").unwrap();
+        assert_eq!(err, "Expected end of options");
+        assert_eq!(at, 7);
+        let (err, at) = message_error("@a[limit=0] hi").unwrap();
+        assert_eq!(err, "Limit must be at least 1");
+        assert_eq!(at, 9);
+        let (err, at) = message_error("x @e[type=nope]").unwrap();
+        assert!(err.contains("minecraft:nope"), "{err}");
+        assert_eq!(at, 2 + 8);
+    }
+
+    #[test]
+    fn empty_option_key_and_scores_advancements_cursors() {
+        // `@e[,]`: the empty key is unknown, at the comma; a named valueless key is not.
+        let (err, at) = EntitySelector::parse_at("@e[,]").unwrap_err();
+        assert_eq!(err, "Unknown option ''");
+        assert_eq!(at, 3);
+        // scores: a missing `=` / `}` sits where the reader stopped, not at the `{`.
+        let tok = "@e[scores={a}]";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert_eq!(err, "Expected '='");
+        assert_eq!(at, tok.find('}').unwrap());
+        let tok = "@e[scores={a=1";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert_eq!(err, "Expected '}'");
+        assert_eq!(at, tok.len());
+        let tok = "@e[scores={a=1 x";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert_eq!(err, "Expected '='");
+        assert_eq!(at, tok.len());
+        // advancements: a bad boolean sits at its value, just past the `=`.
+        let tok = "@e[advancements={a=}]";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert_eq!(err, "Expected boolean");
+        assert_eq!(at, tok.find('}').unwrap());
+        let tok = "@e[advancements={minecraft:story/root=maybe}]";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert!(err.contains("Invalid boolean"), "{err}");
+        assert_eq!(at, tok.find("maybe").unwrap());
+        let tok = "@e[advancements={a={b=maybe}}]";
+        let (err, at) = EntitySelector::parse_at(tok).unwrap_err();
+        assert!(err.contains("Invalid boolean"), "{err}");
+        assert_eq!(at, tok.find("maybe").unwrap());
     }
 
     #[test]

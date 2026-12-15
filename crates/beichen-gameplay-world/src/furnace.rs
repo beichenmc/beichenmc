@@ -99,6 +99,9 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             };
             let recipes = VanillaRecipes::for_kind(kind);
             if server_tick(&mut ctx, *pos, f, &recipes) {
+                // The live inventory changed without a set_block_entity write.
+                // A sleeping hopper must see the result even if LIT stays true.
+                ctx.world_mut().wake_hoppers_near(*pos);
                 // `AbstractFurnaceBlockEntity` `setChanged` on a slot change (`BlockEntity`). The
                 // compound is serialized at save and unload (`World::persist_block_entities`), not here.
                 beichen_world::behavior::block_entity_changed(&mut ctx, *pos);

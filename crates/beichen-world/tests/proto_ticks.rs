@@ -34,10 +34,10 @@ fn pending_leaf_and_fluid_ticks_become_chunk_ticks() {
     let chunk = proto_to_chunk(pos, &proto);
     assert_eq!(
         chunk.block_ticks,
-        vec![SavedTick { name: "minecraft:oak_leaves".into(), pos: leaf, delay: 1, priority: 0 }]
+        vec![SavedTick { name: "minecraft:oak_leaves".into(), pos: leaf, delay: 1, priority: 0, extra: None }]
     );
     assert_eq!(
         chunk.fluid_ticks,
-        vec![SavedTick { name: "minecraft:water".into(), pos: water, delay: 0, priority: 0 }]
+        vec![SavedTick { name: "minecraft:water".into(), pos: water, delay: 0, priority: 0, extra: None }]
     );
 }

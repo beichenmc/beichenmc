@@ -92,6 +92,28 @@ fn tag_loot_table(tag: &mc_nbt::Compound) -> Option<(String, i64)> {
 }
 
 #[test]
+fn command_slots_respect_vehicle_capacity_and_unpack_before_writing() {
+    let (mut srv, _client) = boot();
+    srv.cmd(&format!(r#"summon chest_minecart 0.5 201 2.5 {{LootTable:"{BASTION}",LootTableSeed:4242,Tags:["source"]}}"#));
+    let cart = find_new(&srv, &[], "minecraft:chest_minecart");
+    srv.cmd("item replace entity @e[tag=source] container.27 with diamond 3");
+    assert!(chest_loot::entity_pending(&srv.server, cart).is_some());
+    srv.cmd("item replace entity @e[tag=source] container.26 with diamond 3");
+    assert!(chest_loot::entity_pending(&srv.server, cart).is_none());
+    let rolled = items_of(&srv, cart);
+    assert_eq!(rolled[26].count, 3);
+    assert!(rolled[..26].iter().any(|s| !s.is_empty()));
+    for (kind, last) in [("minecraft:hopper_minecart", 4), ("minecraft:oak_chest_boat", 26)] {
+        srv.cmd(&format!("summon {kind} 3.5 201 2.5"));
+        let target = find_new(&srv, &[], kind);
+        srv.cmd(&format!("item replace entity @e[type={kind},limit=1] container.{last} from entity @e[tag=source,limit=1] container.26"));
+        let items = items_of(&srv, target);
+        assert_eq!(items.len(), last + 1);
+        assert_eq!(items[last], rolled[26]);
+    }
+}
+
+#[test]
 fn chest_minecart_menu_rolls_its_loot_table_once() {
     let (mut srv, mut c) = boot();
     // Bastion table + fixed seed: the roll is deterministic, and opening it

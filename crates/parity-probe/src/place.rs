@@ -59,6 +59,10 @@ fn run_case(case: &serde_json::Value, facts: &Facts, out: &mut String) -> Result
     let standing = place::block_for_item(item).ok_or_else(|| format!("not a block item {item_name}"))?;
     let sneak = case["sneak"].as_bool().unwrap_or(false);
     let creative = case["creative"].as_bool().unwrap_or(false);
+    // The placer's gamemaster permission (`Player.canUseGameMasterBlocks`
+    // also needs creative); cases predating the field model a placer
+    // without it, as the oracle's allocated placer does.
+    let op = case["op"].as_bool().unwrap_or(false);
     // The placer's box: `Player` is 0.6 wide, 1.8 tall, 1.5 while sneaking (`Player`, `Avatar` dimensions).
     let feet = &case["player"];
     let (x, y, z) = (number(&feet[0]), number(&feet[1]), number(&feet[2]));
@@ -75,6 +79,7 @@ fn run_case(case: &serde_json::Value, facts: &Facts, out: &mut String) -> Result
         sneak,
         item,
         standing,
+        can_use_game_master_blocks: creative && op,
     };
     let count = case["count"].as_i64().unwrap_or(1) as i32;
     let plan = place::plan_item_placement(&mut level, &click)

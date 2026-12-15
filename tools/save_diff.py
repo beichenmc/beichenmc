@@ -10,6 +10,9 @@ than the one the player left.
     tools/save_diff.py --keep           # keep the two dumps and the copy
     tools/save_diff.py --json report.json
     tools/save_diff.py --source run/worlds/oracle-copy --slot 6
+    tools/save_diff.py --smp-gate       # live gate: vanilla fixture -> beichen
+                                        # 1000 ticks + interactions -> restart
+                                        # -> vanilla (tools/save_diff/smp_gate.py)
 
 Stages (each one is skippable so a run can be resumed):
   1. `--stage prep`   copy the source world to a scratch dir;
@@ -208,10 +211,10 @@ def iter_join(a: Path, b: Path):
 def tolerated(path: str) -> bool:
     if any(path.startswith(p) for p in TOLERATED_PREFIXES):
         return True
-    return any(frag in path for frag in TOLERATED_ANYWHERE)
+    return path.endswith(TOLERATED_ANYWHERE)
 
 
-def compare_records(report: dict, label: str, ea, eb):
+def compare_records(report: dict, label: str, ea, eb, *, observe=None):
     """Compare one object's flattened values (`None` = absent on that side).
 
     `label` is `<file>[#cx,cz]` for the paths in the report.
@@ -219,7 +222,7 @@ def compare_records(report: dict, label: str, ea, eb):
     ea = ea or {}
     eb = eb or {}
     for p in sorted(set(ea) | set(eb)):
-        if tolerated(f"{label}/{p}"):
+        if ("/" not in p or label == "level.dat") and tolerated(f"{label}/{p}"):
             report["tolerated"] += 1
             continue
         va, vb = ea.get(p, "<absent>"), eb.get(p, "<absent>")
@@ -229,7 +232,8 @@ def compare_records(report: dict, label: str, ea, eb):
         if va != vb and any(f"{label}/{p}".startswith(x) for x in CONFIG_OVERRIDDEN):
             report["tolerated"] += 1
             continue
-        if va != vb and any(frag in f"{label}/{p}" for frag in RUNNING_COUNTERS):
+        if va != vb and ("/" + p in RUNNING_COUNTERS or
+                         (p.startswith("data/") and "/" + p[5:] in RUNNING_COUNTERS)):
             report["expected_drift"].append({
                 "file": label, "path": p, "vanilla": _short(va), "ours": _short(vb),
                 "delta": (vb - va) if isinstance(va, int) and isinstance(vb, int) else None,
@@ -238,7 +242,8 @@ def compare_records(report: dict, label: str, ea, eb):
         if va != vb and p == "Entities" and _entity_list_same(va, vb):
             report["tolerated"] += 1
             continue
-        if va != vb and any(frag in f"{label}/{p}" for frag in ENTITY_RUNTIME_FIELDS):
+        if (va != vb and label.replace("\\", "/").startswith(("playerdata/", "players/data/"))
+                and "/" + p in ENTITY_RUNTIME_FIELDS):
             report["expected_drift"].append({
                 "file": label, "path": p, "vanilla": _short(va), "ours": _short(vb),
                 "delta": None,
@@ -253,6 +258,8 @@ def compare_records(report: dict, label: str, ea, eb):
             })
             continue
         if va != vb:
+            if observe is not None:
+                observe(label, p, va, vb)
             report["entries"].append({
                 "file": label, "path": p, "vanilla": _short(va), "ours": _short(vb),
             })
@@ -327,7 +334,7 @@ def _empty_or_omitted(path: str, va, vb) -> bool:
     leaf = path.rsplit("/", 1)[-1]
     if leaf in EMPTY_TOLERANT_KEYS:
         return (va == "<absent>" and _emptyish(vb)) or (vb == "<absent>" and _emptyish(va))
-    if leaf == "Status":
+    if leaf in ("Status", "status"):
         return va in TOLERATED_STATUS and vb in TOLERATED_STATUS
     if leaf == TOLERATED_LIGHT_HINT:
         return va == "<absent>" or vb == "<absent>"
@@ -490,7 +497,7 @@ def _label(rel: str, rec) -> str:
     return rel
 
 
-def compare_worlds(vanilla_jsonl: Path, ours_jsonl: Path, out: Path) -> dict:
+def compare_worlds(vanilla_jsonl: Path, ours_jsonl: Path, out: Path, *, observe=None) -> dict:
     """Stream-join two world dumps and classify every difference."""
     report = new_report()
     for key, ra, rb in iter_join(vanilla_jsonl, ours_jsonl):
@@ -512,7 +519,7 @@ def compare_worlds(vanilla_jsonl: Path, ours_jsonl: Path, out: Path) -> dict:
             })
             continue
         report["objects"] += 1
-        compare_records(report, _label(rel, ra), ra["values"], rb["values"])
+        compare_records(report, _label(rel, ra), ra["values"], rb["values"], observe=observe)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=1))
     return report
@@ -540,6 +547,15 @@ def stage_diff(vanilla_jsonl: Path, ours_jsonl: Path, out: Path) -> int:
 
 
 def main() -> int:
+    if "--smp-gate" in sys.argv:
+        # Delegate to the live SMP round-trip gate (separate CLI, own args).
+        import importlib.util
+        rest = [a for a in sys.argv[1:] if a != "--smp-gate"]
+        spec = importlib.util.spec_from_file_location(
+            "beichen_smp_gate", HERE / "save_diff" / "smp_gate.py")
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        return gate.main(rest)
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source", default="run/worlds/oracle-copy",

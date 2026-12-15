@@ -296,12 +296,12 @@ fn read_root(path: &Path, quarantine: bool) -> std::io::Result<Option<Compound>>
 }
 
 /// `PlayerDataStorage.backup` (`PlayerDataStorage`): `<uuid>.dat` → `<uuid>_corrupted_<stamp>.dat`, beside it.
-fn quarantine_copy(path: &Path) {
+pub(crate) fn quarantine_copy(path: &Path) {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return };
     let copy = path.with_file_name(format!("{stem}_corrupted_{}.dat", file_name_stamp()));
     match std::fs::copy(path, &copy) {
-        Ok(_) => tracing::warn!("playerdata: corrupt file kept at {}", copy.display()),
-        Err(e) => tracing::warn!("playerdata: cannot copy {} aside: {e}", path.display()),
+        Ok(_) => tracing::warn!("corrupt file {} kept aside at {}", path.display(), copy.display()),
+        Err(e) => tracing::warn!("cannot copy corrupt file {} aside: {e}", path.display()),
     }
 }
 

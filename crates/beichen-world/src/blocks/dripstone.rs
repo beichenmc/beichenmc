@@ -452,7 +452,16 @@ pub fn speleothem_place(
     let tip = tip_direction(server, ctx.pos, me.block(), default)?;
     let thickness = speleothem_thickness(server, ctx.pos, me.block(), tip, !ctx.secondary_use);
     let st = crate::blocks::set(me, "vertical_direction", dir::name(tip));
-    Some(crate::blocks::set(st, "thickness", thickness))
+    let st = crate::blocks::set(st, "thickness", thickness);
+    // `IcicleBlock` (26.4): a player-placed icicle is not `attached`
+    // (the worldgen cluster transformer sets that marker on its base
+    // cells); the default state already reads false, so this only
+    // bites a hand state carrying the marker.
+    if crate::blocks::prop(st, "attached").is_some() {
+        Some(crate::blocks::set(st, "attached", "false"))
+    } else {
+        Some(st)
+    }
 }
 
 /// `SpeleothemBlock.updateShape` (`SpeleothemBlock`): the
@@ -549,17 +558,26 @@ pub fn is_speleothem_state(state: BlockState) -> bool {
 
 /// `SpeleothemBlock.canGrow` (`SpeleothemBlock`): the cell
 /// above is the subclass' `blockToGrowOn` — `dripstone_block`
-/// (`Blocks`) / `sulfur` (`Blocks`);
+/// (`Blocks`) / `sulfur` (`Blocks`) / `packed_ice` for the icicle
+/// (`IcicleBlock`, 26.4; its cluster feature's `base_block`);
 /// `PointedDripstoneBlock.canGrow` (`PointedDripstoneBlock`)
-/// adds a water source at `pos.above(2)`.
+/// adds a water source at `pos.above(2)`. The sulfur spike and the
+/// icicle carry no water-source gate.
 fn can_grow(server: &impl LevelAccess, pos: BlockPos, state: BlockState) -> bool {
     let above = at(server, step(pos, true));
     let is_spike = state.block().name() == "minecraft:sulfur_spike";
-    let grow_on = if is_spike { "minecraft:sulfur" } else { "minecraft:dripstone_block" };
+    let is_icicle = state.block().name() == "minecraft:icicle";
+    let grow_on = if is_spike {
+        "minecraft:sulfur"
+    } else if is_icicle {
+        "minecraft:packed_ice"
+    } else {
+        "minecraft:dripstone_block"
+    };
     if above.block().name() != grow_on {
         return false;
     }
-    if is_spike {
+    if is_spike || is_icicle {
         return true;
     }
     let two_above = at(server, BlockPos::new(pos.x, pos.y + 2, pos.z));
@@ -708,4 +726,54 @@ pub fn speleothem_random_tick(server: &mut impl LevelAccess, pos: BlockPos, stat
         return;
     }
     grow_stalactite_or_stalagmite_with(server, state, pos, |s| super::misc::level_next_int(s, 2) != 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::math::ChunkPos;
+    use mc_world::Chunk;
+    use mc_world::chunk::HeightRange;
+
+    fn offline_with(blocks: &[(BlockPos, BlockState)]) -> crate::offline::OfflineLevel {
+        let mut level =
+            crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld")
+                .expect("offline level");
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        for &(pos, state) in blocks {
+            chunk.set_block(pos, state);
+        }
+        level.world.insert_offline_chunk(chunk);
+        level
+    }
+
+    fn named(name: &str) -> BlockState {
+        Block::from_name(name).expect(name).default_state()
+    }
+
+    /// `IcicleBlock.canGrow`: the icicle grows on `packed_ice` (its
+    /// cluster feature's base block) with no water-source gate, while
+    /// pointed dripstone over the same packed ice still needs its
+    /// `dripstone_block` + water source above.
+    #[test]
+    fn icicle_grows_on_packed_ice_without_water_gate() {
+        let pos = BlockPos::new(0, 201, 0);
+        let above = BlockPos::new(0, 202, 0);
+        let icicle = named("minecraft:icicle");
+        let packed = offline_with(&[(pos, icicle), (above, named("minecraft:packed_ice"))]);
+        assert!(can_grow(&packed, pos, icicle), "packed ice above grows icicles");
+        let drip = offline_with(&[(pos, icicle), (above, named("minecraft:dripstone_block"))]);
+        assert!(!can_grow(&drip, pos, icicle), "dripstone block does not grow icicles");
+
+        let dripstone = named("minecraft:pointed_dripstone");
+        let over_packed =
+            offline_with(&[(pos, dripstone), (above, named("minecraft:packed_ice"))]);
+        assert!(
+            !can_grow(&over_packed, pos, dripstone),
+            "packed ice does not grow pointed dripstone"
+        );
+        let spike = named("minecraft:sulfur_spike");
+        let over_sulfur = offline_with(&[(pos, spike), (above, named("minecraft:sulfur"))]);
+        assert!(can_grow(&over_sulfur, pos, spike), "sulfur still grows sulfur spikes");
+    }
 }

@@ -86,6 +86,7 @@ fn a_saved_fluid_tick_runs_on_a_quiet_tick() {
         // `FlowingFluid.getTickDelay` for water in the overworld.
         delay: 5,
         priority: 0,
+        extra: None,
     });
     stage(&srv, &mut chunk);
     load_quiet(&mut srv, &[cp]);
@@ -130,6 +131,7 @@ fn a_marked_chunk_keeps_its_saved_fluid_tick_through_the_replay() {
         pos: water_pos,
         delay: 5,
         priority: 0,
+        extra: None,
     });
     stage(&srv, &mut chunk);
     // The mark makes the chunk `Decorated` until its 3x3 is resident: request the square.
@@ -184,6 +186,7 @@ fn a_saved_leaf_tick_runs_on_a_quiet_tick() {
         // tick is what a save mid-flight keeps, with its remaining delay.
         delay: 5,
         priority: 0,
+        extra: None,
     });
     stage(&srv, &mut chunk);
     load_quiet(&mut srv, &[cp]);
@@ -236,12 +239,14 @@ fn halo_saved_ticks_keep_their_delays_until_promotion() {
         pos: leaf_pos,
         delay: 4,
         priority: 0,
+        extra: None,
     });
     chunk.fluid_ticks.push(SavedTick {
         name: "minecraft:water".to_string(),
         pos: water_pos,
         delay: 7,
         priority: 0,
+        extra: None,
     });
     stage(&srv, &mut chunk);
     let mut marked = Chunk::new(center, HeightRange::OVERWORLD);

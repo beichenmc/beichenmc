@@ -335,13 +335,16 @@ impl Run {
                     let receive_dirty = std::mem::take(&mut pl.receive_dirty);
                     let transmit_dirty = std::mem::take(&mut pl.transmit_dirty);
                     let mut out = |r: i32, p: TrackedWaypoint| sent.record(r, p);
-                    // `LivingEntity.onAttributeUpdated` for the flushed attributes: the receive range first, since
-                    // `ServerPlayer.onAttributeUpdated` handles it before its `super` call.
-                    if receive_dirty {
-                        wp::receive_changed(&mut managers[dim], &*state, &mut out, eid);
-                    }
+                    // `LivingEntity.onAttributeUpdated` for the flushed attributes. Vanilla iterates the dirty
+                    // set (`AttributeMap.attributesToUpdate`, a hash set), whose order is identity-hash based and
+                    // varies between JVM runs — observed flipping Track/Untrack pairs on 3/300 cases across
+                    // reruns. The harness therefore pins transmit-before-receive here, in the server's
+                    // `tick_player`, and in the oracle's `flushAttributes`.
                     if transmit_dirty {
                         wp::transmit_changed(&mut managers[dim], &*state, &mut out, eid);
+                    }
+                    if receive_dirty {
+                        wp::receive_changed(&mut managers[dim], &*state, &mut out, eid);
                     }
                     state.players.get_mut(&eid).ok_or("no player")?.first_tick = false;
                 }

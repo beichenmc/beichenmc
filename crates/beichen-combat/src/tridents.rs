@@ -199,6 +199,67 @@ fn clamp_location_within(block: BlockPos, loc: Vec3) -> Vec3 {
     Vec3::new(axis(loc.x, block.x), axis(loc.y, block.y), axis(loc.z, block.z))
 }
 
+/// `ThrownTrident.getOwner()` (`ThrownTrident`/`Projectile`): the runtime
+/// owner id, resolving a persisted `Owner` UUID (`Projectile`'s save key)
+/// when the runtime id is absent — a trident loaded from chunk NBT or
+/// `/summon`ed with an `Owner` carries `owner_uuid` but no eid
+/// (`Entity.load` leaves the owner reference unresolved; `Projectile`
+/// resolves it per use). A player owner resolves through the O(1)
+/// `player_uuid_index`, never a player scan; a non-player owner is found
+/// in the trident's own level once and cached into both owner fields, so
+/// no lookup repeats per tick. A persisted owner that resolves nowhere
+/// (offline or unloaded) stays `None`; the caller applies the
+/// unacceptable-owner arm, as for a stale runtime id.
+fn resolve_trident_owner(
+    server: &mut ServerState,
+    eid: i32,
+    owner: Option<i32>,
+    owner_uuid: Option<uuid::Uuid>,
+    level: beichen_world::LevelId,
+) -> Option<i32> {
+    if let Some(o) = owner.filter(|o| server.players().players.contains_key(o) || server.entity_of(*o).is_some()) {
+        // Backfill the persisted UUID for spawn paths that set only the
+        // runtime id, so the save half (`Owner`) keeps the link.
+        if owner_uuid.is_none() {
+            let uuid = server
+                .players()
+                .players
+                .get(&o)
+                .map(|p| p.identity.uuid)
+                .or_else(|| server.entity_of(o).map(|e| e.uuid));
+            if let Some(u) = uuid {
+                if let Some(e) = server.entity_of_mut(eid) {
+                    e.owner_uuid = Some(Box::new(u));
+                }
+            }
+        }
+        return Some(o);
+    }
+    let uuid = owner_uuid?;
+    let resolved = server
+        .players()
+        .player_uuid_index
+        .get(&uuid)
+        .copied()
+        .or_else(|| {
+            server
+                .level(level)
+                .entities
+                .iter()
+                .find(|e| !e.removed && e.uuid == uuid)
+                .map(|e| e.eid)
+        });
+    if let Some(o) = resolved {
+        if let Some(e) = server.entity_of_mut(eid) {
+            e.owner = Some(o);
+            if let EntData::Trident { owner, .. } = &mut e.data {
+                *owner = Some(o);
+            }
+        }
+    }
+    resolved
+}
+
 /// `ThrownTrident.tick` before `super.tick` (`ThrownTrident`). A trident with
 /// loyalty that has hit something (`dealtDamage`, or stuck past its fifth ground tick,
 /// ) or is already returning (`noPhysics`) flies back to its owner: the owner is
@@ -206,9 +267,10 @@ fn clamp_location_within(block: BlockPos, loc: Vec3) -> Vec3 {
 /// return sound plays once. A gone or spectating owner drops an ALLOWED trident and discards
 /// it; a non-player owner the trident reaches takes it with no drop.
 pub fn trident_loyalty(server: &mut ServerState, eid: i32) {
-    let (loyalty, owner, pickup, dealt, no_physics, return_ticks, level) = {
+    let (loyalty, owner, owner_uuid, pickup, dealt, no_physics, return_ticks, level) = {
         let Some(e) = server.entity_of_mut(eid) else { return };
         let level = e.level;
+        let owner_uuid = e.owner_uuid.as_deref().copied();
         let EntData::Trident { loyalty, owner, pickup, in_ground_time, dealt, no_physics, return_ticks, .. } =
             &mut e.data
         else {
@@ -217,12 +279,24 @@ pub fn trident_loyalty(server: &mut ServerState, eid: i32) {
         if *in_ground_time > 4 {
             *dealt = true;
         }
-        (*loyalty, *owner, *pickup, *dealt, *no_physics, *return_ticks, level)
+        (*loyalty, *owner, owner_uuid, *pickup, *dealt, *no_physics, *return_ticks, level)
     };
-    let Some(owner) = owner else { return };
     if loyalty == 0 || !(dealt || no_physics) {
         return;
     }
+    let Some(owner) = resolve_trident_owner(server, eid, owner, owner_uuid, level) else {
+        // A persisted owner UUID that resolves nowhere is an unacceptable
+        // owner (offline or unloaded): the ALLOWED trident drops where it
+        // lies instead of waiting in the world forever. A trident with no
+        // owner at all keeps the leave-it behaviour.
+        if owner_uuid.is_some() {
+            if pickup == 1 {
+                drop_trident(server, eid);
+            }
+            remove(server, eid);
+        }
+        return;
+    };
     if !acceptable_return_owner(server, owner, level) {
         if pickup == 1 {
             drop_trident(server, eid);

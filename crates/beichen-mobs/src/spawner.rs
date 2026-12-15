@@ -580,21 +580,42 @@ fn trial_next_state(
                 .data
                 .is_ready_to_open_shutter(game_time, ts.target_cooldown_length)
             {
+                // Latch the first ejection grid time strictly after this
+                // tick (`isReadyToEjectItems`'s 30-tick grid from the
+                // cooldown start) in `next_mob_spawns_at`, which the
+                // ejection states do not otherwise use. Per-tick this
+                // ejects on exactly the vanilla grid times; a tick the
+                // block entity does not run can no longer skip a grid
+                // point and delay the reward by a whole cycle.
+                ts.data.next_mob_spawns_at = trial_next_ejection_at(game_time, ts);
                 S::EjectingReward
             } else {
                 S::WaitingForRewardEjection
             }
         }
         S::EjectingReward => {
-            if !ts
-                .data
-                .is_ready_to_eject_items(game_time, ts.target_cooldown_length)
-            {
+            // A spawner reloaded mid-ejection carries no latched grid;
+            // arm the next grid time strictly after this tick.
+            if ts.data.next_mob_spawns_at == 0 && ts.data.cooldown_ends_at != 0 {
+                ts.data.next_mob_spawns_at = trial_next_ejection_at(game_time, ts);
+                return S::EjectingReward;
+            }
+            let ready = if ts.data.next_mob_spawns_at != 0 {
+                game_time >= ts.data.next_mob_spawns_at
+            } else {
+                ts.data
+                    .is_ready_to_eject_items(game_time, ts.target_cooldown_length)
+            };
+            if !ready {
                 return S::EjectingReward;
             }
             if ts.data.detected_players.is_empty() {
                 ts.data.ejecting_loot_table = None;
+                ts.data.next_mob_spawns_at = 0;
                 return S::Cooldown;
+            }
+            if ts.data.next_mob_spawns_at != 0 {
+                ts.data.next_mob_spawns_at += 30;
             }
             if ts.data.ejecting_loot_table.is_none() {
                 // `config.lootTablesToEject().getRandom(random)`
@@ -628,6 +649,16 @@ fn trial_next_state(
             }
         }
     }
+}
+
+/// The first `isReadyToEjectItems` grid time strictly after `game_time`:
+/// the cooldown start plus whole `TIME_BETWEEN_EACH_EJECTION` (30) steps.
+/// Latched into `next_mob_spawns_at` on entering EJECTING_REWARD (see
+/// `trial_next_state`) so a missed tick cannot skip the ejection.
+fn trial_next_ejection_at(game_time: i64, ts: &beichen_world::trial_spawner::TrialSpawner) -> i64 {
+    let started = ts.data.cooldown_ends_at - ts.target_cooldown_length as i64;
+    let elapsed = (game_time - started).max(0);
+    started + (elapsed / 30 + 1) * 30
 }
 
 /// `TrialSpawner.canSpawnInLevel` (`TrialSpawner`).

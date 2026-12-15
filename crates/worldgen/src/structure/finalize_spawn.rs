@@ -847,7 +847,7 @@ fn follow_range_base(type_name: &str) -> f64 {
     match type_name {
         // `Zombie.createAttributes`, inherited by husk, drowned, zombie villager and
         // zombified piglin.
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:zombie_villager" | "minecraft:zombified_piglin" => 35.0,
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" | "minecraft:zombie_villager" | "minecraft:zombified_piglin" => 35.0,
         // `Evoker`, `Vindicator`, `PiglinBrute`.
         "minecraft:evoker" | "minecraft:vindicator" | "minecraft:piglin_brute" => 12.0,
         // `Illusioner`.

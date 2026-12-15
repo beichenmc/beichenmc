@@ -150,7 +150,7 @@ impl Kinematics {
             "minecraft:item" => (0.25, 0.25),
             "minecraft:experience_orb" => (0.5, 0.5),
             "minecraft:arrow" | "minecraft:spectral_arrow" | "minecraft:trident" => (0.5, 0.5),
-            "minecraft:snowball" | "minecraft:egg" | "minecraft:ender_pearl"
+            "minecraft:snowball" | "minecraft:egg" | "minecraft:ender_pearl" | "minecraft:ice_ball"
             | "minecraft:splash_potion" | "minecraft:lingering_potion"
             | "minecraft:experience_bottle" => (0.25, 0.25),
             "minecraft:wind_charge" | "minecraft:breeze_wind_charge" => (0.3125, 0.3125),
@@ -161,7 +161,7 @@ impl Kinematics {
             // Living mobs (`EntityType` `.sized(w, h)`): zombie 0.6×1.95,
             // creeper 0.6×1.7, slime 0.52×0.52 (scaled by size at the call
             // site), sheep 0.9×1.3, cow 0.9×1.4, pig 0.9×0.9.
-            "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" => (0.6, 1.95),
+            "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" => (0.6, 1.95),
             "minecraft:creeper" => (0.6, 1.7),
             "minecraft:slime" | "minecraft:magma_cube" => (0.52, 0.52),
             "minecraft:sheep" => (0.9, 1.3),
@@ -416,9 +416,7 @@ fn step_item_impl(
         // (no `setPos`) when the requested movement was longer than that, so a resting item's sub-threshold slide
         // leaves its position where it was while the friction below still runs.
         let requested = state.vel;
-        let movement_sq = movement.x * movement.x + movement.y * movement.y + movement.z * movement.z;
-        let requested_sq = requested.x * requested.x + requested.y * requested.y + requested.z * requested.z;
-        if movement_sq > 1.0E-7 || requested_sq - movement_sq < 1.0E-7 {
+        if should_apply_movement(requested, movement) {
             state.pos = Vec3::new(state.pos.x + movement.x, state.pos.y + movement.y, state.pos.z + movement.z);
             *requested_out = Some(requested);
         }
@@ -1266,7 +1264,22 @@ pub fn step_minecart_off_rail_dyn(
     }
     let aabb = state.aabb();
     let (movement, flags) = collide_dyn(aabb, state.vel, state.step_height, state.on_ground, getter, &[], None);
-    state.pos = Vec3::new(state.pos.x + movement.x, state.pos.y + movement.y, state.pos.z + movement.z);
+    // `Entity.move` (`Entity`): the position is feet, so the new Y is
+    // `oldFeetY + movement.y` in `f64` — adding the movement to the store
+    // centre instead loses a ulp whenever centre and feet sit in different
+    // binades (a cart falling from `y = 64.0` reads `63.959999999999994`
+    // centre-based, `63.96` feet-based), and `move` returns the *actual*
+    // displacement `new - old` per axis (feet-based for Y), which is what
+    // the fall-distance accumulation reads. X/Z are centre-based in both.
+    let applied = if should_apply_movement(state.vel, movement) {
+        let old_pos = state.pos;
+        let old_feet_y = old_pos.y - state.half.y;
+        let new_feet_y = old_feet_y + movement.y;
+        state.pos = Vec3::new(old_pos.x + movement.x, new_feet_y + state.half.y, old_pos.z + movement.z);
+        Vec3::new(state.pos.x - old_pos.x, new_feet_y - old_feet_y, state.pos.z - old_pos.z)
+    } else {
+        Vec3::ZERO
+    };
     state.on_ground = flags.on_ground;
     // `Entity.move` tail (`Entity`) before the airborne `0.95`
     // drag (`AbstractMinecart.comeOffTrack`).
@@ -1277,12 +1290,20 @@ pub fn step_minecart_off_rail_dyn(
     state.tick_count += 1;
     StepResult {
         rest_skip: false,
-        applied: movement,
+        applied,
         flags,
         on_ground: state.on_ground,
         block_hit: None,
         stuck_in_ground: false,
     }
+}
+
+/// `Entity.move` suppresses a tiny slide after a significant collision,
+/// not an unobstructed tiny request. Restitution still uses the clipped delta.
+#[inline]
+pub fn should_apply_movement(requested: Vec3, clipped: Vec3) -> bool {
+    let len = clipped.x * clipped.x + clipped.y * clipped.y + clipped.z * clipped.z;
+    len > 1.0E-7 || requested.x * requested.x + requested.y * requested.y + requested.z * requested.z - len < 1.0E-7
 }
 
 #[inline]
@@ -1736,9 +1757,14 @@ fn honey_is_sliding_down(st: &EntityMove, pos: BlockPos) -> bool {
     dx + 1.0E-7 > overlap || dz + 1.0E-7 > overlap
 }
 
-/// `Entity.checkInsideBlocks` (Entity) for honey: each block the entity's box visits along `from → to`,
-/// in vanilla's order, and `HoneyBlock.entityInside` on each (HoneyBlock). Every block's entity-inside shape
-/// is `Shapes.block()` (BlockBehaviour), so every visited block counts as inside. Returns `iterations + 1`.
+/// `Entity.checkInsideBlocks` (Entity) for honey and water: each block the entity's box visits along
+/// `from → to`, in vanilla's order, and the block's inside effect on each (HoneyBlock). Every block's
+/// entity-inside shape is `Shapes.block()` (BlockBehaviour), so every visited block counts as inside.
+/// A visited water cell whose fluid box the swept box crosses (`Entity.collidedWithFluid`, Entity) sets
+/// `wasTouchingWater` (`in_water`); on a physics move that also clears the fall distance the tick has
+/// just banked, exactly as `checkFallDamage` reads the touch inside `Entity.move`. The no-physics
+/// teleport returns before that bookkeeping, so there the touch is recorded without the reset. Returns
+/// `iterations + 1`.
 fn honey_walk(
     st: &mut EntityMove,
     from: Vec3,
@@ -1746,6 +1772,7 @@ fn honey_walk(
     max_iterations: i32,
     visited: &mut Vec<BlockPos>,
     getter: &dyn BlockGetter,
+    water_resets_fall: bool,
 ) -> i32 {
     let half = st.half;
     let margin = 9.999999747378752E-6;
@@ -1758,6 +1785,28 @@ fn honey_walk(
         }
         iterations = iteration;
         let state = getter.block_state(pos);
+        let phys = state.physics();
+        if phys.has_fluid && phys.fluid_type == 1 && !visited.contains(&pos) {
+            // `Entity.checkInsideBlocks`' water test for one visited cell (Entity): the box at
+            // `from` swept to `to` crosses the fluid box. A cell the box only touches above its
+            // surface does not count (`collidedWithFluid` inflates by the box half-size, so the
+            // feet must enter the fluid, not just its voxel).
+            let box_at_from = Aabb::new(
+                from.x - half.x,
+                from.y,
+                from.z - half.z,
+                from.x + half.x,
+                from.y + half.y * 2.0,
+                from.z + half.z,
+            );
+            if crate::traverse::collided_with_fluid(getter, pos, from, to, box_at_from) {
+                visited.push(pos);
+                st.in_water = true;
+                if water_resets_fall {
+                    st.fall_distance = 0.0;
+                }
+            }
+        }
         if state.block().name() == "minecraft:honey_block" && !visited.contains(&pos) {
             visited.push(pos);
             if honey_is_sliding_down(st, pos) {
@@ -1793,8 +1842,15 @@ fn with_axis(v: Vec3, axis: usize, value: f64) -> Vec3 {
 
 /// `Entity.applyEffectsFromBlocks` for the one move of a tick (Entity). The recorded movement is `from → to`,
 /// axis-dependent on `original` when the move ran its collision branch (`Movement(pos, newPosition, delta)`,
-/// Entity); otherwise it is `oldPosition → position`. Only honey's effect is ported here.
-fn honey_after_move(st: &mut EntityMove, from: Vec3, to: Vec3, original: Option<Vec3>, getter: &dyn BlockGetter) {
+/// Entity); otherwise it is `oldPosition → position`. Honey's slide and the water touch are ported here.
+fn honey_after_move(
+    st: &mut EntityMove,
+    from: Vec3,
+    to: Vec3,
+    original: Option<Vec3>,
+    getter: &dyn BlockGetter,
+    water_resets_fall: bool,
+) {
     let mut visited: Vec<BlockPos> = Vec::new();
     let mut budget = 16;
     let actual = Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z);
@@ -1808,15 +1864,15 @@ fn honey_after_move(st: &mut EntityMove, from: Vec3, to: Vec3, original: Option<
                 let amount = axis_component(actual, axis);
                 if amount != 0.0 {
                     let next = with_axis(pos, axis, axis_component(pos, axis) + amount);
-                    budget -= honey_walk(st, pos, next, budget, &mut visited, getter);
+                    budget -= honey_walk(st, pos, next, budget, &mut visited, getter, water_resets_fall);
                     pos = next;
                 }
             }
         }
-        _ => budget -= honey_walk(st, from, to, budget, &mut visited, getter),
+        _ => budget -= honey_walk(st, from, to, budget, &mut visited, getter, water_resets_fall),
     }
     if budget <= 0 {
-        honey_walk(st, to, to, 1, &mut visited, getter);
+        honey_walk(st, to, to, 1, &mut visited, getter, water_resets_fall);
     }
 }
 
@@ -1843,7 +1899,7 @@ pub fn entity_move_dyn(st: &mut EntityMove, delta: Vec3, getter: &dyn BlockGette
         st.vertical_collision_below = false;
         st.minor_horizontal_collision = false;
         let to = st.pos;
-        honey_after_move(st, from, to, None, getter);
+        honey_after_move(st, from, to, None, getter, false);
         return;
     }
     let start = st.pos;
@@ -1872,10 +1928,7 @@ pub fn entity_move_dyn(st: &mut EntityMove, delta: Vec3, getter: &dyn BlockGette
     let aabb = st.aabb();
     let (movement, _flags) = collide_dyn(aabb, delta, st.step_height, st.on_ground, getter, extra, ctx);
     let movement_len = movement.x * movement.x + movement.y * movement.y + movement.z * movement.z;
-    let requested_len = delta.x * delta.x + delta.y * delta.y + delta.z * delta.z;
-    // `Entity`: a too-small applied movement skips `setPos` only
-    // when the request was bigger than the threshold.
-    if movement_len > 1.0E-7 || requested_len - movement_len < 1.0E-7 {
+    if should_apply_movement(delta, movement) {
         recorded = Some(delta);
         // `Entity`: a long fall that clips a
         // `FALLDAMAGE_RESETTING` block resets the fall distance.
@@ -1923,9 +1976,11 @@ pub fn entity_move_dyn(st: &mut EntityMove, delta: Vec3, getter: &dyn BlockGette
     // `checkFallDamage`, which is unconditional for a server entity.
     let effect_pos = entity_on_pos(st, 0.2, getter);
     let effect_state = getter.block_state(effect_pos);
-    if !st.in_water && movement.y < 0.0 {
-        // `Entity`: `(float)ya` accumulation.
-        st.fall_distance -= movement.y as f32 as f64;
+    if st.in_water {
+        st.fall_distance = 0.0;
+    } else if st.pos.y < start.y {
+        // Charge only the descent that actually changed the stored position.
+        st.fall_distance -= st.pos.y - start.y;
     }
     if st.on_ground {
         st.fall_distance = 0.0;
@@ -1960,5 +2015,5 @@ pub fn entity_move_dyn(st: &mut EntityMove, delta: Vec3, getter: &dyn BlockGette
     }
     // `Entity.applyEffectsFromBlocks` (Entity) runs once the tick's move and speed factor are done.
     let to = st.pos;
-    honey_after_move(st, start, to, recorded, getter);
+    honey_after_move(st, start, to, recorded, getter, true);
 }

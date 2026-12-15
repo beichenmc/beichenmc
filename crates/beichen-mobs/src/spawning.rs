@@ -508,6 +508,12 @@ pub struct LocalMobCapCalculator {
     players_near_chunk: FxHashMap<(i32, i32), NearPlayers>,
     near_indices: Vec<usize>,
     player_mob_counts: Vec<[i32; MOB_CATEGORY_COUNT]>,
+    /// Per-player vanilla counts-entry existence: `addMob` creates the entry
+    /// (`computeIfAbsent`) for every player close to the added mob, and
+    /// `canSpawn` treats a player with NO entry as always under cap. The
+    /// distinction is observable only for `MISC` (cap `-1`): an entry with
+    /// count 0 fails `0 < -1`, a missing entry passes.
+    player_counted: Vec<bool>,
 }
 
 impl LocalMobCapCalculator {
@@ -537,6 +543,20 @@ impl LocalMobCapCalculator {
         near
     }
 
+    fn mark_counted(&mut self, idx: usize) {
+        if self.player_counted.len() <= idx {
+            self.player_counted.resize(idx + 1, false);
+        }
+        self.player_counted[idx] = true;
+    }
+
+    /// Vanilla `canSpawn` per-player test: no counts entry yet always passes;
+    /// with an entry the category count must be under its cap.
+    fn player_under_cap(&self, idx: usize, cat_idx: usize, limit: i32) -> bool {
+        !self.player_counted.get(idx).copied().unwrap_or(false)
+            || self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit)
+    }
+
     /// `addMob(pos, category)` (`LocalMobCapCalculator`).
     pub fn add_mob(&mut self, pos: ChunkPos, category: MobCategory, players: &[PlayerSnapshot]) {
         let mut counts = [0; MOB_CATEGORY_COUNT];
@@ -558,14 +578,17 @@ impl LocalMobCapCalculator {
                     for (t, c) in target.iter_mut().zip(counts) {
                         *t += c;
                     }
+                    self.mark_counted(idx);
                 }
             }
             NearPlayers::Span(start, end) => {
-                for &idx in &self.near_indices[start as usize..end as usize] {
+                for i in start..end {
+                    let idx = self.near_indices[i as usize];
                     let target = &mut self.player_mob_counts[idx];
                     for (t, c) in target.iter_mut().zip(counts) {
                         *t += c;
                     }
+                    self.mark_counted(idx);
                 }
             }
         }
@@ -585,14 +608,14 @@ impl LocalMobCapCalculator {
                 while mask != 0 {
                     let idx = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                    if self.player_under_cap(idx, cat_idx, limit) {
                         return true;
                     }
                 }
             }
             NearPlayers::Span(start, end) => {
                 for &idx in &self.near_indices[start as usize..end as usize] {
-                    if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                    if self.player_under_cap(idx, cat_idx, limit) {
                         return true;
                     }
                 }
@@ -622,6 +645,7 @@ impl LocalMobCapCalculator {
                 for (t, c) in target.iter_mut().zip(counts) {
                     *t += c;
                 }
+                self.mark_counted(idx);
             }
         }
     }
@@ -638,6 +662,7 @@ impl LocalMobCapCalculator {
             self.player_mob_counts.resize(num_players, [0; MOB_CATEGORY_COUNT]);
         }
         self.player_mob_counts[idx][category.index()] += 1;
+        self.mark_counted(idx);
     }
 
     /// Accumulate a per-player category-count slice produced by parallel census.
@@ -645,10 +670,14 @@ impl LocalMobCapCalculator {
         if self.player_mob_counts.len() < counts.len() {
             self.player_mob_counts.resize(counts.len(), [0; MOB_CATEGORY_COUNT]);
         }
-        for (dst, src) in self.player_mob_counts.iter_mut().zip(counts.iter()) {
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                *d += *s;
+        for (idx, src) in counts.iter().enumerate() {
+            if src.iter().all(|&count| count == 0) {
+                continue;
             }
+            for (dst, count) in self.player_mob_counts[idx].iter_mut().zip(src) {
+                *dst += count;
+            }
+            self.mark_counted(idx);
         }
     }
 
@@ -670,6 +699,7 @@ impl LocalMobCapCalculator {
                 let idx = base + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 self.player_mob_counts[idx][cat_idx] += 1;
+                self.mark_counted(idx);
             }
         }
     }
@@ -686,7 +716,7 @@ impl LocalMobCapCalculator {
             while bits != 0 {
                 let idx = base + bits.trailing_zeros() as usize;
                 bits &= bits - 1;
-                if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                if self.player_under_cap(idx, cat_idx, limit) {
                     return true;
                 }
             }
@@ -723,14 +753,14 @@ impl LocalMobCapCalculator {
                     while mask != 0 {
                         let idx = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
-                        if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                        if self.player_under_cap(idx, cat_idx, limit) {
                             return true;
                         }
                     }
                 }
                 NearPlayers::Span(start, end) => {
                     for &idx in &self.near_indices[start as usize..end as usize] {
-                        if self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit) {
+                        if self.player_under_cap(idx, cat_idx, limit) {
                             return true;
                         }
                     }
@@ -750,7 +780,7 @@ impl LocalMobCapCalculator {
                 continue;
             }
             if dx * dx + dz * dz < SPAWN_CHUNK_RANGE_SQR
-                && self.player_mob_counts.get(idx).is_none_or(|c| c[cat_idx] < limit)
+                && self.player_under_cap(idx, cat_idx, limit)
             {
                 return true;
             }
@@ -2374,7 +2404,7 @@ impl SpawnState {
                 let can = self
                     .local_mob_cap_calculator
                     .as_ref()
-                    .map(|l| l.player_mob_counts.get(idx).is_none_or(|c| c[cat] < limit))
+                    .map(|l| l.player_under_cap(idx, cat, limit))
                     .unwrap_or(true);
                 return (can, i32::MAX);
             }
@@ -6123,6 +6153,18 @@ static ENTITY_SPAWN_META: LazyLock<Box<[EntitySpawnMeta]>> = LazyLock::new(|| {
                 | "minecraft:pillager"
                 | "minecraft:warden"
                 | "minecraft:creaking" => InstanceSpawnRule::AlwaysTrue,
+                // The cube family (`AbstractCubeMob extends AgeableMob
+                // extends PathfinderMob`, `cubemob/AbstractCubeMob`): no
+                // `getWalkTargetValue` override, so the instance half of
+                // `PathfinderMob.checkSpawnRules` is the default `0 >= 0`
+                // pass — never the `Monster` light cost. Slime light is
+                // already handled (or waived) by `Slime.checkSlimeSpawnRules`
+                // itself; applying the monster cost here refused every
+                // slime chunk spawn over roughly raw-brightness 7, lit
+                // slime farms included.
+                "minecraft:slime" | "minecraft:magma_cube" | "minecraft:sulfur_cube" => {
+                    InstanceSpawnRule::AlwaysTrue
+                }
                 _ if mc_data::entity::is_monster(name) => InstanceSpawnRule::Monster,
                 _ if mc_data::entity::is_animal(name) => InstanceSpawnRule::Animal,
                 _ => InstanceSpawnRule::AlwaysTrue,
@@ -6453,6 +6495,7 @@ fn build_placements() -> FxHashMap<u16, PlacementData> {
         ("minecraft:wolf", OnGround, NO_LEAVES, Animal),
         ("minecraft:zoglin", OnGround, NO_LEAVES, AnyLightMonster),
         ("minecraft:creaking", OnGround, NO_LEAVES, Monster),
+        ("minecraft:frostbite", OnGround, NO_LEAVES, Monster),
         ("minecraft:zombie", OnGround, NO_LEAVES, Monster),
         ("minecraft:zombie_horse", OnGround, NO_LEAVES, Monster),
         ("minecraft:zombified_piglin", OnGround, NO_LEAVES, ZombifiedPiglin),
@@ -7968,6 +8011,56 @@ pub(crate) fn finalize_spawn_unsynced(
     // The biome variant (`VariantUtils.selectVariantToSpawn`), set on the animal arm below.
     let mut visual_variant_pick: Option<&'static str> = None;
     match name {
+        // `Frostbite` (26.4): the zombie finalize pass (baby and
+        // jockey rolls, pick-up-loot, door breaking, the attribute
+        // rolls) with its own equipment pass — 25% spawn holding an
+        // ice ball, no armour or iron-tool roll.
+        "minecraft:frostbite" => {
+            let conversion = reason == "conversion";
+            let loot = !conversion && random.next_float() < 0.55 * special;
+            let group = out.unwrap_or(GroupData {
+                zombie_baby: random.next_float() < 0.05,
+                zombie_can_spawn_jockey: true,
+                ageable_group_size: 0,
+                llama_variant: None,
+                spider_effect: None,
+                tropical_variant: None,
+                axolotl_variants: None,
+            });
+            out = Some(group);
+            if group.zombie_baby && group.zombie_can_spawn_jockey {
+                zombie_jockey = if random.next_float() < 0.05 {
+                    Some(ZombieJockey::NearbyChicken)
+                } else if random.next_float() < 0.05 {
+                    Some(ZombieJockey::NewChicken)
+                } else {
+                    None
+                };
+            }
+            let doors = random.next_float() < special * 0.1;
+            if !conversion {
+                if random.next_float() > 0.75 {
+                    main_hand = Some("minecraft:ice_ball");
+                }
+                let mut gear = crate::mobs::equipment::gear_of(main_hand, [None; 4]);
+                crate::mobs::equipment::enchant_spawn_equipment(&mut gear, &mut random, special);
+                spawn_gear = Some(gear);
+            }
+            let zombie_roll = server.entity_random(eid).map(|er| {
+                let reinforcements = er.next_f64() * 0.10000000149011612;
+                let knockback_res = er.next_f64() * 0.05000000074505806;
+                let follow_bonus = er.next_f64() * 1.5 * special as f64;
+                let leader = (er.next_f32() < special * 0.05)
+                    .then(|| (er.next_f64() * 0.25 + 0.5, er.next_f64() * 3.0 + 1.0));
+                (reinforcements, knockback_res, follow_bonus, leader)
+            });
+            zombie_attrs = zombie_roll;
+            baby = group.zombie_baby.then_some(true);
+            if !conversion {
+                pick_up_loot = Some(loot);
+            }
+            can_break_doors = Some(doors);
+        }
         // `Zombie.finalizeSpawn` (`Zombie`) for the whole family
         // (`Husk`/`Drowned`/`ZombieVillager`/`ZombifiedPiglin` inherit it).
         "minecraft:zombie"
@@ -9158,6 +9251,25 @@ mod spawn_state_hotpath_tests {
         assert!(spawn_cadence_due(400, 800) && !spawn_cadence_due(400, 801), "ticks 400 = every 400 ticks");
     }
 
+    /// The cube family (`AbstractCubeMob extends AgeableMob extends
+    /// PathfinderMob`) has no `getWalkTargetValue` override, so its instance
+    /// spawn check is the default pass, not the `Monster` light cost a
+    /// category-wide `is_monster` fallback would assign. Misclassifying the
+    /// slime refused every lit slime-chunk spawn (the `smp_farm_spawn_bounds`
+    /// glowstone farm) at `isValidPositionForMob`, in both the serial and
+    /// Tier 2 paths, which share this table. A true `Monster` keeps the cost.
+    #[test]
+    fn cube_mobs_have_no_monster_walk_target_cost() {
+        let rule = |name: &str| {
+            let type_id = EntityType::from_name(name).expect(name).0;
+            entity_spawn_meta(type_id).instance_rule
+        };
+        assert!(rule("minecraft:slime") == InstanceSpawnRule::AlwaysTrue);
+        assert!(rule("minecraft:magma_cube") == InstanceSpawnRule::AlwaysTrue);
+        assert!(rule("minecraft:sulfur_cube") == InstanceSpawnRule::AlwaysTrue);
+        assert!(rule("minecraft:zombie") == InstanceSpawnRule::Monster);
+    }
+
     #[test]
     fn registry_shortcuts_match_every_biome_cost_and_category() {
         for (id, &(category, has_cost)) in SPAWN_TYPE_DATA.iter().enumerate() {
@@ -9245,6 +9357,24 @@ mod spawn_state_hotpath_tests {
         assert!(!calc.can_spawn(MobCategory::Monster, cp, &players));
         assert_eq!(calc.player_mob_counts[135][MobCategory::Monster.index()], 0);
         assert!(!calc.can_spawn(MobCategory::Monster, ChunkPos::new(100, 100), &players));
+    }
+
+    /// Vanilla `LocalMobCapCalculator.canSpawn` for `MISC` (cap `-1`): a near
+    /// player with NO counts entry yet (never near an `addMob`) passes; once
+    /// `addMob` creates the entry the 0 count fails `0 < -1`. An `addMob` far
+    /// from every player creates no entry and does not flip the result
+    /// (parity case 2732/2028 of `test_spawn_parity.py`).
+    #[test]
+    fn misc_can_spawn_requires_a_missing_counts_entry() {
+        let players = vec![spawn_chunk_selection_tests::snapshot(1, 8.0, 8.0, 8)];
+        let cp = ChunkPos::new(0, 0);
+        let mut calc = LocalMobCapCalculator::default();
+        assert!(calc.can_spawn(MobCategory::Misc, cp, &players), "no entry yet");
+        calc.add_mob(ChunkPos::new(100, 100), MobCategory::Monster, &players);
+        assert!(calc.can_spawn(MobCategory::Misc, cp, &players), "a far add creates no entry");
+        calc.add_mob(cp, MobCategory::Monster, &players);
+        assert!(!calc.can_spawn(MobCategory::Misc, cp, &players), "entry exists: 0 < -1 is false");
+        assert!(calc.can_spawn(MobCategory::Monster, cp, &players), "other categories unaffected");
     }
 
     /// The per-player set is `ChunkMap.getPlayersCloseForSpawning`: the

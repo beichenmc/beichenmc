@@ -356,10 +356,11 @@ def chunk_status(world_dir, cx, cz):
             return "unknown-compression-%d" % comp
     except Exception:
         return "corrupt"
-    # NBT: find the top-level String tag named "Status" (TAG_String=8,
-    # name len 6).  Byte-search avoids a full NBT parser.
-    marker = b"\x08\x00\x06Status"
-    i = raw.find(marker)
+    # 26.4 uses `status`; earlier releases use `Status`. Both keys
+    # occupy the same nine-byte TAG_String header.
+    i = raw.find(b"\x08\x00\x06status")
+    if i < 0:
+        i = raw.find(b"\x08\x00\x06Status")
     if i < 0:
         return "no-status"
     ln = struct.unpack(">H", raw[i + 9:i + 11])[0]

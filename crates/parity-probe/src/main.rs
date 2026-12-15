@@ -308,13 +308,26 @@ impl LevelAccess for ProbeLevel {
     fn set_block(&mut self, pos: BlockPos, state: BlockState, update_flags: u32) -> Option<BlockState> {
         let old = self.world.block_state(pos);
         self.touched.insert((pos.x, pos.y, pos.z));
-        if !self.world.set_block(pos, state) {
-            return None;
+        // Keep the old block entity available until its pre-removal hook has
+        // run, in the same order as LevelCtx. Raw fixture seeding bypasses this.
+        self.world.write_block_state(pos, state)?;
+        if old.block() != state.block() && old.physics().has_block_entity
+            && !mc_world::chunk::keeps_block_entity(old, state)
+        {
+            if update_flags & flags::UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS == 0
+                && matches!(old.block().name(), "minecraft:campfire" | "minecraft:soul_campfire")
+            {
+                beichen_world::campfire::pre_remove_side_effects(self, pos);
+            }
+            self.world.remove_replaced_block_entity(pos, old);
         }
         if *WRITE_LOG {
             self.log.push(format!("w {},{},{} {}", pos.x, pos.y, pos.z, describe_ours(state)));
         }
         beichen_world::behavior::on_state_replaced(self, pos, old, state, update_flags);
+        if state.physics().has_block_entity && self.world.block_state(pos).block() == state.block() {
+            self.world.ensure_placed_block_entity(pos, old, state);
+        }
         // `Level.setBlock`: the post-write tail runs only while
         // `onPlace` left `state` in place; a nested write skips it.
         if self.world.block_state(pos) != state {
@@ -337,35 +350,24 @@ impl LevelAccess for ProbeLevel {
     }
 
     /// `Level.destroyBlock(pos, dropResources, entity, 512)`:
-    /// the loot table runs, the 2001 break event fires (not for fire), and the
-    /// cell becomes its fluid's legacy block.
+    /// the loot table runs, the 2001 break event fires (fire included —
+    /// the place oracle shows `L 2001` for fire blocks destroyed here),
+    /// and the cell becomes its fluid's legacy block.
     fn destroy_block(&mut self, pos: BlockPos, drop: bool, _breaker: Option<i32>) -> bool {
         let state = self.get_block(pos);
         if state.is_air() {
             return false;
         }
-        // `Level.destroyBlock` (26.3): the destroy
-        // particles (2001, which `BaseFireBlock` suppresses) come first, then
-        // the drops, then the block becomes its fluid's legacy block with the
+        // `Level.destroyBlock` (26.3): the destroy particles (2001) come
+        // first — fire blocks included, per the place oracle — then the
+        // drops, then the block becomes its fluid's legacy block with the
         // vanilla 3/512 flags, and a successful write posts `BLOCK_DESTROY`.
-        if !matches!(state.block().name(), "minecraft:fire" | "minecraft:soul_fire") {
-            self.broadcast_level_event_at(beichen_world::blocks::destroy_particle_event(state.block()), pos, state.0 as i32);
-        }
+        self.broadcast_level_event_at(beichen_world::blocks::destroy_particle_event(state.block()), pos, state.0 as i32);
         if drop {
             beichen_world::update::drop_block_resources(self, pos, state, None);
         }
-        let replacement = match state.block().name() {
-            "minecraft:lava" => state_from_name_and_props("minecraft:lava", &[("level", "0")]),
-            "minecraft:water" => state_from_name_and_props("minecraft:water", &[("level", "0")]),
-            _ if state.property("waterlogged") == Some("true") => {
-                state_from_name_and_props("minecraft:water", &[("level", "0")])
-            }
-            // The server's `Level.destroyBlock` fluid legacy (`update::legacy_block_for`): seagrass,
-            // kelp (a water source) and every other cell whose fluid state is a source.
-            _ => Some(beichen_world::update::legacy_block_for(state)),
-        }
-        .unwrap_or(BlockState::AIR);
-        let destroyed = self.set_block(pos, replacement, 3).is_some();
+        let replacement = beichen_world::update::legacy_block_for(state);
+        let destroyed = self.set_block(pos, replacement, flags::UPDATE_ALL).is_some();
         if destroyed {
             self.game_event_at(
                 GameEvent::BLOCK_DESTROY,
@@ -451,6 +453,15 @@ impl LevelAccess for ProbeLevel {
 
     fn gamerule_int(&self, rule: &str) -> i64 {
         self.rule_overrides.get(rule).copied().unwrap_or_else(|| beichen_world::gamerules::default_int(rule))
+    }
+
+    fn grow_tree(&mut self, pos: BlockPos, state: BlockState) -> bool {
+        let data = mc_worldgen::worldgen_data::WorldgenData::vanilla();
+        let preset = beichen_server::level::preset_for(&self.dimension);
+        let worldgen = mc_worldgen::feature::WorldgenContext::for_preset(&data, preset, self.world_seed);
+        beichen_server::gameplay::live_features::grow_tree_in(
+            self, pos, state, &worldgen, data.feature_registry(),
+        )
     }
 
     fn difficulty(&self) -> &str {
@@ -807,7 +818,7 @@ fn run_case(case: &serde_json::Value, facts: &Facts, out: &mut String) -> Result
                         for _ in 0..op["n"].as_u64().unwrap_or(0) {
                             run_scheduled_tick(&mut level)?;
                             beichen_world::block_event::run_block_events_unfiltered(&mut level);
-                            beichen_world::piston_moving::tick_level(&mut level);
+                            beichen_world::piston_moving::tick_level_unfiltered(&mut level);
                             if snap || fx {
                                 write_tick(&mut level, &before, facts, out, fx.then_some(&mut log_mark))?;
                             }

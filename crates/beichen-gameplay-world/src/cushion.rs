@@ -667,3 +667,28 @@ fn cut_points(lo: f64, hi: f64, edges: impl Iterator<Item = f64>) -> Vec<f64> {
 fn snapped_yaw(y_rot: f32) -> f32 {
     (((y_rot as f64) / 90.0 + 0.5).floor() as i64 & 3) as f32 * 90.0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{cushion_item_color, cushion_item_name};
+
+    /// All sixteen `Items.CUSHION` colours resolve through the same
+    /// name-based dispatch `items.rs` routes on, in `DyeColor` id order,
+    /// and name round-trips back to the same item.
+    #[test]
+    fn every_cushion_colour_item_resolves_and_round_trips() {
+        let names = [
+            "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+        ];
+        for (id, short) in names.iter().enumerate() {
+            let item = format!("minecraft:{short}_cushion");
+            assert_eq!(cushion_item_color(&item), Some(id as u8), "{item}");
+            assert_eq!(cushion_item_name(id as u8), item);
+        }
+        assert_eq!(cushion_item_color("minecraft:white_wool"), None);
+        assert_eq!(cushion_item_color("minecraft:cushion"), None);
+        assert_eq!(cushion_item_color("white_cushion"), None);
+        assert_eq!(cushion_item_color("minecraft:crimson_cushion"), None);
+    }
+}

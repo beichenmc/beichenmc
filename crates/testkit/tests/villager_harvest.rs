@@ -89,7 +89,7 @@ fn plot(profession: &str, ripe: bool, seeds: i32) -> (TestServer, FakeClient, i3
     };
     srv.cmd(&format!("setblock 2 201 0 {crop}"));
     let out = srv.cmd(&format!(
-        "summon minecraft:villager 2 201 0 {{VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
+        "summon minecraft:villager 2 201 0 {{CanPickUpLoot:1b,VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
     ));
     assert!(out.contains("Summoned"), "summon failed: {out}");
     let eid = srv
@@ -142,6 +142,67 @@ fn a_farmer_reaps_a_ripe_crop_then_replants_it_from_the_inventory() {
         in_villager(&srv, eid, "minecraft:wheat_seeds") < 4,
         "the replant spent one seed from the inventory ({} left)",
         in_villager(&srv, eid, "minecraft:wheat_seeds")
+    );
+}
+
+/// The crop-breeder geometry: the farmer stands in the farmland cell
+/// WEST of the ripe plot — Manhattan 1 from the crop block but centre
+/// distance > 1, so it must walk INTO the ripe cell before
+/// `HarvestFarmland`'s reach gate opens. The composter job site sits
+/// behind it (west), so no stroll crosses the ripe cell for it. A
+/// `MoveToTargetSink` that calls Manhattan 1 "reached" (close 1)
+/// erases the harvest walk target on the spot and the crop stands
+/// forever; the vanilla centre-distance test walks the farmer in.
+#[test]
+fn a_farmer_west_of_the_ripe_crop_walks_in_and_reaps_it() {
+    // Same boot as `plot`, but the farmland strip runs west→east
+    // (1,200,0)→(2,200,0), the ripe wheat is the east cell (2,201,0)
+    // and the farmer is summoned standing on the west cell.
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 12.5, 201.0, 12.5);
+    c.sync(&mut srv, 4);
+    // WORK is tick-of-day 2000..9000; start inside it.
+    srv.cmd("time set 2100");
+    srv.cmd("gamerule random_tick_speed 0");
+    srv.cmd("gamerule mob_griefing true");
+    srv.cmd("setblock 0 201 0 minecraft:composter");
+    srv.cmd("setblock 1 200 0 minecraft:farmland");
+    srv.cmd("setblock 2 200 0 minecraft:farmland");
+    srv.cmd("setblock 2 201 0 minecraft:wheat[age=7]");
+    let out = srv.cmd(
+        "summon minecraft:villager 1.5 201 0.5 {VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:farmer\",level:1},Xp:1}",
+    );
+    assert!(out.contains("Summoned"), "summon failed: {out}");
+    let eid = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .find(|e| e.kind.type_name() == "minecraft:villager")
+        .map(|e| e.eid)
+        .expect("villager live");
+    assert_eq!(cell(&srv), ("minecraft:wheat".to_string(), Some(7)), "the plot starts ripe");
+
+    for _ in 0..WORK_SPAN_TICKS {
+        srv.tick();
+        if cell(&srv) != ("minecraft:wheat".to_string(), Some(7)) {
+            // The crop left by a harvest, not by trampling: the
+            // farmland under the ripe cell is intact.
+            assert_eq!(
+                state_at(&srv, BlockPos::new(2, 200, 0)).block().name(),
+                "minecraft:farmland",
+                "the ripe crop was reaped while the farmland stayed intact (now {:?})",
+                cell(&srv)
+            );
+            return;
+        }
+    }
+    panic!(
+        "the ripe crop was never reaped from the west cell (farmer at {:?}, now {:?})",
+        srv.server.entity_of(eid).map(|e| e.pos),
+        cell(&srv)
     );
 }
 

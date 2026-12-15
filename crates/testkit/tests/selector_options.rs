@@ -155,6 +155,15 @@ fn team_name_gamemode_level_and_nbt_options() {
     assert_eq!(selected_player(&mut srv, &both, "@a[level=7,limit=1]"), "SelA");
     assert_eq!(selected_player(&mut srv, &both, "@a[level=..3,limit=1]"), "SelB");
 
+    // Repeated player predicates see the same live data, including the
+    // selected stack. Dropping it must invalidate the match on the next command.
+    srv.cmd("item replace entity SelA weapon.mainhand with minecraft:apple");
+    let apple = r#"@a[nbt={Health:20.0f},nbt={SelectedItem:{id:"minecraft:apple"}},limit=1]"#;
+    assert_eq!(selected_player(&mut srv, &both, apple), "SelA");
+    assert_eq!(selected_player(&mut srv, &both, r#"@a[nbt=!{SelectedItem:{id:"minecraft:apple"}},limit=1]"#), "SelB");
+    srv.cmd("clear SelA");
+    assert!(!matched(&mut srv, apple));
+
     // `nbt=` on a non-player.
     let out = srv.cmd("summon minecraft:zombie 2.5 201.0 0.5 {NoAI:1b,PersistenceRequired:1b}");
     assert!(out.contains("Summoned"), "summon: {out}");

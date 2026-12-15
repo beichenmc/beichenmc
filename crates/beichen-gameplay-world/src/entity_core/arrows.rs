@@ -963,7 +963,6 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
         direct: Some(direct),
         source_position: None,
         direct_position: src_pos.map(|p| (p.x, p.y, p.z)),
-        is_direct: Some(true),
         weapon_components: None,
         direct_has_weapon: false,
         direct_is_piercing_arrow: pierce > 0,
@@ -971,6 +970,12 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
         // Only mobs and the End bosses read this; the player path always passed `false`.
         causing_is_living_non_player: !victim_is_player && !causing_is_player && owner.is_some(),
         causing_is_player,
+        // `DamageSource.isDirect()` is `causingEntity == directEntity`: the arrow
+        // source is `arrow(this, owner != null ? owner : this)`, so it is direct
+        // only when ownerless. Claiming direct for an owned arrow made the
+        // advancement hurt path substitute the shooter for the arrow as the
+        // `direct_entity` (`adventure/shoot_arrow` over `#minecraft:arrows`).
+        is_direct: Some(owner.is_none()),
         direct_eid: None,
         direct_type_name: None,
         location: None,

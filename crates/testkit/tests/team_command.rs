@@ -268,6 +268,7 @@ fn teams_survive_a_scoreboard_save_and_read() {
     srv.cmd("team add red \"Red Ones\"");
     srv.cmd("team modify red color red");
     srv.cmd("team modify red prefix \"[R] \"");
+    srv.cmd(r#"team modify red suffix {text:"!",italic:true}"#);
     srv.cmd("team modify red friendlyFire false");
     srv.cmd(&format!("team join red {ALEX}"));
     // `save-all flush` blocks until the queued writes are on disk (`SaveAllCommand`).
@@ -281,6 +282,7 @@ fn teams_survive_a_scoreboard_save_and_read() {
     assert_eq!(t.display_name.to_plain(), "Red Ones");
     assert_eq!(t.color, Some('c'));
     assert_eq!(t.prefix, "[R] ");
+    assert_eq!(t.suffix_component(), mc_protocol::text::Text::literal("!").italic());
     assert!(!t.friendly_fire);
     assert_eq!(board.team_members("red"), vec![ALEX.to_string()]);
 }

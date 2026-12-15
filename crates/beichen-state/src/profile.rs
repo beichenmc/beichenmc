@@ -57,8 +57,16 @@ const PHASES: &[u8] = &[
 /// interned at runtime (`tick::label`), so `section_rows` lists them from
 /// the label registry instead of a fixed table (see module docs).
 
+/// `/debug` measures its own interval without starting a sampler or HTTP viewer.
+struct DebugWindow {
+    start: std::time::Instant,
+    ticks: u64,
+    totals: [u64; SLOTS],
+}
+
 /// Fixed-size phase profiler, always on `Server` (`crate::profile`).
 pub struct Profile {
+    debug: Option<Box<DebugWindow>>,
     /// Accumulating row for the in-flight tick — `finish_tick` folds it
     /// into `ring` and rezeroes it.
     cur: [u64; SLOTS],
@@ -172,6 +180,7 @@ impl Profile {
     /// `slow_ms` = `beichen.profiler.slow-tick-ms` (knob, ms).
     pub fn new(slow_ms: u32) -> Self {
         Self {
+            debug: None,
             cur: [0; SLOTS],
             cur_cpu: [0; SLOTS],
             sum_cpu: [0; SLOTS],
@@ -234,6 +243,32 @@ impl Profile {
     /// (wall, on-cpu, runqueue-wait) ns of the last finished tick.
     pub fn last_tick_split(&self) -> (u64, u64, u64) {
         (self.last_wall_ns, self.last_cpu_ns, self.last_runq_ns)
+    }
+
+    /// Begin a tick timing window unless one is already in progress.
+    pub fn start_debug(&mut self) -> bool {
+        if self.debug.is_some() {
+            return false;
+        }
+        self.debug = Some(Box::new(DebugWindow {
+            start: std::time::Instant::now(),
+            ticks: 0,
+            totals: [0; SLOTS],
+        }));
+        true
+    }
+
+    pub fn stop_debug(&mut self) -> Option<(f64, u64, String)> {
+        use std::fmt::Write;
+        let window = self.debug.take()?;
+        let seconds = window.start.elapsed().as_secs_f64();
+        let mut report = format!("Time span: {seconds:.3} s\nTick span: {} ticks\n", window.ticks);
+        for &ph in PHASES {
+            let ms = window.totals[ph as usize % SLOTS] as f64 / 1e6;
+            let name = crate::tick_phase::phase::name(ph);
+            let _ = writeln!(report, "{name}: {ms:.3} ms");
+        }
+        Some((seconds, window.ticks, report))
     }
 
     /// `/profiler` session flag — the per-phase schedstat pair in `time`.
@@ -661,6 +696,13 @@ pub fn finish_tick_on(
     }
     let p = &mut services.tick_profile;
     p.ring[core.tick_count as usize % TICKS] = p.cur;
+    if let Some(window) = &mut p.debug {
+        window.ticks += 1;
+        for &ph in PHASES {
+            let i = ph as usize % SLOTS;
+            window.totals[i] += p.cur[i];
+        }
+    }
     let mut rem_runq = runq;
     for i in 0..SLOTS {
         p.sum_cpu[i] += p.cur_cpu[i];

@@ -757,8 +757,15 @@ fn deliver(ctx: &mut CommandCtx, shape: Shape, tgt: &[String], level: LevelId, d
                 // a slot the entity does not have returns null and writes nothing. Walk only the id ranges this
                 // port's `getSlot` can answer for each entity kind, so an op-supplied `i32::MAX` cannot spin the
                 // tick thread through two billion null lookups.
+                let vehicle_range;
                 let ranges: &[(i32, i32)] = if ctx.server.players().players.contains_key(&eid) {
                     &PLAYER_SLOT_RANGES
+                } else if let Some(items) = item_cmds::vehicle_items(&*ctx.server, eid) {
+                    vehicle_range = [(0, items.len() as i32 - 1)];
+                    if n > 0 && start < items.len() as i32 && i64::from(start) + i64::from(n) > 0 {
+                        ctx.server.unpack_vehicle_loot_table(eid);
+                    }
+                    &vehicle_range
                 } else {
                     &MOB_SLOT_RANGES
                 };
@@ -912,10 +919,21 @@ fn can_merge(a: &ItemStack, b: &ItemStack) -> bool {
 /// `ItemEntity` through `Entity.getSlot` (LootCommand.setSlots,
 /// LootCommand): players use their inventory/equipment slots,
 /// mobs their equipment (`LivingEntity.getEquipmentSlot`,
-/// LivingEntity). Other entities have no slot access.
+/// LivingEntity), and container vehicles their inventory after loot unpacking.
 pub(crate) fn set_entity_slot(server: &mut dyn CommandHost, eid: i32, slot: i32, item: &ItemStack) -> bool {
     if server.players().players.contains_key(&eid) {
         return item_cmds::entity_slot_set(server, eid, slot, item);
+    }
+    if (0..54).contains(&slot) {
+        use beichen_player::entity::store::EntData;
+        let items = match server.entity_of_mut(eid).map(|e| &mut e.data) {
+            Some(EntData::Minecart(cart)) => &mut cart.items,
+            Some(EntData::Boat(boat)) => &mut boat.items,
+            _ => return false,
+        };
+        let Some(dest) = items.get_mut(slot as usize) else { return false };
+        dest.clone_from(item);
+        return true;
     }
     // `AbstractVillager.getSlot` (`AbstractVillager`): slots
     // 300-307 write through `SimpleContainer.setItem`, which accepts any

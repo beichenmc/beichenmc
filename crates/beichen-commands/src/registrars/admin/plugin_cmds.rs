@@ -32,6 +32,8 @@ pub fn register(d: &mut Dispatcher) {
         },
         OP,
     );
+    d.ask_server(load_name);
+    d.suggests(load_name, crate::suggest::Values::PluginNames);
     d.on(load_name, OP, |ctx| {
         let name = ctx.parsed.args.first().cloned().unwrap_or_default();
         let out = ctx.server.plugin_admin(PluginAdminOp::Load(name))?;
@@ -48,6 +50,8 @@ pub fn register(d: &mut Dispatcher) {
         },
         OP,
     );
+    d.ask_server(reload_name);
+    d.suggests(reload_name, crate::suggest::Values::PluginNames);
     d.on(reload_name, OP, |ctx| {
         let name = ctx.parsed.args.first().cloned().unwrap_or_default();
         let out = ctx.server.plugin_admin(PluginAdminOp::Reload(name))?;
@@ -64,6 +68,8 @@ pub fn register(d: &mut Dispatcher) {
         },
         OP,
     );
+    d.ask_server(unload_name);
+    d.suggests(unload_name, crate::suggest::Values::PluginNames);
     d.on(unload_name, OP, |ctx| {
         let name = ctx.parsed.args.first().cloned().unwrap_or_default();
         let out = ctx.server.plugin_admin(PluginAdminOp::Unload(name))?;

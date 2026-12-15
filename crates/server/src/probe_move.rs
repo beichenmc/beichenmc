@@ -26,6 +26,9 @@ impl Server {
         gamemode: i32,
         gliding: bool,
     ) {
+        // Match the headless level clock on every independent case, before
+        // initializing packet counters and computing any mount pose.
+        self.core.tick_count = 1_000_000;
         let base = self.core.tick_count;
         let Some(p) = self.players.players.get_mut(&eid) else { return };
         p.pos = pos;
@@ -51,6 +54,7 @@ impl Server {
         p.awaiting_pos = None;
         p.awaiting_teleport = 0;
         p.awaiting_teleport_time = base;
+        p.last_sent_tick = base;
         p.received_move_packet_count = 0;
         p.known_move_packet_count = 0;
         p.client_is_floating = false;
@@ -161,6 +165,12 @@ impl Server {
     pub fn probe_vehicle_place(&mut self, vehicle: i32, feet: Vec3, vel: Vec3, y_rot: f32, x_rot: f32, on_ground: bool) {
         if let Some(e) = self.entity_of_mut(vehicle) {
             e.pos = e.feet_to_center(feet);
+            // Placement sets the feet position itself (`Entity.setPos` in
+            // the oracle); a minecart keeps that Y authoritative beside the
+            // center so its first move does not re-derive it across a binade.
+            if let Some(cart) = e.data.minecart_mut() {
+                cart.feet_y = Some(feet.y);
+            }
             e.vel = vel;
             e.y_rot = y_rot;
             e.x_rot = x_rot;

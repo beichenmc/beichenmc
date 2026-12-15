@@ -282,6 +282,7 @@ mod blending {
             min_section: -4,
             max_section: 20,
             heights: Some((0..16).map(|i| i as f32 * 0.5).collect()),
+            extra: Compound::new(),
         };
         assert_eq!(chunk.blending, Some(want.clone()));
         let saved = chunk_to_nbt(&chunk);

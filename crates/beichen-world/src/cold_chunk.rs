@@ -19,7 +19,7 @@ use rustc_hash::FxHashMap;
 
 use crate::state::{ChunkStatus, LoadedChunk};
 
-const MAGIC: [u8; 4] = *b"BCC1";
+const MAGIC: [u8; 4] = *b"BCC2";
 
 /// One lossless LZ4-compressed cold chunk.
 #[derive(Clone)]
@@ -235,7 +235,7 @@ fn decode_str(inp: &mut &[u8]) -> Result<String, String> {
     String::from_utf8(bytes.to_vec()).map_err(|e| format!("invalid utf8 in cold chunk: {e}"))
 }
 
-fn encode_ticks(ticks: &[SavedTick], out: &mut Vec<u8>) {
+fn encode_ticks(ticks: &[SavedTick], out: &mut Vec<u8>) -> Result<(), String> {
     out.extend_from_slice(&(ticks.len() as u32).to_le_bytes());
     for t in ticks {
         encode_str(&t.name, out);
@@ -244,7 +244,12 @@ fn encode_ticks(ticks: &[SavedTick], out: &mut Vec<u8>) {
         out.extend_from_slice(&t.pos.z.to_le_bytes());
         out.extend_from_slice(&t.delay.to_le_bytes());
         out.extend_from_slice(&t.priority.to_le_bytes());
+        out.push(t.extra.is_some() as u8);
+        if let Some(extra) = &t.extra {
+            encode_compound(extra, out)?;
+        }
     }
+    Ok(())
 }
 
 fn decode_ticks(inp: &mut &[u8]) -> Result<Vec<SavedTick>, String> {
@@ -257,7 +262,13 @@ fn decode_ticks(inp: &mut &[u8]) -> Result<Vec<SavedTick>, String> {
         let z = read_i32(inp)?;
         let delay = read_i32(inp)?;
         let priority = read_i32(inp)?;
+        let extra = match read_u8(inp)? {
+            0 => None,
+            1 => Some(std::sync::Arc::new(decode_compound(inp)?)),
+            v => return Err(format!("bad saved tick extension marker {v}")),
+        };
         out.push(SavedTick {
+            extra,
             name,
             pos: BlockPos::new(x, y, z),
             delay,
@@ -332,8 +343,8 @@ fn encode_chunk_raw(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), String> {
     }
 
     // Pending block & fluid ticks.
-    encode_ticks(&chunk.block_ticks, out);
-    encode_ticks(&chunk.fluid_ticks, out);
+    encode_ticks(&chunk.block_ticks, out)?;
+    encode_ticks(&chunk.fluid_ticks, out)?;
 
     // Post-processing queues.
     if !chunk.has_post_processing() {
@@ -366,6 +377,32 @@ fn encode_chunk_raw(chunk: &Chunk, out: &mut Vec<u8>) -> Result<(), String> {
                         out.extend_from_slice(&f.to_le_bytes());
                     }
                 }
+            }
+            encode_compound(&b.extra, out)?;
+        }
+    }
+
+    // Preserved unknown section keys, keyed by section Y.
+    match chunk.section_extras() {
+        None => out.extend_from_slice(&0u32.to_le_bytes()),
+        Some(extras) => {
+            out.extend_from_slice(&(extras.len() as u32).to_le_bytes());
+            for (sec_y, extra) in extras {
+                out.extend_from_slice(&sec_y.to_le_bytes());
+                encode_compound(extra, out)?;
+            }
+        }
+    }
+
+    // Stored light layers of light-only rows, keyed by section Y.
+    match chunk.orphan_lights() {
+        None => out.extend_from_slice(&0u32.to_le_bytes()),
+        Some(rows) => {
+            out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+            for (sec_y, sl) in rows {
+                out.extend_from_slice(&sec_y.to_le_bytes());
+                encode_light_layer(&sl.sky, out);
+                encode_light_layer(&sl.block, out);
             }
         }
     }
@@ -487,14 +524,36 @@ fn decode_chunk_raw(
                 }
                 other => return Err(format!("unknown blending heights tag {other}")),
             };
+            let extra = decode_compound(inp)?;
             Some(BlendingPacked {
                 min_section,
                 max_section,
                 heights,
+                extra,
             })
         }
         other => return Err(format!("unknown blending tag {other}")),
     };
+
+    let section_extras_count = read_u32(inp)? as usize;
+    let mut section_extras: Vec<(i32, Compound)> = Vec::with_capacity(section_extras_count);
+    for _ in 0..section_extras_count {
+        let sec_y = read_i32(inp)?;
+        section_extras.push((sec_y, decode_compound(inp)?));
+    }
+
+    // Trailing orphan-light rows; an exhausted payload (pre-field blob)
+    // reads as none.
+    let mut orphan_lights: Vec<(i32, SectionLight)> = Vec::new();
+    if !inp.is_empty() {
+        let count = read_u32(inp)? as usize;
+        for _ in 0..count {
+            let sec_y = read_i32(inp)?;
+            let sky = decode_light_layer(inp)?;
+            let block = decode_light_layer(inp)?;
+            orphan_lights.push((sec_y, SectionLight { sky, block }));
+        }
+    }
 
     let mut chunk = Chunk::new(pos, range);
     chunk.replaceable = replaceable;
@@ -517,6 +576,12 @@ fn decode_chunk_raw(
         }
     }
     chunk.blending = blending;
+    for (sec_y, extra) in section_extras {
+        chunk.set_section_extra(sec_y, extra);
+    }
+    for (sec_y, sl) in orphan_lights {
+        chunk.set_orphan_light(sec_y, sl);
+    }
     chunk.invalidate_cache();
     Ok(chunk)
 }
@@ -604,6 +669,20 @@ mod tests {
             pos: BlockPos::new(48, 63, -80),
             delay: 5,
             priority: 0,
+            extra: Some(std::sync::Arc::new(chunk.extra.clone())),
+        });
+        // Preserved unknown keys must ride the freeze/thaw too, or a
+        // save after warming up would drop them.
+        let mut section_unknown = Compound::new();
+        section_unknown.put_str("dp_section_note", "cold-keep");
+        chunk.set_section_extra(4, section_unknown);
+        let mut blending_unknown = Compound::new();
+        blending_unknown.put_long("dp_blend_note", 7);
+        chunk.blending = Some(BlendingPacked {
+            min_section: -4,
+            max_section: 20,
+            heights: None,
+            extra: blending_unknown,
         });
         chunk.ensure_sky_sources();
         chunk.set_dirty(false);
@@ -645,6 +724,17 @@ mod tests {
         assert_eq!(thawed.chunk.block_entities.len(), 1);
         assert_eq!(thawed.chunk.extra.get_int("custom_marker"), Some(42));
         assert_eq!(thawed.chunk.block_ticks.len(), 1);
+        assert_eq!(thawed.chunk.block_ticks[0].extra.as_ref().unwrap().get_int("custom_marker"), Some(42));
+        assert_eq!(
+            thawed.chunk.section_extra(4).and_then(|e| e.get_str("dp_section_note")),
+            Some("cold-keep"),
+            "preserved section keys survive freeze/thaw"
+        );
+        assert_eq!(
+            thawed.chunk.blending.as_ref().and_then(|b| b.extra.get_long("dp_blend_note")),
+            Some(7),
+            "preserved blending keys survive freeze/thaw"
+        );
 
         let mut after_wire = Vec::new();
         encode_chunk_packet_body(&thawed.chunk, &mut after_wire);

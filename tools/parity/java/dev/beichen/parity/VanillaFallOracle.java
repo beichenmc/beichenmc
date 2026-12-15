@@ -13,7 +13,9 @@
 // <li>{@code landing}: {@code block}, {@code props} (state properties), {@code fall}, {@code sneak}. Output: the
 //     recorded calls of {@code Block.fallOn}.</li>
 // <li>{@code check}: {@code fall} (fallDistance), {@code ya}, {@code on_ground}, {@code in_water}, {@code block},
-//     {@code props}, {@code sneak}. Output: fallDistance after {@code LivingEntity.checkFallDamage} and its calls.</li>
+//     {@code props}, {@code sneak}. Output: fallDistance after {@code Entity.updateFallDistanceAndCheckFallDamage}
+//     (26.4 name for the accumulation-plus-landing entry point; it accumulates, then calls the virtual
+//     {@code LivingEntity.checkFallDamage(boolean, …)} landing step) and its calls.</li>
 // <li>{@code restitute}: {@code block} (the effect block), {@code current} and {@code movement} (vectors),
 //     {@code x}, {@code z}, {@code vertical}, {@code below} (the collision flags), {@code gravity},
 //     {@code slow_falling}, {@code sneak}, {@code bounciness}. Output: the delta movement after
@@ -105,6 +107,10 @@ public final class VanillaFallOracle {
         }
 
         @Override
+        public boolean isSilent() {
+            return false;
+        }
+        @Override
         public boolean isNoGravity() {
             return false;
         }
@@ -127,7 +133,13 @@ public final class VanillaFallOracle {
         }
 
         void check(double ya, boolean onGround, BlockState state, BlockPos pos) {
-            checkFallDamage(ya, onGround, state, pos);
+            // 26.4 moved the accumulation out of LivingEntity.checkFallDamage into
+            // Entity.updateFallDistanceAndCheckFallDamage(double, boolean, BlockState, BlockPos):
+            // same parameters (the movement's vertical delta, onGround, landing state/pos), it banks
+            // -ya into fallDistance (double now, no (float) cast) and then runs the virtual
+            // checkFallDamage(boolean, …) landing step. Calling that overload directly would skip
+            // the real accumulation.
+            updateFallDistanceAndCheckFallDamage(ya, onGround, state, pos);
         }
     }
 
@@ -148,7 +160,12 @@ public final class VanillaFallOracle {
         }
         VanillaCombatOracle.setAny(r, "activeEffects", effects);
         VanillaCombatOracle.setAny(r, "equipment", new EntityEquipment());
-        VanillaCombatOracle.setAny(r, "wasTouchingWater", flag(c, "in_water"));
+        // Let the runtime choose the multiplier for the actual fluid.
+        var fluids = new net.minecraft.world.entity.EntityFluidInteraction();
+        if (flag(c, "in_water")) {
+            fluids.visitedFluidDuringMovement(net.minecraft.world.level.material.Fluids.WATER);
+        }
+        VanillaCombatOracle.setAny(r, "fluidInteraction", fluids);
         r.sneaking = flag(c, "sneak");
         r.sources = SOURCES;
         if (c.has("safe_fall_distance")) {

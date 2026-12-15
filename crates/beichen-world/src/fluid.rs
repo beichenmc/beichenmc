@@ -494,7 +494,15 @@ fn can_hold_any_fluid(state: BlockState) -> bool {
 fn can_hold_specific_fluid(state: BlockState, kind: FluidKind, is_source: bool) -> bool {
     let bits = fluid_lut_bits(state);
     if (bits & FL_CONTAINER) != 0 {
-        (bits & FL_REJECTING) != 0 || (is_source && (bits & FL_HAS_WL_PROP) != 0 && kind == FluidKind::WATER)
+        // `LiquidBlockContainer.canPlaceLiquid`: kelp/seagrass reject every
+        // fluid (false), waterloggables accept only the WATER source
+        // singleton. A rejecting cell below a target therefore never makes
+        // that target a slope hole, and lava/water never spread DOWN into
+        // a kelp/seagrass cell (the cell keeps its source-water fluid).
+        (bits & FL_REJECTING) == 0
+            && is_source
+            && (bits & FL_HAS_WL_PROP) != 0
+            && kind == FluidKind::WATER
     } else {
         true
     }
@@ -661,6 +669,8 @@ fn can_pass_through(
     target_state: BlockState,
     target_cell: Option<&Cell>,
 ) -> bool {
+    // A slope search can cross an existing stream without replacing it.
+    // No container accepts a flowing fluid, including aquatic plants.
     can_maybe_pass_through(
         server,
         kind,
@@ -670,7 +680,7 @@ fn can_pass_through(
         target_pos,
         target_state,
         target_cell,
-    ) && can_hold_specific_fluid(target_state, kind.flowing(), false)
+    ) && !is_liquid_block_container(target_state)
 }
 
 fn can_maybe_pass_through(
@@ -978,18 +988,8 @@ fn get_spread(
 // `spreadTo` / `spread` / `FlowingFluid.tick`
 // ---------------------------------------------------------------------------
 
-/// `beforeDestroyingBlock`: water drops resources
-/// (`Block.dropResources`), lava fizzes (level event 1501).
-fn before_destroying_block(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: BlockState) {
-    if kind.is_water() {
-        crate::update::drop_block_resources(server, pos, state, None);
-    } else {
-        server.broadcast_level_event_at(1501, pos, 0);
-    }
-}
-
 /// `FlowingFluid.spreadTo` — write `target` into `pos` (container-aware),
-/// displacing whatever was there (drops for water, fizz for lava).
+/// destroying the displaced block after any lava fizz.
 /// `target`'s fluid TYPE matters for containers: `placeLiquid` accepts only
 /// `fluidState.is(Fluids.WATER)` (the source singleton), so a source-conversion
 /// result waterlogs while any flowing target is a no-op
@@ -1060,7 +1060,12 @@ fn spread_to(
     }
 
     if !state.is_air() {
-        before_destroying_block(server, kind, pos, state);
+        // destroy_block handles drops, particles and the target fluid's
+        // transient legacy state; lava additionally fizzes before the break.
+        if kind.is_lava() {
+            server.broadcast_level_event_at(1501, pos, 0);
+        }
+        server.destroy_block(pos, true, None);
     }
     let legacy = legacy_block_for(kind, amount, falling, source);
     server.set_block(pos, legacy, flags::UPDATE_ALL);
@@ -1179,12 +1184,17 @@ pub fn tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState, kin
             // fluid, the source or the flowing member of the family, not the ticking key.
             let new_kind = if wanted_source { kind.source() } else { kind.flowing() };
             server.schedule_fluid_tick(pos, new_kind, delay);
-            // Re-read for `spread` (vanilla reassigns blockState/fluidState).
-            let ns = server.get_block(pos);
-            let ncell = cell_at(server, pos);
-            if let Some(nc) = ncell {
-                spread(server, kind, pos, ns, &nc);
-            }
+            // Finish this tick with the computed fluid and its block shape.
+            // A synchronous neighbor reaction (e.g. brittle ice) changes
+            // subsequent ticks, not the state this spread was computed from.
+            let next = Cell {
+                kind: new_kind,
+                amount: wanted_amount,
+                falling: wanted_falling,
+                source: wanted_source,
+                waterlogged: false,
+            };
+            spread(server, kind, pos, legacy, &next);
             return;
         }
     }
@@ -1328,6 +1338,25 @@ fn basalt_state() -> BlockState {
         .map(|b| b.default_state())
         .unwrap_or(BlockState::AIR)
 }
+fn brittle_ice_state() -> BlockState {
+    Block::from_name("minecraft:brittle_ice")
+        .map(|b| b.default_state())
+        .unwrap_or(BlockState::AIR)
+}
+
+/// Whether any horizontal neighbour is blue ice. Blue ice is the only ice
+/// that flashes neighbouring water brittle (packed/frosted ice beside water
+/// never converts; blue ice above or below does not either — the fluid
+/// differential's 3127 recorded brittle creations all carry a horizontal
+/// blue_ice neighbour, and matching water sets beside packed ice or with
+/// blue ice only above/below stay water).
+fn has_blue_ice_side_neighbor(server: &impl LevelAccess, pos: BlockPos) -> bool {
+    HORIZONTAL.iter().any(|&(_, dx, dy, dz)| {
+        server.get_block(BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz)).block().name()
+            == "minecraft:blue_ice"
+    })
+}
+
 fn stone_state() -> BlockState {
     Block::from_name("minecraft:stone")
         .map(|b| b.default_state())
@@ -1340,13 +1369,29 @@ pub fn on_place(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState)
     if !is_liquid_block(state) {
         return;
     }
+    // Water against blue ice flashes brittle ice instead of flowing: the
+    // conversion runs before the hardening check (the cell stops being
+    // liquid, so a lava neighbour sees brittle ice, not water, and stays
+    // lava) and returns without scheduling a fluid tick. `neighborChanged`
+    // delegates here, so blue ice placed beside standing water converts it
+    // on the same pulse.
+    if liquid_kind_of(state).is_some_and(|k| k.is_water()) && has_blue_ice_side_neighbor(server, pos) {
+        // The bubble-column schedule reads the placed state handed to
+        // onPlace, so it still queues (as a water block tick) even though
+        // the cell itself flashes brittle; only the fluid tick is skipped.
+        if bubble_can_occupy_state(state) {
+            try_schedule_bubble(server, pos, state.block());
+        }
+        server.set_block(pos, brittle_ice_state(), flags::UPDATE_ALL);
+        return;
+    }
     if should_spread_liquid(server, pos, state) {
         if let Some(kind) = liquid_kind_of(state) {
             server.schedule_fluid_tick(pos, kind, tick_delay(server.dimension_spec(), kind));
         }
     }
     if is_source_state(state) && bubble_can_occupy(server, pos) {
-        try_schedule_bubble(server, pos);
+        try_schedule_bubble(server, pos, state.block());
     }
 }
 
@@ -1376,7 +1421,7 @@ pub fn update_shape(
         }
     }
     if dir_to_neighbor == DOWN && is_source_state(state) && bubble_can_occupy(server, pos) {
-        try_schedule_bubble(server, pos);
+        try_schedule_bubble(server, pos, state.block());
     }
     state
 }
@@ -1420,14 +1465,17 @@ fn water_source_state() -> BlockState {
 /// a FLUID tag, `FluidTags.BUBBLE_COLUMN_CAN_OCCUPY`; 26.2's only member is
 /// water) on a `LiquidBlock` (the `minecraft:water` name check).
 fn bubble_can_occupy(server: &impl crate::access::ShapeContext, pos: BlockPos) -> bool {
-    let state = server.get_block(pos);
+    bubble_can_occupy_state(server.get_block(pos))
+}
+
+fn bubble_can_occupy_state(state: BlockState) -> bool {
     if state.block().name() != "minecraft:water" || !is_source_state(state) {
         return false;
     }
     tags::contains("minecraft:fluid", "bubble_column_can_occupy", state.physics().fluid_type)
 }
 
-fn try_schedule_bubble(server: &mut impl crate::access::ShapeContext, pos: BlockPos) {
+fn try_schedule_bubble(server: &mut impl crate::access::ShapeContext, pos: BlockPos, block: Block) {
     let below = server.get_block(step(pos, DOWN));
     let below_block = below.block().0;
     if tags::block_contains("enables_bubble_column_drag_down", below_block)
@@ -1435,12 +1483,11 @@ fn try_schedule_bubble(server: &mut impl crate::access::ShapeContext, pos: Block
     {
         // `LiquidBlock.tryScheduleBubbleBlockColumn`
         // (`LiquidBlock`): `ticks.scheduleTick(pos, this, 20)`
-        // — the tick belongs to the LIQUID block (its `tick`,
-        // runs the column check), so it must be queued with the block at
-        // `pos` or `ticks::tick_block`'s state match drops it while the
-        // cell is still water.
-        let here = server.get_block(pos).block();
-        server.schedule_block_tick(pos, here, 20, 0);
+        // — the tick belongs to the LIQUID block named by the placed
+        // state (its `tick` runs the column check), so it must be queued
+        // with that block or `ticks::tick_block`'s state match drops it
+        // while the cell is still water.
+        server.schedule_block_tick(pos, block, 20, 0);
     }
 }
 
@@ -1605,7 +1652,12 @@ pub fn random_tick(server: &mut impl LevelAccess, pos: BlockPos, kind: FluidKind
                 && is_loaded(server, above)
                 && server.block_spread_allowed(pos, above, "minecraft:lava")
             {
-                let fire = crate::fire::state_for_position(server, above);
+                // The horizontal ignition branch samples the fire state at
+                // the fuel, then places it one cell higher. In particular,
+                // soul soil under the fuel can select a soul flame that
+                // cannot survive at the destination. The rising branch
+                // instead samples the air cell it actually reached.
+                let fire = crate::fire::state_for_position(server, test);
                 server.set_block(above, fire, flags::UPDATE_ALL);
             }
         }
@@ -1840,5 +1892,54 @@ mod fast_lava_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod brittle_tests {
+    use super::*;
+    use mc_world::chunk::{Chunk, HeightRange};
+
+    fn offline_with(blocks: &[(BlockPos, BlockState)]) -> crate::offline::OfflineLevel {
+        let mut level =
+            crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld")
+                .expect("offline level");
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        for &(pos, state) in blocks {
+            chunk.set_block(pos, state);
+        }
+        level.world.insert_offline_chunk(chunk);
+        level
+    }
+
+    fn named(name: &str) -> BlockState {
+        Block::from_name(name).expect(name).default_state()
+    }
+
+    /// Water placed (or pulsed by a neighbour change) with a horizontal
+    /// blue-ice neighbour flashes to brittle ice; packed ice beside it and
+    /// blue ice above/below do not convert, and lava never converts.
+    #[test]
+    fn water_against_blue_ice_turns_brittle_on_place() {
+        let origin = BlockPos::new(0, 0, 0);
+        let water = named("minecraft:water");
+        let mut level = offline_with(&[(BlockPos::new(1, 0, 0), named("minecraft:blue_ice")), (origin, water)]);
+        on_place(&mut level, origin, water);
+        let got = level.get_block(origin);
+        assert_eq!(got.block().name(), "minecraft:brittle_ice");
+        assert_eq!(got.property("age"), Some("0"));
+
+        let mut level = offline_with(&[(BlockPos::new(1, 0, 0), named("minecraft:packed_ice")), (origin, water)]);
+        on_place(&mut level, origin, water);
+        assert_eq!(level.get_block(origin).block().name(), "minecraft:water");
+
+        let mut level = offline_with(&[(BlockPos::new(0, -1, 0), named("minecraft:blue_ice")), (origin, water)]);
+        on_place(&mut level, origin, water);
+        assert_eq!(level.get_block(origin).block().name(), "minecraft:water");
+
+        let lava = named("minecraft:lava");
+        let mut level = offline_with(&[(BlockPos::new(1, 0, 0), named("minecraft:blue_ice")), (origin, lava)]);
+        on_place(&mut level, origin, lava);
+        assert_eq!(level.get_block(origin).block().name(), "minecraft:lava");
     }
 }

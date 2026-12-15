@@ -48,6 +48,7 @@ pub enum StepOnKind {
     SculkSensor = 5,
     CalibratedSculkSensor = 6,
     SculkShrieker = 7,
+    BrittleIce = 8,
 }
 
 /// Classify a block registry name into its [`StepOnKind`].
@@ -61,6 +62,7 @@ pub fn classify_block_name(name: &str) -> StepOnKind {
         "minecraft:sculk_sensor" => StepOnKind::SculkSensor,
         "minecraft:calibrated_sculk_sensor" => StepOnKind::CalibratedSculkSensor,
         "minecraft:sculk_shrieker" => StepOnKind::SculkShrieker,
+        "minecraft:brittle_ice" => StepOnKind::BrittleIce,
         _ => StepOnKind::None,
     }
 }
@@ -98,6 +100,9 @@ pub struct Stepper {
     pub player: bool,
     /// `Entity.is(EntityTypes.WARDEN)` — the sensor's exclusion.
     pub warden: bool,
+    /// The entity type's registry name (`EntityType`): the brittle-ice
+    /// arm's `#does_not_break_brittle_ice` exemption.
+    pub entity_type_name: &'static str,
     /// `Entity.getDeltaMovement()`.
     pub delta: Vec3,
     /// `Entity.position()`.
@@ -210,7 +215,31 @@ pub fn try_step_on_pure(on_state: BlockState, stepper: Stepper) -> Option<StepOn
                 None
             }
         }
+        // `BrittleIceBlock.stepOn` (`BrittleIceBlock`): only a living,
+        // non-careful entity outside `#does_not_break_brittle_ice`
+        // cracks the cell; everyone else resolves pure.
+        StepOnKind::BrittleIce => {
+            if !stepper.living || careful || !entity_breaks_brittle_ice(stepper.entity_type_name) {
+                Some(StepOnEffect::Nothing)
+            } else {
+                None
+            }
+        }
     }
+}
+
+/// Whether `entity_type_name` cracks brittle ice: every living type
+/// except the `#does_not_break_brittle_ice` members (the frostbite and
+/// the stray in 26.4). Unknown names crack it (the default arm).
+fn entity_breaks_brittle_ice(entity_type_name: &str) -> bool {
+    let Some(entity_type) = mc_data::entity::EntityType::from_name(entity_type_name) else {
+        return true;
+    };
+    !mc_data::tags::contains(
+        "minecraft:entity_type",
+        "minecraft:does_not_break_brittle_ice",
+        entity_type.0,
+    )
 }
 
 /// Non-generic core of [`step_on`], compiled once inside `libbeichen_world.rlib`.
@@ -259,6 +288,11 @@ pub fn step_on_dyn(
         // `SculkShriekerBlock.stepOn`.
         StepOnKind::SculkShrieker => {
             crate::sculk_shrieker::try_shriek(access, pos, Some(stepper.entity));
+        }
+        // `BrittleIceBlock.stepOn` (`BrittleIceBlock`): one `AGE` crack
+        // per step, melting at max age (misc::brittle_ice_step_on).
+        StepOnKind::BrittleIce => {
+            crate::blocks::misc::brittle_ice_step_on(access, pos, on_state);
         }
         StepOnKind::None | StepOnKind::Magma | StepOnKind::Slime => {}
     }
@@ -340,6 +374,7 @@ mod tests {
             living: true,
             player: true,
             warden: false,
+            entity_type_name: "minecraft:player",
             delta: Vec3::new(0.2, dy, -0.1),
             position: Vec3::new(0.5, 65.0, 0.5),
             entity: 1,
@@ -350,7 +385,7 @@ mod tests {
     fn classify_matches_string_table_for_every_mc_data_block_state() {
         let count = mc_data::block::state_count();
         assert!(count > 0, "mc-data block state table must be loaded");
-        let mut counts = [0usize; 8];
+        let mut counts = [0usize; 9];
         for id in 0..count {
             let state = BlockState(id as u16);
             let expected = match state.block().name() {
@@ -363,6 +398,7 @@ mod tests {
                 "minecraft:sculk_sensor" => StepOnKind::SculkSensor,
                 "minecraft:calibrated_sculk_sensor" => StepOnKind::CalibratedSculkSensor,
                 "minecraft:sculk_shrieker" => StepOnKind::SculkShrieker,
+                "minecraft:brittle_ice" => StepOnKind::BrittleIce,
                 _ => StepOnKind::None,
             };
             let actual = classify(state);
@@ -384,6 +420,7 @@ mod tests {
             StepOnKind::SculkSensor,
             StepOnKind::CalibratedSculkSensor,
             StepOnKind::SculkShrieker,
+            StepOnKind::BrittleIce,
         ] {
             assert!(
                 counts[kind as usize] > 0,
@@ -530,6 +567,50 @@ mod tests {
         assert_eq!(
             try_step_on_pure(shrieker, mob),
             Some(StepOnEffect::Nothing)
+        );
+    }
+
+    /// `BrittleIceBlock.stepOn` gates: a walking player reaches the
+    /// level arm; careful stepping, non-living entities, and the
+    /// `#does_not_break_brittle_ice` types (stray, frostbite) resolve
+    /// pure. Unknown type names crack it (the tag lookup misses).
+    #[test]
+    fn brittle_ice_step_on_pure_gates() {
+        let brittle = Block::from_name("minecraft:brittle_ice")
+            .expect("brittle_ice")
+            .default_state();
+        assert_eq!(classify(brittle), StepOnKind::BrittleIce);
+        assert_eq!(try_step_on_pure(brittle, player_stepper(false, 0.0)), None);
+        assert_eq!(
+            try_step_on_pure(brittle, player_stepper(true, 0.0)),
+            Some(StepOnEffect::Nothing),
+            "careful stepping does not crack brittle ice"
+        );
+        let mut item = player_stepper(false, 0.0);
+        item.living = false;
+        item.player = false;
+        assert_eq!(
+            try_step_on_pure(brittle, item),
+            Some(StepOnEffect::Nothing),
+            "non-living entities do not crack brittle ice"
+        );
+        for exempt in ["minecraft:stray", "minecraft:frostbite"] {
+            let mut immune = player_stepper(false, 0.0);
+            immune.player = false;
+            immune.entity_type_name = exempt;
+            assert_eq!(
+                try_step_on_pure(brittle, immune),
+                Some(StepOnEffect::Nothing),
+                "{exempt} is in #does_not_break_brittle_ice"
+            );
+        }
+        let mut zombie = player_stepper(false, 0.0);
+        zombie.player = false;
+        zombie.entity_type_name = "minecraft:zombie";
+        assert_eq!(
+            try_step_on_pure(brittle, zombie),
+            None,
+            "an ordinary living mob cracks brittle ice"
         );
     }
 }

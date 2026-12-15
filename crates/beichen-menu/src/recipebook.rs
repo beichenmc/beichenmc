@@ -134,6 +134,11 @@ pub enum TableRef {
     /// A runtime recipe (`Bukkit.addRecipe`); resolved through
     /// `recipes::custom_recipes()`.
     Custom,
+    /// A datapack-loaded recipe (any family); resolved through the
+    /// `datapack_recipes()` lists. Presence is what the playerdata load
+    /// validator ([`table_ref`]) needs — the manager table never holds these,
+    /// it is built from the vanilla assets only.
+    Datapack,
 }
 
 /// Every known recipe, sorted by id: vanilla's `RecipeMap` iteration order
@@ -226,7 +231,11 @@ pub fn recipe_by_id(id: &str) -> Option<Recipe> {
 }
 
 /// `RecipeManager.byKey` for any recipe family: `None` when the id is unknown
-/// or its vanilla recipe is currently removed.
+/// or its vanilla recipe is currently removed. Datapack recipes of every
+/// family count as known: vanilla's manager holds them, and the playerdata
+/// loader drops ids the manager no longer knows — without the datapack
+/// lists here, a datapack recipe unlocked in vanilla would vanish from the
+/// player's book on the first beichen load/save cycle.
 pub fn table_ref(id: &str) -> Option<TableRef> {
     if let Some(&mr) = MANAGER.iter().find(|m| m.id == id) {
         if recipes::is_vanilla_disabled(id) {
@@ -236,6 +245,12 @@ pub fn table_ref(id: &str) -> Option<TableRef> {
     }
     if recipes::custom_recipes().iter().any(|r| r.id() == id) {
         return Some(TableRef::Custom);
+    }
+    if recipes::datapack_recipes().iter().any(|r| r.id() == id)
+        || cooking::datapack_recipes().iter().any(|r| r.id == id)
+        || stonecutting::datapack_recipes().iter().any(|r| r.id == id)
+    {
+        return Some(TableRef::Datapack);
     }
     None
 }
@@ -628,7 +643,7 @@ static DISPLAYS: LazyLock<Vec<ServerDisplayInfo>> = LazyLock::new(|| {
                 let requirements = Some(vec![ingredient_holder_set(&r.input)]);
                 (vec![stonecutter_display(r)], *category::STONECUTTER, requirements)
             }
-            TableRef::Custom => (Vec::new(), *category::CRAFTING_MISC, None),
+            TableRef::Custom | TableRef::Datapack => (Vec::new(), *category::CRAFTING_MISC, None),
         };
         for display in displays {
             let id = out.len() as i32;

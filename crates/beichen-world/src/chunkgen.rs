@@ -2191,6 +2191,7 @@ fn proto_to_chunk_with_references(
             pos,
             delay: 1,
             priority: 0,
+            extra: None,
         });
     }
     // The fluid ticks worldgen scheduled: `scheduleTick(pos, fluid, 0)` (SpringFeature, GeodeFeature,
@@ -2210,6 +2211,7 @@ fn proto_to_chunk_with_references(
             pos,
             delay: 0,
             priority: 0,
+            extra: None,
         });
     }
     // `SerializableChunkData.packStructureData`: only materialize `chunk.extra["structures"]`

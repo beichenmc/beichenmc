@@ -13,6 +13,7 @@
 //!   0.4 only when the hurt actually landed.
 
 use beichen_testkit::{FakeClient, TestServer};
+use mc_protocol::item::SoundEvent;
 use mc_protocol::packets::play_clientbound_world as wp;
 
 const N: &str = "HurtBot";
@@ -66,7 +67,7 @@ fn the_hurt_sound_goes_to_observers_on_the_player_channel() {
     let heard: Vec<wp::Sound> = obs
         .all::<wp::Sound>()
         .into_iter()
-        .filter(|s| s.sound == mc_protocol::item::SoundEvent::Reference(1316 + 1))
+        .filter(|s| s.sound == SoundEvent::named("minecraft:entity.player.hurt"))
         .collect();
     assert_eq!(heard.len(), 1, "the observer hears exactly one player.hurt");
     assert_eq!(
@@ -77,7 +78,7 @@ fn the_hurt_sound_goes_to_observers_on_the_player_channel() {
     let own: Vec<wp::Sound> = c
         .all::<wp::Sound>()
         .into_iter()
-        .filter(|s| s.sound == mc_protocol::item::SoundEvent::Reference(1312 + 1))
+        .filter(|s| s.sound == SoundEvent::named("minecraft:entity.player.hurt"))
         .collect();
     assert!(
         own.is_empty(),
@@ -85,7 +86,7 @@ fn the_hurt_sound_goes_to_observers_on_the_player_channel() {
     );
 }
 
-/// Standing in lava plays `GENERIC_BURN` (699 in 26.3) on the player channel, volume
+/// Standing in lava plays `GENERIC_BURN` on the player channel, volume
 /// 0.4, but only while the damage lands (`Entity`).
 #[test]
 fn lava_plays_the_burn_sound_on_the_player_channel() {
@@ -103,11 +104,11 @@ fn lava_plays_the_burn_sound_on_the_player_channel() {
     let burns: Vec<wp::Sound> = obs
         .all::<wp::Sound>()
         .into_iter()
-        .filter(|s| s.sound == mc_protocol::item::SoundEvent::Reference(699 + 1))
+        .filter(|s| s.sound == SoundEvent::named("minecraft:entity.generic.burn"))
         .collect();
     assert!(
         !burns.is_empty(),
-        "lava plays entity.generic.burn (699) when the 4.0 damage lands"
+        "lava plays entity.generic.burn when the 4.0 damage lands"
     );
     assert!(
         burns.iter().all(|b| b.source == 7),

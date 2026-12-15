@@ -1,3 +1,4 @@
+pub mod frostbite;
 pub mod zombie;
 pub mod skeleton;
 pub mod skeleton_trap;

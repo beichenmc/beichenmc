@@ -36,6 +36,9 @@ pub enum EntityKind {
     LingeringPotion,
     ThrownExpBottle,
     WindCharge,
+    /// `IceBall` (`EntityType.ICE_BALL`, 0.25x0.25) —
+    /// `EntData::Throwable { kind: IceBall }` (the frostbite's shot, 26.4).
+    IceBall,
     Tnt,
     FallingBlock,
     Firework,
@@ -163,6 +166,7 @@ impl EntityKind {
             EntityKind::ThrownExpBottle => "minecraft:experience_bottle",
             EntityKind::WindCharge => "minecraft:wind_charge",
             EntityKind::BreezeWindCharge => "minecraft:breeze_wind_charge",
+            EntityKind::IceBall => "minecraft:ice_ball",
             EntityKind::Tnt => "minecraft:tnt",
             EntityKind::FallingBlock => "minecraft:falling_block",
             EntityKind::Firework => "minecraft:firework_rocket",
@@ -231,7 +235,7 @@ impl EntityKind {
             EntityKind::Trident => (0.5, 0.5),
             EntityKind::Snowball | EntityKind::Egg | EntityKind::EnderPearl
             | EntityKind::ThrownPotion | EntityKind::LingeringPotion
-            | EntityKind::ThrownExpBottle => (0.25, 0.25),
+            | EntityKind::ThrownExpBottle | EntityKind::IceBall => (0.25, 0.25),
             EntityKind::WindCharge | EntityKind::BreezeWindCharge => (0.3125, 0.3125),
             EntityKind::Tnt => (0.98, 0.98),
             EntityKind::FallingBlock => (0.98, 0.98),
@@ -339,6 +343,7 @@ impl EntityKind {
             | EntityKind::ThrownExpBottle
             | EntityKind::WindCharge
             | EntityKind::BreezeWindCharge
+            | EntityKind::IceBall
             | EntityKind::Firework
             | EntityKind::DragonFireball
             | EntityKind::SmallFireball
@@ -599,6 +604,13 @@ pub enum EntData {
         /// `RightLeg` keys. Defaults:
         /// [`ARMOR_STAND_DEFAULT_POSE`].
         pose: [[f32; 3]; 6],
+        /// Unowned shared `LivingEntity` NBT the stand does not model (the
+        /// `attributes` list, `active_effects`, `HurtTime`, …), captured by
+        /// `nbt::entity_from_nbt` minus the common/passenger keys and the
+        /// stand's own save keys, and written back verbatim on save (`None`
+        /// on a freshly placed stand). Boxed like `MobData::saved_extras`
+        /// so no other `EntData` variant grows.
+        saved_extras: Option<Box<mc_nbt::Compound>>,
     },
     /// A living mob (`LivingEntity` state + AI + per-type synched variant).
     Mob(Box<crate::entity::living::MobData>),
@@ -963,6 +975,9 @@ pub enum ThrowableKind {
     /// `BreezeWindCharge` (`BreezeWindCharge`) — the breeze's shot:
     /// power-3.0 knockback-only burst (`BREEZE_WIND_CHARGE_RADIUS`).
     BreezeWindCharge,
+    /// `IceBall` (26.4) — the frostbite's thrown ice ball: speed-scaled
+    /// damage (`ceil(1.3 * |velocity|)`, public 26.4 specs) plus knockback.
+    IceBall,
 }
 
 impl ThrowableKind {
@@ -976,6 +991,7 @@ impl ThrowableKind {
             ThrowableKind::ThrownExpBottle => EntityKind::ThrownExpBottle,
             ThrowableKind::WindCharge => EntityKind::WindCharge,
             ThrowableKind::BreezeWindCharge => EntityKind::BreezeWindCharge,
+            ThrowableKind::IceBall => EntityKind::IceBall,
         }
     }
 }
@@ -1347,7 +1363,19 @@ impl NonPlayerEntity {
             EntData::Mob(mob) => f64::from(mob.dims().1) / 2.0,
             _ => mc_physics::Kinematics::default_half_extents(self.kind.type_name()).y,
         };
-        Vec3::new(self.pos.x, self.pos.y - half_y, self.pos.z)
+        // A minecart move keeps its authoritative feet Y beside the center
+        // (`MinecartData::feet_y`): deriving it as `center - half` loses
+        // the low bit when the center crosses a binade. Only trust it while
+        // the center still is that feet Y re-centered, so a write that
+        // bypassed the minecart paths (teleport, spawn) falls back to the
+        // derived feet instead of a stale value.
+        let feet_y = self
+            .data
+            .minecart()
+            .and_then(|cart| cart.feet_y)
+            .filter(|feet_y| feet_y + half_y == self.pos.y)
+            .unwrap_or(self.pos.y - half_y);
+        Vec3::new(self.pos.x, feet_y, self.pos.z)
     }
 
     /// The inverse of [`Self::feet_pos`]: the store's physics CENTER for an
@@ -1899,6 +1927,13 @@ impl NonPlayerEntity {
     /// Increment `tickCount` once per tick.
     pub fn bump_tick(&mut self) {
         self.tick_count = self.tick_count.wrapping_add(1);
+        // Even NoAI mobs touch the movement-speed instance on their
+        // first living tick. Unticked chunk residents keep their supplier.
+        if self.tick_count == 1 {
+            if let EntData::Mob(mob) = &mut self.data {
+                mob.living.attributes.materialize_of(&mc_rules::attributes::MOVEMENT_SPEED);
+            }
+        }
     }
 }
 
@@ -2057,6 +2092,129 @@ pub enum RemovalCause {
     #[default]
     Discard,
     DimensionChange,
+}
+
+impl RemovalCause {
+    /// Stable lowercase name used by the opt-in SMP removal trace (see
+    /// `removal_trace_enabled`); mirrors the variant names above.
+    pub const fn trace_name(self) -> &'static str {
+        match self {
+            RemovalCause::Death => "death",
+            RemovalCause::Despawn => "despawn",
+            RemovalCause::Drop => "drop",
+            RemovalCause::EnterBlock => "enter_block",
+            RemovalCause::Explode => "explode",
+            RemovalCause::Hit => "hit",
+            RemovalCause::Merge => "merge",
+            RemovalCause::OutOfWorld => "out_of_world",
+            RemovalCause::Pickup => "pickup",
+            RemovalCause::PlayerQuit => "player_quit",
+            RemovalCause::Plugin => "plugin",
+            RemovalCause::Transformation => "transformation",
+            RemovalCause::Unload => "unload",
+            RemovalCause::Discard => "discard",
+            RemovalCause::DimensionChange => "dimension_change",
+        }
+    }
+}
+
+/// Opt-in, bounded per-UUID removal-cause trace for the local SMP durability
+/// lab. Disabled unless `BEICHEN_SMP_REMOVAL_TRACE` names a file path (created
+/// / truncated once, on first use in the process); then every first-cause mark
+/// ([`EntityStore::set_removal_cause`], stage `marked`) and every actual store
+/// exit ([`EntityStore::remove`], stage `removed`) appends one JSON line:
+/// `{"event":"removal","stage":"marked|removed","cause":"<trace_name>","eid":N,"uuid":"<uuid>","type":"<type>","level":N,"entity_tick":N,"x":F,"y":F,"z":F}`.
+/// `BEICHEN_SMP_REMOVAL_TRACE_UUIDS` optionally restricts emission to the given
+/// comma-separated entity UUIDs; `BEICHEN_SMP_REMOVAL_TRACE_MAX` caps the number
+/// of lines (default 200000, then one `{"event":"truncated"}` line). When the
+/// env vars are unset this is a single `LazyLock` check on removal paths only —
+/// no scan, allocation, or I/O on any tick path. Non-player entities only, so
+/// no player identity is ever recorded.
+struct RemovalTrace {
+    out: std::io::BufWriter<std::fs::File>,
+    max_events: u64,
+    emitted: u64,
+    truncated: bool,
+    only: Option<FxHashSet<Uuid>>,
+}
+
+static REMOVAL_TRACE: std::sync::LazyLock<Option<std::sync::Mutex<RemovalTrace>>> =
+    std::sync::LazyLock::new(|| {
+        let path = std::env::var_os("BEICHEN_SMP_REMOVAL_TRACE")?;
+        if path.is_empty() {
+            return None;
+        }
+        let file = std::fs::File::create(&path).ok()?;
+        let max_events = std::env::var("BEICHEN_SMP_REMOVAL_TRACE_MAX")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(200_000);
+        let only = std::env::var("BEICHEN_SMP_REMOVAL_TRACE_UUIDS").ok().and_then(|v| {
+            let set: FxHashSet<Uuid> = v
+                .split(',')
+                .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+                .collect();
+            (!set.is_empty()).then_some(set)
+        });
+        Some(std::sync::Mutex::new(RemovalTrace {
+            out: std::io::BufWriter::new(file),
+            max_events,
+            emitted: 0,
+            truncated: false,
+            only,
+        }))
+    });
+
+fn removal_trace() -> Option<&'static std::sync::Mutex<RemovalTrace>> {
+    match &*REMOVAL_TRACE {
+        Some(trace) => Some(trace),
+        None => None,
+    }
+}
+
+fn removal_trace_enabled() -> bool {
+    removal_trace().is_some()
+}
+
+fn trace_removal_event(stage: &'static str, e: &NonPlayerEntity, cause: RemovalCause) {
+    use std::io::Write as _;
+    let Some(trace) = removal_trace() else {
+        return;
+    };
+    let Ok(mut trace) = trace.lock() else {
+        return;
+    };
+    if let Some(only) = &trace.only {
+        if !only.contains(&e.uuid) {
+            return;
+        }
+    }
+    if trace.emitted >= trace.max_events {
+        if !trace.truncated {
+            trace.truncated = true;
+            let _ = writeln!(trace.out, "{{\"event\":\"truncated\"}}");
+            let _ = trace.out.flush();
+        }
+        return;
+    }
+    trace.emitted += 1;
+    let coord = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let _ = writeln!(
+        trace.out,
+        "{{\"event\":\"removal\",\"stage\":\"{}\",\"cause\":\"{}\",\"eid\":{},\"uuid\":\"{}\",\"type\":\"{}\",\"level\":{},\"entity_tick\":{},\"x\":{},\"y\":{},\"z\":{}}}",
+        stage,
+        cause.trace_name(),
+        e.eid,
+        e.uuid,
+        e.kind.type_name(),
+        e.level.0,
+        e.tick_count,
+        coord(e.pos.x),
+        coord(e.pos.y),
+        coord(e.pos.z),
+    );
+    // Lab-only path: flush per event so a killed server still leaves proof.
+    let _ = trace.out.flush();
 }
 
 /// Minimum entity count before [`EntityStore::compact_spatial_tiles`] groups
@@ -2679,9 +2837,20 @@ impl EntityStore {
     }
 
     /// The lifecycle path supplies its cause; only a listening server retains it.
+    /// With the SMP removal trace on, the cause is retained (and traced) even
+    /// without an `EntityRemove` listener — first cause wins, as before.
     pub fn set_removal_cause(&mut self, eid: i32, cause: RemovalCause) {
-        if self.capture_removals && self.index.contains_key(&eid) {
-            self.removal_causes.entry(eid).or_insert(cause);
+        if !(self.capture_removals || removal_trace_enabled()) || !self.index.contains_key(&eid) {
+            return;
+        }
+        if self.removal_causes.contains_key(&eid) {
+            return;
+        }
+        self.removal_causes.insert(eid, cause);
+        if removal_trace_enabled() {
+            if let Some(e) = self.by_eid(eid) {
+                trace_removal_event("marked", e, cause);
+            }
         }
     }
 
@@ -3032,9 +3201,21 @@ impl EntityStore {
         self.uuids.remove(&e.uuid);
         // `Entity.setRemoved` (`Entity`):
         // one notification per actual removal, including direct dimension moves.
+        // Every lifecycle path funnels through here (`remove_entity` /
+        // `remove_entity_with_cause` in entity_core::lifecycle, direct
+        // dimension moves), so the trace's `removed` stage is the actual
+        // store exit; a cause-less exit reads as the default `discard`.
+        let kept_cause = if self.capture_removals || removal_trace_enabled() {
+            self.removal_causes.remove(&eid)
+        } else {
+            None
+        };
         if self.capture_removals {
-            let cause = self.removal_causes.remove(&eid).unwrap_or_default();
-            self.removal_events.push_back((eid, cause));
+            self.removal_events
+                .push_back((eid, kept_cause.unwrap_or_default()));
+        }
+        if removal_trace_enabled() {
+            trace_removal_event("removed", &e, kept_cause.unwrap_or_default());
         }
         Some(e)
     }

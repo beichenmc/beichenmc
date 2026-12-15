@@ -38,6 +38,11 @@ pub fn can_be_replaced(
         return true;
     }
     let name = state.block().name();
+    // Start the scaffolding walk on the clicked scaffold. A blocked cell in
+    // the clicked direction need not block the actual (e.g. upward) walk.
+    if name == "minecraft:scaffolding" {
+        return state.block().item() == Some(item);
+    }
     // `MultifaceBlock.canBeReplaced` (`MultifaceBlock`): another item
     // replaces it, or the same item while a face is still free.
     if crate::multiface::is_multiface(name) && crate::multiface::can_be_replaced(state, item) {
@@ -99,6 +104,15 @@ pub fn can_be_replaced(
             return true;
         }
     }
+    // `SeaPickleBlock.canBeReplaced` (`SeaPickleBlock`): the same item
+    // stacks onto a clutch below 4 pickles (the placement state cycles
+    // PICKLES in the clicked cell).
+    if name == "minecraft:sea_pickle"
+        && state.block().item() == Some(item)
+        && prop(state, "pickles").and_then(|v| v.parse::<u32>().ok()).unwrap_or(1) < 4
+    {
+        return true;
+    }
     // `GrowingPlantBodyBlock.canBeReplaced` (`GrowingPlantBodyBlock
     // ): holding the head item never replaces the body — a kelp_plant
     // cell keeps its column when a kelp item is used on it.
@@ -106,6 +120,14 @@ pub fn can_be_replaced(
         && Some(item) == Block::from_name("minecraft:kelp").and_then(|b| b.item())
     {
         return false;
+    }
+    // `BlockBehaviour.canBeReplaced` (`BlockBehaviour`) reads the
+    // replaceable flag the block was registered with; the extracted
+    // physics column derives it from the no-arg `canBeReplaced()`, which
+    // disagrees for the dead bush and for flowing fluids (the oracle
+    // replaces both cells in place).
+    if name == "minecraft:dead_bush" || state.physics().liquid {
+        return state.block().item() != Some(item);
     }
     if !state.physics().replaceable {
         return false;
@@ -289,6 +311,26 @@ pub struct ItemClick {
     /// The item in hand, and the block it writes (`BlockItem.getBlock`).
     pub item: Item,
     pub standing: Block,
+    /// `Player.canUseGameMasterBlocks` (`Player`): creative
+    /// (`abilities.instabuild`) and the gamemaster permission. The
+    /// game-master blocks refuse every other placer.
+    pub can_use_game_master_blocks: bool,
+}
+
+/// The blocks a non-gamemaster placer cannot place (`Player.canUseGameMasterBlocks`
+/// read on the `BlockItem` placement path): the command blocks, the
+/// structure and jigsaw blocks and the test blocks.
+pub fn is_game_master_block(block: Block) -> bool {
+    matches!(
+        block.name(),
+        "minecraft:command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:repeating_command_block"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:test_block"
+            | "minecraft:test_instance_block"
+    )
 }
 
 /// The placement `BlockItem.place` writes, once its state is known.
@@ -307,6 +349,9 @@ pub struct ItemPlan {
 /// scaffolding walk (`ScaffoldingBlockItem.updatePlacementContext`) and `getPlacementState`. `None` is a refused use.
 /// `isUnobstructed` stays with the caller, because it needs the entities (`placement_fits`).
 pub fn plan_item_placement(server: &mut impl LevelAccess, click: &ItemClick) -> Option<ItemPlan> {
+    if is_game_master_block(click.standing) && !click.can_use_game_master_blocks {
+        return None;
+    }
     let (mut pos, mut replacing) =
         resolve_place_pos(&*server, click.clicked_pos, click.face, click.item, click.cursor.1, click.sneak);
     if !replacing && !can_be_replaced(at(&*server, pos), click.item, false, click.face, click.cursor.1, click.sneak) {
@@ -482,13 +527,9 @@ pub fn set_placed_by_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state:
     if super::tripwire::is_hook(state) {
         super::tripwire::hook_placed_by(server, pos, state);
     }
-    // `CoralBlock.getStateForPlacement` (`CoralBlock`) — the
-    // placement-scoped die-tick arm (vanilla hooks `getStateForPlacement`;
-    // the port's placement resolver is side-effect free, so the schedule
-    // lands on this placement-only hook).
-    if super::misc::is_coral_block(block.name()) {
-        super::misc::coral_block_placed(server, pos, state);
-    }
+    // `CoralBlock.getStateForPlacement` schedules the die tick in the
+    // placement resolver (`state_for_placement_dyn`), before the write's
+    // neighbour updates — not here (see `mod.rs`).
     // `DriedGhastBlock.setPlacedBy` (`DriedGhastBlock`).
     if block.name() == "minecraft:dried_ghast" {
         super::dried_ghast::placed_by(server, pos, state);

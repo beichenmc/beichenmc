@@ -207,9 +207,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--count', type=int, default=300, help='cases to generate')
     parser.add_argument('--seed', type=int, default=1)
+    parser.add_argument('--paced', action='store_true',
+                        help='insert client tick ends between position claims; also run the original burst corpus')
     parser.add_argument('--build', help='work directory (default: .local/parity/move-parity-<seed>)')
     args = parser.parse_args()
     generated = cases(args.count, args.seed)
+    if args.paced:
+        # Keep the original burst and NaN cases. Replay the same claims at
+        # client cadence too, so early disconnects do not hide later physics.
+        paced = []
+        for case in generated:
+            packets = []
+            sent = False
+            for packet in case['packets']:
+                if packet['kind'] == 'tick':
+                    sent = False
+                elif packet['kind'] in ('pos', 'posrot'):
+                    if sent:
+                        packets.append({'kind': 'tick'})
+                    sent = True
+                packets.append(packet)
+            paced.append({**case, 'packets': packets, 'family': 'paced-' + case['family']})
+        generated.extend(paced)
     build = Path(args.build) if args.build else oracle.CACHE / f'move-parity-{args.seed}'
     build.mkdir(parents=True, exist_ok=True)
     cases_path = build / 'cases.jsonl'

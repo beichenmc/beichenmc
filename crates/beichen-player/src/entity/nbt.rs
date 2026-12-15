@@ -297,6 +297,10 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
             };
             // `ThrownTrident.readAdditionalSaveData` (`ThrownTrident`) + the
             // `AbstractArrow` keys; the loyalty comes from the loaded stack.
+            // The runtime owner eid stays unresolved on load (as for
+            // arrows above); the persisted `Owner` UUID rides in
+            // `LoadedEntity.owner_uuid` (the common field) and the loyalty
+            // tick resolves it to the owner's runtime id.
             let mut data = EntData::new_trident(stack, None, get_num(tag, "pickup").unwrap_or(0.0) as u8);
             if let EntData::Trident { base_damage, life, dealt, in_ground, .. } = &mut data {
                 *base_damage = get_num(tag, "damage").unwrap_or(8.0);
@@ -380,6 +384,9 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
             // keeping `ArmorStandPose.DEFAULT`.
             pose: armor_stand_pose_from(tag),
             last_hit: 0,
+            // Shared `LivingEntity` keys this variant does not model (the
+            // `attributes` list above all) ride along verbatim.
+            saved_extras: unowned_extras(tag, &ARMOR_STAND_OWNED_SAVE_KEYS),
         },
         // `Mannequin.readAdditionalSaveData`
         // (`Mannequin`): the profile
@@ -550,7 +557,7 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
         }
         // Every ported living type uses its constructor + load path, matching
         // `EntityType`.
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite"
         | "minecraft:zombie_villager" | "minecraft:zombified_piglin"
         | "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged"
         | "minecraft:wither_skeleton" | "minecraft:creeper" | "minecraft:slime"
@@ -618,8 +625,6 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
                 acceleration_power: crate::entity::store::INITIAL_ACCELERATION_POWER,
             }));
         }
-        // `EndCrystal.readAdditionalSaveData` (`EndCrystal`):
-        // `beam_target` (optional block pos), `ShowBottom`, `Time`.
         // `EvokerFangs.readAdditionalSaveData` (`EvokerFangs`) —
         // `Warmup`; the owner reference is not resolved.
         "minecraft:evoker_fangs" => EntData::EvokerFangs {
@@ -834,7 +839,7 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
             // `readAdditionalSaveData`: `getBooleanOr("ShowBottom", true)`
             // (`EndCrystal`).
             show_bottom: get_bool(tag, "ShowBottom").unwrap_or(true),
-            age: get_num(tag, "Time").unwrap_or(0.0) as i64,
+            saved_extras: unowned_extras(tag, &CRYSTAL_OWNED_SAVE_KEYS),
         })),
         // `EnderDragon.addAdditionalSaveData` (`EnderDragon`):
         // `DragonPhase`, `DragonDeathTime`, `sitting_damage_received` +
@@ -852,6 +857,11 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
             // (float, default 0.0) — the sitting-phase damage accumulator.
             death_time: get_num(tag, "DragonDeathTime").unwrap_or(0.0) as i32,
             sitting_damage: get_num(tag, "sitting_damage_received").unwrap_or(0.0) as f32,
+            // `Mob.readAdditionalSaveData` (`Mob`): `NoAI`.
+            no_ai: get_bool(tag, "NoAI").unwrap_or(false),
+            // Shared `LivingEntity`/`Mob` keys the dragon does not model
+            // (`PersistenceRequired`, `attributes`, …) ride along verbatim.
+            saved_extras: unowned_extras(tag, &DRAGON_OWNED_SAVE_KEYS),
             ..crate::entity::dragon::DragonData::default()
         })),
         // `DragonFireball` has no additional save data of its own.
@@ -912,6 +922,90 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
     }))
 }
 
+/// Keys the common half of [`entity_to_nbt`] writes for every kind, plus
+/// the tree writer's `Passengers` and the `LoadedEntity` runtime fields
+/// [`entity_from_nbt`] reads for every kind (`Owner`, `acceleration_power`).
+/// A preserved-extras capture must never carry them: the common writer runs
+/// before the variant arm, and `entity_tree_to_nbt` overwrites `Passengers`
+/// only while riders exist, so a stale copy would clobber live runtime
+/// state or resurrect dead passengers.
+const COMMON_SAVE_KEYS: [&str; 22] = [
+    "id",
+    "Pos",
+    "Motion",
+    "Rotation",
+    "fall_distance",
+    "Fire",
+    "TicksFrozen",
+    "Air",
+    "OnGround",
+    "Invulnerable",
+    "invulnerable_time",
+    "PortalCooldown",
+    "UUID",
+    "CustomName",
+    "CustomNameVisible",
+    "Silent",
+    "NoGravity",
+    "Glowing",
+    "Tags",
+    "Owner",
+    "acceleration_power",
+    "Passengers",
+];
+
+const CRYSTAL_OWNED_SAVE_KEYS: [&str; 2] = ["beam_target", "ShowBottom"];
+
+/// Save keys the dragon arm owns (`EnderDragon` + its typed `NoAI`).
+const DRAGON_OWNED_SAVE_KEYS: [&str; 5] =
+    ["Health", "DragonPhase", "DragonDeathTime", "sitting_damage_received", "NoAI"];
+
+/// Save keys the armor-stand arm owns (`ArmorStand` + `LivingEntity`
+/// `Health`/`equipment`), legacy `HandItems`/`ArmorItems` included: they
+/// load into `equipment`, so retaining them would resurrect cleared gear.
+const ARMOR_STAND_OWNED_SAVE_KEYS: [&str; 11] = [
+    "Invisible",
+    "Small",
+    "ShowArms",
+    "DisabledSlots",
+    "NoBasePlate",
+    "Marker",
+    "Health",
+    "equipment",
+    "Pose",
+    "HandItems",
+    "ArmorItems",
+];
+
+/// The unowned remainder of a loaded compound — every key neither the
+/// common writer nor `owned` claims — kept verbatim for the save half
+/// (the `MobData::saved_extras` pattern). `None` when nothing is left.
+fn unowned_extras(tag: &Compound, owned: &[&str]) -> Option<Box<Compound>> {
+    let mut extras = Compound::new();
+    for (key, value) in tag.iter() {
+        if !COMMON_SAVE_KEYS.contains(&key) && !owned.contains(&key) {
+            extras.insert(key, value.clone());
+        }
+    }
+    if extras.is_empty() {
+        None
+    } else {
+        Some(Box::new(extras))
+    }
+}
+
+/// Write preserved extras back. The filter runs again so a stale common,
+/// passenger, or owned key can never clobber the live fields written
+/// around this call; the variant arm's own writes land after it and win.
+fn emit_saved_extras(tag: &mut Compound, extras: Option<&Compound>, owned: &[&str]) {
+    let Some(extras) = extras else { return };
+    for (key, value) in extras.iter() {
+        if !COMMON_SAVE_KEYS.contains(&key) && !owned.contains(&key) {
+            tag.insert(key, value.clone());
+        }
+    }
+}
+
 /// `Entity.saveWithoutId`'s `Passengers` (`Entity`): the entity's record, then each passenger that
 /// serializes (`saveAsPassenger`), recursively. `lookup` resolves a passenger id to its live entity; an id it cannot
 /// resolve (a player, which has no encode id, or a removed entity) is left out. A passenger whose UUID insert was
@@ -956,7 +1050,9 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
     tag.insert("Rotation", rot_tag(e.y_rot, e.x_rot));
     tag.put_double("fall_distance", e.fall_distance as f64);
     tag.put_short("Fire", e.remaining_fire_ticks as i16);
-    tag.put_int("TicksFrozen", e.ticks_frozen);
+    if e.ticks_frozen > 0 {
+        tag.put_int("TicksFrozen", e.ticks_frozen);
+    }
     tag.put_short("Air", air_supply_of(e) as i16);
     tag.put_bool("OnGround", e.on_ground);
     tag.put_bool("Invulnerable", e.permanently_invulnerable);
@@ -1134,6 +1230,12 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
             tag.put_byte("PierceLevel", 0);
             tag.put_bool("inGround", *in_ground);
             tag.put_bool("DealtDamage", *dealt);
+            // `Projectile.addAdditionalSaveData` (`Projectile`): the owner
+            // UUID, so a chunk reload keeps the loyalty return's owner
+            // (the `Throwable` arm above writes the same key).
+            if let Some(owner_uuid) = e.owner_uuid.as_deref() {
+                tag.insert("Owner", uuid_tag(*owner_uuid));
+            }
             // `output.store("item", ItemStack.CODEC, this.pickupItemStack)` (`AbstractArrow`).
             tag.insert("item", Tag::Compound(beichen_world::items_nbt::stack_to_nbt(stack)));
         }
@@ -1168,13 +1270,30 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
                 .unwrap_or(mc_data::block::BlockState::AIR);
             tag.insert("block_state", mc_data::block::block_state_to_tag(state));
         }
-        EntData::Mob(mob) => mob_to_nbt(mob, &mut tag),
+        EntData::Mob(mob) => {
+            mob_to_nbt(mob, &mut tag);
+            // The skeleton tracker runs before movement. On the tick it
+            // leaves powder, the saved affliction already reads -1, but
+            // the conversion countdown is cancelled by the next prologue.
+            if matches!(mob.variant, super::living::MobVariant::Skeleton)
+                && !e.is_in_powder_snow && mob.affliction_time >= 0
+            {
+                tag.put_int("FreezingTime", -1);
+            }
+        }
         EntData::Dragon(dragon) => {
+            // Unowned shared `LivingEntity`/`Mob` keys first; the dragon's
+            // own writes below land after them and win.
+            emit_saved_extras(&mut tag, dragon.saved_extras.as_deref(), &DRAGON_OWNED_SAVE_KEYS);
             // `EnderDragon.addAdditionalSaveData` (`EnderDragon`).
             tag.put_int("DragonPhase", dragon.phase as i32);
             tag.put_int("DragonDeathTime", dragon.death_time);
             tag.put_float("sitting_damage_received", dragon.sitting_damage);
             tag.put_float("Health", dragon.health);
+            // `Mob.addAdditionalSaveData` (`Mob`): `NoAI` only while set.
+            if dragon.no_ai {
+                tag.put_bool("NoAI", true);
+            }
         }
         EntData::Crystal(crystal) => {
             // `EndCrystal.addAdditionalSaveData` (`EndCrystal`):
@@ -1183,7 +1302,7 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
                 tag.insert("beam_target", block_pos_to_tag(t));
             }
             tag.put_bool("ShowBottom", crystal.show_bottom);
-            tag.put_long("Time", crystal.age);
+            emit_saved_extras(&mut tag, crystal.saved_extras.as_deref(), &CRYSTAL_OWNED_SAVE_KEYS);
         }
         EntData::DragonFireball { .. } | EntData::SmallFireball { .. } => {
             // `AbstractHurtingProjectile.addAdditionalSaveData`.
@@ -1232,10 +1351,13 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
             tag.insert("ShotAtAngle", Tag::Byte(i8::from(*shot_at_angle)));
         }
         EntData::MinecartTnt { fuse, .. } => {
-            tag.put_short("fuse", *fuse as i16);
+            tag.put_int("fuse", *fuse);
         }
         EntData::AreaCloud { .. } => {}
-        EntData::ArmorStand { invisible, marker, no_gravity, small, show_arms, no_base_plate, disabled_slots, health, last_hit: _, equipment, pose } => {
+        EntData::ArmorStand { invisible, marker, no_gravity, small, show_arms, no_base_plate, disabled_slots, health, last_hit: _, equipment, pose, saved_extras } => {
+            // Unowned shared `LivingEntity` keys first; the stand's own
+            // writes below land after them and win.
+            emit_saved_extras(&mut tag, saved_extras.as_deref(), &ARMOR_STAND_OWNED_SAVE_KEYS);
             // `ArmorStand.addAdditionalSaveData` (`ArmorStand`): Invisible, Small, ShowArms,
             // DisabledSlots, NoBasePlate and the `Pose` compound are always written; Marker only
             // while set.
@@ -1266,11 +1388,12 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
             if !equip.is_empty() {
                 tag.insert("equipment", Tag::Compound(equip));
             }
-            // `output.store("Pose", ArmorStandPose.CODEC, …)` writes all six
-            // `Rotations` parts under the codec's keys.
+            // The pose codec omits body parts still at their default rotation.
             let mut pose_tag = mc_nbt::Compound::new();
             for (slot, key) in ARMOR_STAND_POSE_KEYS.into_iter().enumerate() {
-                pose_tag.insert(key, Tag::List(float_list(pose[slot])));
+                if pose[slot] != crate::entity::store::ARMOR_STAND_DEFAULT_POSE[slot] {
+                    pose_tag.insert(key, Tag::List(float_list(pose[slot])));
+                }
             }
             tag.insert("Pose", Tag::Compound(pose_tag));
         }
@@ -1431,9 +1554,7 @@ pub fn entity_to_nbt(e: &NonPlayerEntity) -> Compound {
             tag.put_float("ItemDropChance", *drop_chance);
             // `ItemFrame.addAdditionalSaveData` (`ItemFrame`): the 3D legacy id as a byte.
             tag.put_byte("Facing", *facing as i8);
-            if *invisible {
-                tag.put_bool("Invisible", true);
-            }
+            tag.put_bool("Invisible", *invisible);
             if *fixed {
                 tag.put_bool("Fixed", true);
             }
@@ -2033,6 +2154,7 @@ pub fn throwable_kind_of(name: &str) -> Option<ThrowableKind> {
         "minecraft:lingering_potion" => Some(ThrowableKind::LingeringPotion),
         "minecraft:experience_bottle" => Some(ThrowableKind::ThrownExpBottle),
         "minecraft:wind_charge" => Some(ThrowableKind::WindCharge),
+        "minecraft:ice_ball" => Some(ThrowableKind::IceBall),
         _ => None,
     }
 }
@@ -2095,6 +2217,24 @@ mod tests {
             tags: Vec::new(),
             check_interval: 0,
         }
+    }
+
+    #[test]
+    fn crystal_preserves_opaque_fields_without_synthesizing_an_animation_clock() {
+        let crystal = crate::entity::crystal::CrystalData::new(Some(BlockPos::new(1, 80, 2)), true);
+        let mut original = entity_to_nbt(&entity(EntData::Crystal(Box::new(crystal))));
+        assert!(original.get("Time").is_none());
+        original.put_long("Time", 9_007_199_254_740_993);
+        original.put_str("pack:marker", "one");
+        let EntityLoad::Live(loaded) = entity_from_nbt(&original) else { panic!("expected crystal") };
+        let EntData::Crystal(mut crystal) = loaded.data else { panic!("expected crystal") };
+        crystal.beam_target = None;
+        crystal.show_bottom = false;
+        let saved = entity_to_nbt(&entity(EntData::Crystal(crystal)));
+        assert_eq!(saved.get("Time"), original.get("Time"));
+        assert_eq!(saved.get_str("pack:marker"), Some("one"));
+        assert!(saved.get("beam_target").is_none());
+        assert_eq!(get_bool(&saved, "ShowBottom"), Some(false));
     }
 
     fn load_dragon(tag: &Compound) -> DragonData {
@@ -2182,6 +2322,99 @@ mod tests {
         assert_eq!(d.phase, 10); // DATA_PHASE default (HOVERING)
         assert_eq!(d.death_time, 0);
         assert_eq!(d.sitting_damage, 0.0);
+        assert!(!d.no_ai);
+        assert!(d.saved_extras.is_none());
+    }
+
+    /// The dragon and armor stand are specialized variants that model
+    /// neither the shared `LivingEntity`/`Mob` half (`attributes`,
+    /// `active_effects`, `HurtTime`, `CanPickUpLoot`, …) nor — for the
+    /// dragon — `PersistenceRequired`: those unowned keys ride along
+    /// verbatim on a load → save round-trip (the four-boot save gate's
+    /// vanilla dragon/stand), typed `NoAI` is owned by the dragon, and
+    /// common/`Passengers` keys never resurrect into the save.
+    #[test]
+    fn dragon_and_armor_stand_preserve_unowned_shared_living_nbt() {
+        fn attr(id: &str, base: f64) -> Tag {
+            let mut c = Compound::new();
+            c.put_str("id", id);
+            c.put_double("base", base);
+            Tag::Compound(c)
+        }
+
+        let dragon_attrs = List::from_vec(vec![
+            attr("minecraft:generic.max_health", 200.0),
+            attr("minecraft:generic.armor", 0.0),
+            attr("minecraft:generic.knockback_resistance", 1.0),
+        ]);
+        let mut tag = Compound::new();
+        tag.put_str("id", "minecraft:ender_dragon");
+        tag.insert("Pos", vec3_tag(Vec3::new(1.0, 96.0, 2.0)));
+        tag.put_float("Health", 150.0);
+        tag.put_int("DragonPhase", 3);
+        tag.put_bool("NoAI", true);
+        tag.put_bool("PersistenceRequired", true);
+        tag.put_bool("CanPickUpLoot", false);
+        tag.put_short("HurtTime", 4);
+        tag.insert("attributes", Tag::List(dragon_attrs.clone()));
+        tag.insert(
+            "Passengers",
+            Tag::List(List::from_vec(vec![Tag::Compound(Compound::new())])),
+        );
+
+        let d = load_dragon(&tag);
+        assert!(d.no_ai);
+        assert!(
+            d.saved_extras
+                .as_deref()
+                .is_some_and(|e| e.get("Passengers").is_none() && e.get("Pos").is_none()),
+            "common/passenger keys are excluded at capture"
+        );
+        let saved = entity_to_nbt(&entity(EntData::Dragon(Box::new(d))));
+        assert_eq!(get_bool(&saved, "NoAI"), Some(true));
+        assert_eq!(get_bool(&saved, "PersistenceRequired"), Some(true));
+        assert_eq!(get_bool(&saved, "CanPickUpLoot"), Some(false));
+        assert_eq!(get_num(&saved, "HurtTime"), Some(4.0));
+        assert_eq!(saved.get("attributes"), Some(&Tag::List(dragon_attrs.clone())), "dragon attributes");
+        assert!(saved.get("Passengers").is_none(), "stale passengers must not resurrect");
+        assert_ne!(saved.get("Pos"), tag.get("Pos"), "Pos is the live entity's, not the loaded tag's");
+        assert_eq!(get_num(&saved, "Health"), Some(150.0));
+
+        // Second round-trip is stable.
+        let d2 = load_dragon(&saved);
+        assert!(d2.no_ai);
+        let saved2 = entity_to_nbt(&entity(EntData::Dragon(Box::new(d2))));
+        assert_eq!(saved2.get("attributes"), Some(&Tag::List(dragon_attrs)));
+        assert_eq!(get_bool(&saved2, "PersistenceRequired"), Some(true));
+
+        // Armor stand: its three original attribute values survive the save.
+        let stand_attrs = List::from_vec(vec![
+            attr("minecraft:generic.max_health", 20.0),
+            attr("minecraft:generic.armor", 0.0),
+            attr("minecraft:generic.armor_toughness", 0.0),
+        ]);
+        let mut stag = Compound::new();
+        stag.put_str("id", "minecraft:armor_stand");
+        stag.put_float("Health", 18.0);
+        stag.put_bool("ShowArms", true);
+        stag.put_short("HurtTime", 2);
+        stag.insert("attributes", Tag::List(stand_attrs.clone()));
+        stag.insert(
+            "Passengers",
+            Tag::List(List::from_vec(vec![Tag::Compound(Compound::new())])),
+        );
+
+        let EntityLoad::Live(loaded) = entity_from_nbt(&stag) else { panic!("armor stand loads") };
+        let saved_stand = entity_to_nbt(&entity(loaded.data));
+        assert_eq!(saved_stand.get("attributes"), Some(&Tag::List(stand_attrs.clone())), "stand attributes");
+        assert_eq!(get_num(&saved_stand, "HurtTime"), Some(2.0));
+        assert_eq!(get_num(&saved_stand, "Health"), Some(18.0), "owned Health wins");
+        assert_eq!(get_bool(&saved_stand, "ShowArms"), Some(true));
+        assert!(saved_stand.get("Passengers").is_none(), "stale passengers must not resurrect");
+
+        let EntityLoad::Live(reloaded) = entity_from_nbt(&saved_stand) else { panic!("armor stand reloads") };
+        let resaved = entity_to_nbt(&entity(reloaded.data));
+        assert_eq!(resaved.get("attributes"), Some(&Tag::List(stand_attrs)));
     }
 
     /// A `ItemStack.CODEC` map carrying a component the port cannot round-trip.
@@ -2253,6 +2486,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_ai_cow_materializes_speed_on_the_first_tick_only() {
+        let mut tag = Compound::new();
+        tag.put_str("id", "minecraft:cow");
+        tag.put_bool("NoAI", true);
+        let EntityLoad::Live(loaded) = entity_from_nbt(&tag) else { panic!("cow loads") };
+        let mut cow = entity(loaded.data);
+        assert!(entity_to_nbt(&cow).get_list("attributes").unwrap().is_empty());
+        for _ in 0..2 {
+            cow.bump_tick();
+            let saved = entity_to_nbt(&cow);
+            let mut attrs = saved.get_list("attributes").unwrap().iter();
+            let speed = attrs.next().unwrap().as_compound().unwrap();
+            assert_eq!(speed.get_str("id"), Some("minecraft:movement_speed"));
+            assert_eq!(speed.get_double("base"), Some(0.2_f32 as f64));
+            assert!(attrs.next().is_none());
+        }
+    }
+
     /// `LivingEntity.readAdditionalSaveData` reads `Health` through
     /// `Codec.FLOAT` (`LivingEntity`) and `setHealth` clamps
     /// (`LivingEntity`); a NaN NBT float must not stay NaN.
@@ -2287,6 +2539,46 @@ mod tests {
         let saved = entity_to_nbt(&entity(e.data));
         assert_eq!(read_uuid(saved.get("angry_at")), Some(uuid), "angry_at saves back under the same key");
         assert_eq!(saved.get_long("anger_end_time"), Some(5000));
+    }
+
+    /// A summoned/chunk-loaded loyalty trident: the persisted `Owner` UUID
+    /// loads into `LoadedEntity.owner_uuid` (the runtime eid stays
+    /// unresolved until the loyalty tick resolves it), loyalty reloads
+    /// from the loaded stack, and the save half writes `Owner` back
+    /// (`Projectile.addAdditionalSaveData`) instead of dropping the link.
+    #[test]
+    fn trident_owner_uuid_loads_saves_and_loyalty_reloads() {
+        let owner = Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00);
+        let loyalty_id = mc_data::synced::entry_id("minecraft:enchantment", "minecraft:loyalty")
+            .expect("loyalty") as i32;
+        let mut stack = default_trident_stack();
+        stack.patch.set(
+            mc_data::components::ENCHANTMENTS,
+            mc_protocol::item::DataComponent::Enchantments(vec![(loyalty_id, 3)]),
+        );
+        let mut tag = Compound::new();
+        tag.put_str("id", "minecraft:trident");
+        tag.insert("Owner", uuid_tag(owner));
+        tag.put_bool("DealtDamage", true);
+        tag.put_byte("pickup", 1);
+        tag.insert("item", Tag::Compound(beichen_world::items_nbt::stack_to_nbt(&stack)));
+        let EntityLoad::Live(loaded) = entity_from_nbt(&tag) else { panic!("trident loads") };
+        assert_eq!(loaded.owner_uuid, Some(owner));
+        match &loaded.data {
+            EntData::Trident { owner: eid, loyalty, dealt, pickup, .. } => {
+                assert_eq!(*eid, None, "runtime eid is unresolved at load");
+                assert_eq!(*loyalty, 3, "loyalty reloads from the loaded stack");
+                assert!(*dealt);
+                assert_eq!(*pickup, 1);
+            }
+            _ => panic!("expected trident"),
+        }
+        let mut ent = entity(loaded.data);
+        ent.owner_uuid = Some(Box::new(owner));
+        let saved = entity_to_nbt(&ent);
+        assert_eq!(read_uuid(saved.get("Owner")), Some(owner));
+        let EntityLoad::Live(reloaded) = entity_from_nbt(&saved) else { panic!("trident reloads") };
+        assert_eq!(reloaded.owner_uuid, Some(owner));
     }
 }
 
@@ -2473,4 +2765,5 @@ mod puff_state_tests {
             _ => panic!("expected Interaction"),
         }
     }
+
 }

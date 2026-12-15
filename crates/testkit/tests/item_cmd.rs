@@ -36,9 +36,7 @@ fn replace_entity_slots_and_block_containers() {
     // (`SlotAccess.forEquipmentSlot`), so a helmet is rejected in the chest
     // slot — `no_changed.known_item`, nothing written.
     let out = srv.cmd(&format!("item replace entity {N} armor.chest with minecraft:golden_helmet"));
-    // 26.3 `commands.item.target.failed.known_item` (no per-slot variant any
-    // more, `ItemCommands`).
-    assert!(out.contains("No targets accepted item 1 minecraft:golden_helmet into specified slots"), "out: {out}");
+    assert!(out.contains("No targets accepted item 1 minecraft:golden_helmet into the specified slots"), "out: {out}");
     assert!(srv.player(N).inventory.slots[6].0.is_none(), "chest slot untouched");
 
     // Ender chest: `enderchest.N` → `EnderItems[N]` (id 200+N).
@@ -105,8 +103,7 @@ fn replace_entity_slots_and_block_containers() {
 
 /// Wire tree: `/item` is `LEVEL_GAMEMASTERS` (ItemCommands) so it is
 /// filtered for op<2 clients; for a gamemaster the `slots` argument must
-/// declare `minecraft:slot_source` (`SlotSourceArgument`, registry id 57 per
-/// `ArgumentTypeInfos`, ItemCommands/113) and `count` `integer(1, 99)`.
+/// declare `minecraft:slot_source` and `count` `integer(1, 99)`.
 #[test]
 fn item_tree_visible_only_to_gamemasters() {
     use mc_protocol::packets::play_clientbound_ui::{CommandArgument, CommandNodeStub, Commands};
@@ -133,11 +130,12 @@ fn item_tree_visible_only_to_gamemasters() {
             .any(|n| matches!(&n.stub, CommandNodeStub::Literal { name } if name == "item")),
         "gamemaster tree missing /item"
     );
+    let slot_source = mc_data::registry::protocol_id("minecraft:command_argument_type", "minecraft:slot_source").unwrap();
     assert!(
         tree.entries.iter().any(|n| matches!(
             &n.stub,
-            CommandNodeStub::Argument { name, properties: CommandArgument::Raw { id: 57, .. }, .. }
-                if name == "slots"
+            CommandNodeStub::Argument { name, properties: CommandArgument::Raw { id, .. }, .. }
+                if name == "slots" && *id == slot_source
         )),
         "slots argument is not minecraft:slot_source"
     );
@@ -193,7 +191,7 @@ fn replace_and_modify_block_accept_every_container_block_entity() {
         assert!(out.contains("Test passed. Count: 3"), "{name}: {out}");
         // `/item modify block` runs the same container access.
         let out = srv.cmd(&format!(
-            r#"item modify block {x} 201 4 container.0 {{function:"minecraft:set_count",count:7}}"#
+            r#"item modify block {x} 201 4 container.0 {{type:"minecraft:set_count",count:7}}"#
         ));
         assert!(out.contains(&format!("Modified 1 slot(s) at {x}, 201, 4")), "{name}: {out}");
         let out = srv.cmd(&format!("execute if items block {x} 201 4 container.0 minecraft:diamond"));
@@ -436,7 +434,7 @@ fn a_shulker_read_rolls_into_the_live_shulker_box() {
     assert_eq!(cache.len(), 27, "a shulker box has 27 slots");
 
     // A later command write reads the same cache and keeps the roll: `set_count` needs a non-empty slot.
-    let out = srv.cmd(r#"item modify block 4 201 2 container.0 {function:"minecraft:set_count",count:2}"#);
+    let out = srv.cmd(r#"item modify block 4 201 2 container.0 {type:"minecraft:set_count",count:2}"#);
     assert!(!out.contains("No targets accepted"), "the roll is still readable: {out}");
     let cache = srv.server.overworld().world.shulker_box(pos).expect("the box").items.clone();
     assert_eq!((cache[0].item.name(), cache[0].count), (rolled.item.name(), 2), "slot 0 kept and modified: {cache:?}");
@@ -484,8 +482,8 @@ fn a_container_roll_pulses_the_comparator_and_reenables_crafter_slots() {
 
 /// `ItemCommands.getItems` resolves the `modifier` before `ItemAccessor.getSlots` reads the source
 /// (`ResourceOrIdArgument.getLootModifier`, ItemCommands), so a bad modifier fails the command
-/// without touching a pending source container. The registry-id form is rejected while the argument is
-/// parsed; the inline SNBT form is decoded by the handler, which must still come before the read.
+/// without touching a pending source container. Both an unknown registry id and a malformed inline
+/// modifier fail during parsing, before reading that container.
 #[test]
 fn an_unknown_source_modifier_leaves_the_pending_table_pending() {
     let mut srv = TestServer::new().expect("boot");
@@ -497,7 +495,7 @@ fn an_unknown_source_modifier_leaves_the_pending_table_pending() {
     srv.cmd("setblock 4 201 7 minecraft:chest[facing=north,type=single,waterlogged=false]");
     srv.cmd(&format!(r#"data merge block 4 201 7 {{LootTable:"{DUNGEON}",LootTableSeed:1L}}"#));
     let out = srv.cmd(&format!(
-        r#"item replace entity {N} hotbar.7 from block 4 201 7 container.0 {{function:"minecraft:not_a_loot_function"}}"#
+        r#"item replace entity {N} hotbar.7 from block 4 201 7 container.0 {{type:"minecraft:not_a_loot_function"}}"#
     ));
     assert!(out.contains("Failed to parse") || out.contains("not_a_loot_function"), "{out}");
     let pending = srv.cmd("data get block 4 201 7 LootTable");

@@ -192,7 +192,10 @@ impl RandomSequences {
         out
     }
 
-    /// NBT -> `RandomSequences` (a fresh store).
+    /// NBT -> `RandomSequences` (a fresh store). Sequence entries without a
+    /// usable `source` cannot round-trip (the store is marked dirty by the
+    /// load and rewritten on the next save), so they are discarded with a
+    /// warning instead of silently.
     fn from_nbt(data: &Compound) -> Self {
         let mut out = Self::default();
         if let Some(v) = data.get_int("salt") {
@@ -205,12 +208,24 @@ impl RandomSequences {
             out.include_sequence_id = v;
         }
         if let Some(seqs) = data.get_compound("sequences") {
+            let mut malformed = 0usize;
             for (key, value) in seqs.iter() {
-                let Some(c) = value.as_compound() else { continue };
-                let Some(&[lo, hi, ..]) = c.get_long_array("source") else { continue };
+                let Some(c) = value.as_compound() else {
+                    malformed += 1;
+                    continue;
+                };
+                let Some(&[lo, hi, ..]) = c.get_long_array("source") else {
+                    malformed += 1;
+                    continue;
+                };
                 out.sequences.insert(
                     key.to_string(),
                     XoroshiroRandomSource::from_lo_hi(lo, hi),
+                );
+            }
+            if malformed > 0 {
+                tracing::warn!(
+                    "random_sequences: discarded {malformed} malformed sequence entries; they will be absent from the next save"
                 );
             }
         }
@@ -241,12 +256,26 @@ impl RandomSequences {
 /// `RandomSequences` `SavedDataStorage.get(TYPE)` at boot.
 pub fn load_random_sequences(world_dir: &std::path::Path) -> RandomSequences {
     let path = world_dir.join(RANDOM_SEQUENCES_FILE);
-    let mut store = match std::fs::read(&path).ok().and_then(|b| mc_nbt::read_gzip_named(&b).ok()) {
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::warn!("random_sequences: {} unreadable; starting empty (the next save rewrites it): {e}", path.display());
+            None
+        }
+    };
+    let parsed = bytes.as_deref().and_then(|b| mc_nbt::read_gzip_named(b).ok());
+    let mut store = match parsed {
         Some((_, root)) => root
             .get_compound("data")
             .map(RandomSequences::from_nbt)
             .unwrap_or_default(),
-        None => RandomSequences::default(),
+        None => {
+            if bytes.is_some() {
+                tracing::warn!("random_sequences: {} undecodable; starting empty (the next save rewrites it)", path.display());
+            }
+            RandomSequences::default()
+        }
     };
     // `computeIfAbsent` -> `set` marks the instance dirty
     // (`SavedDataStorage`), so an empty store still writes once.

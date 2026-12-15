@@ -593,6 +593,11 @@ pub fn unstuck_orb_center(world: &beichen_world::World, center: Vec3) -> Vec3 {
     }
     let (w, h) = (body.max_x - body.min_x, body.max_y - body.min_y);
     let size = (w + h + w) / 3.0;
+    // Vanilla inflates by the exact `getBbWidth()/getBbHeight()` halves, not
+    // by subtracted extents: `0.5000000000000001 / 2` shifts the winning
+    // free edge by 1 ulp (the two 3999-case explosion mismatches).
+    let (dim_w, dim_h) = EntityKind::ExperienceOrb.dims();
+    let (dim_w, dim_h) = (dim_w as f64, dim_h as f64);
     let allowed = Aabb::new(
         center.x - size / 2.0,
         center.y - size / 2.0,
@@ -601,10 +606,10 @@ pub fn unstuck_orb_center(world: &beichen_world::World, center: Vec3) -> Vec3 {
         center.y + size / 2.0,
         center.z + size / 2.0,
     );
-    let search = allowed.inflated(w, h, w);
+    let search = allowed.inflated(dim_w, dim_h, dim_w);
     let obstacles: Vec<Aabb> = beichen_state::entity_util::block_collision_boxes_in_world(world, search)
         .into_iter()
-        .map(|b| b.inflated(w / 2.0, h / 2.0, w / 2.0))
+        .map(|b| b.inflated(dim_w / 2.0, dim_h / 2.0, dim_w / 2.0))
         .collect();
     mc_physics::free_space::closest_free_point(allowed, &obstacles, center).unwrap_or(center)
 }

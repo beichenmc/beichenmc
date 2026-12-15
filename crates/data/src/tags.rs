@@ -42,6 +42,27 @@ pub fn registry(registry_name: &str) -> Option<&'static [(&'static str, &'static
         .map(|i| all[i].tags)
 }
 
+/// Registries accepting pack tags. An unmodified release has no effect tags,
+/// so the extractor can omit this registry entirely. Keep one shared list for
+/// pack loading and UpdateTags, without adding an empty record to the wire.
+pub fn pack_registries() -> impl Iterator<Item = TagRegistry> {
+    let effects = "minecraft:mob_effect";
+    ALL.iter().copied().chain(
+        registry(effects).is_none().then_some(TagRegistry { name: effects, tags: &[] })
+    )
+}
+
+/// Names offered to command senders, including custom tags and excluding
+/// filtered entries. The overlay has the same lifetime as `get`'s slices.
+pub fn tag_names(registry_name: &str) -> Vec<&'static str> {
+    if has_overlay()
+        && let Some(tags) = active_overlay_ref().and_then(|overlay| overlay.registry_tags(registry_name))
+    {
+        return tags.iter().map(|(name, _)| name.as_str()).collect();
+    }
+    registry(registry_name).unwrap_or_default().iter().map(|(name, _)| *name).collect()
+}
+
 /// True iff a datapack tag overlay is currently active.
 #[inline]
 pub fn has_overlay() -> bool {
@@ -327,7 +348,7 @@ impl TagOverlay {
         let mut registries: FxHashMap<&'static str, OverlayRegistry> = FxHashMap::default();
         let mut block_bitsets: Option<OverlayBlockBitsets> = None;
 
-        for static_reg in ALL.iter() {
+        for static_reg in pack_registries() {
             let reg_name = static_reg.name;
             // `minecraft:worldgen/biome` tags are merged by `RegistrySet` in the
             // overlaid biome id space.

@@ -255,11 +255,18 @@ fn the_chunk_compound_keeps_the_pending_table() {
     set(&mut srv, POS, named("minecraft:suspicious_sand"));
     {
         let w = world(&mut srv);
+        let mut stored = w.block_entity(POS).cloned().unwrap_or_default();
+        stored.put_str("test:owner", "ruins");
+        stored.put_int("hit_direction", 3);
+        stored.insert("item", Tag::Compound(mc_nbt::Compound::new()));
+        w.set_block_entity(POS, stored);
         w.brushable_mut(POS).expect("the block entity").set_loot_table(TABLE, 7);
         w.persist_brushable(POS);
     }
     let tag = srv.server.overworld().world.block_entity(POS).expect("the chunk compound");
     assert_eq!(tag.get_str("id"), Some("minecraft:brushable_block"));
+    assert_eq!(tag.get_str("test:owner"), Some("ruins"));
+    assert!(tag.get("hit_direction").is_none() && tag.get("item").is_none());
     assert_eq!(tag.get_str("LootTable"), Some(TABLE));
     assert!(matches!(tag.get("LootTableSeed"), Some(Tag::Long(7))), "the seed is stored");
 }

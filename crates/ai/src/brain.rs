@@ -3115,10 +3115,16 @@ impl MoveToTargetSink {
     }
 
     fn reached_target(mob: &PathMob, wt: &WalkTarget, world: &dyn MobWorld) -> bool {
+        // `MoveToTargetSink.reachedTarget`: the target's block centre
+        // within `closeEnoughDist` of the body
+        // (`closerToCenterThan(body.position(), closeEnoughDist)`), NOT
+        // Manhattan block distance. At close 1 the two disagree for a
+        // body standing in the neighbouring cell (Manhattan 1, centre
+        // distance > 1): the Manhattan test erased the walk target
+        // there, stranding `HarvestFarmland` (whose own reach gate is
+        // the centre test) in the adjacent cell forever.
         let bp = look_target_block_pos(&wt.target, world);
-        let mob_bp = mob.block_position();
-        let manhattan = (bp.x - mob_bp.x).abs() + (bp.y - mob_bp.y).abs() + (bp.z - mob_bp.z).abs();
-        manhattan <= wt.close_enough_dist
+        block_center_closer_than(bp, mob.pos, wt.close_enough_dist as f64)
     }
 
     fn is_spectator_target(wt: &WalkTarget, world: &dyn MobWorld) -> bool {

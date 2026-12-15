@@ -298,3 +298,53 @@ impl World {
         self.set_block_entity(pos, tag);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc_data::block::Block;
+
+    /// Every plain and stained glass block (and the panes) is a beam
+    /// block: the beam walk opens a section instead of ending, and
+    /// the physics row damps no light — the two server-visible glass
+    /// behaviours for the whole family.
+    #[test]
+    fn every_glass_variant_passes_the_beacon_beam_and_the_light() {
+        let mut names: Vec<String> = vec![
+            "minecraft:glass".to_string(),
+            "minecraft:glass_pane".to_string(),
+            "minecraft:tinted_glass".to_string(),
+        ];
+        for color in [
+            "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+        ] {
+            names.push(format!("minecraft:{color}_stained_glass"));
+            names.push(format!("minecraft:{color}_stained_glass_pane"));
+        }
+        for name in &names {
+            let state = Block::from_name(name).expect(name).default_state();
+            assert!(is_beam_block(state), "{name} opens a beacon beam section");
+        }
+        // Clear and stained glass damp nothing; tinted glass is the
+        // family's one light stopper and is still a beam block.
+        for color in [
+            "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
+            "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black",
+        ] {
+            let glass = Block::from_name(&format!("minecraft:{color}_stained_glass"))
+                .expect("stained glass")
+                .default_state();
+            assert_eq!(glass.physics().light_dampening, 0, "{color} stained glass passes light");
+            assert_eq!(
+                glass.physics().push_reaction,
+                mc_data::block::PushReaction::PushPull,
+                "{color} stained glass is piston-pushable"
+            );
+        }
+        let clear = Block::from_name("minecraft:glass").expect("glass").default_state();
+        assert_eq!(clear.physics().light_dampening, 0, "clear glass passes light");
+        let tinted = Block::from_name("minecraft:tinted_glass").expect("tinted").default_state();
+        assert_eq!(tinted.physics().light_dampening, 15, "tinted glass stops light");
+    }
+}

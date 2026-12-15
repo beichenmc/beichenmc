@@ -369,21 +369,9 @@ impl Text {
     pub fn from_nbt(tag: &Tag) -> Result<Text, DecodeError> {
         let _nest = NestGuard::enter(&TEXT_NEST, MAX_TEXT_NEST, "text component")?;
         match tag {
-            Tag::String(s) => {
-                // `ComponentSerialization.CODEC` is
-                // `Codec.either(CODEC_JSON, literal)`: a string that holds
-                // a JSON component (`'{"text":"hello"}'`) decodes as that
-                // component, anything else is a literal. The port parses
-                // the JSON object form with the SNBT/JSON-lenient parser
-                // (quoted keys included) and falls back to the literal.
-                let trimmed = s.trim_start();
-                if trimmed.starts_with('{') {
-                    if let Ok(c) = mc_nbt::snbt::parse_compound(s) {
-                        return decode_compound(&c);
-                    }
-                }
-                Ok(Text::literal(s.clone()))
-            }
+            // NbtOps already distinguishes strings from compounds. Re-parsing a
+            // literal here silently rewrites JSON-shaped names on world reload.
+            Tag::String(s) => Ok(Text::literal(s.clone())),
             Tag::List(list) => {
                 // `Codec.either(STRING, nonEmptyList(component))`: a list is a
                 // sequence of components merged via `createFromList`.
@@ -1534,6 +1522,14 @@ mod tests {
     #[test]
     fn literal_collapses_to_string() {
         assert_eq!(Text::literal("hi").to_nbt(), Tag::String("hi".into()));
+    }
+
+    #[test]
+    fn nbt_strings_that_look_like_components_remain_literal() {
+        for s in [r#"{"text":"SmpDrop"}"#, "{translate:'example'}", "{}"] {
+            let tag = Tag::String(s.into());
+            assert_eq!(Text::from_nbt(&tag).unwrap().to_nbt(), tag);
+        }
     }
 
     #[test]

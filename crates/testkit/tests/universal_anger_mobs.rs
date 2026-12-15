@@ -170,7 +170,7 @@ fn without_universal_anger_a_hit_polar_bear_keeps_its_attacker() {
     // five; a dead target is forgiven (`forgive_dead_players`, `NeutralMob`) and the anger
     // target is then `None`. Resistance keeps the attacker alive and still a valid target.
     let out = srv.cmd(&format!("effect give {A} minecraft:resistance infinite 255 true"));
-    assert!(out.contains("Applied effect"), "resistance: {out}");
+    assert_eq!(out, format!("Applied 1 effect(s) to {A}"));
     srv.tick_n(20);
     player_hit(&mut srv, mob, attacker);
     srv.tick_n(200);

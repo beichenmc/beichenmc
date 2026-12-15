@@ -987,9 +987,12 @@ fn for_each_block_group_dyn(
     let has_pistons = getter.has_moving_pistons();
     let mut group = [const { MaybeUninit::<Aabb>::uninit() }; VOXEL_MAX_PARTS];
     let mut cont = true;
-    for x in x0..=x1 {
+    // `BlockCollisions` walks `BlockPos.betweenClosed` over the search box (x fastest, then y,
+    // then z): the visit order is observable when a face push-back under `1e-7` survives only if
+    // the colliding shape is last (`Shapes.collide`), so the loops nest z → y → x like vanilla.
+    for z in z0..=z1 {
         for y in y0..=y1 {
-            for z in z0..=z1 {
+            for x in x0..=x1 {
                 if !cont {
                     return;
                 }

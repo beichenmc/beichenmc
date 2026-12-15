@@ -1056,6 +1056,44 @@ fn end_to_overworld_cross_dimension_chunks_match_active_height() {
     use mc_protocol::VarInt;
 
     fn count_chunk_sections(body: &[u8]) -> usize {
+        use mc_world::bits::BitStorage;
+        use mc_world::ContainerKind;
+
+        // Skip one PalettedContainer in its real 26.4 network form
+        // (`PalettedContainer::write_network` / `Section::write_network` in
+        // mc-world): u8 bits, then the palette — a lone VarInt id for Single
+        // (0 bits), VarInt len + ids for indirect Linear/Hash (1..=8 bits),
+        // nothing for Global above that — then packed longs with NO length
+        // prefix (`writeFixedSizeLongArray`), counted by the encoder's own
+        // `BitStorage::raw_len(bits, entry_count)`. Both kinds carry 4096
+        // entries in 26.4 (`ContainerKind::entry_count`); biomes were
+        // 64-entry (4x4x4) before 26.4, and assuming that here underskips
+        // every biome container, misaligning all following sections.
+        fn skip_container(sec: &mut &[u8], kind: ContainerKind) {
+            use mc_protocol::Decode as _;
+            use mc_protocol::VarInt;
+
+            let bpe = sec[0];
+            *sec = &sec[1..];
+            if bpe == 0 {
+                let _val = VarInt::decode(sec).expect("single palette value");
+                return;
+            }
+            assert!(
+                bpe <= kind.global_bits(),
+                "{kind:?} bits-per-entry {bpe} exceeds its global width {}",
+                kind.global_bits()
+            );
+            if bpe <= 8 {
+                let plen = VarInt::decode(sec).expect("palette len").0 as usize;
+                for _ in 0..plen {
+                    let _ = VarInt::decode(sec).expect("palette entry");
+                }
+            }
+            let longs = BitStorage::raw_len(bpe, kind.entry_count());
+            *sec = &sec[longs * 8..];
+        }
+
         let mut r = body;
         // Skip heightmaps: VarInt count + (VarInt type_id + VarInt long_count + 8*N bytes)
         let hm_count = VarInt::decode(&mut r).expect("hm_count").0 as usize;
@@ -1068,40 +1106,11 @@ fn end_to_overworld_cross_dimension_chunks_match_active_height() {
         let mut sec = &r[..sec_len];
         let mut sections = 0usize;
         while !sec.is_empty() {
-            // 26.3 section: non_empty_blocks (i16) + fluid_count (i16)
+            // Section (`Section::write_network`): non_empty_blocks (i16 BE)
+            // + fluid_count (i16 BE), then block-state and biome containers.
             sec = &sec[4..];
-            // Block states PalettedContainer (4096 entries)
-            let bpe = sec[0];
-            sec = &sec[1..];
-            if bpe == 0 {
-                let _val = VarInt::decode(&mut sec).expect("block single");
-            } else {
-                if bpe <= 8 {
-                    let plen = VarInt::decode(&mut sec).expect("block palette len").0 as usize;
-                    for _ in 0..plen {
-                        let _ = VarInt::decode(&mut sec).expect("block palette entry");
-                    }
-                }
-                let per_long = 64usize / bpe as usize;
-                let longs = 4096usize.div_ceil(per_long);
-                sec = &sec[longs * 8..];
-            }
-            // Biomes PalettedContainer (64 entries)
-            let bbpe = sec[0];
-            sec = &sec[1..];
-            if bbpe == 0 {
-                let _val = VarInt::decode(&mut sec).expect("biome single");
-            } else {
-                if bbpe <= 3 {
-                    let plen = VarInt::decode(&mut sec).expect("biome palette len").0 as usize;
-                    for _ in 0..plen {
-                        let _ = VarInt::decode(&mut sec).expect("biome palette entry");
-                    }
-                }
-                let per_long = 64usize / bbpe as usize;
-                let longs = 64usize.div_ceil(per_long);
-                sec = &sec[longs * 8..];
-            }
+            skip_container(&mut sec, ContainerKind::Blocks);
+            skip_container(&mut sec, ContainerKind::Biomes);
             sections += 1;
         }
         sections

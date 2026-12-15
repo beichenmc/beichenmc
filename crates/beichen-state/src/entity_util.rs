@@ -199,7 +199,26 @@ pub fn living_on_climbable(
 /// `Entity.canFreeze` (`Entity`).
 pub fn entity_can_freeze(type_name: &str) -> bool {
     let id = mc_data::registry::protocol_id("minecraft:entity_type", type_name).unwrap_or(0) as u16;
-    !mc_data::tags::contains("minecraft:entity_type", "freeze_immune_entity_types", id)
+    !mc_data::tags::contains("minecraft:entity_type", "immune_to_freezing", id)
+}
+
+/// On the expiry tick Vanilla still adds one, then thaws by two. Mob
+/// environment ticks precede duration decrement, unlike player ticks.
+#[inline]
+pub fn mob_freezing_step(
+    ticks: i32,
+    powder: bool,
+    can_freeze: bool,
+    age: i32,
+    effect: Option<&mc_rules::effects::MobEffectInstance>,
+) -> (i32, bool) {
+    if let Some(inst) = effect.filter(|inst| can_freeze && inst.duration != 0) {
+        let persists = inst.duration != 1
+            || inst.hidden.iter().any(|next| next.is_infinite() || next.duration > 1);
+        freezing_step((ticks + 1).min(BASE_TICKS_REQUIRED_TO_FREEZE), powder || persists, true, age)
+    } else {
+        freezing_step(ticks, powder, can_freeze, age)
+    }
 }
 
 /// `LivingEntity.aiStep` freezing math (`LivingEntity`).
@@ -748,6 +767,7 @@ pub fn activation_type_for_type(entity_type: &str) -> ActivationType {
         | "minecraft:wither_skeleton"
         | "minecraft:zoglin"
         | "minecraft:zombie"
+        | "minecraft:frostbite"
         | "minecraft:zombie_villager"
         | "minecraft:zombified_piglin" => Monster,
         "minecraft:allay"

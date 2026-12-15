@@ -177,6 +177,9 @@ pub fn create_mob(
         }
     }
     let mut mob = MobData::new(name)?;
+    if reason == "command" {
+        mob.load_pickup_flag(None);
+    }
     // `Fox.finalizeSpawn`'s biome variant (`Fox`) before `registerGoals`, whose prey goals depend on it.
     if mob.type_name() == "minecraft:fox" {
         fox::apply_biome_variant(server, level, pos, &mut mob);
@@ -443,6 +446,8 @@ pub fn mob_goals(mob: &mut MobData, hard: bool) {
         | "minecraft:drowned"
         | "minecraft:zombie_villager"
         | "minecraft:zombified_piglin" => zombie::register_goals(name, mob),
+        // `Frostbite` (26.4): the ranged/melee ice-ball goal set.
+        "minecraft:frostbite" => frostbite::register_goals(mob, hard),
         "minecraft:skeleton"
         | "minecraft:stray"
         | "minecraft:bogged"

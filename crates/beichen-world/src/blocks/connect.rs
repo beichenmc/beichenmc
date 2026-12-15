@@ -191,7 +191,18 @@ pub fn gate_state(server: &impl LevelAccess, me: BlockState, pos: BlockPos, yaw:
 /// that lie on the cell's bottom face (`min_y == 0`) count. A raised collision box (a hanging sign's, at y 14/16) gives
 /// an empty face and does not cover the wall's side band.
 fn above_collision_xz(server: &impl crate::access::ShapeContext, above: BlockPos) -> Vec<[f64; 4]> {
-    let st = at(server, above);
+    above_collision_xz_state(server, above, at(server, above))
+}
+
+/// The same DOWN-face projection against a captured state (the
+/// `neighborState` of an UP shape update), which must not re-read the
+/// level's current above block: the updater may already have applied a
+/// later state there from the same batch.
+fn above_collision_xz_state(
+    server: &impl crate::access::ShapeContext,
+    above: BlockPos,
+    st: BlockState,
+) -> Vec<[f64; 4]> {
     let mut rs = Vec::new();
     // The moving piston's collision shape is its block entity's, as vanilla's
     // `getCollisionShape` delegates (`MovingPistonBlock`).
@@ -254,12 +265,24 @@ fn wall_recompute(
     top_neighbor: BlockState,
 ) -> BlockState {
     let above = above_collision_xz(server, top_pos);
+    wall_recompute_with_above(state, bools, &above, top_neighbor)
+}
+
+/// `WallBlock.makeWallState` against a captured above shape: the tall/low
+/// test and the post test run on the `neighborState` the updater captured
+/// for this UP update, not on the level's current above block.
+fn wall_recompute_with_above(
+    state: BlockState,
+    bools: [bool; 4],
+    above: &[[f64; 4]],
+    top_neighbor: BlockState,
+) -> BlockState {
     let dirs = [dir::NORTH, dir::EAST, dir::SOUTH, dir::WEST];
     let mut s = state;
     for (i, d) in dirs.iter().enumerate() {
-        s = set(s, dir::name(*d), wall_side(bools[i], &above, *d));
+        s = set(s, dir::name(*d), wall_side(bools[i], above, *d));
     }
-    let up = should_raise_post(s, top_neighbor, &above);
+    let up = should_raise_post(s, top_neighbor, above);
     set(s, "up", if up { "true" } else { "false" })
 }
 
@@ -300,25 +323,23 @@ pub fn wall_shape(
             prop(state, "south").unwrap_or("none") != "none",
             prop(state, "west").unwrap_or("none") != "none",
         ];
-        return wall_recompute(server, state, bools, neighbor_pos, neighbor_state);
+        // `WallBlock.makeWallState(level, state, pos, neighborState)`: the
+        // captured UP neighbour's collision shape drives tall/low and the
+        // post test, even if the level's above cell has since moved on.
+        let above = above_collision_xz_state(server, neighbor_pos, neighbor_state);
+        return wall_recompute_with_above(state, bools, &above, neighbor_state);
     }
-    let opp = dir::opposite(dir_to_neighbor);
-    let connected =
-        wall_connects(neighbor_state, sturdy(server, neighbor_pos, opp), dir_to_neighbor);
-    let mut bools = [
-        prop(state, "north").unwrap_or("none") != "none",
-        prop(state, "east").unwrap_or("none") != "none",
-        prop(state, "south").unwrap_or("none") != "none",
-        prop(state, "west").unwrap_or("none") != "none",
-    ];
-    match dir_to_neighbor {
-        dir::NORTH => bools[0] = connected,
-        dir::EAST => bools[1] = connected,
-        dir::SOUTH => bools[2] = connected,
-        _ => bools[3] = connected,
-    }
+    // Only the changed connection is queried, but the current block above
+    // determines the height of every connected arm, not just that one.
+    let connections = [dir::NORTH, dir::EAST, dir::SOUTH, dir::WEST].map(|face| {
+        if face == dir_to_neighbor {
+            wall_connects(neighbor_state, sturdy(server, neighbor_pos, dir::opposite(face)), face)
+        } else {
+            prop(state, dir::name(face)).unwrap_or("none") != "none"
+        }
+    });
     let top = offset(pos, dir::UP);
-    wall_recompute(server, state, bools, top, at(server, top))
+    wall_recompute(server, state, connections, top, at(server, top))
 }
 
 #[cfg(test)]

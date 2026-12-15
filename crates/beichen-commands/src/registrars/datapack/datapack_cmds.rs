@@ -186,7 +186,7 @@ pub fn register(d: &mut Dispatcher) {
         d.ask_server(existing);
         d.suggests(existing, crate::suggest::Values::Datapacks { enabled: true });
         d.on(existing, GAMEMASTERS, move |ctx| {
-            let anchor = ctx.parsed.args.get(1).cloned().unwrap_or_default();
+            let anchor = name_arg(&ctx.parsed.args[1]);
             enable_pack(ctx, insert, Some(anchor))
         });
     }
@@ -254,7 +254,7 @@ fn get_pack(available: &[(String, PathBuf)], selection: &DatapackSelection, name
 fn enable_pack(ctx: &mut CommandCtx, insert: Insert, anchor: Option<String>) -> Result<(), String> {
     let world_dir = ctx.server.core().config.world_dir.clone();
     let profile_packs = ctx.server.core().profile.world.datapacks.clone();
-    let name = name_arg(&ctx.parsed.args.first().cloned().unwrap_or_default());
+    let name = name_arg(&ctx.parsed.args[0]);
     let available = available_packs(&world_dir);
     let mut selection = current_selection(&world_dir, &profile_packs, &available);
     let id = get_pack(&available, &selection, &name, true)?;
@@ -286,7 +286,7 @@ fn enable_pack(ctx: &mut CommandCtx, insert: Insert, anchor: Option<String>) -> 
 fn disable_pack(ctx: &mut CommandCtx) -> Result<(), String> {
     let world_dir = ctx.server.core().config.world_dir.clone();
     let profile_packs = ctx.server.core().profile.world.datapacks.clone();
-    let name = name_arg(&ctx.parsed.args.first().cloned().unwrap_or_default());
+    let name = name_arg(&ctx.parsed.args[0]);
     let available = available_packs(&world_dir);
     let mut selection = current_selection(&world_dir, &profile_packs, &available);
     let id = get_pack(&available, &selection, &name, false)?;
@@ -362,7 +362,7 @@ fn list_packs(ctx: &mut CommandCtx, which: Option<bool>) -> Result<(), String> {
 /// directory with `pack.mcmeta` and an empty `data/`.
 fn create_pack(ctx: &mut CommandCtx) -> Result<(), String> {
     let world_dir = ctx.server.core().config.world_dir.clone();
-    let id = ctx.parsed.args.first().cloned().unwrap_or_default();
+    let id = name_arg(&ctx.parsed.args[0]);
     // `FileUtil.isValidPathSegment`: no separators, not `.`/`..`.
     if id.is_empty() || id.contains(['/', '\\', ':']) || id == "." || id == ".." {
         return Err(lang_msg("commands.datapack.create.invalid_name", &[&id]));
@@ -443,5 +443,20 @@ fn reload_with_ctx(ctx: &mut CommandCtx) -> Result<(), String> {
 
 /// `StringArgumentType.getString` strips the quoting Brigadier would remove.
 fn name_arg(raw: &str) -> String {
-    raw.trim_matches('"').to_string()
+    if raw.starts_with(['"', '\'']) && raw.len() >= 2 && raw.as_bytes().first() == raw.as_bytes().last() {
+        let mut chars = raw[1..raw.len() - 1].chars();
+        let mut name = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(escaped) = chars.next() {
+                    name.push(escaped);
+                }
+            } else {
+                name.push(c);
+            }
+        }
+        name
+    } else {
+        raw.to_string()
+    }
 }

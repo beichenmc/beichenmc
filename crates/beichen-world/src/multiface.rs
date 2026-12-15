@@ -33,10 +33,16 @@ pub fn add_face(state: BlockState, face: u8) -> BlockState {
     crate::blocks::set(state, &prop, "true")
 }
 
-/// `MultifaceBlock.canAttachTo` (`MultifaceBlock`): the neighbour's
-/// face toward the cell is full (the port's `is_face_sturdy` is that FULL test).
+/// `MultifaceBlock.canAttachTo`: support and collision shapes can differ.
+/// Leaves and chorus flowers retain full collision even without a sturdy face.
 pub fn can_attach_to<A: crate::access::ShapeContext>(access: &A, neighbour: BlockPos, towards: u8) -> bool {
-    crate::blocks::sturdy(access, neighbour, dir::opposite(towards))
+    let state = crate::blocks::at(access, neighbour);
+    let face = dir::opposite(towards);
+    if crate::blocks::piston::is_moving(state) {
+        return crate::blocks::sturdy(access, neighbour, face)
+            || crate::blocks::shape_full_block(&crate::blocks::support_shape(access, neighbour, state));
+    }
+    state.is_face_sturdy(face) || state.physics().is_collision_shape_full_block
 }
 
 /// `MultifaceBlock.hasAnyFace` (`MultifaceBlock`).

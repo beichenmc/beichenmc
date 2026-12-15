@@ -294,8 +294,7 @@ pub fn register(d: &mut Dispatcher) {
     let qry_pos = d.child(fcl_qry, NodeKind::Argument { name: "pos".into(), arg: ArgumentKind::ColumnPos }, 2);
     d.on(qry_pos, 2, |ctx| {
         // `queryForceLoad` (ForceLoadCommand).
-        let x = parse_i32(ctx, 0)?;
-        let z = parse_i32(ctx, 1)?;
+        let (x, z) = column_pos(ctx, 0)?;
         let cp = ChunkPos::new(x >> 4, z >> 4);
         let level = ctx.source_level();
         let dim = dim_name(ctx, level);
@@ -316,13 +315,15 @@ pub fn register(d: &mut Dispatcher) {
     });
 }
 
-fn parse_i32(ctx: &CommandCtx, idx: usize) -> Result<i32, String> {
-    ctx.parsed
-        .args
-        .get(idx)
-        .ok_or_else(|| "missing coordinate".to_string())?
-        .parse::<i32>()
-        .map_err(|_| "Expected integer".to_string())
+fn column_pos(ctx: &CommandCtx, idx: usize) -> Result<(i32, i32), String> {
+    let x = ctx.parsed.args[idx].as_str();
+    let z = ctx.parsed.args[idx + 1].as_str();
+    if x.starts_with('^') {
+        let (x, _, z) = crate::resolve_vec3(&[x, "^", z], ctx.anchor_position(), ctx.source_rotation(), false)?;
+        return Ok((x.floor() as i32, z.floor() as i32));
+    }
+    let (base_x, _, base_z) = ctx.source_position();
+    Ok((parse_coord(x, base_x)?, parse_coord(z, base_z)?))
 }
 
 fn dim_name(ctx: &CommandCtx, level: beichen_state::level::LevelId) -> String {
@@ -338,8 +339,8 @@ fn dim_name(ctx: &CommandCtx, level: beichen_state::level::LevelId) -> String {
 /// whether it changed; the reply is `RESPONSE_ADD` / `RESPONSE_REMOVE` through
 /// `sendFeedback(source, true, …)`.
 fn change_force_load(ctx: &mut CommandCtx, add: bool, has_to: bool) -> Result<(), String> {
-    let (x0, z0) = (parse_i32(ctx, 0)?, parse_i32(ctx, 1)?);
-    let (x1, z1) = if has_to { (parse_i32(ctx, 2)?, parse_i32(ctx, 3)?) } else { (x0, z0) };
+    let (x0, z0) = column_pos(ctx, 0)?;
+    let (x1, z1) = if has_to { column_pos(ctx, 2)? } else { (x0, z0) };
     let (min_x, max_x) = (x0.min(x1), x0.max(x1));
     let (min_z, max_z) = (z0.min(z1), z0.max(z1));
     // `BlockPosArgument.ERROR_OUT_OF_WORLD` (ForceLoadCommand).
@@ -367,6 +368,16 @@ fn change_force_load(ctx: &mut CommandCtx, add: bool, has_to: bool) -> Result<()
                 }
                 response.track(cp, i32::from(changed));
             }
+        }
+    }
+    // Claim each newly forced chunk as ticking, not ring support: one may
+    // already be resident (or in flight) as halo ring support for a
+    // neighbour loaded moments earlier in this same rectangle, and the
+    // blocking load below short-circuits on residency without claiming it.
+    {
+        let world = &mut ctx.server.level_mut(level).world;
+        for &cp in &newly_forced {
+            world.request_load(cp);
         }
     }
     // `ServerLevel.setChunkForced` ends in `getChunk` (`ServerLevel`). Vanilla's `getChunk` cannot

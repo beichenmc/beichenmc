@@ -16,7 +16,7 @@ use mc_loot::{ContainerKind as LootContainerKind, ItemPredicate, LootContext, Lo
 use mc_protocol::item::ItemStack;
 
 use crate::item_cmds::{
-    block_container, not_a_container, read_block_slot, roll_container_loot_targets, set_one_entity_slot, slot_ids,
+    block_container, not_a_container, read_block_slot, roll_container_loot, set_one_entity_slot, slot_ids,
     slot_stack_of, write_block_slot,
 };
 use crate::CommandCtx;
@@ -65,7 +65,7 @@ pub(crate) fn parse_spec(raw: &str) -> Result<SlotSpec, String> {
     }
     let tag = mc_nbt::snbt::parse(raw).map_err(|e| failed(&e))?;
     let json = match &tag {
-        mc_nbt::Tag::Compound(_) => mc_nbt::nbt_to_json(&tag),
+        mc_nbt::Tag::Compound(_) | mc_nbt::Tag::List(_) => mc_nbt::nbt_to_json(&tag),
         _ => return Err(failed(&format!("expected compound tag, got {}", tag.type_name()))),
     };
     mc_loot::parse_slot_source(&json).map(SlotSpec::Inline).map_err(|e| failed(&e))
@@ -272,27 +272,23 @@ impl Place<'_> {
 }
 
 impl Col {
-    /// The block containers whose slots this collection holds, once each. `SlotCollection` only holds
-    /// slots the container has, so an empty selection names no container.
-    pub(crate) fn block_targets(&self) -> Vec<Target> {
-        let mut out: Vec<Target> = Vec::new();
-        self.collect_block_targets(&mut out);
-        out
-    }
-
-    fn collect_block_targets(&self, out: &mut Vec<Target>) {
+    /// Each concrete range belongs to one target. Resolve pending loot before
+    /// reading stacks, but never when merely counting an unfiltered range.
+    pub(crate) fn roll_pending_loot(&self, ctx: &mut CommandCtx) {
         match self {
             Col::Empty => {}
-            Col::Slots(slots) => {
-                for slot in slots {
-                    if matches!(slot.target, Target::Block(..)) && !out.contains(&slot.target) {
-                        out.push(slot.target);
+            Col::Slots(slots) => match slots.first().map(|slot| slot.target) {
+                Some(Target::Block(level, pos)) => {
+                    if let Some(kind) = block_container(&*ctx.server, level, pos) {
+                        roll_container_loot(ctx.server, level, pos, kind);
                     }
                 }
-            }
-            Col::Concat(parts) => parts.iter().for_each(|part| part.collect_block_targets(out)),
-            Col::Filter(inner, _) | Col::Limit(inner, _) => inner.collect_block_targets(out),
-            Col::Contents { parent, .. } => parent.collect_block_targets(out),
+                Some(Target::Entity(eid)) => ctx.server.unpack_vehicle_loot_table(eid),
+                None => {}
+            },
+            Col::Concat(parts) => parts.iter().for_each(|part| part.roll_pending_loot(ctx)),
+            Col::Filter(inner, _) | Col::Limit(inner, _) => inner.roll_pending_loot(ctx),
+            Col::Contents { parent, .. } => parent.roll_pending_loot(ctx),
         }
     }
 
@@ -312,7 +308,7 @@ impl Col {
     /// in the collection is rolled first (`RandomizableContainerBlockEntity.getItem`,
     /// `RandomizableContainerBlockEntity`; `DecoratedPotBlockEntity.getTheItem`).
     pub(crate) fn read_items(&self, ctx: &mut CommandCtx) -> Vec<ItemStack> {
-        roll_container_loot_targets(ctx, &self.block_targets());
+        self.roll_pending_loot(ctx);
         self.item_copies(&*ctx)
     }
 
@@ -323,7 +319,7 @@ impl Col {
     pub(crate) fn replace(&self, ctx: &mut CommandCtx, items: &mut Provider, sel: &Selector) -> usize {
         // The selector reads each slot (`SlotAccess.get`), so a pending container rolls first; an
         // empty selection names no container and stays pending.
-        roll_container_loot_targets(ctx, &self.block_targets());
+        self.roll_pending_loot(ctx);
         match self {
             Col::Empty => 0,
             Col::Slots(slots) => {
@@ -378,7 +374,7 @@ impl Col {
         f: &mut dyn FnMut(&mut CommandCtx, Place<'_>) -> Result<(), String>,
     ) -> Result<(), String> {
         // `modifySlots` reads each selected slot for its selector, so a pending container rolls first.
-        roll_container_loot_targets(ctx, &self.block_targets());
+        self.roll_pending_loot(ctx);
         match self {
             Col::Empty => Ok(()),
             Col::Slots(slots) => {

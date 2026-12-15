@@ -172,7 +172,7 @@ fn a_blasted_banner_keeps_its_patterns_and_name() {
     let mut srv = boot();
     srv.cmd(
         "setblock -3 201 0 minecraft:white_banner{patterns:[{pattern:'minecraft:stripe_top',color:'red'}], \
-         CustomName:'{\"text\":\"Boom\"}'}",
+         CustomName:{text:\"Boom\"}}",
     );
     assert_eq!(
         srv.block_name(BANNER),

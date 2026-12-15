@@ -539,7 +539,9 @@ def build_plan(*, run_dir, master_seed=1, kinds=('parity',), only=(), count=None
             job_id = f'lockstep:{name}'
             seed = derive_seed(master_seed, job_id)
             build_dir = run_dir / 'lockstep' / name
-            argv = [node, str(LOCKSTEP_JS)]
+            isolated = name.startswith('smp_') and not ours and not oracle
+            argv = ([sys.executable, str(root / 'tools' / 'smp' / 'lab.py'), 'pair']
+                    if isolated else [node, str(LOCKSTEP_JS)])
             if ours:
                 argv += ['--ours', ours]
             if oracle:
@@ -550,9 +552,10 @@ def build_plan(*, run_dir, master_seed=1, kinds=('parity',), only=(), count=None
                 argv += ['--ticks', str(int(ticks))]
             argv += ['--out-dir', str(build_dir), name]
             jobs.append(_job(
-                job_id, 'lockstep', argv, build_dir, cpu=2, ram_mib=2048, timeout=timed(1800),
+                job_id, 'lockstep', argv, build_dir, cpu=4 if isolated else 2,
+                ram_mib=5120 if isolated else 2048, timeout=timed(1800),
                 env=env_for(job_id, build_dir),
-                exclusive=(f'lockstep-endpoints:{ours or ""}|{oracle or ""}',),
+                exclusive=() if isolated else (f'lockstep-endpoints:{ours or ""}|{oracle or ""}',),
                 artifacts=[build_dir / f'{name}.json'],
                 meta={'scenario': name, 'seed': seed if pin else None, 'ticks': int(ticks) if ticks else None}))
 
@@ -768,13 +771,16 @@ def _kill_tree(proc):
             proc.kill()
 
 
-def _spawn(job, run_dir):
+def _spawn(job, run_dir, *, warmed_probe=None):
     Path(job['build_dir']).mkdir(parents=True, exist_ok=True)
     Path(job['log']).parent.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     for key in ('PARITY_SHARD', 'PARITY_RNG_TRACE', 'BEICHEN_RNG_TRACE'):
         env.pop(key, None)
     env.update(job['env'])
+    env.pop('PARITY_RUNNER_PROBE', None)
+    if warmed_probe and job['kind'] == 'parity':
+        env['PARITY_RUNNER_PROBE'] = warmed_probe
     log_file = open(job['log'], 'w', encoding='utf-8')
     try:
         proc = subprocess.Popen(job['argv'], cwd=job['cwd'], env=env,
@@ -786,7 +792,7 @@ def _spawn(job, run_dir):
     return proc, log_file
 
 
-def run_plan(plan, run_dir, *, poll_s=0.1, preflight_status='ok', fail_fast=False):
+def run_plan(plan, run_dir, *, poll_s=0.1, preflight_status='ok', fail_fast=False, warmed_probe=None):
     """Execute a plan under its permits. Returns the report dict (also written)."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -823,7 +829,7 @@ def run_plan(plan, run_dir, *, poll_s=0.1, preflight_status='ok', fail_fast=Fals
             progressed = False
             for job in list(pending):
                 if not tripped[0] and fits(job):
-                    proc, log_file = _spawn(job, run_dir)
+                    proc, log_file = _spawn(job, run_dir, warmed_probe=warmed_probe)
                     running[proc.pid] = (job, proc, log_file, time.monotonic(), time.time())
                     used_cpu += job['cpu']
                     used_ram += job['ram_mib']
@@ -879,7 +885,11 @@ def _result(job, status, exit_code, seconds, note=None):
         result['note'] = note
     if status in ('pass', 'fail'):
         div = first_divergence(job)
-        if div is not None:
+        if job['kind'] == 'lockstep' and status == 'fail' and (exit_code != 1 or div is None):
+            # A failed reference, boot or transport is not a gameplay mismatch.
+            status = result['status'] = 'error'
+            result['note'] = 'lockstep did not complete a valid comparison'
+        elif div is not None:
             result['first_divergence'] = div
         rng = rng_divergence(job)
         if rng is not None:
@@ -942,12 +952,13 @@ def run_preflight(run_dir, timeout=1800):
         "o.fixtures(release);"
         "names = runner._preflight_oracle_names(sys.argv[1]);"
         "o.compile_oracle(release, names);"
-        "o.build_probe();"
+        "from pathlib import Path;"
+        "Path(sys.argv[2]).write_text(str(o.build_probe()), encoding='utf-8');"
         "print('preflight ok', release, len(names), 'oracle classes')"
     )
     with log_path.open('w', encoding='utf-8') as log:
         try:
-            done = subprocess.run([sys.executable, '-c', code, str(PARITY_DIR)],
+            done = subprocess.run([sys.executable, '-c', code, str(PARITY_DIR), str((run_dir / 'probe.path').resolve())],
                                   cwd=str(ROOT), env={**os.environ, 'PYTHONHASHSEED': '0'},
                                   stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -1121,6 +1132,9 @@ def minimize_job(job, run_dir, *, max_attempts=24, timeout=None):
         if divergence_tick is None:
             record['note'] = 'no divergence tick in the lockstep artifact; nothing to shrink'
             return record
+        if divergence_tick == 0:
+            record['note'] = 'setup failed before the clock advanced; no ticks to shrink'
+            return record
         attempt_dir = minimize_dir / f'ticks-{divergence_tick}'
         clone = _retarget(job, attempt_dir / 'build')
         clone['argv'] = _set_flag(clone['argv'], '--ticks', divergence_tick)
@@ -1132,7 +1146,9 @@ def minimize_job(job, run_dir, *, max_attempts=24, timeout=None):
                                    'exit_code': result['exit_code']})
         record['original_ticks'] = int(original_ticks) if original_ticks else None
         record['minimized_ticks'] = int(divergence_tick)
-        record['still_fails'] = result['status'] != 'pass'
+        replay = result.get('first_divergence') or {}
+        record['still_fails'] = (result['status'] == 'fail' and
+                                 all(replay.get(k) == v for k, v in data['divergence'].items()))
         record['reproduce'] = clone['reproduce']
         if result.get('first_divergence'):
             record['first_divergence'] = result['first_divergence']
@@ -1202,6 +1218,8 @@ def minimize_run(run_dir, *, job_id=None, max_attempts=24, timeout=None):
         if job_id and job['id'] != job_id:
             continue
         if result is None or result['status'] == 'pass':
+            continue
+        if job['kind'] == 'lockstep' and not result.get('first_divergence'):
             continue
         selected.append((job, result))
     if job_id and not selected:
@@ -1339,6 +1357,8 @@ def main(argv=None):
             cpu_budget=args.cpu, ram_budget=args.ram_mib, max_parallel=args.jobs_max)
         for warning in plan['warnings']:
             print(f'warning: {warning}', file=sys.stderr)
+        if not plan['jobs']:
+            raise SystemExit('no jobs matched; use list to check job names and --only filters')
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / 'plan.json').write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding='utf-8')
         print(f'plan: {len(plan["jobs"])} jobs, budgets {plan["budgets"]}, seed {plan["master_seed"]} -> {run_dir}')
@@ -1347,11 +1367,15 @@ def main(argv=None):
         if args.dry_run:
             return 0
         preflight_status = 'ok'
+        warmed_probe = None
         if any(j['kind'] == 'parity' for j in plan['jobs']) and not args.no_preflight:
             print('preflight: warming fixtures, oracle classes, probe (sequential)...', flush=True)
             preflight_status = run_preflight(run_dir)
             print(f'preflight: {preflight_status[:200]}', flush=True)
-        report = run_plan(plan, run_dir, preflight_status=preflight_status, fail_fast=args.fail_fast)
+            if preflight_status == 'ok':
+                warmed_probe = (run_dir / 'probe.path').read_text(encoding='utf-8')
+        report = run_plan(plan, run_dir, preflight_status=preflight_status, fail_fast=args.fail_fast,
+                          warmed_probe=warmed_probe)
         for result in report['jobs']:
             print(f"{result['status']:<7} {result['id']}  ({result['seconds']}s)")
             if result.get('first_divergence'):

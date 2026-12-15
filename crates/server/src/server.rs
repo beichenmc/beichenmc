@@ -409,6 +409,11 @@ impl Server {
         // Recover before opening any region, entity or player files. Standby
         // boot cannot touch the active worker's world or its redo record.
         beichen_world::checkpoint::recover(&config.world_dir)?;
+        // Select the current dimension layout before any reader or writer
+        // chooses a path. Existing legacy saves must stay in their own tree.
+        if !config.world_dir.join("region").try_exists()? {
+            std::fs::create_dir_all(config.world_dir.join("dimensions/minecraft/overworld"))?;
+        }
         // Datapack terrain packs: one registry overlay per world, shared by
         // worldgen and the client registry sync. Loads `[world] datapacks`
         // (strict) plus any enabled `<world>/datapacks/*` (dirs or `.zip`s)
@@ -671,6 +676,7 @@ impl Server {
         // `Server::game_rng` for the server-side draws.
         let rng_seed = config.rng_seed;
         let rng_base = rng_seed.unwrap_or_else(rand::random::<u64>);
+        let game_time = levels[0].world.level_dat.game_time;
         for (i, level) in levels.iter_mut().enumerate() {
             let lk = level_knobs
                 .get(i)
@@ -681,6 +687,7 @@ impl Server {
             level.world.chunk_gc_period_in_ticks = knobs.bukkit.chunk_gc_period_in_ticks;
             level.entity_save_limits = lk.paper_world.entity_per_chunk_save_limit.clone();
             level.world_ticks = WorldTicks::seeded(rng_base, i as u64);
+            level.world_ticks.set_game_time(game_time);
             // The level's saved `WeatherData` (`saveddata/WeatherData`):
             // a fresh world has the all-zero default, so its first tick
             // samples a rain delay exactly like vanilla.
@@ -1386,6 +1393,7 @@ impl Server {
         p.fall_distance = 0.0;
         p.last_fall_distance = 0.0;
         p.pos = pos;
+        p.step_contact_dy = 0.0;
         p.y_rot = abs_y_rot;
         p.x_rot = abs_x_rot;
         let center_moved = dest_chunk != p.view.center;
@@ -1524,6 +1532,7 @@ impl Server {
         }
         let p_level = p.level;
         p.pos = pos;
+        p.step_contact_dy = 0.0;
         p.awaiting_pos = Some(pos);
         p.awaiting_teleport += 1;
         if p.awaiting_teleport == i32::MAX {
@@ -2345,10 +2354,8 @@ impl Server {
     /// `ClientboundSetTimePacket`'s `age` — `ServerClockManager.getGameTime()`
     /// = the overworld's game time, which `ServerLevel.tickTime` advances
     /// every tick regardless of `advance_time` (`ServerLevel`).
-    /// The port's world age is `tick_count`; the day clock above carries the
-    /// gamerule's effect.
     pub fn world_age_wire(&self) -> i64 {
-        self.0.core.tick_count as i64
+        self.0.world_age_wire()
     }
 
     /// `ServerClockManager.createFullSyncPacket` (`ServerClockManager`):
@@ -2987,6 +2994,7 @@ impl Server {
             received_move_packet_count: 0,
             received_position_this_tick: false,
             known_move_packet_count: 0,
+            step_contact_dy: 0.0,
             gamemode: self.0.core.config.gamemode_id(),
             previous_gamemode: None,
             requested_view_distance: vd,
@@ -3780,13 +3788,21 @@ impl Server {
     fn save_player_stats_and_advancements_for(&self, eid: i32) {
         let Some(p) = self.0.players.players.get(&eid) else { return };
         let uuid = p.identity.uuid;
-        let stats = p.stats.clone();
         let dir = self.overworld().world.dir.clone();
-        beichen_world::fswriter::submit(move || {
-            if let Err(e) = stats.save(&dir, &uuid) {
-                tracing::warn!("stats save failed: {e}");
-            }
-        });
+        // Register the queued write NOW, on this thread, like
+        // playerdata (`write_player_data`'s in-flight insert) and
+        // advancements (`save_player`): `stats.save` puts the bytes in
+        // fswriter's `QUEUED` map and bumps the save generation before
+        // returning, and only the disk landing stays on the writer.
+        // Wrapping it in `fswriter::submit` deferred both to a writer
+        // job, so a same-tick duplicate-login rejoin (which kicks this
+        // session above and reloads in `join_player`) read the stale
+        // disk file whenever the writer queue had not run that job yet
+        // — the kicked session's leave was overwritten by the new
+        // session's quit, losing a count.
+        if let Err(e) = p.stats.save(&dir, &uuid) {
+            tracing::warn!("stats save failed: {e}");
+        }
         crate::gameplay::advancements::save_player(self, eid);
     }
 
@@ -4058,7 +4074,8 @@ impl Server {
         if self.0.players.players.get(&eid).is_some_and(|p| p.sleeping_pos.is_some()) {
             crate::gameplay::sleep::stop_sleep_in_bed(self, eid, true, false);
         }
-        // `PlayerList.remove` saves first (`PlayerList`), then
+        // `PlayerList.remove` counts the leave (`PlayerList`) — kicks and
+        // clean disconnects alike — before it saves (`PlayerList`), then
         // `removePlayerImmediately` → `Player.remove` (`Player`):
         // `inventoryMenu.removed` (cursor + 2x2 grid) and `doCloseContainer` for
         // an open menu (a guest GUI's close runs its write-back there). The
@@ -4067,6 +4084,9 @@ impl Server {
         // entity: none of them is in the saved file, so nothing dupes or vanishes.
         let is_bot = self.0.players.players.get(&eid).is_some_and(|p| p.is_bot);
         if !is_bot {
+            if let Some(p) = self.0.players.players.get_mut(&eid) {
+                p.stats.award_on_leave();
+            }
             self.save_player_data(eid);
         }
         self.unload_quitter_entities(eid);
@@ -4176,6 +4196,9 @@ impl Server {
         // this scope drops, in queue order (`beichen_net::FlushScope`).
         let flush_scope = crate::net::defer_flushes();
         self.0.core.tick_count += 1;
+        // Opt-in bug-report tick-start ring (no-op unless BEICHEN_BUG_REPORTS=1):
+        // lets /bug reports name the exact start of the tick 200 ticks ago.
+        beichen_commands::registrars::player::bug_cmds::record_tick_start(self.0.core.tick_count);
         // Per-tick safety barrier: prevent any out-of-tick direct player field
         // mutation from surviving across tick boundaries in `WaypointManager::snaps`.
         self.0.invalidate_waypoint_transmitters();
@@ -5759,8 +5782,8 @@ impl Server {
     }
 
     /// `ServerPlayer.doTick`'s movement for one player (`LivingEntity.travel` on the server player: gravity, friction,
-    /// and the vertical collision that refreshes on-ground). Runs before `tickPlayer` snaps the player back to its
-    /// first good position, so the position is unchanged.
+    /// and the vertical collision that refreshes on-ground). Travel can touch a block before the connection restores
+    /// the packet-owned position. Keep the contact displacement for `stepOn`, never in the movement anchors.
     fn player_do_tick_physics(&mut self, id: i32) {
         let _prof_tick_physics = crate::movement_profile::Guard::new(crate::movement_profile::TICK_PHYSICS);
         // `LivingEntity.aiStep`'s fall-flying hook (`LivingEntity`):
@@ -5996,6 +6019,9 @@ impl Server {
             if let Some(p) = self.0.players.players.get_mut(&id) {
                 if dy_pre.abs() > 0.0 {
                     p.on_ground = v_collided && dy_pre < 0.0;
+                    if p.on_ground {
+                        p.step_contact_dy = movement.y;
+                    }
                 }
                 p.delta.x = dx;
                 p.delta.y = dy;
@@ -6020,6 +6046,9 @@ impl Server {
             if let Some(p) = self.0.players.players.get_mut(&id) {
                 if dy_pre.abs() > 0.0 {
                     p.on_ground = v_collided && dy_pre < 0.0;
+                    if p.on_ground {
+                        p.step_contact_dy = movement.y;
+                    }
                 }
                 p.delta.y = dy;
                 p.delta.x = dx_friction;
@@ -6034,6 +6063,7 @@ impl Server {
             // `Entity.firstTick` is cleared by the first tick (`Entity`).
             let was_first_tick = p.first_tick;
             p.first_tick = false;
+            p.step_contact_dy = 0.0;
             let burp = if p.burp_delay_ticks > 0 {
                 p.burp_delay_ticks -= 1;
                 if p.burp_delay_ticks == 0 {
@@ -8279,6 +8309,7 @@ impl Server {
         let Some(pos) = p.awaiting_pos.take() else { return false };
         let p_level = p.level;
         p.pos = pos;
+        p.step_contact_dy = 0.0;
         p.last_good = pos;
         p.delta = Vec3::ZERO;
         // Retire the applied id without ever reusing one: skip to an id that was never sent, so the client's later ACK of
@@ -8474,9 +8505,19 @@ impl Server {
             l.world.save_level_dat();
         }
         // `WeatherData` saved data (26.2 `saveddata/WeatherData`, stored
-        // at `<world>/data/minecraft/weather.dat`).
+        // at `<world>/data/minecraft/weather.dat`). The storage is rooted
+        // at the world root, so only the overworld level (whose dir is
+        // the root) writes the one file; saving from a sub-dimension's
+        // dir would create per-dimension copies vanilla never writes
+        // (its weather cycle only advances the overworld's data), which
+        // then linger as orphan files vanilla ignores.
         for l in self.0.worlds.levels.iter() {
-            let _ = beichen_world::weather::save(&l.world.dir, &l.world.weather);
+            if l.id != crate::level::LevelId::OVERWORLD {
+                continue;
+            }
+            if let Err(e) = beichen_world::weather::save(&l.world.dir, &l.world.weather) {
+                tracing::warn!("weather save for {} failed: {e}", l.world.dir.display());
+            }
         }
         // `SavedDataStorage.save` on stop — the fight `.dat` last so it
         // reflects everything the shutdown tick did.

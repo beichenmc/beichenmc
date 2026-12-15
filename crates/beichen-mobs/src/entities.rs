@@ -194,6 +194,10 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             beichen_world::fork_join::thread_cpu_ns().saturating_sub(dead_c0),
         );
     }
+    // Bell resonation ends queued from the scheduled-tick phase fire
+    // here, after every level's entities ticked (vanilla applies the
+    // glow from the bell block entity, which ticks after entities).
+    crate::mobs::villagers::drain_pending_bell_glows(server);
     beichen_state::tick_phase::clear_work();
 }
 

@@ -161,8 +161,6 @@ const FACING_PLAYER_NAMES: &[&str] = &[
     "minecraft:soul_campfire",
     "minecraft:bell",
     "minecraft:decorated_pot",
-    "minecraft:loom",
-    "minecraft:stonecutter",
     "minecraft:small_dripleaf",
     "minecraft:big_dripleaf",
     "minecraft:big_dripleaf_stem",
@@ -236,6 +234,9 @@ const CLUSTER_NAMES: &[&str] = &[
     "minecraft:medium_amethyst_bud",
     "minecraft:large_amethyst_bud",
     "minecraft:amethyst_cluster",
+    // `IceCrystalBlock` (26.4): the same facing/support cluster shape
+    // as the amethyst buds (its non-solid physics row is data-driven).
+    "minecraft:ice_crystal",
 ];
 
 /// Lantern/bell hang-or-sit names.
@@ -455,7 +456,7 @@ fn classify(block: Block) -> Kind {
     if matches!(name, "minecraft:hanging_roots" | "minecraft:spore_blossom") {
         return CeilingAttached;
     }
-    if ROD_FACING_NAMES.contains(&name) {
+    if ROD_FACING_NAMES.contains(&name) || name.ends_with("_lightning_rod") {
         return Rod;
     }
     if CLUSTER_NAMES.contains(&name) {
@@ -580,6 +581,7 @@ fn classify(block: Block) -> Kind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShapeRoute {
     NoteBlock,
+    Jukebox,
     DriedGhast,
     CopperGolemStatue,
     Bell,
@@ -683,6 +685,8 @@ fn shape_route_by_name(block: Block) -> Option<ShapeRoute> {
         ShapeRoute::ShelfMushroom
     } else if name == "minecraft:note_block" {
         ShapeRoute::NoteBlock
+    } else if name == "minecraft:jukebox" {
+        ShapeRoute::Jukebox
     } else if name == "minecraft:potent_sulfur" {
         ShapeRoute::Potent
     } else if name == "minecraft:creaking_heart" {
@@ -839,6 +843,7 @@ pub enum NeighborRoute {
     None,
     RedstoneWire,
     Hopper,
+    Jukebox,
     Diode,
     Shelf,
     BigDripleaf,
@@ -871,6 +876,9 @@ fn neighbor_route_for(block: Block, kind: Kind) -> NeighborRoute {
     }
     if name == "minecraft:hopper" {
         return NeighborRoute::Hopper;
+    }
+    if name == "minecraft:jukebox" {
+        return NeighborRoute::Jukebox;
     }
     if diode::is_diode(default) {
         return NeighborRoute::Diode;
@@ -1441,6 +1449,13 @@ fn waterlog(server: &impl LevelAccess, mut state: BlockState, pos: BlockPos) -> 
     state
 }
 
+/// `CampfireBlock.isSmokeSource` (`CampfireBlock`): a hay block under a
+/// campfire makes its smoke rise as a signal (`SIGNAL_FIRE`). Shared by the
+/// placement arm and `updateShape` so the two never disagree.
+fn is_smoke_source(state: BlockState) -> bool {
+    state.block().name() == "minecraft:hay_block"
+}
+
 /// `BlockItem.getPlacementState` + per-class `getStateForPlacement`:
 /// compute the state to write for `ctx`, or `None` when the use fizzles
 /// (vanilla returns null → no placement, e.g. face-attached with no
@@ -1468,6 +1483,14 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
     // from the cell above, else below (`setInstrument`).
     if bname == "minecraft:note_block" {
         return Some(crate::note_block::set_instrument(&*server, ctx.pos, me));
+    }
+    // `CoralBlock.getStateForPlacement` (`CoralBlock`): out of water the
+    // placed coral arms its die tick here, before the write's neighbour
+    // updates draw theirs; the `setPlacedBy` hook in `place.rs` used to
+    // schedule it after the write, swapping the two delays.
+    if misc::is_coral_block(bname) {
+        misc::coral_block_placed(server, ctx.pos, me);
+        return Some(me);
     }
     // `ShelfBlock.getStateForPlacement` (`ShelfBlock`): the facing opposite the placer, POWERED from the signal
     // at `context.getClickedPos()` (the placed cell), and the water from the fluid there.
@@ -1622,6 +1645,16 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
     if bname == "minecraft:bell" {
         return bell::placement_state(server, me, ctx.pos, ctx.clicked_face, ctx.yaw);
     }
+    // `ChorusPlantBlock.getStateForPlacement` (`ChorusPlantBlock`):
+    // the connections come from the neighbours at the placed cell.
+    if bname == "minecraft:chorus_plant" {
+        return Some(misc::chorus_plant_with_connections(&*server, ctx.pos, me));
+    }
+    // `MossyCarpetBlock.getStateForPlacement` (`MossyCarpetBlock`): a
+    // base carpet drapes its sturdy-backed sides.
+    if bname == "minecraft:pale_moss_carpet" {
+        return Some(misc::mossy_carpet_place(server, me, ctx.pos));
+    }
     // `ShelfMushroomBlock.getStateForPlacement` (`ShelfMushroomBlock`).
     if bname == shelf_mushroom::SHELF_MUSHROOM {
         return shelf_mushroom::placement_state(server, me, ctx.pos, ctx.yaw, ctx.x_rot);
@@ -1684,6 +1717,40 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
         let st = set(me, "orientation", &format!("{}_{}", dir::name(front), dir::name(top)));
         let triggered = redstone::has_neighbor_signal(&*server, ctx.clicked_pos);
         return Some(set(st, "triggered", if triggered { "true" } else { "false" }));
+    }
+    // `BaseCoralWallFanBlock.getStateForPlacement` (`BaseCoralWallFanBlock`):
+    // the first nearest-looking horizontal direction whose opposite face
+    // is supported wins (the wall-torch loop); the generic facing kinds
+    // below pick from yaw alone and reject supported placements.
+    if misc::is_coral_wall_fan(bname) {
+        for d in dir::nearest_looking_dirs(ctx.yaw, ctx.x_rot, ctx.replacing_clicked, ctx.clicked_face) {
+            if !dir::is_horizontal(d) {
+                continue;
+            }
+            let st = set(me, "facing", dir::name(dir::opposite(d)));
+            if misc::coral_wall_fan_survives(&*server, st, ctx.pos) {
+                return Some(waterlog(server, st, ctx.pos));
+            }
+        }
+        return None;
+    }
+    // `ShulkerBoxBlock.getStateForPlacement` (`ShulkerBoxBlock`): FACING is
+    // the clicked face (the box opens toward the clicked side), not a
+    // look direction — the oracle's shulker facings track the face.
+    if crate::shulker::is_shulker_box(bname) {
+        return Some(set(me, "facing", dir::name(ctx.clicked_face)));
+    }
+    // `CampfireBlock.getStateForPlacement` (`CampfireBlock`): FACING is the
+    // placer's horizontal direction, SIGNAL_FIRE comes from the smoke source
+    // below the placed cell, WATERLOGGED from the fluid at the placed cell,
+    // and a waterlogged campfire is placed unlit.
+    if matches!(bname, "minecraft:campfire" | "minecraft:soul_campfire") {
+        let below = at(server, BlockPos::new(ctx.pos.x, ctx.pos.y - 1, ctx.pos.z));
+        let st = misc::facing_player_place(me, ctx.yaw);
+        let st = set(st, "signal_fire", if is_smoke_source(below) { "true" } else { "false" });
+        let st = waterlog(server, st, ctx.pos);
+        let lit = prop(st, "waterlogged") != Some("true");
+        return Some(set(st, "lit", if lit { "true" } else { "false" }));
     }
     let st = match kind {
         Liquid | Fire | NetherPortal => return None,
@@ -1768,10 +1835,9 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
             ctx.clicked_face,
         )?,
         Torch => {
-            // Plain vs wall torch are separate blocks in vanilla
-            // (`StandingAndWallBlockItem` picks by clicked face); the
-            // registry name already encodes the variant.
-            if bname.ends_with("_wall_torch") {
+            // Only the wall variants have a facing. The item tries both
+            // variants in look order, even when the clicked face has no support.
+            if prop(me, "facing").is_some() {
                 attach::wall_torch_place(
                     server,
                     me,
@@ -1782,7 +1848,7 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
                     ctx.clicked_face,
                 )?
             } else {
-                attach::torch_place(me, ctx.clicked_face)?
+                me
             }
         }
         Ladder => attach::ladder_place(
@@ -1821,6 +1887,17 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
             // `BelowSturdy` default (`me`).
             if ctx.block.name() == "minecraft:bamboo" {
                 misc::bamboo_stalk_place(server, me, ctx)?
+            } else if ctx.block.name() == "minecraft:sea_pickle" {
+                // `SeaPickleBlock.getStateForPlacement` (`SeaPickleBlock`):
+                // stacking onto an existing clutch cycles PICKLES toward 4
+                // in place (`can_be_replaced` admits the same-cell click).
+                let cur = at(&*server, ctx.pos);
+                if cur.block() == block {
+                    let n: u32 = prop(cur, "pickles").and_then(|v| v.parse().ok()).unwrap_or(1);
+                    set(cur, "pickles", &(n + 1).min(4).to_string())
+                } else {
+                    me
+                }
             } else {
                 me
             }
@@ -1833,7 +1910,7 @@ pub fn state_for_placement_dyn(mut server: &mut dyn LevelAccess, ctx: &PlaceCont
         CeilingAttached => me,
         Scaffold => misc::scaffold_place(server, me, ctx.pos),
         Rod => {
-            if block.name() == "minecraft:lightning_rod" {
+            if block.name().ends_with("_lightning_rod") {
                 misc::rod_place(server, me, ctx.pos, ctx.clicked_face)
             } else {
                 misc::cluster_place(me, ctx.clicked_face)
@@ -2067,6 +2144,12 @@ pub fn can_survive_state_dyn(server: &dyn crate::access::ShapeContext, state: Bl
     if state.block().name() == "minecraft:chorus_flower" {
         return misc::chorus_flower_survives(server, pos);
     }
+    // `SmallDripleafBlock.canSurvive` (`SmallDripleafBlock`): the block
+    // below is in `#supports_small_dripleaf`.
+    if state.block().name() == "minecraft:small_dripleaf" {
+        let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
+        return mc_data::tags::block_contains("minecraft:supports_small_dripleaf", at(server, below).block().0);
+    }
     // `GrowingPlantBlock.canSurvive` (`GrowingPlantBlock`) with
     // the cave-vine DOWN growth axis — the ceiling attach replaces the
     // `BelowSturdy` below-support default the vines classify under.
@@ -2191,7 +2274,10 @@ pub fn can_survive_state_dyn(server: &dyn crate::access::ShapeContext, state: Bl
         }
         Cluster => misc::cluster_survives(server, pos, state),
         RedstoneWire => redstone_wire::can_survive(server, pos),
-        Rod => misc::cluster_survives(server, pos, state),
+        // `RodBlock` (`RodBlock`) has no `canSurvive` override — end and
+        // lightning rods never pop, support or not (the chorus flower's
+        // name-keyed arm above handles its own rule).
+        Rod => true,
         // `SpeleothemBlock.canSurvive` (`SpeleothemBlock`).
         Speleothem => dripstone::speleothem_survives(server, state, pos),
         _ => true,
@@ -2261,7 +2347,12 @@ pub fn on_state_replaced_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, ol
     // run on every write, the same block included: `LevelChunk.setBlockState` skips only an identical state and gates
     // `onPlace` on flag 512 alone (`LevelChunk`). A scaffold rewritten with a new distance re-arms its tick.
     match server.behaviors().kind(new.block()) {
-        Falling | Brushable => schedule_tick(server, pos, new.block(), falling::delay_after_place(new.block())),
+        // `ConcretePowderBlock extends FallingBlock`, so its `onPlace`
+        // schedules the same delay-2 fall/solidify tick as every falling
+        // block (its own `Kind` must not skip the arm).
+        Falling | Brushable | ConcretePowder => {
+            schedule_tick(server, pos, new.block(), falling::delay_after_place(new.block()))
+        }
         Scaffold => schedule_tick(server, pos, new.block(), 1),
         _ => {}
     }
@@ -2350,6 +2441,12 @@ pub fn on_neighbor_changed_dyn(
         NeighborRoute::None => {}
         NeighborRoute::RedstoneWire => redstone_wire_power::neighbor_changed(server, pos, state),
         NeighborRoute::Hopper => check_hopper_powered(server, pos, state),
+        NeighborRoute::Jukebox => {
+            let next = jukebox_shape(&*server, pos, state);
+            if next != state {
+                server.set_block(pos, next, crate::update::flags::UPDATE_ALL);
+            }
+        }
         NeighborRoute::Diode => diode::neighbor_changed(server, pos, state),
         NeighborRoute::Shelf => crate::shelf::neighbor_changed(server, pos, state),
         NeighborRoute::BigDripleaf => misc::big_dripleaf_neighbor_changed(server, pos, state),
@@ -2476,6 +2573,14 @@ fn pops_before_water_retick(server_dyn: &dyn crate::access::ShapeContext, pos: B
     false
 }
 
+// Both shape updates and neighbor pulses recheck the container in the
+// block above, even when the changed neighbor is on a different face.
+fn jukebox_shape(server: &impl crate::access::ShapeContext, pos: BlockPos, state: BlockState) -> BlockState {
+    let above = server.get_block(BlockPos::new(pos.x, pos.y + 1, pos.z));
+    let playlist = above.block().is_in_tag("minecraft:jukebox_containers");
+    set(state, "playlist_mode", if playlist { "true" } else { "false" })
+}
+
 /// The per-kind shape route behind [`update_shape`].
 #[inline(never)]
 fn update_shape_route(
@@ -2513,7 +2618,7 @@ fn update_shape_route(
             server.schedule_fluid_tick(pos, crate::fluid::FluidKind::WATER, delay);
         }
         if dir_to_neighbor == dir::DOWN {
-            let smoke = neighbor_state.block().name() == "minecraft:hay_block";
+            let smoke = is_smoke_source(neighbor_state);
             return state.with_property("signal_fire", if smoke { "true" } else { "false" }).unwrap_or(state);
         }
         return state;
@@ -2559,6 +2664,7 @@ fn update_shape_route(
         // `ShelfBlock.updateShape` (`ShelfBlock`): a waterlogged
         // shelf reschedules its water tick; the shape is unchanged.
         ShapeRoute::Shelf => crate::shelf::update_shape(server, pos, state),
+        ShapeRoute::Jukebox => jukebox_shape(&*server, pos, state),
         // `NoteBlock.updateShape` (`NoteBlock`): a Y-axis neighbour
         // change re-derives the instrument; other faces are the no-op default.
         ShapeRoute::NoteBlock => {
@@ -2771,11 +2877,17 @@ fn update_shape_route(
         }
         // `CarpetBlock.updateShape` (`CarpetBlock`) and
         // `MossyCarpetBlock.updateShape` (`MossyCarpetBlock`): any
-        // neighbour change pops a carpet that `canSurvive` rejects. The
-        // wall-side face recompute of the pale moss carpet is not modelled.
+        // neighbour change pops a carpet that `canSurvive` rejects; a
+        // base pale moss carpet also recomputes its draped sides.
         ShapeRoute::Carpet => {
             if can_survive_state_dyn(&**server, state, pos) {
-                state
+                if state.block().name() == "minecraft:pale_moss_carpet"
+                    && prop(state, "bottom") == Some("true")
+                {
+                    misc::mossy_carpet_place(server, state, pos)
+                } else {
+                    state
+                }
             } else {
                 BlockState::AIR
             }
@@ -2957,6 +3069,16 @@ fn update_shape_route(
             // `AmethystClusterBlock.updateShape` (`AmethystClusterBlock`):
             // air when the face-opposite neighbour leaves `isFaceSturdy`.
             Cluster => {
+                // `IceCrystalBlock.updateShape` (`IceCrystalBlock`, 26.4):
+                // a waterlogged crystal reschedules its water tick first,
+                // like the amethyst cluster classes in
+                // `WATER_RESCHEDULE_CLASSES` — its extracted class is not
+                // in that list, so the generic gate above misses it.
+                if state.block().name() == "minecraft:ice_crystal"
+                    && !state.block().record().reschedules_water_on_shape
+                {
+                    waterlogged_retick(server, pos, state);
+                }
                 if dir_to_neighbor == dir::opposite(prop(state, "facing").and_then(dir::from_name).unwrap_or(dir::UP))
                     && !misc::cluster_survives(server, pos, state)
                 {
@@ -3693,5 +3815,90 @@ mod block_tag_set_tests {
                 "expected {name} random tick to remain recorded in replay deltas"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod campfire_placement_tests {
+    use super::*;
+    use mc_data::math::ChunkPos;
+    use mc_world::chunk::HeightRange;
+    use mc_world::Chunk;
+
+    fn offline_with(blocks: &[(BlockPos, BlockState)]) -> crate::offline::OfflineLevel {
+        let mut level =
+            crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").expect("offline level");
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        for &(pos, state) in blocks {
+            chunk.set_block(pos, state);
+        }
+        level.world.insert_offline_chunk(chunk);
+        level
+    }
+
+    fn named(name: &str) -> BlockState {
+        Block::from_name(name).expect(name).default_state()
+    }
+
+    fn placement_ctx(pos: BlockPos, block_name: &str, yaw: f32) -> PlaceContext {
+        let block = Block::from_name(block_name).expect(block_name);
+        PlaceContext {
+            pos,
+            clicked_pos: BlockPos::new(pos.x, pos.y - 1, pos.z),
+            replacing_clicked: false,
+            clicked_face: dir::UP,
+            cursor: (0.5, 1.0, 0.5),
+            yaw,
+            x_rot: 0.0,
+            item: mc_data::item::Item::from_name(block_name).expect(block_name),
+            block,
+            secondary_use: false,
+        }
+    }
+
+    /// `CampfireBlock.getStateForPlacement`: on a hay block the placed fire
+    /// is already a signal fire, lit, dry, and facing the placer (yaw 0 =
+    /// south, `Direction.fromYRot`).
+    #[test]
+    fn campfire_on_hay_places_signal_fire_lit_and_facing_player() {
+        let pos = BlockPos::new(0, 201, 0);
+        let mut level = offline_with(&[(BlockPos::new(0, 200, 0), named("minecraft:hay_block"))]);
+        let st = state_for_placement(&mut level, &placement_ctx(pos, "minecraft:campfire", 0.0))
+            .expect("a campfire on hay places");
+        assert_eq!(prop(st, "signal_fire"), Some("true"), "hay below is a smoke source");
+        assert_eq!(prop(st, "lit"), Some("true"));
+        assert_eq!(prop(st, "waterlogged"), Some("false"));
+        assert_eq!(prop(st, "facing"), Some("south"), "facing = placer's horizontal direction");
+    }
+
+    /// `CampfireBlock.getStateForPlacement`: placing into a water source
+    /// cell yields a waterlogged, unlit fire with no signal.
+    #[test]
+    fn campfire_in_water_places_waterlogged_and_unlit() {
+        let pos = BlockPos::new(2, 201, 0);
+        let mut level = offline_with(&[
+            (BlockPos::new(2, 200, 0), named("minecraft:stone")),
+            (pos, named("minecraft:water")),
+        ]);
+        let mut ctx = placement_ctx(pos, "minecraft:campfire", 0.0);
+        ctx.replacing_clicked = true;
+        let st = state_for_placement(&mut level, &ctx).expect("a campfire in water places");
+        assert_eq!(prop(st, "waterlogged"), Some("true"), "placed into the water source cell");
+        assert_eq!(prop(st, "lit"), Some("false"), "a waterlogged campfire is placed unlit");
+        assert_eq!(prop(st, "signal_fire"), Some("false"), "stone below is no smoke source");
+    }
+
+    /// `SoulCampfireBlock` shares `CampfireBlock`'s placement: dry stone
+    /// gives a lit, non-signal fire facing the placer (yaw 90 = west).
+    #[test]
+    fn soul_campfire_on_stone_places_lit_facing_player() {
+        let pos = BlockPos::new(0, 201, 0);
+        let mut level = offline_with(&[(BlockPos::new(0, 200, 0), named("minecraft:stone"))]);
+        let st = state_for_placement(&mut level, &placement_ctx(pos, "minecraft:soul_campfire", 90.0))
+            .expect("a soul campfire on stone places");
+        assert_eq!(prop(st, "facing"), Some("west"));
+        assert_eq!(prop(st, "lit"), Some("true"));
+        assert_eq!(prop(st, "signal_fire"), Some("false"));
+        assert_eq!(prop(st, "waterlogged"), Some("false"));
     }
 }

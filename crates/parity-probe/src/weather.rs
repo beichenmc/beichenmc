@@ -46,7 +46,7 @@ pub fn main(args: &[String]) -> i32 {
     for (index, line) in text.lines().enumerate() {
         out.push_str(&format!("case {index}\n"));
         let result = match serde_json::from_str::<Value>(line) {
-            Ok(case) if case.get("strikes").is_some() => run_strike_case(&case),
+            Ok(mut case) if case.get("strikes").is_some() => run_strike_case(&mut case),
             Ok(case) if case.get("calls").is_some() => run_precipitation_case(&case, &facts),
             _ => run_case(line),
         };
@@ -161,7 +161,7 @@ use mc_data::math::Vec3;
 /// mobs go in (the oracle has no ticks), then the level random and `randValue` are seeded as the oracle seeds them.
 /// Each call strikes the chunk and reports the new bolt, if any (the bolts are not ticked: the oracle cannot tick them),
 /// then prints the next long of the level random, the watched cells and each mob's health (`h<bits>` or `dead`).
-fn run_strike_case(case: &Value) -> Result<String, String> {
+fn run_strike_case(case: &mut Value) -> Result<String, String> {
     let mut srv = beichen_testkit::TestServer::new().map_err(|e| format!("boot: {e:#}"))?;
     srv.setup_platform();
     let lid = LevelId::OVERWORLD;
@@ -193,6 +193,11 @@ fn run_strike_case(case: &Value) -> Result<String, String> {
     }
     place(&mut srv, &case["before"])?;
     srv.tick_n(2);
+    // The oracle installs POIs from a TreeMap<BlockPos, ...> (Y, Z, X).
+    // Set-bucket collisions retain installation order, even for equidistant rods.
+    if let Some(after) = case["after"].as_array_mut() {
+        after.sort_unstable_by_key(|b| (b[1].as_i64(), b[2].as_i64(), b[0].as_i64()));
+    }
     place(&mut srv, &case["after"])?;
     let mut mobs = Vec::new();
     for m in case["mobs"].as_array().into_iter().flatten() {

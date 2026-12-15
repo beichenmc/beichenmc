@@ -353,6 +353,11 @@ pub enum PostEntityHook {
     FallingBlockLand { level: LevelId, eid: i32 },
     /// Burning entity inside a water/powder-snow cauldron cell.
     LayeredCauldronDouse { level: LevelId, eid: i32 },
+    /// Bell resonation end (`BellBlockEntity.makeRaidersGlow`): queued by
+    /// the scheduled bell tick, which runs before `ENTITIES`, and drained
+    /// after every entity has ticked — vanilla's block-entity order — so
+    /// the 60-tick glow is not decremented on its application tick.
+    BellGlow { level: LevelId, pos: BlockPos },
 }
 
 /// Named phase flushes mirroring vanilla tick ordering.

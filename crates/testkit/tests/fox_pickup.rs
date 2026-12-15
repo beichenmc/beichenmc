@@ -28,7 +28,7 @@ fn boot_fox(held: &str, ticks: i32) -> (TestServer, i32) {
     let mut srv = TestServer::new().expect("boot");
     srv.setup_platform();
     srv.cmd("gamerule spawn_mobs false");
-    let fox = srv.summon_eid("minecraft:fox", 0.5, 201.0, 0.5, "{}");
+    let fox = srv.summon_eid("minecraft:fox", 0.5, 201.0, 0.5, "{CanPickUpLoot:1b}");
     let e = srv.server.overworld_mut().entities.get_mut(fox).expect("fox");
     if let EntData::Mob(m) = &mut e.data {
         m.living.equipment[SLOT_MAINHAND] = item(held, 1);

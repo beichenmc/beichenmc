@@ -623,6 +623,7 @@ pub fn spawn_mob_hat_on(
                             MobVariant::Zombie { baby, .. }
                             | MobVariant::Husk { baby }
                             | MobVariant::Drowned { baby }
+                            | MobVariant::Frostbite { baby }
                             | MobVariant::ZombifiedPiglin { baby, .. }
                             | MobVariant::Piglin { baby, .. } => *baby = true,
                             _ => {}
@@ -808,6 +809,7 @@ pub fn spawn_data_for(type_name: &str) -> Option<EntData> {
             last_hit: 0,
             equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())),
             pose: beichen_player::entity::store::ARMOR_STAND_DEFAULT_POSE,
+            saved_extras: None,
         }),
         "minecraft:snowball" => Some(throwable(
             beichen_player::entity::store::ThrowableKind::Snowball,

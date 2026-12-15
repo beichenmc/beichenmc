@@ -38,7 +38,9 @@ fn tellraw_delivers_the_component_without_feedback() {
     assert_eq!(srv.cmd("tellraw @a hi"), "");
     a.until(&mut srv, "tellraw hi", 60, |c| saw_line(c, "hi"));
     let err = srv.cmd("tellraw @a hello world");
-    assert!(err.starts_with("Invalid chat component: "), "not an argument.component.invalid error: {err}");
+    assert!(err.starts_with("Invalid chat component '"), "not an argument.component.invalid error: {err}");
+    let invalid_color = srv.cmd(r#"tellraw @a {"text":"bad",color:"nope"}"#);
+    assert!(invalid_color.ends_with(r#"...ellraw @a {"text":"bad",color:"nope"}<--[HERE]"#), "{invalid_color}");
 
     // Unknown targets error `argument.entity.notfound.player`.
     assert_eq!(srv.cmd(r#"tellraw Nobody {"text":"x"}"#), "No player was found");

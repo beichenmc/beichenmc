@@ -64,9 +64,18 @@ public final class VanillaDeathMsgOracle {
     /** The combat enter and leave edges of the case, in order (see the header). */
     static final List<String> EVENTS = new ArrayList<>();
 
+    // Water contact, like the climbable position, is input to the tracker, not a
+    // fluid simulation. Only the current hit's victim can be in water.
+    private static Entity submerged;
+
     /** A zombie-typed entity; the type field is set per case (mobs, projectiles and the victim share it). */
     static final class Mob extends Zombie {
         float hp = 20.0F;
+
+        @Override
+        public boolean isInWater() {
+            return this == submerged;
+        }
 
         Mob() {
             super(null, null);
@@ -102,6 +111,11 @@ public final class VanillaDeathMsgOracle {
     /** A survival player: its name comes from the game profile, its leave edge is the end packet's duration. */
     static final class Melee extends ServerPlayer {
         float hp = 20.0F;
+
+        @Override
+        public boolean isInWater() {
+            return this == submerged;
+        }
 
         Melee() {
             super(null, null, null, null);
@@ -173,7 +187,7 @@ public final class VanillaDeathMsgOracle {
         VanillaCombatOracle.setAny(e, "tickCount", 0);
         VanillaCombatOracle.setAny(e, "fallDistance", 0.0D);
         VanillaCombatOracle.setAny(e, "lastClimbablePos", Optional.empty());
-        VanillaCombatOracle.setAny(e, "wasTouchingWater", false);
+        VanillaCombatOracle.setAny(e, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
         VanillaCombatOracle.setAny(e, "combatTracker", new CombatTracker(e));
         e.setHealth(20.0F);
     }
@@ -241,18 +255,15 @@ public final class VanillaDeathMsgOracle {
     /** The last-climbable cell of the victim (a block the victim stands in), set per hit. */
     static final BlockPos CLIMB_POS = new BlockPos(0, 65, 0);
 
-    /** `climb` names a climbable block at {@link #CLIMB_POS}; `water` sets the victim's wasTouchingWater flag. */
+    /** `climb` names a climbable block at {@link #CLIMB_POS}, water, or no contact. */
     static void climb(VanillaBlockUpdateOracle.World level, Entity victim, JsonElement climb) throws Exception {
-        if (climb == null || climb.isJsonNull()) {
+        boolean absent = climb == null || climb.isJsonNull();
+        submerged = !absent && climb.getAsString().equals("water") ? victim : null;
+        if (absent || submerged != null) {
             VanillaCombatOracle.setAny(victim, "lastClimbablePos", Optional.empty());
-            VanillaCombatOracle.setAny(victim, "wasTouchingWater", false);
-        } else if (climb.getAsString().equals("water")) {
-            VanillaCombatOracle.setAny(victim, "lastClimbablePos", Optional.empty());
-            VanillaCombatOracle.setAny(victim, "wasTouchingWater", true);
         } else {
             level.cells.put(CLIMB_POS, climbState(climb.getAsString()));
             VanillaCombatOracle.setAny(victim, "lastClimbablePos", Optional.of(CLIMB_POS));
-            VanillaCombatOracle.setAny(victim, "wasTouchingWater", false);
         }
     }
 

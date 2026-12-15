@@ -5,6 +5,16 @@
 use beichen_testkit::TestServer;
 
 #[test]
+fn forceload_resolves_relative_and_local_columns_at_the_source() {
+    let mut srv = TestServer::new().expect("boot");
+    let chunk = mc_data::math::ChunkPos::new(4, -2);
+    srv.cmd("execute positioned 65 64 -30 run forceload add ^ ^");
+    assert!(srv.server.overworld().world.force_loaded.contains(&chunk));
+    srv.cmd("execute positioned 81 64 -30 run forceload remove ~-16 ~");
+    assert!(!srv.server.overworld().world.force_loaded.contains(&chunk));
+}
+
+#[test]
 fn remove_all_unmarks_every_forced_chunk_and_names_the_dimension() {
     let mut srv = TestServer::new().expect("boot");
     srv.cmd("scoreboard objectives add fl dummy");

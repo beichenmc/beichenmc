@@ -210,22 +210,23 @@ pub const STRAY_CONVERSION_SOUND: i32 = 1048;
 /// `Skeleton.tick`'s `freezingTracker.tick()` (`Skeleton`, 26.3).
 /// `isAfflicted` is `this.isInPowderSnow`, which the port carries on the store
 /// entity (`NonPlayerEntity::is_in_powder_snow`, written by
-/// `PowderSnowBlock.entityInside`). `Skeleton.canFreeze()` is false
-/// (`Skeleton`), so a skeleton takes no freeze damage while it
-/// converts — which is why this never had a `freeze` hurt hook.
+/// `PowderSnowBlock.entityInside` during the previous tick's scan and
+/// cleared at the top of this tick's scan, after this prologue).
+/// `Skeleton.canFreeze()` is false (`Skeleton`), so a skeleton takes no
+/// freeze damage while it converts — which is why this never had a
+/// `freeze` hurt hook.
 pub fn freezing_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let (in_powder_snow, alive, no_ai) = {
+    let (in_powder_snow, converting) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
-        if !matches!(mob.variant, MobVariant::Skeleton) {
+        if !matches!(mob.variant, MobVariant::Skeleton) || mob.living.is_dead_or_dying() || mob.no_ai {
             return;
         }
-        (e.is_in_powder_snow, !mob.living.is_dead_or_dying(), mob.no_ai)
+        if !e.is_in_powder_snow && !mob.converting && mob.affliction_time < 0 {
+            return;
+        }
+        (e.is_in_powder_snow, mob.converting)
     };
-    if !alive || no_ai {
-        return;
-    }
-    let converting = is_freeze_converting(server, eid);
     if !in_powder_snow {
         // `else { this.afflictionTime = -1; this.setConverting(false); }`
         // (`ConversionTracker`).
@@ -255,8 +256,7 @@ pub fn freezing_tick(server: &mut beichen_state::ServerState, eid: i32) {
         }
         return;
     }
-    // `this.afflictionTime++; if (>= totalAfflictionTime)
-    // this.startConversion(totalConversionTime)`.
+    // The first scan establishes contact; the next tick advances -1 to 0.
     let started = {
         let Some(e) = server.entity_of_mut(eid) else { return };
         let EntData::Mob(mob) = &mut e.data else { return };
@@ -272,18 +272,6 @@ pub fn freezing_tick(server: &mut beichen_state::ServerState, eid: i32) {
     if started {
         set_freeze_converting(server, eid, true);
     }
-}
-
-/// `Skeleton.isShaking()`/`ConversionTracker.isConverting()` — the synched
-/// `DATA_STRAY_CONVERSION_ID` boolean (`Skeleton`), metadata 16.
-fn is_freeze_converting(server: &beichen_state::ServerState, eid: i32) -> bool {
-    server
-        .entity_of(eid)
-        .map(|e| match &e.data {
-            EntData::Mob(mob) => mob.converting,
-            _ => false,
-        })
-        .unwrap_or(false)
 }
 
 /// `ConversionTracker.setConverting` — the synched write.

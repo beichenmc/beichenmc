@@ -353,7 +353,7 @@ fn shot(case: &Value) -> Result<String, String> {
     let aim = skeleton_arrow_aim(feet, eye_y, target_feet, 1.95);
     let spawn = Vec3::new(feet.x, eye_y - MOB_ARROW_SPAWN_EYE_OFFSET, feet.z);
     let mut spread = mc_random::GameRng::from_seed(0);
-    let vel = shoot_direction(aim.xd, aim.yd + aim.dist * 0.20000000298023224, aim.zd, 1.6, 0.0, &mut spread);
+    let vel = shoot_direction(aim.xd, aim.vertical_offset(), aim.zd, 1.6, 0.0, &mut spread);
     Ok(format!("value spawn={} vel={}", bits3(spawn), bits3(vel)))
 }
 

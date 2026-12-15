@@ -1050,7 +1050,7 @@ fn seat_pos_of(server: &beichen_state::ServerState, v: &NonPlayerEntity, passeng
             // `new Vec3(0, rideHeight, offset).yRot(-yRot * 0.017453292F)` (`Vec3.yRot`, Vec3):
             // x' = x*cos + z*sin, z' = z*cos - x*sin, with the sine table on the float angle.
             let angle = -v.y_rot * 0.017_453_292_f32;
-            let (f, g) = (f64::from(mc_rules::mth::cos(f64::from(angle))), f64::from(mc_rules::mth::sin(f64::from(angle))));
+            let (f, g) = (f64::from(mc_rules::mth::cos_f32(angle)), f64::from(mc_rules::mth::sin_f32(angle)));
             // `AbstractBoat.positionRider` seats the rider at `rideHeight(dimensions)` (`Boat`, `Raft`).
             let ride = boat.ride_height(height);
             Vec3::new(feet.x + offset * g, feet.y + f64::from(ride), feet.z + offset * f)
@@ -1070,7 +1070,7 @@ fn seat_pos_of(server: &beichen_state::ServerState, v: &NonPlayerEntity, passeng
 /// `EntityAttachments.transformPoint` applies: x' = x*cos + z*sin, z' = z*cos - x*sin.
 fn rotate_attachment(point: Vec3, y_rot: f32) -> Vec3 {
     let angle = -y_rot * 0.017_453_292_f32;
-    let (f, g) = (f64::from(mc_rules::mth::cos(f64::from(angle))), f64::from(mc_rules::mth::sin(f64::from(angle))));
+    let (f, g) = (f64::from(mc_rules::mth::cos_f32(angle)), f64::from(mc_rules::mth::sin_f32(angle)));
     Vec3::new(point.x * f + point.z * g, point.y, point.z * f - point.x * g)
 }
 

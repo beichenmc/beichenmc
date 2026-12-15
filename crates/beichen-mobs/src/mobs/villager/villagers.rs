@@ -544,14 +544,23 @@ fn yield_job_site(server: &mut beichen_state::ServerState, eid: i32) {
     with_brain_mut(server, eid, |brain| {
         brain.erase(MemoryModuleType::WalkTarget);
         brain.erase(MemoryModuleType::LookTarget);
+        brain.erase(MemoryModuleType::PotentialJobSite);
     });
     // `if (nearbyVillager.getBrain().getMemory(JOB_SITE).isEmpty())`: only then `setWalkAndLookTargetMemories(
     // nearbyVillager, poiPos, speed, 1)` and the `POTENTIAL_JOB_SITE` memory.
     if !takes_claim {
         return;
     }
-    with_villager_mut(server, receiver, |v| *v.potential_job_site = Some(site));
+    // The claim moves as a `GlobalPos`: the receiver (same level —
+    // candidates come from this level's store box) stamps its own
+    // level's dimension key with the transferred claim.
+    let potential_dimension = level_dimension_name(server, server.entity_level(receiver));
+    with_villager_mut(server, receiver, |v| {
+        *v.potential_job_site = Some(site);
+        *v.potential_job_site_dimension = potential_dimension;
+    });
     with_brain_mut(server, receiver, |brain| {
+        brain.set(MemoryModuleType::PotentialJobSite, MemoryValue::BlockPos(block));
         brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(LookTarget::block(block)));
         brain.set(
             MemoryModuleType::WalkTarget,
@@ -896,19 +905,31 @@ fn write_rescan_at(server: &mut beichen_state::ServerState, eid: i32, next: i64)
 /// (`AcquirePoi`) plus the walk target `GoToPotentialJobSite` posts
 /// from it (`GoToPotentialJobSite`, `SetWalkTargetFromBlockMemory`).
 fn set_potential_job_site(server: &mut beichen_state::ServerState, eid: i32, site: (i32, i32, i32)) {
+    // `GlobalPos.of(level.dimension(), targetPos)` (`AcquirePoi`): the
+    // persisted mirror carries the claiming level's key, not just the
+    // block position the walk target uses.
+    let potential_dimension = level_dimension_name(server, server.entity_level(eid));
     if let Some(e) = server.entity_of_mut(eid) {
         if let EntData::Mob(mob) = &mut e.data {
             if let beichen_player::entity::living::MobVariant::Villager {
                 potential_job_site,
+                potential_job_site_dimension,
                 ..
             } = &mut mob.variant
             {
                 *potential_job_site = Some(site);
+                *potential_job_site_dimension = potential_dimension;
             }
         }
     }
     let block = BlockPos::new(site.0, site.1, site.2);
     with_brain_mut(server, eid, |brain| {
+        // `toAcquire.set(GlobalPos.of(...))` (`AcquirePoi`): the brain's
+        // `POTENTIAL_JOB_SITE` memory is what `GoToPotentialJobSite`
+        // (CORE moment 7) walks to; the variant field above is the
+        // persisted mirror. The first walk target is still posted here
+        // so the walk starts on the claim tick.
+        brain.set(MemoryModuleType::PotentialJobSite, MemoryValue::BlockPos(block));
         brain.set(
             MemoryModuleType::WalkTarget,
             MemoryValue::WalkTarget(WalkTarget {
@@ -946,22 +967,21 @@ fn assign_profession_from_job_site(server: &mut beichen_state::ServerState, eid:
     }
     let target = BlockPos::new(site.0, site.1, site.2);
     // `potentialJobSite.erase(); jobSite.set(pos);
-    // level.broadcastEntityEvent(body, (byte)14)`.
-    if let Some(e) = server.entity_of_mut(eid) {
-        if let EntData::Mob(mob) = &mut e.data {
-            if let beichen_player::entity::living::MobVariant::Villager {
-                potential_job_site,
-                job_site,
-                ..
-            } = &mut mob.variant
-            {
-                *potential_job_site = None;
-                *job_site = Some(site);
-            }
-        }
-        server.mob_ai_mut().contested_job_sites.insert(site);
+    // level.broadcastEntityEvent(body, (byte)14)`. The `GlobalPos`
+    // moves whole: `JOB_SITE` inherits the potential claim's
+    // dimension verbatim (read here, on the claim tick only).
+    if poi_memory_level(server, eid, PoiMemoryDim::PotentialJobSite) != Some(level) {
+        return;
     }
+    with_villager_mut(server, eid, |v| {
+        *v.potential_job_site = None;
+        *v.job_site = Some(site);
+        std::mem::swap(v.job_site_dimension, v.potential_job_site_dimension);
+    });
+    server.mob_ai_mut().contested_job_sites.insert(site);
     with_brain_mut(server, eid, |brain| {
+        // `potentialJobSite.erase(); jobSite.set(pos)` (`AssignProfessionFromJobSite`).
+        brain.erase(MemoryModuleType::PotentialJobSite);
         brain.set(
             MemoryModuleType::JobSite,
             MemoryValue::BlockPos(target),
@@ -1568,12 +1588,25 @@ pub fn make_brain(mob: &mut beichen_player::entity::living::MobData) {
 ///
 /// The port's brains live on `MobData`, so the rebuild keeps the packed
 /// memories: every slot value and its TTL is carried over into the fresh brain,
-/// and the running behaviours are dropped with the old brain (the equivalent of
-/// `stopAll`). The sensors' `time_to_tick` counters start over, exactly like a
-/// fresh `Brain` does.
+/// and the running behaviours are dropped with the old brain. Dropping a
+/// behaviour is not `stopAll` for the move sink: `MoveToTargetSink.doStop`
+/// owns erasing `PATH`/`WALK_TARGET` and stopping navigation, so that slice
+/// is done explicitly below before packing. Otherwise the fresh sink sees
+/// the packed `PATH`, refuses to start (`PATH` must be absent), and leaves
+/// the packed `WALK_TARGET` present forever — starving every
+/// `WALK_TARGET: VALUE_ABSENT` behaviour (e.g. `HarvestFarmland`) in the
+/// rebuilt brain. The sensors' `time_to_tick` counters start over, exactly
+/// like a fresh `Brain` does.
 pub fn refresh_brain(server: &mut beichen_state::ServerState, eid: i32) {
     let Some(e) = server.entity_of_mut(eid) else { return };
     let EntData::Mob(mob) = &mut e.data else { return };
+    // The dropped sink's `doStop` slice (see above): its live command state
+    // does not pack into the fresh brain.
+    if let Some(brain) = mob.ai.brain.as_mut() {
+        brain.erase(MemoryModuleType::Path);
+        brain.erase(MemoryModuleType::WalkTarget);
+    }
+    mob.ai.navigation.stop();
     // `oldBrain.pack()` — the memory slots that survive the rebuild.
     let packed: Vec<(MemoryModuleType, MemorySlot)> = mob
         .ai
@@ -1598,12 +1631,19 @@ struct BrainSnapshot {
     feet: Vec3,
     baby: bool,
     home: Option<(i32, i32, i32)>,
-    home_dimension: u8,
+    // `home_dimension` (a resource-key `String`) is deliberately not
+    // copied into this per-tick snapshot: `sleep_step` reads it from
+    // the variant only when a bedding-down check actually runs, so
+    // the snapshot stays allocation-free.
     meeting_point: Option<(i32, i32, i32)>,
     sleeping: bool,
     last_slept: i64,
     last_woken: i64,
     golem_until: i64,
+    /// The brain's `GOLEM_DETECTED_RECENTLY` memory (`GolemSensor`),
+    /// which the variant mirror above does not track: a villager that
+    /// can see a (still living) golem must not agree to spawn another.
+    golem_memory: bool,
     age: i32,
     food_level: i32,
     next_home_scan: i64,
@@ -1625,7 +1665,6 @@ fn brain_snapshot(server: &beichen_state::ServerState, eid: i32) -> Option<Brain
     let EntData::Mob(mob) = &e.data else { return None };
     let beichen_player::entity::living::MobVariant::Villager {
         home,
-        home_dimension,
         meeting_point,
         sleeping,
         last_slept,
@@ -1650,12 +1689,17 @@ fn brain_snapshot(server: &beichen_state::ServerState, eid: i32) -> Option<Brain
         feet: e.feet_pos(),
         baby: mob.age < 0,
         home: *home,
-        home_dimension: *home_dimension,
         meeting_point: *meeting_point,
         sleeping: *sleeping,
         last_slept: *last_slept,
         last_woken: *last_woken,
         golem_until: *golem_detected_until,
+        golem_memory: mob
+            .ai
+            .brain
+            .as_ref()
+            .map(|b| b.has_memory(MemoryModuleType::GolemDetectedRecently))
+            .unwrap_or(false),
         age: mob.age,
         food_level: breed_food(*food_level, inventory),
         next_home_scan: *next_home_scan,
@@ -1677,8 +1721,9 @@ fn brain_snapshot(server: &beichen_state::ServerState, eid: i32) -> Option<Brain
 /// destructuring site instead of a dozen.
 struct VillagerMut<'a> {
     home: &'a mut Option<(i32, i32, i32)>,
-    home_dimension: &'a mut u8,
+    home_dimension: &'a mut String,
     meeting_point: &'a mut Option<(i32, i32, i32)>,
+    meeting_point_dimension: &'a mut String,
     next_home_scan: &'a mut i64,
     next_meeting_scan: &'a mut i64,
     gossips: &'a mut GossipContainer,
@@ -1692,7 +1737,9 @@ struct VillagerMut<'a> {
     inventory: &'a mut beichen_player::entity::living::VillagerInventory,
     breed_birth_at: &'a mut i64,
     job_site: &'a mut Option<(i32, i32, i32)>,
+    job_site_dimension: &'a mut String,
     potential_job_site: &'a mut Option<(i32, i32, i32)>,
+    potential_job_site_dimension: &'a mut String,
     kind: &'a mut String,
     finalized: &'a mut bool,
 }
@@ -1708,6 +1755,7 @@ fn with_villager_mut<R>(
         home,
         home_dimension,
         meeting_point,
+        meeting_point_dimension,
         next_home_scan,
         next_meeting_scan,
         gossips,
@@ -1721,7 +1769,9 @@ fn with_villager_mut<R>(
         inventory,
         breed_birth_at,
         job_site,
+        job_site_dimension,
         potential_job_site,
+        potential_job_site_dimension,
         kind,
         finalized,
         ..
@@ -1733,6 +1783,7 @@ fn with_villager_mut<R>(
         home,
         home_dimension,
         meeting_point,
+        meeting_point_dimension,
         next_home_scan,
         next_meeting_scan,
         gossips,
@@ -1746,10 +1797,63 @@ fn with_villager_mut<R>(
         inventory,
         breed_birth_at,
         job_site,
+        job_site_dimension,
         potential_job_site,
+        potential_job_site_dimension,
         kind,
         finalized,
     }))
+}
+
+/// The persisted `GlobalPos.dimension` for a claim taken in `level`
+/// (`GlobalPos.of(level.dimension(), pos)`, `AcquirePoi`): the level's
+/// own resource key, via the server's level table — never a numeric
+/// level id, so the value stays correct for custom dimensions and
+/// any profile level order. Cloned only on the (rare) claim/transfer
+/// paths that stamp it, never per tick.
+fn level_dimension_name(server: &beichen_state::ServerState, level: LevelId) -> String {
+    server.level(level).dimension_name.clone()
+}
+
+/// Which persisted POI mirror's dimension to resolve.
+#[derive(Clone, Copy)]
+enum PoiMemoryDim {
+    Home,
+    MeetingPoint,
+    JobSite,
+    PotentialJobSite,
+}
+
+/// The level a POI memory's `GlobalPos` lives in (`poiLevel` in
+/// `ValidateNearbyPoi`): the level whose `dimension_name` equals the
+/// memory's persisted dimension, via the server's level table.
+/// `None` when that dimension is not loaded — callers then leave the
+/// memory (and its ticket) untouched instead of validating or
+/// releasing against the villager's own level at the same coords.
+fn poi_memory_level(
+    server: &beichen_state::ServerState,
+    eid: i32,
+    dim: PoiMemoryDim,
+) -> Option<LevelId> {
+    let e = server.entity_of(eid)?;
+    let EntData::Mob(mob) = &e.data else { return None };
+    let MobVariant::Villager {
+        home_dimension,
+        meeting_point_dimension,
+        job_site_dimension,
+        potential_job_site_dimension,
+        ..
+    } = &mob.variant
+    else {
+        return None;
+    };
+    let key = match dim {
+        PoiMemoryDim::Home => home_dimension.as_str(),
+        PoiMemoryDim::MeetingPoint => meeting_point_dimension.as_str(),
+        PoiMemoryDim::JobSite => job_site_dimension.as_str(),
+        PoiMemoryDim::PotentialJobSite => potential_job_site_dimension.as_str(),
+    };
+    server.level_by_dimension(key)
 }
 
 fn with_brain_mut<R>(server: &mut beichen_state::ServerState, eid: i32, f: impl FnOnce(&mut Brain) -> R) -> Option<R> {
@@ -2003,7 +2107,9 @@ fn acquire_home(
     }
     // The `HOME` memory carries the claimed bed (`AcquirePoi` stores the
     // `GlobalPos`); the movement half lives in the brain's Rest package.
-    let home_dimension = server.entity_level(eid).0;
+    // The dimension is the claiming level's own key (the scan ran in
+    // `level`, the villager's level), stamped verbatim for the save.
+    let home_dimension = level_dimension_name(server, level);
     with_villager_mut(server, eid, |v| {
         *v.home = Some((chosen.x, chosen.y, chosen.z));
         *v.home_dimension = home_dimension;
@@ -2047,8 +2153,13 @@ fn acquire_meeting_point(
     if claimed.is_none() {
         return;
     }
+    // `AcquirePoi(MEETING_POINT)` stores `GlobalPos.of(level.dimension(),
+    // bellPos)`: stamp the claiming level's key with the claim, exactly
+    // like `HOME` above, so the saved Brain memory round-trips it.
+    let meeting_dimension = level_dimension_name(server, level);
     with_villager_mut(server, eid, |v| {
-        *v.meeting_point = Some((chosen.x, chosen.y, chosen.z))
+        *v.meeting_point = Some((chosen.x, chosen.y, chosen.z));
+        *v.meeting_point_dimension = meeting_dimension;
     });
     with_brain_mut(server, eid, |brain| {
         brain.set(MemoryModuleType::MeetingPoint, MemoryValue::BlockPos(chosen));
@@ -2100,54 +2211,59 @@ fn validate_pois(
             }
         }
     }
-    if let Some((x, y, z)) = snap.home {
-        let pos = BlockPos::new(x, y, z);
-        // `pos.closerToCenterThan(body.position(), 16.0)` (`ValidateNearbyPoi`): the memory is checked only while the
-        // bed is within 16 blocks of the villager.
+    // ValidateNearbyPoi only sees claims within 16 blocks in this dimension.
+    // The same coordinates in another dimension are not nearby.
+    let nearby = |&(x, y, z): &(i32, i32, i32)| {
         let (dx, dy, dz) = (x as f64 + 0.5 - snap.feet.x, y as f64 + 0.5 - snap.feet.y, z as f64 + 0.5 - snap.feet.z);
-        if dx * dx + dy * dy + dz * dz < 16.0 * 16.0 {
-            let is_home = server.level_mut(level).poi.get_type(pos).map(|t| t.name == "minecraft:home").unwrap_or(false);
-            // `bedIsOccupied` (`ValidateNearbyPoi`): a bed another villager sleeps in.
-            let bed_taken = {
-                let state = server.level(level).world.block_state(pos);
-                state.is_in_tag("minecraft:villagers_can_sleep_on_bed") && beichen_world::blocks::prop(state, "occupied") == Some("true")
-            } && !snap.sleeping;
-            if !is_home {
-                // `!poiLevel.getPoiManager().exists(pos, poiType)` (`ValidateNearbyPoi`): the memory goes, no release.
-                with_villager_mut(server, eid, |v| *v.home = None);
-                with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::Home));
-            } else if bed_taken {
-                // `memory.erase()`, then the POI is released unless a sleeping villager still holds the bed
-                // (`ValidateNearbyPoi`).
-                with_villager_mut(server, eid, |v| *v.home = None);
-                with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::Home));
-                if !bed_occupied_by_villager(server, level, pos) {
-                    server.level_mut(level).poi.release(pos);
+        dx * dx + dy * dy + dz * dz < 16.0 * 16.0
+    };
+    if let Some((x, y, z)) = snap.home.filter(nearby) {
+        let pos = BlockPos::new(x, y, z);
+        if let Some(poi_level) = poi_memory_level(server, eid, PoiMemoryDim::Home).filter(|&id| id == level) {
+                let is_home = server.level_mut(poi_level).poi.get_type(pos).map(|t| t.name == "minecraft:home").unwrap_or(false);
+                // `bedIsOccupied` (`ValidateNearbyPoi`): a bed another villager sleeps in.
+                let bed_taken = {
+                    let state = server.level(poi_level).world.block_state(pos);
+                    state.is_in_tag("minecraft:villagers_can_sleep_on_bed") && beichen_world::blocks::prop(state, "occupied") == Some("true")
+                } && !snap.sleeping;
+                if !is_home {
+                    // `!poiLevel.getPoiManager().exists(pos, poiType)` (`ValidateNearbyPoi`): the memory goes, no release.
+                    with_villager_mut(server, eid, |v| *v.home = None);
+                    with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::Home));
+                } else if bed_taken {
+                    // `memory.erase()`, then the POI is released unless a sleeping villager still holds the bed
+                    // (`ValidateNearbyPoi`).
+                    with_villager_mut(server, eid, |v| *v.home = None);
+                    with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::Home));
+                    if !bed_occupied_by_villager(server, poi_level, pos) {
+                        server.level_mut(poi_level).poi.release(pos);
+                    }
                 }
-            }
         }
     }
-    if let Some((x, y, z)) = snap.meeting_point {
+    if let Some((x, y, z)) = snap.meeting_point.filter(nearby) {
         let pos = BlockPos::new(x, y, z);
-        let ok = server
-            .level(level)
-            .world
-            .block_state(pos)
-            .block()
-            .name()
-            == "minecraft:bell"
-            && server
-                .level_mut(level)
-                .poi
-                .get_type(pos)
-                .map(|t| t.name == "minecraft:meeting")
-                .unwrap_or(false);
-        if !ok {
-            server.level_mut(level).poi.release(pos);
-            with_villager_mut(server, eid, |v| *v.meeting_point = None);
-            with_brain_mut(server, eid, |brain| {
-                brain.erase(MemoryModuleType::MeetingPoint)
-            });
+        if let Some(poi_level) = poi_memory_level(server, eid, PoiMemoryDim::MeetingPoint).filter(|&id| id == level) {
+            let ok = server
+                .level(poi_level)
+                .world
+                .block_state(pos)
+                .block()
+                .name()
+                == "minecraft:bell"
+                && server
+                    .level_mut(poi_level)
+                    .poi
+                    .get_type(pos)
+                    .map(|t| t.name == "minecraft:meeting")
+                    .unwrap_or(false);
+            if !ok {
+                server.level_mut(poi_level).poi.release(pos);
+                with_villager_mut(server, eid, |v| *v.meeting_point = None);
+                with_brain_mut(server, eid, |brain| {
+                    brain.erase(MemoryModuleType::MeetingPoint)
+                });
+            }
         }
     }
     // `ValidateNearbyPoi.create(profession.heldJobSite(), JOB_SITE)`
@@ -2155,48 +2271,41 @@ fn validate_pois(
     // package validates. A broken lectern (or any job block that stops being
     // its POI) frees the villager: the memory is erased and the ticket is
     // returned, which is what lets `AcquirePoi`/`ResetProfession` run again.
-    if let Some((x, y, z)) = snap.job_site {
+    if let Some((x, y, z)) = snap.job_site.filter(nearby) {
         let pos = BlockPos::new(x, y, z);
-        let profession = {
+        if let Some(poi_level) = poi_memory_level(server, eid, PoiMemoryDim::JobSite).filter(|&id| id == level) {
+            let poi = server.level_mut(poi_level).poi.get_type(pos);
             let Some(e) = server.entity_of(eid) else { return };
             let EntData::Mob(mob) = &e.data else { return };
-            match &mob.variant {
-                beichen_player::entity::living::MobVariant::Villager { profession, .. } => {
-                    profession.clone()
-                }
-                _ => return,
+            let beichen_player::entity::living::MobVariant::Villager { profession, .. } = &mob.variant else { return };
+            let valid = poi.is_some_and(|t| t.name == profession.as_str());
+            if !valid {
+                server.level_mut(poi_level).poi.release(pos);
+                with_villager_mut(server, eid, |v| *v.job_site = None);
+                with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::JobSite));
             }
-        };
-        // `poiLevel.getPoiManager().exists(pos, poiType)` (`ValidateNearbyPoi`):
-        // the block must still carry the POI type the profession holds —
-        // the POI type named after the profession (`VillagerProfession`).
-        let valid = server
-            .level_mut(level)
-            .poi
-            .get_type(pos)
-            .map(|t| t.name == profession.as_str())
-            .unwrap_or(false);
-        if !valid {
-            server.level_mut(level).poi.release(pos);
-            with_villager_mut(server, eid, |v| *v.job_site = None);
-            with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::JobSite));
         }
     }
     // `ValidateNearbyPoi.create(profession.acquirableJobSite(), POTENTIAL_JOB_SITE)`
     // (`VillagerGoalPackages`) — the potential claim is validated the
     // same way: a POI the manager no longer knows is dropped, and with it the
     // walk target `GoToPotentialJobSite` posted.
-    if let Some((x, y, z)) = snap.potential_job_site {
+    if let Some((x, y, z)) = snap.potential_job_site.filter(nearby) {
         let pos = BlockPos::new(x, y, z);
-        let valid = server
-            .level_mut(level)
-            .poi
-            .get_type(pos)
-            .map(|t| beichen_world::poi::is_acquirable_job_site(t.name))
-            .unwrap_or(false);
-        if !valid {
-            with_villager_mut(server, eid, |v| *v.potential_job_site = None);
-            with_brain_mut(server, eid, |brain| brain.erase(MemoryModuleType::WalkTarget));
+        if let Some(poi_level) = poi_memory_level(server, eid, PoiMemoryDim::PotentialJobSite).filter(|&id| id == level) {
+            let valid = server
+                .level_mut(poi_level)
+                .poi
+                .get_type(pos)
+                .map(|t| beichen_world::poi::is_acquirable_job_site(t.name))
+                .unwrap_or(false);
+            if !valid {
+                with_villager_mut(server, eid, |v| *v.potential_job_site = None);
+                with_brain_mut(server, eid, |brain| {
+                    brain.erase(MemoryModuleType::WalkTarget);
+                    brain.erase(MemoryModuleType::PotentialJobSite);
+                });
+            }
         }
     }
 }
@@ -2245,8 +2354,20 @@ fn sleep_step(
         return;
     }
     // `level.dimension() != target.dimension()` (`SleepInBed`): the HOME bed must be
-    // in this dimension.
-    if snap.home_dimension != level.0 {
+    // in this dimension. Both sides are resource keys — the memory's is
+    // read from the variant here (not the per-tick snapshot) and the
+    // level's is its cached `dimension_name`.
+    let home_in_level = {
+        let Some(e) = server.entity_of(eid) else { return };
+        let EntData::Mob(mob) = &e.data else { return };
+        match &mob.variant {
+            beichen_player::entity::living::MobVariant::Villager { home_dimension, .. } => {
+                home_dimension == &server.level(level).dimension_name
+            }
+            _ => return,
+        }
+    };
+    if !home_in_level {
         return;
     }
     if snap.last_woken != 0 {
@@ -2493,7 +2614,7 @@ fn spawn_golem_if_needed(
     needed: i32,
     snap: &BrainSnapshot,
 ) {
-    if !wants_to_spawn_golem(snap.last_slept, snap.golem_until, game_time) {
+    if !wants_to_spawn_golem(snap.last_slept, snap.golem_until, snap.golem_memory, game_time) {
         return;
     }
     // `AABB villagerSearchBox = this.getBoundingBox().inflate(10, 10, 10)`.
@@ -2522,7 +2643,13 @@ fn spawn_golem_if_needed(
         if dx > 10.0 || dy > 10.0 || dz > 10.0 {
             continue;
         }
-        if wants_to_spawn_golem(*last_slept, *golem_detected_until, game_time) {
+        let golem_memory = mob
+            .ai
+            .brain
+            .as_ref()
+            .map(|b| b.has_memory(MemoryModuleType::GolemDetectedRecently))
+            .unwrap_or(false);
+        if wants_to_spawn_golem(*last_slept, *golem_detected_until, golem_memory, game_time) {
             wanters.push(e.eid);
             if wanters.len() as i32 >= 5 {
                 break;
@@ -2549,6 +2676,13 @@ fn spawn_golem_if_needed(
     for id in wanters {
         with_villager_mut(server, id, |v| {
             *v.golem_detected_until = game_time + GOLEM_MEMORY_TTL
+        });
+        with_brain_mut(server, id, |brain| {
+            brain.set_with_expiry(
+                MemoryModuleType::GolemDetectedRecently,
+                MemoryValue::Bool(true),
+                GOLEM_MEMORY_TTL,
+            );
         });
     }
 }
@@ -2649,9 +2783,14 @@ fn golem_spawn_conditions_met(last_slept: i64, game_time: i64) -> bool {
 }
 
 /// `Villager.wantsToSpawnGolem` (`Villager`): the sleep conditions
-/// hold and the villager does not remember a golem detected recently (`GOLEM_DETECTED_RECENTLY`, `golem_until`).
-fn wants_to_spawn_golem(last_slept: i64, golem_until: i64, game_time: i64) -> bool {
-    golem_spawn_conditions_met(last_slept, game_time) && golem_until <= game_time
+/// hold and the villager does not remember a golem detected recently
+/// (`GOLEM_DETECTED_RECENTLY` absent). The brain memory is the gate
+/// vanilla reads; `golem_until` is the port's persisted mirror of the
+/// same expiry, stamped when this villager agreed to a spawn, and a
+/// live golem in sight keeps refreshing the brain memory through
+/// `GolemSensor` even after that mirror lapses.
+fn wants_to_spawn_golem(last_slept: i64, golem_until: i64, golem_memory: bool, game_time: i64) -> bool {
+    golem_spawn_conditions_met(last_slept, game_time) && golem_until <= game_time && !golem_memory
 }
 
 /// `SpawnUtil.trySpawnMob` with the `LEGACY_IRON_GOLEM` strategy
@@ -2682,8 +2821,10 @@ fn try_spawn_iron_golem(
 }
 
 /// `SpawnUtil.moveToPossibleSpawnPosition` (`SpawnUtil`) with the
-/// `LEGACY_IRON_GOLEM` strategy: walk down from
-/// `start.y + rangeY - 1`; the first supported spot wins.
+/// `LEGACY_IRON_GOLEM` strategy: walk down from `start.y + rangeY`,
+/// testing each (support, cell above) pair; the first pair the
+/// strategy accepts wins and the feet cell is the cell above the
+/// support.
 fn move_to_possible_spawn_position(
     server: &beichen_state::ServerState,
     level: beichen_state::level::LevelId,
@@ -2696,7 +2837,7 @@ fn move_to_possible_spawn_position(
     for _ in 0..=2 * range_y {
         search.y -= 1;
         let current = server.level(level).world.block_state(*search);
-        if legacy_iron_golem_can_spawn_on(&current, &above_state) {
+        if legacy_iron_golem_can_spawn_on(server, level, *search, &current, &above_state) {
             search.y += 1;
             return true;
         }
@@ -2705,9 +2846,20 @@ fn move_to_possible_spawn_position(
     false
 }
 
-/// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM` (`SpawnUtil`).
-fn legacy_iron_golem_can_spawn_on(current: &mc_data::block::BlockState, above: &mc_data::block::BlockState) -> bool {
-    let name = current.block().name();
+/// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM` (`SpawnUtil`): the support
+/// block must have a solid top surface (FULL face sturdy up, direction
+/// ordinal 1) and must not be one of the legacy exclusions, and the
+/// cell above it (the feet cell) must be air or liquid. The feet cell
+/// and the two cells above it must not be a full block or rails, and
+/// the two cells above must not be water.
+fn legacy_iron_golem_can_spawn_on(
+    server: &beichen_state::ServerState,
+    level: beichen_state::level::LevelId,
+    support_pos: BlockPos,
+    support: &mc_data::block::BlockState,
+    above: &mc_data::block::BlockState,
+) -> bool {
+    let name = support.block().name();
     let banned = matches!(
         name,
         "minecraft:cobweb"
@@ -2728,9 +2880,33 @@ fn legacy_iron_golem_can_spawn_on(current: &mc_data::block::BlockState, above: &
     if banned {
         return false;
     }
-    let above_ok = above.is_air() || above.physics().liquid;
-    let below_ok = current.physics().solid || name == "minecraft:powder_snow";
-    above_ok && below_ok
+    if !support.is_face_sturdy(1) && name != "minecraft:powder_snow" {
+        return false;
+    }
+    if !(above.is_air() || above.physics().liquid) {
+        return false;
+    }
+    for dy in 1..=2 {
+        let pos = BlockPos::new(support_pos.x, support_pos.y + 1 + dy, support_pos.z);
+        let state = server.level(level).world.block_state(pos);
+        if is_full_collision_block(&state) {
+            return false;
+        }
+        let cell_name = state.block().name();
+        if cell_name == "minecraft:rail" || cell_name.ends_with("_rail") {
+            return false;
+        }
+        if cell_name == "minecraft:water" || cell_name == "minecraft:bubble_column" {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the state's collision shape is exactly the unit cube.
+fn is_full_collision_block(state: &mc_data::block::BlockState) -> bool {
+    let shape = state.collision_shape();
+    shape.len() == 1 && shape[0] == Aabb::UNIT
 }
 
 /// `EntityType.create(level, MOB_SUMMONED)` + `addFreshEntityWithPassengers`
@@ -3580,7 +3756,7 @@ fn give_birth(
             ));
         }
     }
-    let home_dimension = server.entity_level(child).0;
+    let home_dimension = level_dimension_name(server, server.entity_level(child));
     with_villager_mut(server, child, |v| {
         *v.home = Some((bed.x, bed.y, bed.z));
         *v.home_dimension = home_dimension;
@@ -3734,9 +3910,12 @@ pub fn on_hurt(server: &mut beichen_state::ServerState, eid: i32, attacker: i32)
 /// sound (`SoundEvents.BELL_BLOCK`, `SoundSource.BLOCKS`) plus
 /// `HEARD_BELL_TIME = gameTime` for every living entity within 32 blocks of
 /// the bell's centre. The brain's `ReactToBell` behavior consumes the
-/// memory (`villager_brain.rs`).
+/// memory (`villager_brain.rs`). The raider glow is not part of the ring:
+/// it is armed here as a scheduled bell tick and lands
+/// `beichen_world::blocks::bell::RESONATION_DELAY_TICKS` later (see
+/// [`bell_scheduled_tick`]); the pending-tick guard keeps repeated rings
+/// from stacking resonations.
 pub fn ring_bell(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, pos: BlockPos) {
-    let game_time = server.level(level).world_ticks.game_time();
     let center = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
     let bell_state = server.level(level).world.block_state(pos);
     if bell_state.block().name() == "minecraft:bell" {
@@ -3752,6 +3931,48 @@ pub fn ring_bell(server: &mut beichen_state::ServerState, level: beichen_state::
             .queue_block_event(pos, 1, dir, bell_state.block());
     }
     crate::entities::broadcast_sound(server, level, "minecraft:block.bell.use", center, SoundSource::Blocks, 2.0, 1.0);
+    note_heard_bell(server, level, pos);
+    // `BellBlockEntity.onHit` arms the resonation; it ends
+    // `RESONATION_DELAY_TICKS` later on the scheduled bell tick.
+    if bell_state.block().name() == "minecraft:bell" {
+        let block = bell_state.block();
+        // A manual ring wrote the heard memory just above, so its only
+        // delayed half is the resonation end: arm the single +45 tick
+        // stamped `STAGE_RESONATING`, so the host firing glows instead
+        // of cascading a heard-bell write. When a tick is already
+        // pending (a redstone ring's +1, or a resonation in flight) its
+        // stage and deadline stand.
+        let mut armed = false;
+        {
+            let mut ctx = server.level_ctx(level);
+            if !beichen_world::access::ShapeContext::has_scheduled_block_tick(&ctx, pos, block) {
+                beichen_world::access::LevelAccess::schedule_block_tick(
+                    &mut ctx,
+                    pos,
+                    block,
+                    beichen_world::blocks::bell::RESONATION_DELAY_TICKS,
+                    0,
+                );
+                armed = true;
+            }
+        }
+        if armed {
+            beichen_world::blocks::bell::set_bell_stage_in(
+                &mut server.level_mut(level).world,
+                pos,
+                block,
+                beichen_world::blocks::bell::STAGE_RESONATING,
+            );
+        }
+    }
+}
+
+/// `HEARD_BELL_TIME = gameTime` for every villager within 32 blocks of the
+/// bell's centre (`BellBlockEntity`'s entity update on its first tick
+/// after the hit; [`ring_bell`] writes it at the ring itself).
+fn note_heard_bell(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, pos: BlockPos) {
+    let game_time = server.level(level).world_ticks.game_time();
+    let center = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
     // `AABB(blockPos).inflate(48)` broad phase, `closerToCenterThan(…, 32.0)`
     // for the memory write (`BellBlockEntity`).
     let listeners: Vec<i32> = server
@@ -3775,18 +3996,122 @@ pub fn ring_bell(server: &mut beichen_state::ServerState, level: beichen_state::
             brain.set(MemoryModuleType::HeardBellTime, MemoryValue::Long(game_time));
         });
     }
-    glow_raiders_near_bell(server, level, pos);
+}
+
+/// The host half of a due scheduled bell tick (`BellBlockEntity`'s tick in
+/// vanilla — the port has no ticking bell block entity). The stage stamped
+/// on the bell's block entity says which half is due — scheduled ticks
+/// deduplicate on `(pos, block)`, so the two halves cannot both be
+/// pending: a redstone ring arms only the one-tick-out heard-bell write
+/// (`STAGE_HEARD_PENDING`), whose firing writes the memory and cascades
+/// the resonation end the remaining ticks, keeping its single deadline;
+/// a manual ring arms the resonation end directly (`STAGE_RESONATING`).
+/// Anything else (a tick saved before stages existed) is a resonation
+/// end. A bell broken or replaced meanwhile has no block entity left to
+/// resonate. The resonation end does not glow inline: this firing runs
+/// in the scheduled-tick phase, before `ENTITIES`, so it stamps
+/// `STAGE_GLOW_PENDING` and queues a `BellGlow` post-entity hook; the
+/// end-of-entities drain ([`drain_pending_bell_glows`]) applies the
+/// true 60-tick glow after every entity ticked, as vanilla's
+/// block-entity tick does.
+pub fn bell_scheduled_tick(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, pos: BlockPos) {
+    let state = server.level(level).world.block_state(pos);
+    if state.block().name() != "minecraft:bell" {
+        return;
+    }
+    let block = state.block();
+    if beichen_world::blocks::bell::bell_stage_in(&server.level(level).world, pos)
+        == beichen_world::blocks::bell::STAGE_HEARD_PENDING
+    {
+        beichen_world::blocks::bell::set_bell_stage_in(
+            &mut server.level_mut(level).world,
+            pos,
+            block,
+            beichen_world::blocks::bell::STAGE_RESONATING,
+        );
+        note_heard_bell(server, level, pos);
+        let mut ctx = server.level_ctx(level);
+        if !beichen_world::access::ShapeContext::has_scheduled_block_tick(&ctx, pos, block) {
+            beichen_world::access::LevelAccess::schedule_block_tick(
+                &mut ctx,
+                pos,
+                block,
+                beichen_world::blocks::bell::RESONATION_DELAY_TICKS
+                    - beichen_world::blocks::bell::HEARD_BELL_DELAY_TICKS,
+                0,
+            );
+        }
+    } else {
+        // Resonation end: queue the glow post-entity instead of applying
+        // it here — `ENTITIES` runs after this scheduled phase, so an
+        // inline application would be decremented on the very tick it
+        // lands (59 observable boundaries for a 60-tick effect, and a
+        // duration of 59 at the first boundary read). Stamping
+        // `STAGE_GLOW_PENDING` lets the drain tell a live bell from one
+        // broken or re-rung meanwhile.
+        beichen_world::blocks::bell::set_bell_stage_in(
+            &mut server.level_mut(level).world,
+            pos,
+            block,
+            beichen_world::blocks::bell::STAGE_GLOW_PENDING,
+        );
+        server.effects_mut().push_post_hook(
+            beichen_state::effects::PostEntityHook::BellGlow { level, pos },
+        );
+    }
+}
+
+/// Drain the resonation-end glows queued by [`bell_scheduled_tick`]s of
+/// this tick. Runs at the end of `entities::tick`, after every entity
+/// (fused, deferred and serial-residual alike) has ticked, so each
+/// raider receives the full 60-tick `GLOW_DURATION` starting next tick
+/// — the boundaries vanilla shows (applied tick reads 60, gone after
+/// the 60th following entity tick). A bell broken or re-rung since its
+/// resonation fired no longer carries `STAGE_GLOW_PENDING` and its
+/// queued hook is dropped. Ordinary ticks only pay the empty check.
+pub fn drain_pending_bell_glows(server: &mut beichen_state::ServerState) {
+    if server.effects().post_hooks.is_empty() {
+        return;
+    }
+    let mut pending: Vec<(LevelId, BlockPos)> = Vec::new();
+    server.effects_mut().post_hooks.retain(|hook| {
+        match *hook {
+            beichen_state::effects::PostEntityHook::BellGlow { level, pos } => {
+                pending.push((level, pos));
+                false
+            }
+            _ => true,
+        }
+    });
+    for (level, pos) in pending {
+        let state = server.level(level).world.block_state(pos);
+        if state.block().name() != "minecraft:bell" {
+            continue;
+        }
+        let block = state.block();
+        if beichen_world::blocks::bell::bell_stage_in(&server.level(level).world, pos)
+            != beichen_world::blocks::bell::STAGE_GLOW_PENDING
+        {
+            continue;
+        }
+        beichen_world::blocks::bell::set_bell_stage_in(
+            &mut server.level_mut(level).world,
+            pos,
+            block,
+            beichen_world::blocks::bell::STAGE_IDLE,
+        );
+        glow_raiders_near_bell(server, level, pos);
+    }
 }
 
 /// `BellBlockEntity`'s server resonation end: `makeRaidersGlow`
 /// (`BellBlockEntity`) glows every raider inside 48 blocks for
-/// 60 ticks (`GLOW_DURATION`).
-///
-/// The 40-tick resonation gate (5 ticks of shaking, then 40 ticks
-/// of resonating before `onResonationEnd`) is compressed to the ring: the port
-/// has no ticking bell block-entity, and the observable outcome — a raider
-/// within 48 blocks of a bell rung with raiders nearby gains GLOWING for 60
-/// ticks — is the same, 45 ticks earlier.
+/// 60 ticks (`GLOW_DURATION`). Queued by [`bell_scheduled_tick`] when the
+/// resonation tick fires — 5 ticks of shaking, then 40 ticks of
+/// resonating after the ring, so the glow never lands at the ring itself.
+/// Applied by [`drain_pending_bell_glows`] after the entity tick, so
+/// the instance keeps its real 60-tick duration into the next tick
+/// (no same-tick decrement, no inflated duration).
 pub fn glow_raiders_near_bell(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, pos: BlockPos) {
     let center = Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
     // `areRaidersNearby`: raiders within 32 blocks gate the
@@ -3988,7 +4313,9 @@ pub fn on_death(server: &mut beichen_state::ServerState, eid: i32, killer: Optio
 /// released only while its block still has a POI type the memory accepts
 /// (`POI_MEMORIES`, `Villager`).
 pub(crate) fn release_all_pois(server: &mut beichen_state::ServerState, eid: i32) {
-    let level = server.entity_level(eid);
+    // Each ticket is returned to its own memory dimension's POI
+    // manager (`Villager.releasePoi` resolves the `GlobalPos` level);
+    // a memory whose dimension is not loaded releases nothing.
     let (home, meeting, job_site, potential_job_site, profession) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
@@ -4005,25 +4332,32 @@ pub(crate) fn release_all_pois(server: &mut beichen_state::ServerState, eid: i32
         };
         (*home, *meeting_point, *job_site, *potential_job_site, profession.clone())
     };
-    let poi = &mut server.level_mut(level).poi;
     if let Some((x, y, z)) = home {
-        release_poi_if(poi, BlockPos::new(x, y, z), |t| t == "minecraft:home");
+        if let Some(l) = poi_memory_level(server, eid, PoiMemoryDim::Home) {
+            release_poi_if(&mut server.level_mut(l).poi, BlockPos::new(x, y, z), |t| t == "minecraft:home");
+        }
     }
     if let Some((x, y, z)) = job_site {
         // `heldJobSite` is the POI type named after the profession
         // (`VillagerProfession`); the unemployed hold no real POI.
-        release_poi_if(poi, BlockPos::new(x, y, z), |t| t == profession.as_str());
+        if let Some(l) = poi_memory_level(server, eid, PoiMemoryDim::JobSite) {
+            release_poi_if(&mut server.level_mut(l).poi, BlockPos::new(x, y, z), |t| t == profession.as_str());
+        }
     }
     if let Some((x, y, z)) = potential_job_site {
         // `POI_MEMORIES`' POTENTIAL_JOB_SITE entry takes any job site
         // (`Villager`), so the ticket the villager took in
         // `AcquirePoi` goes back to the POI manager here.
-        release_poi_if(poi, BlockPos::new(x, y, z), |t| {
-            beichen_world::poi::is_acquirable_job_site(t)
-        });
+        if let Some(l) = poi_memory_level(server, eid, PoiMemoryDim::PotentialJobSite) {
+            release_poi_if(&mut server.level_mut(l).poi, BlockPos::new(x, y, z), |t| {
+                beichen_world::poi::is_acquirable_job_site(t)
+            });
+        }
     }
     if let Some((x, y, z)) = meeting {
-        release_poi_if(poi, BlockPos::new(x, y, z), |t| t == "minecraft:meeting");
+        if let Some(l) = poi_memory_level(server, eid, PoiMemoryDim::MeetingPoint) {
+            release_poi_if(&mut server.level_mut(l).poi, BlockPos::new(x, y, z), |t| t == "minecraft:meeting");
+        }
     }
 }
 
@@ -4034,8 +4368,41 @@ pub(crate) fn release_all_pois(server: &mut beichen_state::ServerState, eid: i32
 /// mirror of that memory is cleared too: the behavior has erased the brain
 /// memory, and `villager_tick` would otherwise restore it from the mirror.
 pub fn release_brain_poi(server: &mut beichen_state::ServerState, eid: i32, memory: MemoryModuleType, pos: BlockPos) {
-    let level = server.entity_level(eid);
     let want = (pos.x, pos.y, pos.z);
+    // The ticket returns to the memory dimension's POI manager; the
+    // mirror is cleared regardless, and an unloaded dimension simply
+    // has no loaded manager to release into.
+    let dim = match memory {
+        MemoryModuleType::Home => Some(PoiMemoryDim::Home),
+        MemoryModuleType::JobSite => Some(PoiMemoryDim::JobSite),
+        MemoryModuleType::MeetingPoint => Some(PoiMemoryDim::MeetingPoint),
+        MemoryModuleType::PotentialJobSite => Some(PoiMemoryDim::PotentialJobSite),
+        _ => None,
+    };
+    let poi_level = dim.and_then(|d| poi_memory_level(server, eid, d));
+    // `Villager.releasePoi(POTENTIAL_JOB_SITE)`: the claim `AcquirePoi`
+    // took is returned while the block still carries any job-site POI
+    // (`POI_MEMORIES`), and the persisted mirror is cleared with it —
+    // a timed-out `GoToPotentialJobSite` must free the villager to scan
+    // again instead of pinning the stale claim.
+    if memory == MemoryModuleType::PotentialJobSite {
+        let held = with_villager_mut(server, eid, |v| {
+            let held = *v.potential_job_site == Some(want);
+            if held {
+                *v.potential_job_site = None;
+            }
+            held
+        })
+        .unwrap_or(false);
+        if held {
+            if let Some(l) = poi_level {
+                release_poi_if(&mut server.level_mut(l).poi, pos, |t| {
+                    beichen_world::poi::is_acquirable_job_site(t)
+                });
+            }
+        }
+        return;
+    }
     let accepted = {
         let Some(e) = server.entity_of_mut(eid) else { return };
         let EntData::Mob(mob) = &mut e.data else { return };
@@ -4060,7 +4427,9 @@ pub fn release_brain_poi(server: &mut beichen_state::ServerState, eid: i32, memo
         }
         accepted
     };
-    release_poi_if(&mut server.level_mut(level).poi, pos, |t| t == accepted.as_str());
+    if let Some(l) = poi_level {
+        release_poi_if(&mut server.level_mut(l).poi, pos, |t| t == accepted.as_str());
+    }
 }
 
 /// `Villager.thunderHit` (`Villager`): off PEACEFUL the villager
@@ -4318,9 +4687,11 @@ mod restock_and_golem_gate_tests {
 
     #[test]
     fn a_recently_detected_golem_blocks_the_wish_to_spawn_one() {
-        // `wantsToSpawnGolem` (`Villager`).
-        assert!(wants_to_spawn_golem(100, 0, 200));
-        assert!(!wants_to_spawn_golem(100, 500, 200));
+        // `wantsToSpawnGolem` (`Villager`): the mirror expiry and the
+        // brain memory (`GOLEM_DETECTED_RECENTLY`) each block on their own.
+        assert!(wants_to_spawn_golem(100, 0, false, 200));
+        assert!(!wants_to_spawn_golem(100, 500, false, 200));
+        assert!(!wants_to_spawn_golem(100, 0, true, 200));
     }
 }
 

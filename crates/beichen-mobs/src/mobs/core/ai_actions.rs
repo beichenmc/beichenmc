@@ -693,8 +693,18 @@ pub(crate) fn apply_ai_actions(server: &mut beichen_state::ServerState, eid: i32
             AiAction::SetPatrolTargetNearby { pos } => {
                 illager::set_patrol_target_nearby(server, eid, pos);
             }
-            // `SnowGolem.performRangedAttack` (`SnowGolem`).
-            AiAction::ThrowSnowball { target } => snowgolem::throw_snowball(server, eid, target),
+            // `SnowGolem.performRangedAttack` (`SnowGolem`); the
+            // frostbite's ranged goal rides the same action channel
+            // and resolves to its ice-ball throw by mob type.
+            AiAction::ThrowSnowball { target } => {
+                if server.entity_of(eid).is_some_and(|e| {
+                    matches!(&e.data, EntData::Mob(m) if m.type_name() == "minecraft:frostbite")
+                }) {
+                    frostbite::throw_ice_ball(server, eid, target)
+                } else {
+                    snowgolem::throw_snowball(server, eid, target)
+                }
+            }
             // `Llama.performRangedAttack` → `Llama.spit` (`Llama`).
             AiAction::SpitAt { target } => horse::spit_at(server, eid, target),
             // Guardian laser / shulker lid + bullet.
@@ -944,6 +954,22 @@ pub fn convert_mob_then(
     nausea_ticks: i32,
     finish: impl FnOnce(&mut beichen_state::ServerState, i32),
 ) -> Vec<i32> {
+    convert_mob_then_impl(server, eid, name, keep_equipment, preserve_can_pick_up_loot, nausea_ticks, true, finish)
+}
+
+/// [`convert_mob_then`] with the preserved-drop spawn switched off: a
+/// conversion whose non-kept equipment is discarded instead of dropped as
+/// items (the lightning-struck pig, below) spawns no guaranteed-drop items.
+fn convert_mob_then_impl(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    name: &str,
+    keep_equipment: bool,
+    preserve_can_pick_up_loot: bool,
+    nausea_ticks: i32,
+    drop_preserved_equipment: bool,
+    finish: impl FnOnce(&mut beichen_state::ServerState, i32),
+) -> Vec<i32> {
     // Snapshot what survives the conversion (position/rotation/velocity live
     // on the store entity; equipment and the AI path state are copied).
     let Some(carry) = server.entity_of(eid).and_then(|e| match &e.data {
@@ -955,7 +981,7 @@ pub fn convert_mob_then(
     let Some(mut converted) = MobData::new(name) else { return Vec::new() };
     // `Mob` constructor → `registerGoals` for the converted type.
     register_goals(server, &mut converted);
-    let preserved_drops: Vec<ItemStack> = if !keep_equipment {
+    let preserved_drops: Vec<ItemStack> = if !keep_equipment && drop_preserved_equipment {
         carry
             .equipment
             .iter()
@@ -1004,12 +1030,15 @@ pub fn convert_mob_then(
 /// zombified piglin in place, `convertTo(ZOMBIFIED_PIGLIN, ConversionParams.single(this, false, true))`. The callback
 /// rolls the golden weapon (`ZombifiedPiglin.populateDefaultEquipmentSlots`, `ZombifiedPiglin`: a golden
 /// spear one time in 20, else a golden sword) and makes the body persistent. Returns `false` when no conversion
-/// happens; the caller then hurts the struck pig as `super.thunderHit` does.
+/// happens; the caller then hurts the struck pig as `super.thunderHit` does. The pig's non-kept
+/// equipment is discarded, not dropped: vanilla never shows a saddle item entity after the strike
+/// (checked at every tick from the strike on, dry or submerged), so this conversion spawns no
+/// preserved drops — and needs no drop-invulnerability window against the bolt's later passes.
 pub fn pig_thunder_hit(server: &mut beichen_state::ServerState, eid: i32) -> bool {
     if crate::spawning::difficulty_is_peaceful(server) || MobData::new("minecraft:zombified_piglin").is_none() {
         return false;
     }
-    let dropped = convert_mob_then(server, eid, "minecraft:zombified_piglin", false, true, 0, |server, eid| {
+    convert_mob_then_impl(server, eid, "minecraft:zombified_piglin", false, true, 0, false, |server, eid| {
         let spear = server.entity_random(eid).is_some_and(|r| r.next_int(20) == 0);
         let weapon = if spear { "minecraft:golden_spear" } else { "minecraft:golden_sword" };
         let Some(e) = server.entity_of_mut(eid) else { return };
@@ -1019,13 +1048,6 @@ pub fn pig_thunder_hit(server: &mut beichen_state::ServerState, eid: i32) -> boo
         }
         mob.persistence_required = true;
     });
-    // Protect preserved drops (e.g. a guaranteed-drop saddle) from the bolt's
-    // remaining strike/flash ticks on subsequent ticks (mirrors Cushion lightning drop invulnerability).
-    for item_eid in dropped {
-        if let Some(e) = server.entity_of_mut(item_eid) {
-            e.invulnerable_time = 40;
-        }
-    }
     matches!(server.entity_of(eid).map(|e| &e.data), Some(EntData::Mob(m)) if m.type_name() == "minecraft:zombified_piglin")
 }
 
@@ -1259,7 +1281,7 @@ pub(crate) fn forget_converted_entity(server: &mut beichen_state::ServerState, e
 /// `Mob.pickUpItem` into an empty main hand). `Mob.aiStep`'s loot pass runs
 /// for EVERY mob every tick, so this list is the pass's cheapest gate:
 /// everything else returns before any `dims()`/gamerule/entity work.
-pub(crate) const LOOT_PICKERS: [&str; 15] = [
+pub(crate) const LOOT_PICKERS: [&str; 16] = [
     "minecraft:piglin",
     "minecraft:piglin_brute",
     "minecraft:sulfur_cube",
@@ -1270,6 +1292,7 @@ pub(crate) const LOOT_PICKERS: [&str; 15] = [
     "minecraft:zombie",
     "minecraft:husk",
     "minecraft:drowned",
+    "minecraft:frostbite",
     "minecraft:zombie_villager",
     "minecraft:zombified_piglin",
     "minecraft:skeleton",
@@ -2191,6 +2214,8 @@ pub fn do_hurt_target(server: &mut beichen_state::ServerState, eid: i32, target:
         "minecraft:husk" => zombie::on_melee_hit_husk(server, eid, target),
         // `WitherSkeleton.doHurtTarget` (`WitherSkeleton`).
         "minecraft:wither_skeleton" => skeleton::on_melee_hit_wither(server, target),
+        // `Frostbite.doHurtTarget` (26.4): Freezing on a landed hit.
+        "minecraft:frostbite" => frostbite::on_melee_hit_freezing(server, target),
         // `CaveSpider.doHurtTarget` (`CaveSpider`) — the poison.
         "minecraft:cave_spider" => spider::on_melee_hit_cave_spider(server, eid, target),
         // `Hoglin.doHurtTarget` / `Zoglin.doHurtTarget` (`Hoglin`,
@@ -2661,7 +2686,7 @@ pub fn shoot_arrow(server: &mut beichen_state::ServerState, eid: i32, target: i3
         let base_damage = mob_arrow_base_damage(power, difficulty_id as i32, || rng.next_f64());
         let vel = shoot_direction(
             aim.xd,
-            aim.yd + aim.dist * 0.20000000298023224,
+            aim.vertical_offset(),
             aim.zd,
             1.6,
             uncertainty,
@@ -2810,6 +2835,13 @@ pub struct ArrowAim {
     pub yd: f64,
     pub zd: f64,
     pub dist: f64,
+}
+
+impl ArrowAim {
+    /// The 26.4 skeleton calculation uses a double, not a widened float.
+    pub fn vertical_offset(&self) -> f64 {
+        self.yd + self.dist * 0.2
+    }
 }
 
 /// `AbstractSkeleton.performRangedAttack`'s aim. `shooter_feet` is `this.getX()/getY()/getZ()`, `shooter_eye_y` its

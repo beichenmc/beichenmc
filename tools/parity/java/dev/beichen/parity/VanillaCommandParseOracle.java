@@ -28,7 +28,9 @@ import net.minecraft.commands.CommandBuildContext;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
+import net.minecraft.commands.ParseBox;
+import net.minecraft.commands.ParseContext;
+import net.minecraft.commands.suggestions.SuggestionContext;
 import net.minecraft.core.HolderLookup;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
@@ -87,15 +89,53 @@ public final class VanillaCommandParseOracle {
             this.access = access;
             this.lookup = lookup;
         }
-        @Override public Collection<String> getOnlinePlayerNames() { return new ArrayList<>(List.of(PLAYERS)); }
-        // `SharedSuggestionProvider.getSelectedEntities` (SharedSuggestionProvider): a server source has none. The
-        // crosshair entity is `ClientSuggestionProvider`'s, a client-only source, so a fixed UUID here was a stand-in.
-        @Override public Collection<String> getSelectedEntities() { return new ArrayList<>(); }
-        @Override public Collection<String> getAllTeams() { return new ArrayList<>(List.of(TEAMS)); }
-        @Override public RegistryAccess registryAccess() { return access; }
         @Override public Set<ResourceKey<Level>> levels() { return Set.of(Level.OVERWORLD, Level.NETHER, Level.END); }
         @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
-        @Override public <E> java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(ResourceKey<? extends Registry<E>> key, SharedSuggestionProvider.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, com.mojang.brigadier.context.CommandContext<?> context, java.util.function.Predicate<E> filter) {
+        @Override public HolderLookup.Provider holderLookups() { return access; }
+        @Override public net.minecraft.core.HolderGetter.Provider holderGetters() { return access; }
+    }
+
+    // 26.4 split the suggestion surface off `CommandSourceStack` (26.3's
+    // `SharedSuggestionProvider`) into `SuggestionContext`; the fake server
+    // source carries the same fixed names/teams the old overrides returned.
+    static final class SugCtx implements SuggestionContext {
+        final MinecraftServer server;
+        final net.minecraft.server.level.ServerLevel level;
+        final PermissionSet perms;
+        final RegistryAccess access;
+        final HolderLookup.Provider lookup;
+        SugCtx(MinecraftServer server, net.minecraft.server.level.ServerLevel level, PermissionSet perms, RegistryAccess access, HolderLookup.Provider lookup) {
+            this.server = server;
+            this.level = level;
+            this.perms = perms;
+            this.access = access;
+            this.lookup = lookup;
+        }
+        @Override public Collection<String> onlinePlayerNames() { return new ArrayList<>(List.of(PLAYERS)); }
+        // A server source has no crosshair entity (that is a client source's).
+        @Override public Collection<String> selectedEntities() { return new ArrayList<>(); }
+        @Override public Collection<String> allTeams() { return new ArrayList<>(List.of(TEAMS)); }
+        @Override public java.util.stream.Stream<net.minecraft.resources.Identifier> availableSounds() {
+            return BuiltInRegistries.SOUND_EVENT.keySet().stream();
+        }
+        @Override public java.util.stream.Stream<net.minecraft.resources.Identifier> availablePostEffects() {
+            return java.util.stream.Stream.empty();
+        }
+        @Override public MinecraftServer server() { return server; }
+        @Override public Level level() { return level; }
+        @Override public Set<ResourceKey<Level>> levels() { return Set.of(Level.OVERWORLD, Level.NETHER, Level.END); }
+        @Override public net.minecraft.world.entity.Entity entity() { return null; }
+        @Override public Vec3 position() { return Vec3.ZERO; }
+        @Override public HolderLookup.Provider holderLookups() { return access; }
+        @Override public PermissionSet permissions() { return perms; }
+        @Override public FeatureFlagSet enabledFeatures() { return FeatureFlags.VANILLA_SET; }
+        @Override public java.util.concurrent.CompletableFuture<Suggestions> suggestObjectiveNames(com.mojang.brigadier.context.CommandContext<?> context, com.mojang.brigadier.suggestion.SuggestionsBuilder builder) {
+            return SuggestionContext.suggest(List.of(OBJECTIVES), builder);
+        }
+        @Override public java.util.concurrent.CompletableFuture<Suggestions> customSuggestion(com.mojang.brigadier.context.CommandContext<?> context) {
+            return Suggestions.empty();
+        }
+        @Override public <E> java.util.concurrent.CompletableFuture<Suggestions> suggestRegistryElements(com.mojang.brigadier.context.CommandContext<?> context, ResourceKey<? extends Registry<? extends E>> key, SuggestionContext.ElementSuggestionType elements, com.mojang.brigadier.suggestion.SuggestionsBuilder builder, java.util.function.Predicate<E> filter) {
             java.util.Optional<? extends HolderLookup<E>> registry = access.lookup(key);
             if (registry.isEmpty()) registry = lookup.lookup(key);
             if (registry.isEmpty()) return Suggestions.empty();
@@ -110,9 +150,42 @@ public final class VanillaCommandParseOracle {
         unsafe.putObject(target, offset, value);
     }
 
+    /** An allocated instance of a ban/op/whitelist list class with every collection field emptied. */
+    static Object emptyListInstance(Class<?> cls) throws Exception {
+        Object instance = unsafe.allocateInstance(cls);
+        for (Class<?> c = cls; c != null; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                Object empty = null;
+                if (java.util.Map.class.isAssignableFrom(f.getType())) empty = new java.util.HashMap<>();
+                else if (java.util.Set.class.isAssignableFrom(f.getType())) empty = new java.util.HashSet<>();
+                else if (java.util.Collection.class.isAssignableFrom(f.getType())) empty = new ArrayList<>();
+                if (empty != null) {
+                    long offset = unsafe.objectFieldOffset(f);
+                    unsafe.putObject(instance, offset, empty);
+                }
+            }
+        }
+        return instance;
+    }
+
     static String message(CommandSyntaxException e) {
         com.mojang.brigadier.Message m = e.getRawMessage();
         return m.getString();
+    }
+
+    // 26.4 `ParseBox.Result` wraps Brigadier's `ParseResults` without a public
+    // accessor for it (only `unpack()` to a `ContextChain`); the dump below
+    // reads the same reader/exceptions/context the 26.3 dispatcher returned.
+    static ParseResults<ParseContext> parseResultsOf(ParseBox.Result result) throws Exception {
+        for (Field f : ParseBox.Result.class.getDeclaredFields()) {
+            if (ParseResults.class.isAssignableFrom(f.getType())) {
+                f.setAccessible(true);
+                @SuppressWarnings("unchecked")
+                ParseResults<ParseContext> parse = (ParseResults<ParseContext>) f.get(result);
+                return parse;
+            }
+        }
+        throw new IllegalStateException("ParseBox.Result carries no ParseResults field");
     }
 
     public static void main(String[] args) throws Exception {
@@ -148,16 +221,24 @@ public final class VanillaCommandParseOracle {
             return;
         }
         FeatureFlagSet features = FeatureFlags.VANILLA_SET;
-        CommandBuildContext buildContext = CommandBuildContext.simple(lookup, features);
+        CommandBuildContext buildContext = CommandBuildContext.simple(features);
         // The default is the dedicated tree: BeichenMC is a dedicated server, and `Commands` registers the
         // dedicated-only commands (ban, op, stop, whitelist, setidletimeout, …) only for `CommandSelection.DEDICATED`.
         // `tree OUT_DIR ALL` exports the tree of every command (dedicated and integrated).
         var selection = args[0].equals("tree") && args.length > 2 ? Commands.CommandSelection.valueOf(args[2]) : Commands.CommandSelection.DEDICATED;
-        Commands commands = new Commands(selection, buildContext);
-        CommandDispatcher<CommandSourceStack> dispatcher = commands.getDispatcher();
+        // 26.4: `Commands` takes a registrar consumer and exposes parse/suggestion
+        // boxes, not the dispatcher; capture the dispatcher the registrar fills
+        // (the `createVanilla` factory does exactly this registration internally).
+        @SuppressWarnings("unchecked")
+        CommandDispatcher<CommandSourceStack>[] dispatcherRef = new CommandDispatcher[1];
+        Commands commands = new Commands(dispatcher -> {
+            dispatcherRef[0] = dispatcher;
+            Commands.registerVanillaCommands(dispatcher, selection, buildContext);
+        });
+        CommandDispatcher<CommandSourceStack> dispatcher = dispatcherRef[0];
 
         if (args[0].equals("tree")) {
-            Files.writeString(out.resolve("tree.json"), net.minecraft.commands.synchronization.ArgumentUtils.serializeNodeToJson(dispatcher, dispatcher.getRoot()).toString());
+            Files.writeString(out.resolve("tree.json"), net.minecraft.commands.ArgumentUtils.serializeNodeToJson(dispatcher, dispatcher.getRoot()).toString());
             return;
         }
         MinecraftServer server = (MinecraftServer) unsafe.allocateInstance(DedicatedServer.class);
@@ -192,6 +273,24 @@ public final class VanillaCommandParseOracle {
         put(level, net.minecraft.server.level.ServerLevel.class, "server", server);
         PlayerList playerList = (PlayerList) unsafe.allocateInstance(net.minecraft.server.dedicated.DedicatedPlayerList.class);
         put(playerList, PlayerList.class, "players", new ArrayList<>());
+        // The deop/pardon/pardon-ip/whitelist suggestion providers read the op list and the ban
+        // and whitelist lists (`PlayerList.getOpNames`, `getBans().getUserList()`, …), which the
+        // allocated DedicatedPlayerList leaves null: fill them with emptied instances.
+        for (Class<?> c = PlayerList.class; c != null; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                String type = f.getType().getSimpleName();
+                if (type.contains("BanList") || type.contains("OpList") || type.contains("WhiteList")) {
+                    Object list;
+                    try {
+                        list = emptyListInstance(f.getType());
+                    } catch (Throwable ignored) {
+                        continue;
+                    }
+                    long offset = unsafe.objectFieldOffset(f);
+                    unsafe.putObject(playerList, offset, list);
+                }
+            }
+        }
         put(server, MinecraftServer.class, "playerList", playerList);
         ServerScoreboard scoreboard = new ServerScoreboard(server);
         put(server, MinecraftServer.class, "scoreboard", scoreboard);
@@ -212,7 +311,7 @@ public final class VanillaCommandParseOracle {
             JsonObject row = new JsonObject();
             row.addProperty("in", input);
             try {
-                ParseResults<CommandSourceStack> parse = dispatcher.parse(new StringReader(input), source);
+                ParseResults<ParseContext> parse = parseResultsOf(commands.parseBox().parse(new StringReader(input), ParseContext.of(source)));
                 JsonObject result = new JsonObject();
                 String error = null;
                 int cursor = 0;
@@ -238,9 +337,9 @@ public final class VanillaCommandParseOracle {
                 if (error == null) {
                     result.addProperty("ok", true);
                     JsonArray nodes = new JsonArray();
-                    CommandContextBuilder<CommandSourceStack> b = parse.getContext();
+                    CommandContextBuilder<ParseContext> b = parse.getContext();
                     while (b != null) {
-                        for (ParsedCommandNode<CommandSourceStack> n : b.getNodes()) nodes.add(n.getNode().getName());
+                        for (ParsedCommandNode<ParseContext> n : b.getNodes()) nodes.add(n.getNode().getName());
                         b = b.getChild();
                     }
                     result.add("nodes", nodes);
@@ -250,7 +349,8 @@ public final class VanillaCommandParseOracle {
                     result.addProperty("cursor", cursor);
                 }
                 row.add("parse", result);
-                Suggestions suggestions = dispatcher.getCompletionSuggestions(parse, input.length()).get();
+                var suggContext = new SugCtx(server, level, perms, access, lookup);
+                Suggestions suggestions = commands.suggestionBox().parse(new StringReader(input), suggContext).computeSuggestions(input.length()).get();
                 JsonObject sg = new JsonObject();
                 sg.addProperty("start", suggestions.getRange().getStart());
                 sg.addProperty("end", suggestions.getRange().getEnd());

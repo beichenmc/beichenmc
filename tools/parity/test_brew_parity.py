@@ -28,9 +28,8 @@ except ImportError:
     import oracle_harness as oracle
     import pin
 
-ROOT = Path(__file__).resolve().parents[2]
-BREWING_TABLE = ROOT / 'crates' / 'beichen-menu' / 'assets' / 'brewing.json'
-REGISTRIES = ROOT / 'crates' / 'data' / 'assets' / 'registries.json'
+BREWING_TABLE = oracle.DATA_DIR / 'menu' / 'brewing.json'
+REGISTRIES = oracle.DATA_DIR / 'data' / 'registries.json'
 
 # Items that are neither a bottle, a fuel nor a reagent of any mix: every slot must refuse them (or, for the brew
 # cases, hold them inert: a non-reagent ingredient never starts a brew).
@@ -41,7 +40,7 @@ TICKS = [1, 2, 3, 200, 399, 400, 401, 402, 800, 801, 802]
 
 
 def load_tables():
-    """The reagent items of the brewing table and the registry's potion ids, read from the checked-in data."""
+    """The reagent items and potion IDs from the locally extracted runtime."""
     rows = json.loads(BREWING_TABLE.read_text(encoding='utf-8'))
     reagents = sorted({row['reagent']['item'] for row in rows})
     potions = sorted(json.loads(REGISTRIES.read_text(encoding='utf-8'))['minecraft:potion']['entries'])

@@ -2271,6 +2271,24 @@ pub struct ChunkStore {
     scratch: ReadScratch,
 }
 
+/// Resolve an Anvil store for either a world root or a dimension directory.
+/// A populated legacy store takes precedence over an empty modern directory.
+/// A fresh 26.4 world already has its dimension directory but no .mca files.
+pub fn storage_subdir(dir: &Path, dimension: &str, store: &str) -> PathBuf {
+    let (ns, path) = dimension.split_once(':').unwrap_or(("minecraft", dimension));
+    let local = dir.join(store);
+    let nested = dir.join("dimensions").join(ns).join(path);
+    let modern = nested.join(store);
+    for candidate in [&local, &modern, dir] {
+        if std::fs::read_dir(candidate).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| e.path().extension().is_some_and(|ext| ext == "mca")))
+        }) {
+            return candidate.to_path_buf();
+        }
+    }
+    if nested.is_dir() && !dir.join("region").is_dir() { modern } else { local }
+}
+
 impl ChunkStore {
     /// Resolve the region directory for a world/dimension directory:
     /// `<dir>/region` if present, else the 26.1 world dir itself
@@ -2289,23 +2307,7 @@ impl ChunkStore {
         range: crate::chunk::HeightRange,
         dimension: &str,
     ) -> Result<Self, AnvilError> {
-        let dir = world_dir.as_ref();
-        let (ns, path) = dimension
-            .split_once(':')
-            .map(|(n, p)| (n, p))
-            .unwrap_or(("minecraft", dimension));
-        let candidates = [
-            dir.join("region"),
-            dir.join("dimensions").join(ns).join(path).join("region"),
-            dir.to_path_buf(),
-        ];
-        let region_dir = candidates
-            .iter()
-            .find(|d| d.is_dir() && std::fs::read_dir(d).map(|mut r| {
-                r.any(|e| e.map(|e| e.file_name().to_string_lossy().ends_with(".mca")).unwrap_or(false))
-            }).unwrap_or(false))
-            .cloned()
-            .unwrap_or_else(|| dir.join("region"));
+        let region_dir = storage_subdir(world_dir.as_ref(), dimension, "region");
         Ok(Self {
             files: RegionCache::new(region_dir.clone()),
             region_dir,

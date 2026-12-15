@@ -61,10 +61,10 @@ fn an_inline_dialog_is_sent_as_written_and_checked_for_type_and_title() {
 
     // The `type` is one of `DialogTypes` (`DialogTypes`); `minecraft:` may be left off.
     let bad_type = srv.cmd(r#"dialog show InlA {type:"minecraft:nope", title:"x"}"#);
-    assert!(bad_type.contains("Failed to parse structure: unknown dialog type 'nope'"), "{bad_type}");
+    assert!(bad_type.contains("Unknown registry key in ResourceKey[minecraft:root / minecraft:dialog_type]: minecraft:nope"), "{bad_type}");
     // Every dialog requires a `title` (`CommonDialogData`, `fieldOf("title")`).
     let no_title = srv.cmd(r#"dialog show InlA {type:"notice"}"#);
-    assert!(no_title.contains("Failed to parse structure: missing field 'title'"), "{no_title}");
+    assert!(no_title.contains("Failed to parse structure: No key title in MapLike["), "{no_title}");
 }
 
 #[test]

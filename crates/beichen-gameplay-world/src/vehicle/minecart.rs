@@ -85,11 +85,17 @@ fn feet_of(server: &beichen_state::ServerState, eid: i32) -> Vec3 {
     server.entity_of(eid).map(|e| e.feet_pos()).unwrap_or_default()
 }
 
-/// Write a vanilla feet position back into the store's center convention.
+/// Write a vanilla feet position back into the store's center convention,
+/// keeping `feet.y` itself authoritative beside the center
+/// (`MinecartData::feet_y`) — the center alone cannot represent it across
+/// a binade, and the next move must start from the exact feet value.
 fn set_feet(server: &mut beichen_state::ServerState, eid: i32, feet: Vec3) {
     let half = half_y_of(server, eid);
     if let Some(e) = server.entity_of_mut(eid) {
         e.pos = Vec3::new(feet.x, feet.y + half, feet.z);
+        if let Some(cart) = e.data.minecart_mut() {
+            cart.feet_y = Some(feet.y);
+        }
     }
 }
 
@@ -108,8 +114,8 @@ fn cart_move(server: &mut beichen_state::ServerState, eid: i32, delta: Vec3) -> 
     let half = half_y_of(server, eid);
     let in_water = is_in_water(server, eid);
     let level = server.entity_level(eid);
-    let (aabb, on_ground) = match server.entity_of(eid) {
-        Some(e) => (vehicle_shared::entity_aabb_of(e.kind, e.pos), e.on_ground),
+    let (aabb, on_ground, old_feet_y) = match server.entity_of(eid) {
+        Some(e) => (vehicle_shared::entity_aabb_of(e.kind, e.pos), e.on_ground, e.feet_pos().y),
         None => return (Vec3::ZERO, false),
     };
     let extra = if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 {
@@ -121,29 +127,34 @@ fn cart_move(server: &mut beichen_state::ServerState, eid: i32, delta: Vec3) -> 
         return (Vec3::ZERO, false);
     };
     let getter = PhysicsWorld { world };
-    let ctx = mc_physics::EntityCtx::moving(e.pos.y - half, false);
+    let ctx = mc_physics::EntityCtx::moving(old_feet_y, false);
     let (movement, flags) = mc_physics::collide(aabb, delta, 0.0, on_ground, &getter, &extra, Some(ctx));
-    // `Entity.move` only writes the position when the resolved movement is
-    // non-trivial or nothing was blocked (`Entity`):
-    // `movement.lengthSqr() > 1.0E-7 || delta.lengthSqr() - movementLength
-    // < 1.0E-7`. Without it a cart resting on a floor keeps nudging itself
-    // by the sub-micron leftovers of the slowdown chain.
-    let movement_length = movement.x * movement.x + movement.y * movement.y + movement.z * movement.z;
-    if movement_length > 1.0E-7
-        || delta.x * delta.x + delta.y * delta.y + delta.z * delta.z - movement_length < 1.0E-7
-    {
+    // `Entity.move` sets the feet position (`setPosRaw` from the moved box),
+    // so the Y step is applied to the authoritative feet Y and the center
+    // is re-derived from it; adding it to the center instead loses the low
+    // bit when the center crosses a binade (feet 64.0 falling by 0.04 must
+    // land on exactly 63.96, not on the center-derived neighbour). The
+    // caller sees the actual feet delta (`new - old`): that is what
+    // `checkFallDamage` accumulates vanilla-side.
+    let mut applied_y = movement.y;
+    if mc_physics::kinematics::should_apply_movement(delta, movement) {
+        let new_feet_y = old_feet_y + movement.y;
         e.pos = Vec3::new(
             e.pos.x + movement.x,
-            e.pos.y + movement.y,
+            new_feet_y + half,
             e.pos.z + movement.z,
         );
+        if let Some(cart) = e.data.minecart_mut() {
+            cart.feet_y = Some(new_feet_y);
+        }
+        applied_y = new_feet_y - old_feet_y;
     }
     e.on_ground = flags.on_ground;
     // `Entity.move` → `restituteMovementAfterCollisions` (`Entity`): a blocked axis loses its velocity. The cart's
     // gravity is `getDefaultGravity` (`OldMinecartBehavior`: 0.005 in water, else 0.04), its air drag is `AbstractMinecart.getAirDrag`.
     let gravity = if e.no_gravity { 0.0 } else if in_water { 0.005 } else { 0.04 };
     e.vel = vehicle_shared::restitute_after_vehicle_move(&getter, e.feet_pos(), e.vel, delta, movement, gravity, AIR_DRAG);
-    (movement, flags.horizontal)
+    (Vec3::new(movement.x, applied_y, movement.z), flags.horizontal)
 }
 
 /// `EntityGetter.getEntityCollisions` (`EntityGetter`): the boxes
@@ -1117,13 +1128,13 @@ fn cart_push(server: &mut beichen_state::ServerState, eid: i32, other: i32) {
         // receiver's perspective, i.e. the negated delta computed above.
         push_other_minecart(server, other, eid, -xa, -za);
     } else {
-        // `entity.push(this.minecart)` (`OldMinecartBehavior`): the
-        // pushed entity is the ARGUMENT, never the cart — `Entity.push(double,
-        // double, double)` adds to `this` (the entity)'s delta movement
-        // (`Entity`). The port used to also push the cart by
-        // `-xa`, which added `+0.05` to its own horizontal speed on every tick
-        // that a pushable entity touched the box.
-        vehicle_shared::add_push(server, other, xa / 4.0, 0.0, za / 4.0);
+        // `entity.push(this.minecart)` (`OldMinecartBehavior`): the receiver
+        // is the pushed entity, so `Entity.push(Entity)` runs on it — the
+        // max-axis formula, pushing the entity away from the cart and the
+        // cart away from the entity. The minecart-formula `xa`/`za` above
+        // belong to the `AbstractMinecart.push` override, which only runs
+        // when the cart is the receiver (the `is_cart` arm).
+        vehicle_shared::push_pair(server, other, eid);
     }
 }
 

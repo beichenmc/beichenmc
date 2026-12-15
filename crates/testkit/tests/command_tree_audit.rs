@@ -47,6 +47,31 @@ fn vanilla_roots() -> HashSet<String> {
         .collect()
 }
 
+/// A vanilla element of a registry a `resource` / `resource_key` /
+/// `resource_or_tag(_key)` argument reads: those parsers look the id up while
+/// parsing (`ResourceArgument.parse` &co., against `ParseRegistries`), so a
+/// bare word is an unknown id, not a sample. A registry the parse registries
+/// do not carry is resolved by its handler, so any identifier reads there.
+fn resource_sample(registry: &str) -> &'static str {
+    match registry {
+        "minecraft:attribute" => "minecraft:max_health",
+        "minecraft:entity_type" => "minecraft:pig",
+        "minecraft:mob_effect" => "minecraft:speed",
+        "minecraft:enchantment" => "minecraft:sharpness",
+        "minecraft:damage_type" => "minecraft:generic",
+        "minecraft:timeline" => "minecraft:day",
+        "minecraft:world_clock" => "minecraft:overworld",
+        "minecraft:worldgen/biome" => "minecraft:plains",
+        "minecraft:worldgen/structure" => "minecraft:village_plains",
+        "minecraft:worldgen/template_pool" => "minecraft:village/desert/town_centers",
+        "minecraft:worldgen/feature" => "minecraft:ore_coal",
+        "minecraft:advancement" => "minecraft:story/root",
+        "minecraft:recipe" => "minecraft:crafting_table",
+        "minecraft:point_of_interest_type" => "minecraft:farmer",
+        _ => "x",
+    }
+}
+
 /// One token (or token span) an `ArgumentKind` accepts at parse time, for the
 /// line synthesised in [`walk_tree`]. Multi-token kinds join to one argument.
 fn sample(arg: &ArgumentKind) -> Vec<String> {
@@ -61,9 +86,12 @@ fn sample(arg: &ArgumentKind) -> Vec<String> {
         // `HexColorArgument` reads an unquoted string: no `#` (`HexColorArgument`).
         ArgumentKind::HexColor => vec!["FFFFFF".into()],
         ArgumentKind::Uuid => vec!["00000000-0000-0000-0000-000000000001".into()],
-        ArgumentKind::Entity { .. } | ArgumentKind::Player | ArgumentKind::GameProfile | ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne => {
+        ArgumentKind::Entity { .. } | ArgumentKind::Player | ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne => {
             vec!["@s".into()]
         }
+        // `GameProfileArgument.parse`: a selector that includes entities (`@s`)
+        // is `argument.player.entities`; a bare player name reads cleanly.
+        ArgumentKind::GameProfile => vec!["Steve".into()],
         ArgumentKind::Integer => vec!["1".into()],
         // A value inside the declared bounds (`int_arg`'s range check).
         ArgumentKind::IntegerRange { min, max } => {
@@ -101,11 +129,19 @@ fn sample(arg: &ArgumentKind) -> Vec<String> {
         ArgumentKind::ItemPredicate => vec!["minecraft:stone".into()],
         // `ItemParser.readItem` checks the id at parse time: a real item, with its `[…]` list when there is one.
         ArgumentKind::Item => vec!["minecraft:stone".into()],
-        ArgumentKind::LootModifier => vec![r#"{function:"minecraft:set_count",count:1}"#.into()],
-        // `ResourceArgument.parse` for a static registry (no datapack adds to it): a vanilla element of each.
-        ArgumentKind::Resource { registry: "minecraft:attribute" } => vec!["minecraft:max_health".into()],
-        ArgumentKind::Resource { registry: "minecraft:entity_type" } => vec!["minecraft:pig".into()],
-        ArgumentKind::Resource { registry: "minecraft:mob_effect" } => vec!["minecraft:speed".into()],
+        ArgumentKind::LootModifier => vec![r#"{type:"minecraft:set_count",count:1}"#.into()],
+        // `SlotSourceArgument.parse` reads a `SlotRanges` name first: a canonical slot name.
+        ArgumentKind::SlotSource => vec!["container.0".into()],
+        // `FeatureArgument` (`ResourceOrIdArgument` over `minecraft:worldgen/feature`): a registry id.
+        ArgumentKind::Feature => vec!["minecraft:ore_coal".into()],
+        // `ResourceOrIdArgument` over `minecraft:dialog`: an inline dialog value (a `type` + `title`).
+        ArgumentKind::Dialog => vec![r#"{type:"minecraft:notice",title:"Hi"}"#.into()],
+        // `StyleArgument.style`: an SNBT style map; the empty map is the empty style.
+        ArgumentKind::Style => vec!["{}".into()],
+        ArgumentKind::Resource { registry } | ArgumentKind::ResourceKey { registry } => vec![resource_sample(registry).into()],
+        ArgumentKind::ResourceOrTag { registry } | ArgumentKind::ResourceOrTagKey { registry } => {
+            vec![resource_sample(registry).into()]
+        }
         // `CompoundTagArgument` / `NbtTagArgument` read the SNBT value at parse time: a real compound or tag.
         ArgumentKind::NbtCompound => vec!["{}".into()],
         ArgumentKind::NbtTag => vec!["1".into()],

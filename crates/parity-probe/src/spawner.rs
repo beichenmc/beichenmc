@@ -267,7 +267,8 @@ fn attr_mods(out: &mut String, label: &str, inst: &AttributeInstance) {
 }
 
 fn attr<'a>(mob: &'a beichen_server::entity::living::MobData, name: &str) -> Result<&'a AttributeInstance, String> {
-    mob.living.attributes.instances().iter().find(|i| i.def.name == name).ok_or_else(|| format!("no {name}"))
+    // Unmodified mob attributes still resolve through the supplier.
+    mob.living.attributes.get(name).ok_or_else(|| format!("no {name}"))
 }
 
 /// One reinforcement case: `Zombie.hurtServer` on HARD, with the caller targeting the player.

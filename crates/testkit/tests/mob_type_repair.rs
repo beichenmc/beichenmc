@@ -6,7 +6,7 @@
 //! it is kept ignored during quiet CI runs.
 
 use beichen_player::entity::leash::{LeashData, LeashHolder};
-use beichen_player::entity::living::{MobData, MobVariant, SLOT_MAINHAND};
+use beichen_player::entity::living::{MobData, MobVariant, SLOT_MAINHAND, SLOT_SADDLE};
 use beichen_player::entity::store::EntData;
 use beichen_server::gameplay::{health, mobs};
 use beichen_testkit::{FakeClient, TestServer};
@@ -142,6 +142,31 @@ fn skeleton_freezing_repairs_type() {
     repaired(&mut s, &mut c, eid, "minecraft:stray");
 }
 
+/// Contact is sampled after the skeleton's conversion prologue. Exercise
+/// real movement scans, including the first dry tick, rather than injecting
+/// the contact flag into the tracker.
+#[test]
+fn skeleton_freezing_affliction_timing() {
+    let (mut s, _c, eid) = boot("minecraft:skeleton");
+    s.cmd("fill -5 201 -6 10 205 6 minecraft:powder_snow");
+    s.tick_n(1);
+    assert_eq!(mob(&mut s, eid).affliction_time, -1);
+    s.tick_n(1);
+    assert_eq!(mob(&mut s, eid).affliction_time, 0);
+    s.tick_n(139);
+    assert_eq!(mob(&mut s, eid).affliction_time, 139);
+    assert!(!mob(&mut s, eid).converting);
+    s.tick_n(1);
+    assert_eq!(mob(&mut s, eid).conversion_time, 300);
+    s.tick_n(7);
+    s.cmd("fill -5 201 -6 10 205 6 minecraft:air");
+    s.tick_n(1);
+    assert_eq!(mob(&mut s, eid).conversion_time, 292);
+    s.tick_n(1);
+    assert!(!mob(&mut s, eid).converting);
+    assert_eq!(mob(&mut s, eid).affliction_time, -1);
+}
+
 #[test]
 fn zombie_and_husk_drowning_repair_type() {
     for (name, target) in [("minecraft:zombie", "minecraft:drowned"), ("minecraft:husk", "minecraft:zombie")] {
@@ -187,8 +212,10 @@ fn lightning_pig_conversion_repairs_type_and_arms_a_golden_weapon() {
     assert!(weapon == sword || weapon == spear, "the main hand is a golden sword or spear");
 }
 
+/// The pig's non-kept equipment is discarded by the conversion, not dropped: vanilla never
+/// shows a saddle item entity after the strike, at any tick, dry or submerged.
 #[test]
-fn lightning_pig_conversion_drops_guaranteed_saddle() {
+fn lightning_pig_conversion_discards_guaranteed_saddle() {
     let mut s = TestServer::with_profile("vanilla").expect("boot");
     s.setup_platform();
     let mut c = FakeClient::connect(&mut s, N);
@@ -215,7 +242,9 @@ fn lightning_pig_conversion_drops_guaranteed_saddle() {
         .filter(|e| !e.removed)
         .filter(|e| matches!(&e.data, EntData::Item { stack, .. } if stack.item.name() == "minecraft:saddle"))
         .count();
-    assert_eq!(saddle_drops, 1, "guaranteed-drop saddle survives lightning conversion");
+    assert_eq!(saddle_drops, 0, "no saddle item entity after lightning conversion");
+    let EntData::Mob(mob) = &s.server.entity_of(eid).unwrap().data else { panic!("mob") };
+    assert!(mob.living.equipment[SLOT_SADDLE].is_empty(), "the saddle is not kept on the converted body either");
 }
 
 fn mooshroom_variant(s: &mut TestServer, eid: i32) -> u8 {

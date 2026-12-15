@@ -102,22 +102,16 @@ impl SkyLightSources {
         s
     }
 
-    /// Compute the lowest sky-source Y for a single column `(x, z)` directly from
-    /// `chunk` without materializing the full 256-column table.
+    /// `SkyLightEngine.getLowestSourceY`'s per-chunk read: the chunk's
+    /// stored map verbatim. An unpopulated map reads all-sentinel
+    /// (`NEG_INF`) — vanilla's fresh `ChunkSkyLightSources` before
+    /// `fillFrom`/`initializeLightSources` — NOT values computed from the
+    /// chunk's blocks. Computing on demand here made neighbours that had
+    /// not reached `INITIALIZE_LIGHT` yet contribute real sources during
+    /// another chunk's `propagateLightSources`, diverging from vanilla
+    /// (the parity_light sy-sections above ledges/canopies).
     pub fn lowest_source_y_in_chunk(chunk: &Chunk, x: usize, z: usize) -> i32 {
-        if chunk.sky_sources.is_populated() {
-            return chunk.sky_sources.lowest_source_y(x, z);
-        }
-        let min_y = chunk.range.min_y - 1;
-        let top_section_index = (0..chunk.range.section_count())
-            .rev()
-            .find(|&i| chunk.sections[i].as_ref().map_or(false, |s| !s.has_only_air()));
-        let Some(top_idx) = top_section_index else {
-            return NEG_INF;
-        };
-        let s = Self { data: None, min_y, max_y: chunk.range.max_y() };
-        let y = s.find_lowest_source_y(chunk, top_idx, x, z).max(min_y);
-        s.extend(y)
+        chunk.sky_sources.lowest_source_y(x, z)
     }
 
     #[inline]
@@ -266,6 +260,8 @@ impl SkyLightSources {
     /// `findLowestSourceY` (ChunkSkyLightSources): walk the column
     /// down from `topY = sectionToBlockCoord(topSectionY + 1)`; the source
     /// bottom is the `topPos` at the first occluding edge.
+    /// Retained as the test reference for `fill_from`.
+    #[cfg(test)]
     fn find_lowest_source_y(&self, chunk: &Chunk, top_section_index: usize, x: usize, z: usize) -> i32 {
         let min_section = chunk.range.min_section();
         let mut top_y = (min_section + top_section_index as i32 + 1) * 16;

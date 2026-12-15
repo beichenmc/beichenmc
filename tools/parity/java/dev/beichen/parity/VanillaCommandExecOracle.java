@@ -120,9 +120,11 @@ public final class VanillaCommandExecOracle {
         }
 
         Server(Thread thread, LevelStorageSource.LevelStorageAccess access, PackRepository packs, WorldStem stem, Path script, Path output) {
+            // 26.4 `MinecraftServer` takes a trailing `long` (its creation
+            // timestamp, in the `System.nanoTime()` basis the tick timers use).
             super(thread, access, packs, stem, Optional.of(new GameRules(WorldDataConfiguration.DEFAULT.enabledFeatures())), Proxy.NO_PROXY,
                 DataFixers.getDataFixer(), new Services(null, ServicesKeySet.EMPTY, null, new Resolver(), new Resolver()),
-                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager());
+                LoggingLevelLoadListener.forDedicatedServer(), false, new NotificationManager(), System.nanoTime());
             this.script = script;
             this.output = output;
         }

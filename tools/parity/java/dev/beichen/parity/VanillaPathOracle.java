@@ -224,17 +224,17 @@ public final class VanillaPathOracle {
     static void constructorMalus(String kind, EnumMap<PathType, Float> malus) {
         switch (kind) {
             case "guardian" -> malus.put(PathType.WATER, 0.0F);
+            // 26.4 removed PathType.COCOA (javap: enum has no COCOA), and the
+            // bee/parrot constructors no longer set a cocoa malus.
             case "bee" -> {
                 malus.put(PathType.FIRE, -1.0F);
                 malus.put(PathType.WATER, -1.0F);
                 malus.put(PathType.WATER_BORDER, 16.0F);
-                malus.put(PathType.COCOA, -1.0F);
                 malus.put(PathType.FENCE, -1.0F);
             }
             case "parrot" -> {
                 malus.put(PathType.FIRE_IN_NEIGHBOR, -1.0F);
                 malus.put(PathType.FIRE, -1.0F);
-                malus.put(PathType.COCOA, -1.0F);
             }
             default -> {
             }

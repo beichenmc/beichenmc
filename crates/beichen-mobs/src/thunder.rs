@@ -187,14 +187,12 @@ fn find_lightning_rod(server: &mut beichen_state::ServerState, level: LevelId, c
     let lvl = server.level_mut(level);
     let min_y = lvl.spec.min_y;
     let world = &lvl.world;
-    let rods = lvl.poi.find_all_closest_first_with_type(
-        |ty| ty.name == "minecraft:lightning_rod",
+    lvl.poi.find_closest_of_type(
+        "minecraft:lightning_rod",
         |pos| pos.y == surface_y(world, min_y, pos) - 1,
         center,
         128,
-        beichen_world::poi::Occupancy::Any,
-    );
-    rods.first().map(|(pos, _)| BlockPos::new(pos.x, pos.y + 1, pos.z))
+    ).map(|pos| BlockPos::new(pos.x, pos.y + 1, pos.z))
 }
 
 /// `Level.getHeight(WORLD_SURFACE, x, z)` (`Level`): the column's first available

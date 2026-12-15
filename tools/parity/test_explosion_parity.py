@@ -145,14 +145,16 @@ def cases(facts, count, seed, only):
     names = palette(facts)
     air = facts.defaults['minecraft:air']
     kinds = [only] if only else ['blocks', 'entities', 'blast']
-    per = max(1, count // len(kinds))
+    # Keep the requested sample size, including a final partial group.
+    per, extra = divmod(count, len(kinds))
+    counts = {kind: per + (1 if index < extra else 0) for index, kind in enumerate(kinds)}
     out = []
     if 'blocks' in kinds:
-        out.extend(block_cases(facts, rng, per, names))
+        out.extend(block_cases(facts, rng, counts['blocks'], names))
     if 'entities' in kinds:
-        out.extend(entity_cases(facts, rng, per, names, air))
+        out.extend(entity_cases(facts, rng, counts['entities'], names, air))
     if 'blast' in kinds:
-        out.extend(blast_cases(facts, rng, per))
+        out.extend(blast_cases(facts, rng, counts['blast']))
     return out
 
 

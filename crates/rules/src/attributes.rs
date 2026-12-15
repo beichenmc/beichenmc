@@ -692,6 +692,14 @@ pub struct AttributeMap {
     declared_mask: u64,
     /// Bitmask of registry indices materialized (`inst.materialized == true`).
     materialized_mask: u64,
+    /// Bitmask of registry indices restored from a save file
+    /// ([`AttributeMap::restore_persisted`]). Vanilla's map holds an instance
+    /// for every packed entry it loaded, so its next pack writes them all
+    /// back; the port's load deliberately does not materialize (the sync set
+    /// comes from the join tick), so this mask is how the save half tells a
+    /// restored entry — even one still at its supplier default, like a
+    /// player's `armor` 0.0 — from a supplier entry that was never touched.
+    persisted_mask: u64,
     /// Conservative superset bitmask of registry indices that may have `inst.pending == true`.
     pending_sync_mask: u64,
     /// Conservative superset bitmask of registry indices that may have `inst.pending_update == true`.
@@ -712,6 +720,7 @@ impl AttributeMap {
             slots: [ABSENT; REGISTRY_LEN],
             declared_mask: 0,
             materialized_mask: 0,
+            persisted_mask: 0,
             pending_sync_mask: 0,
             pending_update_mask: 0,
             limits: AttributeLimits::VANILLA,
@@ -941,6 +950,15 @@ impl AttributeMap {
         (self.materialized_mask & mask) == mask
     }
 
+    /// Whether `def` was restored from a save file ([`AttributeMap::restore_persisted`]):
+    /// its entry belongs in the next pack even while it stays unmaterialized
+    /// (not synced, not dirty — the file alone does not put an instance in
+    /// vanilla's sync set, the join tick does).
+    #[inline]
+    pub fn is_persisted(&self, def: &AttributeDef) -> bool {
+        (self.persisted_mask & (1u64 << def.index)) != 0
+    }
+
     fn materialize_index(&mut self, idx: usize) -> bool {
         let bit = 1u64 << idx;
         if (self.materialized_mask & bit) != 0 {
@@ -1096,6 +1114,7 @@ impl AttributeMap {
     pub fn restore_persisted(&mut self, name: &str, base: f64, modifiers: &[AttributeModifier]) -> bool {
         let limits = self.limits;
         let Some(def) = by_name(name) else { return false };
+        self.persisted_mask |= 1u64 << def.index;
         let pos = match self.slot(def.index) {
             Some(pos) => pos,
             None => {
@@ -1194,6 +1213,7 @@ impl AttributeMap {
             inst.pending = false;
         }
         self.materialized_mask = 0;
+        self.persisted_mask = 0;
         self.pending_sync_mask = 0;
     }
 
@@ -1818,6 +1838,12 @@ mod tests {
         assert_eq!(map.value_now("max_health"), 25.0);
         assert_eq!(map.value_of_now(&ARMOR), 4.0);
         assert!(!map.restore_persisted("minecraft:nope", 1.0, &[]));
+        // Restored entries are remembered as persisted (the save pack keeps
+        // them without materializing); untouched entries are not.
+        assert!(map.is_persisted(&ARMOR));
+        assert!(map.is_persisted(&MAX_HEALTH));
+        assert!(!map.is_persisted(&MOVEMENT_SPEED));
+        assert!(!map.get("armor").expect("restored").is_materialized());
     }
 
     #[test]

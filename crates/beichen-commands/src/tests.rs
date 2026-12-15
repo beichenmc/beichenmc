@@ -590,7 +590,7 @@ fn kill_targets_is_multi_entity() {
 }
 
 /// The `effect give` argument chain: Entity targets →
-/// Resource(mob_effect) → IntegerRange seconds →
+/// ResourceOrTag(mob_effect) → IntegerRange seconds →
 /// IntegerRange amplifier → Bool hideParticles
 /// (`EffectCommands`).
 #[test]
@@ -618,7 +618,7 @@ fn effect_give_chain_kinds() {
         .find(|&c| matches!(&d.nodes[c].kind, NodeKind::Argument { name, .. } if name == "effect"))
         .expect("effect effect child");
     assert!(matches!(&d.nodes[eff].kind,
-        NodeKind::Argument { arg: ArgumentKind::Resource { registry: "minecraft:mob_effect" }, .. }));
+        NodeKind::Argument { arg: ArgumentKind::ResourceOrTag { registry: "minecraft:mob_effect" }, .. }));
     let seconds = d.nodes[eff]
         .children
         .iter()
@@ -643,6 +643,29 @@ fn effect_give_chain_kinds() {
         .expect("effect hideParticles child");
     assert!(matches!(&d.nodes[hide].kind,
         NodeKind::Argument { arg: ArgumentKind::Bool, .. }));
+
+    // `effect clear` takes the same `ResourceOrTag(mob_effect)` set
+    // (`EffectCommands.clear`): Entity targets → ResourceOrTag(mob_effect).
+    let clear = d.nodes[effect]
+        .children
+        .iter()
+        .copied()
+        .find(|&c| matches!(&d.nodes[c].kind, NodeKind::Literal(n) if n == "clear"))
+        .expect("effect clear child");
+    let clear_targets = d.nodes[clear]
+        .children
+        .iter()
+        .copied()
+        .find(|&c| matches!(&d.nodes[c].kind, NodeKind::Argument { name, .. } if name == "targets"))
+        .expect("effect clear targets child");
+    let clear_eff = d.nodes[clear_targets]
+        .children
+        .iter()
+        .copied()
+        .find(|&c| matches!(&d.nodes[c].kind, NodeKind::Argument { name, .. } if name == "effect"))
+        .expect("effect clear effect child");
+    assert!(matches!(&d.nodes[clear_eff].kind,
+        NodeKind::Argument { arg: ArgumentKind::ResourceOrTag { registry: "minecraft:mob_effect" }, .. }));
 }
 
 /// The `give` argument chain: Entity(players-only) targets

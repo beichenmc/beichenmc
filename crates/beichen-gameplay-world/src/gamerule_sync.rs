@@ -41,7 +41,7 @@ pub fn apply_gamerule_side_effects(server: &mut dyn HostOps, rule: &str, set: i6
     if name == beichen_world::gamerules::rules::ADVANCE_TIME {
         let clocks = clock_updates_full(server, on);
         let pkt = wp::SetTime {
-            game_time: server.core().tick_count as i64,
+            game_time: server.overworld().world_ticks.game_time(),
             clocks,
         };
         let mut body = Vec::with_capacity(24);

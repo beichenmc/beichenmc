@@ -144,7 +144,7 @@ fn splash_poison_poisons_a_cow() {
 }
 
 /// A poison cloud poisons a cow; a zombie in the same cloud is never
-/// poisoned (`canBeAffected`: `#ignores_poison_and_regen`).
+/// poisoned (`canBeAffected`: `#immune_to_poison`).
 #[test]
 fn lingering_cloud_applies_to_mobs() {
     let (mut srv, mut c) = boot();

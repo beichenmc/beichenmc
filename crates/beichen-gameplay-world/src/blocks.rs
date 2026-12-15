@@ -1202,6 +1202,11 @@ fn use_item_on_inner(
         return InteractionResult::Pass;
     }
     let item_use = crate::items::use_on(server, player_id, hand_u, hit, &stack);
+    // ItemStack.useOn awards the original item on success, not on a
+    // failed attempt or a use that merely starts a continuous action.
+    if matches!(item_use, InteractionResult::Success | InteractionResult::SuccessServer) {
+        crate::statistics::award_item_used(server, player_id, stack.item.name());
+    }
     // `ServerPlayerGameMode.useItemOn`: an item `useOn` that consumes the action fires
     // `ITEM_USED_ON_BLOCK` at the clicked cell, with the stack as it was before the use.
     if item_use.consumes_action() {
@@ -1247,6 +1252,7 @@ fn use_item_on_inner(
     }
     let placed = place_block_item(server, player_id, hand_u, hit, &stack);
     if placed {
+        crate::statistics::award_item_used(server, player_id, stack.item.name());
         // `ServerPlayerGameMode.useItemOn` (`ServerPlayerGameMode`): the item's `useOn`
         // (`BlockItem.useOn`) succeeded, so `ITEM_USED_ON_BLOCK` fires at the clicked cell.
         crate::advancements::used_on_block(
@@ -1359,6 +1365,11 @@ fn use_item_on_block(server: &mut beichen_state::ServerState, eid: i32, hand: u8
     // `CampfireBlock.useItemOn` — food placement (non-inputs fall through to
     // the empty-hand pass, like `TRY_WITH_EMPTY_HAND`).
     if clicked_name.ends_with("campfire") {
+        // This is a block interaction, not the shovel's own useOn. It
+        // wears the tool but does not increment the shovel use counter.
+        if let Some(result) = crate::items::douse_campfire_use_item_on(server, eid, hand, hit, &stack) {
+            return result;
+        }
         let campfire = crate::campfire::use_campfire(server, eid, hand, hit.pos, &stack);
         if campfire.consumes_action() {
             return campfire;
@@ -1402,6 +1413,7 @@ fn use_item_on_block(server: &mut beichen_state::ServerState, eid: i32, hand: u8
     if matches!(clicked_name, "minecraft:beehive" | "minecraft:bee_nest")
         && server.beehive_use( eid, hand, hit.pos, &stack)
     {
+        crate::statistics::award_item_used(server, eid, name);
         return InteractionResult::Success;
     }
     // `VaultBlock.useItemOn` (`VaultBlock`): a non-empty stack on an
@@ -1475,13 +1487,7 @@ fn use_item_on_block(server: &mut beichen_state::ServerState, eid: i32, hand: u8
                     );
                     server.broadcast_level_event_at(level, 1500, hit.pos, i32::from(new_state != state));
                     // `player.awardStat(ITEM_USED)` (`CompsterBlock`).
-                    if let Some(used) = held_in_hand(server, eid, hand) {
-                        crate::statistics::award_item_used(
-                            server,
-                            eid,
-                            &used.item.name().to_string(),
-                        );
-                    }
+                    crate::statistics::award_item_used(server, eid, name);
                     // `itemStack.consume(1, player)`.
                     crate::items::consume_one(server, eid, hand);
                 }
@@ -1562,6 +1568,7 @@ fn use_item_on_block(server: &mut beichen_state::ServerState, eid: i32, hand: u8
                 }
             }
             crate::items::hurt_hand(server, eid, hand, 1);
+            crate::statistics::award_item_used(server, eid, name);
             // `level.gameEvent(player, SHEAR, pos)` (`PumpkinBlock`).
             server.level_ctx(level).game_event_at(
                 beichen_world::game_event::GameEvent::SHEAR,
@@ -2209,6 +2216,7 @@ fn cake_eat(server: &mut beichen_state::ServerState, player_id: i32, pos: BlockP
         return false;
     }
     // `player.getFoodData().eat(2, 0.1F)` under `FoodLevelChangeEvent`.
+    crate::statistics::award(server, player_id, "minecraft:eat_cake_slice");
     let sat = mc_rules::food::consts::saturation_by_modifier(2, 0.1);
     beichen_combat::health::food_eat_event(server, player_id, 2, sat);
     let level = server.player_level(player_id);
@@ -2268,6 +2276,7 @@ fn cake_add_candle(
     // `minecraft:*_candle_cake`.
     let cake_name = format!("{candle_name}_cake");
     let Some(cake) = mc_data::block::Block::from_name(&cake_name) else { return false };
+    crate::statistics::award_item_used(server, eid, candle_name);
     crate::items::consume_one(server, eid, hand);
     crate::entities::broadcast_sound(
         server,
@@ -2292,15 +2301,14 @@ fn cake_add_candle(
 
 /// `FlowerPotBlock.useItemOn` fill arm (`FlowerPotBlock`): an empty
 /// pot takes the plant (`setBlock(pos, newContents, 3)`) and the stack loses one;
-/// a pot that already holds a plant CONSUMEs the click. `awardStat(POT_FLOWER)`
-/// (`FlowerPotBlock`) is a `minecraft:custom` counter this port does not
-/// keep yet (the `custom` set is `CUSTOM_STATS` in `beichen_world::stats`).
+/// a pot that already holds a plant CONSUMEs the click without awarding a stat.
 fn flower_pot_fill(server: &mut beichen_state::ServerState, eid: i32, hand: u8, pos: BlockPos, empty: bool, potted: &'static str) -> InteractionResult {
     if !empty {
         return InteractionResult::Consume;
     }
     let level = server.player_level(eid);
     server.set_block(level, pos, named_state(potted), beichen_world::update::flags::UPDATE_ALL);
+    crate::statistics::award(server, eid, "minecraft:pot_flower");
     // `level.gameEvent(player, BLOCK_CHANGE, pos)` (`FlowerPotBlock`).
     server.level_ctx(level).game_event_at(
         beichen_world::game_event::GameEvent::BLOCK_CHANGE,
@@ -2698,11 +2706,21 @@ pub fn place_block_item(
         }
     };
     let level = server.player_level(player_id);
-    let (yaw, x_rot, sneak, inside) = server
+    let (yaw, x_rot, sneak, inside, can_use_gm) = server
         .players().players
         .get(&player_id)
-        .map(|p| (p.y_rot, p.x_rot, p.input_shift, hit.inside))
-        .unwrap_or((0.0, 0.0, false, false));
+        .map(|p| {
+            (
+                p.y_rot,
+                p.x_rot,
+                p.input_shift,
+                hit.inside,
+                // `Player.canUseGameMasterBlocks` (`Player`): creative and
+                // the gamemaster permission (op level 2).
+                p.op_level >= 2 && p.gamemode == beichen_player::GAMEMODE_CREATIVE,
+            )
+        })
+        .unwrap_or((0.0, 0.0, false, false, false));
     let click = place::ItemClick {
         clicked_pos: hit.pos,
         face: hit.direction,
@@ -2713,6 +2731,7 @@ pub fn place_block_item(
         sneak,
         item: stack.item,
         standing,
+        can_use_game_master_blocks: can_use_gm,
     };
     let Some(place::ItemPlan { pos, state, .. }) = place::plan_item_placement(&mut server.level_ctx(level), &click) else {
         return false;

@@ -199,6 +199,7 @@ fn a_tame_nautilus_is_kept_and_a_wild_one_despawns() {
                 tame: true,
                 owner: None,
                 dash: Default::default(),
+                attack_target_cooldown: None,
             };
         }
     }

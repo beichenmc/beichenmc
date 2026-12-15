@@ -756,7 +756,7 @@ fn parse_modifier(v: &Value) -> Result<TradeModifier, String> {
                 .unwrap_or("minecraft:on_treasure_maps")
                 .trim_start_matches('#')
                 .to_string(),
-            decoration: v["decoration"].as_str().unwrap_or("minecraft:woodland_mansion").to_string(),
+            decoration: v["decoration"].as_str().unwrap_or("minecraft:mansion").to_string(),
             zoom: v["zoom"].as_i64().unwrap_or(2) as u8,
             search_radius: v["search_radius"].as_i64().unwrap_or(50) as i32,
             skip_existing: v["skip_existing_chunks"].as_bool().unwrap_or(true),
@@ -1274,6 +1274,22 @@ pub(crate) fn enchant_stack(stack: &mut ItemStack, enchantment: &str, level: i32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exploration_map_modifier_defaults_to_mansion_decoration() {
+        // The woodland-mansion trade (and the abandoned-camp secret chest's
+        // mansion entry) omit `decoration`; the codec default is
+        // `MapDecorationTypes.MANSION`, registry id `minecraft:mansion`.
+        let v = serde_json::json!({"type": "exploration_map", "destination": "#minecraft:on_woodland_mansion_maps", "search_radius": 100});
+        match parse_modifier(&v).expect("modifier parses") {
+            TradeModifier::ExplorationMap(spec) => {
+                assert_eq!(spec.decoration, "minecraft:mansion");
+                assert_eq!(spec.destination, "minecraft:on_woodland_mansion_maps");
+                assert_eq!(spec.search_radius, 100);
+            }
+            _ => panic!("expected an exploration_map modifier"),
+        }
+    }
 
     #[test]
     fn registry_parses_every_trade() {

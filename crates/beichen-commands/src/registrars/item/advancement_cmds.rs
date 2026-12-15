@@ -82,13 +82,17 @@ fn target_players(ctx: &mut CommandCtx) -> Result<Vec<i32>, String> {
     Ok(players)
 }
 
-/// The `advancement` argument as `ResourceKeyArgument.getAdvancement` (ResourceKeyArgument):
-/// the id with the default `minecraft` namespace, or `advancement.advancementNotFound`.
-fn advancement_at(ctx: &CommandCtx, at: usize) -> Result<usize, String> {
+/// The `advancement` argument as `ResourceArgument.getAdvancement` (ResourceArgument):
+/// the id with the default `minecraft` namespace, or the 26.4 resource error
+/// `argument.resource.not_found` ("Can't find element '%s' of type '%s'") with
+/// the element id and the `minecraft:advancement` registry id. The 26.3-only
+/// `advancement.advancementNotFound` key no longer exists in the 26.4 lang
+/// table, so resolving it would emit the raw key to the player.
+fn advancement_at(ctx: &mut CommandCtx, at: usize) -> Result<usize, String> {
     let raw = &ctx.parsed.args[at];
     let id = if raw.contains(':') { raw.clone() } else { format!("minecraft:{raw}") };
     beichen_state::advancements::tree().index_of(&id).ok_or_else(|| {
-        Text::translatable_with("advancement.advancementNotFound", vec![Text::literal(id.clone())]).to_plain()
+        lang_msg("argument.resource.not_found", &[&id, "minecraft:advancement"])
     })
 }
 

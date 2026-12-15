@@ -48,12 +48,16 @@ pub fn calculate_fall_damage(fall_distance: f64, damage_modifier: f32, safe_fall
     (base * f64::from(damage_modifier) * fall_damage_multiplier).floor() as i32
 }
 
-/// `Entity.checkFallDamage` accumulation (`Entity`): `if (!isInWater() && ya < 0) fallDistance -= (float)ya`.
-/// The `(float)` cast is part of the vanilla expression, so the subtracted value is the float-rounded `dy`.
+/// Water cancels the banked fall distance, including upward movement.
+/// Measured against the 26.4 move oracle: vanilla subtracts the f64 `dy`
+/// unrounded (a `(float)ya` cast drifts ~1e-8 relative per tick and fails
+/// 213/300 `entity_move` cases on the `fall=` field alone).
 #[inline]
 pub fn accumulate_fall_distance(current: f64, dy: f64, in_water: bool) -> f64 {
-    if !in_water && dy < 0.0 {
-        current - f64::from(dy as f32)
+    if in_water {
+        0.0
+    } else if dy < 0.0 {
+        current - dy
     } else {
         current
     }
@@ -212,9 +216,9 @@ mod tests {
 
     #[test]
     fn accumulation_and_reset() {
-        // checkFallDamage: !inWater && ya<0 → fallDistance -= (float)ya.
-        assert_eq!(accumulate_fall_distance(1.0, -0.08, false), 1.0 - f64::from(-0.08_f32));
-        assert_eq!(accumulate_fall_distance(1.0, -0.08, true), 1.0); // water stops it
+        // checkFallDamage: !inWater && ya<0 → fallDistance -= ya (f64, no float cast).
+        assert_eq!(accumulate_fall_distance(1.0, -0.08, false), 1.0 + 0.08);
+        assert_eq!(accumulate_fall_distance(1.0, -0.08, true), 0.0);
         assert_eq!(accumulate_fall_distance(1.0, 0.1, false), 1.0); // rising
         // checkFallDistanceAccumulation cap.
         assert_eq!(check_fall_distance_accumulation(2.0, -0.4), 1.0);

@@ -56,6 +56,8 @@ pub fn tick(server: &mut beichen_state::ServerState) {
                 continue;
             }
             if server_tick(&mut ctx, *pos, stand, &recipes) {
+                // As with furnaces, the live slots change before serialization.
+                ctx.world_mut().wake_hoppers_near(*pos);
                 // `BrewingStandBlockEntity` `setChanged` on a slot change (`BlockEntity`). The
                 // compound is serialized at save and unload (`World::persist_block_entities`), not here.
                 beichen_world::behavior::block_entity_changed(&mut ctx, *pos);

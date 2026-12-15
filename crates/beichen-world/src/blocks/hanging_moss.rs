@@ -19,16 +19,19 @@ use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
 
 use crate::access::{LevelAccess, ShapeContext};
-use crate::blocks::{at, dir, schedule_tick, set, sturdy};
+use crate::blocks::{at, dir, schedule_tick, set};
 
 /// The block name this module models.
 pub const PALE_HANGING_MOSS: &str = "minecraft:pale_hanging_moss";
 
-/// `HangingMossBlock.canStayAtPosition`.
+/// `HangingMossBlock.canStayAtPosition`: the block above is moss, or
+/// `MultifaceBlock.canAttachTo(above, DOWN)` — a sturdy DOWN face **or** a
+/// full collision shape (leaves carry moss with an empty support shape).
 pub fn can_stay(server: &impl ShapeContext, pos: BlockPos) -> bool {
     let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
     let neighbour = at(server, above);
-    neighbour.block().name() == PALE_HANGING_MOSS || sturdy(server, above, dir::DOWN)
+    neighbour.block().name() == PALE_HANGING_MOSS
+        || crate::multiface::can_attach_to(server, above, dir::UP)
 }
 
 /// `HangingMossBlock.updateShape`: reschedule the survival tick when the

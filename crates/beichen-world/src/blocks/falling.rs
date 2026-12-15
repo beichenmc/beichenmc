@@ -38,7 +38,9 @@ pub fn concrete_powder_tick(server: &mut impl LevelAccess, pos: BlockPos, state:
     if pos.y < server.min_y() || !is_free(at(server, below)) {
         return;
     }
-    fall_column_cell(server, pos, state, true, (2.0, 40), true);
+    // `ConcretePowderBlock extends FallingBlock`: no `disableDrop()`
+    // (that is `BrushableBlock` only), so the powder places on landing.
+    fall_column_cell(server, pos, state, true, (2.0, 40), false);
 }
 
 /// `BrushableBlock.tick` (`BrushableBlock`): `checkReset` on the

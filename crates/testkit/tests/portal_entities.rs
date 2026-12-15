@@ -786,13 +786,72 @@ fn survival_crosses_both_frame_seams_but_not_the_outer_margins() {
     c.sync(&mut srv, 32);
     assert_eq!(srv.player(NAME).portal_cooldown, 0, "outside the Z plane");
     assert!(srv.player(NAME).portal_process.is_none());
+    // The return leg's POI gate covers the 128-block square around the scaled exit (~289 chunks;
+    // ~227 need a stored-chunk probe whose completion is wall-clock IO, draining only a few chunks
+    // per game tick under load). Settle that square deterministically here — the established
+    // tick+sleep IO wait used by the portal-forcer gate tests — so the timed legs below measure the
+    // seam and the strict 80-tick Survival delay, not probe throughput. The ring residency the
+    // fired trip needs is made explicit the same way `nether_pocket` makes the outbound side.
+    srv.ensure_chunks(BlockPos::new(5, 202, 0), 2);
+    let approx = beichen_world::portal::exit::approximate_exit(
+        &srv.server.overworld().border,
+        srv.server.level(NETHER).spec,
+        srv.server.overworld().spec,
+        Vec3::new(-2.28125, 45.0, 1.03125),
+    );
+    let mut poi_ready = false;
+    for _ in 0..beichen_testkit::IO_WAIT_TICKS {
+        srv.tick();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let l = srv.server.overworld_mut();
+        if l.poi.ensure_loaded_and_valid(&mut l.world, approx, 128) {
+            poi_ready = true;
+            break;
+        }
+    }
+    assert!(poi_ready, "return-leg overworld POI square settles before the timed crossing");
     srv.cmd("execute in minecraft:the_nether run tp Seam -2.28125 45.0 1.03125");
     c.sync(&mut srv, 80);
     assert_eq!(srv.player(NAME).level, NETHER, "must not bypass the Survival delay");
     assert_eq!(srv.player(NAME).portal_process.map(|p| p.time), Some(80));
-    c.until_server(&mut srv, "return through the Z seam", 150, |s| {
-        s.players.players[&id].level == LevelId::OVERWORLD
-    });
+    c.until_server_diag(
+        &mut srv,
+        "return through the Z seam",
+        150,
+        |s| s.players.players[&id].level == LevelId::OVERWORLD,
+        |s| {
+            let p = s.player(NAME);
+            let overworld = s.server.level(LevelId::OVERWORLD);
+            let (mut resident, mut loading) = (0, 0);
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    let cp = ChunkPos::new(dx, dz);
+                    if overworld.world.chunks.contains_key(&cp) {
+                        resident += 1;
+                    }
+                    if overworld.world.is_loading(cp) {
+                        loading += 1;
+                    }
+                }
+            }
+            let portal_records = overworld
+                .poi
+                .dump()
+                .iter()
+                .filter(|(_, ty, _)| *ty == "minecraft:nether_portal")
+                .count();
+            format!(
+                "level={:?} pos={:?} portal_cooldown={} portal_process={:?} \
+                 exit ring resident={resident}/25 loading={loading} \
+                 portal chunk poi_resident={} overworld portal poi records={portal_records}",
+                p.level,
+                p.pos,
+                p.portal_cooldown,
+                p.portal_process,
+                overworld.poi.is_resident(ChunkPos::new(0, 0)),
+            )
+        },
+    );
     let p = srv.player(NAME);
     assert_eq!(p.level, LevelId::OVERWORLD);
     assert!((p.pos.x - 6.0).abs() < 2.0 && (p.pos.y - 202.0).abs() < 2.0, "linked back to the X frame");

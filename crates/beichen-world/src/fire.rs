@@ -317,6 +317,12 @@ fn burn_odds(state: BlockState) -> i32 {
     flammability(state).1
 }
 
+/// Fire faces and survival depend on ignite odds, not whether a neighbor is itself burning.
+#[inline]
+fn can_burn(state: BlockState) -> bool {
+    ignite_odds(state) > 0
+}
+
 // `Direction.values()` ordinals (down=0 up=1 north=2 south=3 west=4 east=5).
 const DOWN: u8 = 0;
 const UP: u8 = 1;
@@ -378,46 +384,28 @@ pub fn can_spread_fire_around(server: &impl LevelAccess, pos: BlockPos) -> bool 
     })
 }
 
-/// `BaseFireBlock.getState` + `FireBlock.getStateForPlacement`:
-/// soul fire on soul-sand/soil bases, else age-0 fire with face flags from
-/// burnable neighbors.
+/// Fire spread and placement suppress faces over sturdy or burnable support.
 pub fn state_for_position(server: &impl crate::access::ShapeContext, pos: BlockPos) -> BlockState {
     let below = step(pos, DOWN);
-    if tags::block_contains("soul_fire_base_blocks", server.get_block(below).block().0) {
+    let support = server.get_block(below);
+    if tags::block_contains("soul_fire_base_blocks", support.block().0) {
         return mc_data::block::Block::from_name("minecraft:soul_fire")
             .map(|b| b.default_state())
             .unwrap_or(BlockState::AIR);
     }
-    placement_state(server, pos)
-}
-
-/// Placement state for normal fire (age 0; face flags set when the block
-/// below is NOT sturdy-up and NOT burnable — vanilla
-/// `getStateForPlacement`).
-pub fn placement_state(server: &impl crate::access::ShapeContext, pos: BlockPos) -> BlockState {
     let Some(fire) = mc_data::block::Block::from_name("minecraft:fire") else {
         return BlockState::AIR;
     };
     let mut state = fire.default_state();
-    let below = step(pos, DOWN);
-    let below_state = server.get_block(below);
-    // `belowState.isFaceSturdy(level, below, UP)` + `canBurn(below)`.
-    if !crate::blocks::sturdy(server, below, UP) && ignite_odds(below_state) == 0 {
-        const FACES: [(u8, &str); 5] = [
-            (2, "north"),
-            (3, "south"),
-            (4, "west"),
-            (5, "east"),
-            (1, "up"),
-        ];
+    if !crate::blocks::sturdy(server, below, UP) && !can_burn(support) {
+        const FACES: [(u8, &str); 5] = [(2, "north"), (3, "south"), (4, "west"), (5, "east"), (UP, "up")];
         for (face, prop) in FACES {
-            let burnable = ignite_odds(server.get_block(step(pos, face))) > 0;
-            if let Some(ns) = state.with_property(prop, if burnable { "true" } else { "false" }) {
-                state = ns;
+            if can_burn(server.get_block(step(pos, face))) {
+                state = state.with_property(prop, "true").unwrap_or(state);
             }
         }
     }
-    with_age(state, 0)
+    state
 }
 
 /// `FireBlock.canSurvive` (`FireBlock`): sturdy-up below OR a burnable neighbour. Soul fire survives on
@@ -437,7 +425,7 @@ pub fn can_survive(server: &impl crate::access::ShapeContext, state: BlockState,
 fn is_valid_fire_location(server: &impl crate::access::ShapeContext, pos: BlockPos) -> bool {
     const ALL: [u8; 6] = [DOWN, UP, 2, 3, 4, 5];
     ALL.iter()
-        .any(|&f| ignite_odds(server.get_block(step(pos, f))) > 0)
+        .any(|&f| can_burn(server.get_block(step(pos, f))))
 }
 
 /// `getStateWithAge` — re-resolve soul-vs-normal then set age.
@@ -585,7 +573,7 @@ pub fn tick_dyn(mut server: &mut dyn LevelAccess, pos: BlockPos, state: BlockSta
             let mut rng = server.world_ticks().random;
             let roll = rng.next_int_bound(4);
             server.world_ticks_mut().random = rng;
-            if roll == 0 && ignite_odds(server.get_block(below)) == 0 {
+            if roll == 0 && !can_burn(server.get_block(below)) {
                 server.set_block(pos, BlockState::AIR, flags::UPDATE_ALL);
                 return;
             }

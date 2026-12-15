@@ -300,6 +300,47 @@ fn loyalty_returns_the_trident_to_its_thrower() {
     assert!(mob_health(&srv, zombie) < 20.0, "the trident hit the zombie first");
 }
 
+/// A trident loaded from NBT (`/summon` with `Owner`, or a chunk reload)
+/// carries only the persisted owner UUID: its runtime owner id is `None`,
+/// so the loyalty return must resolve the UUID to the online player
+/// instead of leaving the trident in the world.
+#[test]
+fn loyalty_trident_with_only_a_persisted_owner_uuid_returns() {
+    let (mut srv, mut c) = boot();
+    held_trident(&mut srv, &mut c, &[("loyalty", 3)]);
+    let stack = held_stack(&srv).expect("held trident");
+    let before = srv.count_item(N, "trident");
+    let owner_uuid = srv.player(N).identity.uuid;
+    let reserved = srv.server.alloc_eid();
+    let eid = beichen_server::gameplay::entities::spawn_entity_reserved(
+        &mut srv.server,
+        beichen_server::level::LevelId::OVERWORLD,
+        reserved,
+        EntData::new_trident(stack, None, 1),
+        Vec3::new(4.5, FEET_Y + 1.0, 0.5),
+        Vec3::ZERO,
+        0.0,
+        0.0,
+        None,
+    );
+    {
+        let e = srv.server.entity_of_mut(eid).expect("loaded trident");
+        e.owner_uuid = Some(Box::new(owner_uuid));
+        if let EntData::Trident { dealt, .. } = &mut e.data {
+            *dealt = true;
+        }
+    }
+    srv.tick_until(
+        "the persisted-owner trident returns and is reclaimed",
+        400,
+        |s| trident_count(s) == before + 1,
+    );
+    assert!(
+        srv.server.entity_of(eid).is_none_or(|e| e.removed),
+        "the returned trident entity is gone"
+    );
+}
+
 /// `ThrownTrident.tick` runs the loyalty return before `super.tick()` (`ThrownTrident`), so
 /// the return sets `noPhysics` before this tick's move: the first return tick passes through the
 /// wall the trident was flying into. The trident sits at x = 2.6, outside the thrower's walk-over scan

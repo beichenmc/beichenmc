@@ -231,6 +231,9 @@ pub(crate) fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     };
     match name {
         "minecraft:creeper" => creeper::pre_tick(server, eid),
+        // `Skeleton.tick` reads the last completed movement scan, before
+        // `baseTick` clears the powder-snow flag for this tick.
+        "minecraft:skeleton" => skeleton::freezing_tick(server, eid),
         // `Pufferfish.tick`'s inflate/deflate ahead of `super.tick()` (`Pufferfish`).
         "minecraft:pufferfish" => {
             water::water_animal_air_supply_tick(server, eid);
@@ -409,15 +412,19 @@ pub fn post_travel(server: &mut beichen_state::ServerState, eid: i32) {
             warden::sync_vibration_listener(server, eid);
             warden::custom_server_ai_step(server, eid)
         }
-        // `Skeleton.tick`'s `freezingTracker.tick()` (`Skeleton`,
-        // 26.3) — 140 ticks in powder snow, then 300 to become a stray.
-        "minecraft:skeleton" => skeleton::freezing_tick(server, eid),
         // `Zombie.tick`'s `drowningTracker.tick()` (`Zombie`,
         // 26.3) — the 600-tick affliction buildup then the 300-tick
         // conversion; `Husk` overrides the target type and sound
         // (`Husk`), and Drowned/ZombieVillager/ZombifiedPiglin
         // return false from `convertsInWater`.
-        "minecraft:zombie" | "minecraft:husk" => zombie::drowning_tick(server, eid),
+        "minecraft:zombie" | "minecraft:husk" => {
+            zombie::drowning_tick(server, eid);
+            // Powder-snow conversion to a frostbite (26.4).
+            frostbite::freezing_conversion_tick(server, eid);
+        }
+        // `Frostbite` submerged in water converts to a zombie through
+        // the same drowning tracker (26.4).
+        "minecraft:frostbite" => zombie::drowning_tick(server, eid),
         // `ZombieVillager.tick`'s conversion countdown
         // (`ZombieVillager`).
         "minecraft:zombie_villager" => zombie::conversion_tick(server, eid),

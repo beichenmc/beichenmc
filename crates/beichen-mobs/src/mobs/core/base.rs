@@ -259,6 +259,7 @@ pub(crate) fn living_base_tick(server: &mut beichen_state::ServerState, eid: i32
                 | "minecraft:sculk_sensor"
                 | "minecraft:calibrated_sculk_sensor"
                 | "minecraft:sculk_shrieker"
+                | "minecraft:brittle_ice"
         );
         if has_step_on {
             let (warden, egg_immune) = match server.entity_of(eid).map(|e| &e.data) {
@@ -271,6 +272,10 @@ pub(crate) fn living_base_tick(server: &mut beichen_state::ServerState, eid: i32
                 ),
                 _ => (false, false),
             };
+            let entity_type_name = server
+                .entity_of(eid)
+                .map(|e| e.kind.type_name())
+                .unwrap_or("minecraft:player");
             let effect = if egg_immune {
                 beichen_world::blocks::step_on::StepOnEffect::Nothing
             } else {
@@ -283,6 +288,7 @@ pub(crate) fn living_base_tick(server: &mut beichen_state::ServerState, eid: i32
                         living: true,
                         player: false,
                         warden,
+                        entity_type_name,
                         delta,
                         position: pos,
                         entity: eid,

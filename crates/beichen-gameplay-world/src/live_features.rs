@@ -34,7 +34,7 @@ use mc_worldgen::feature::registry::FeatureRegistry;
 use mc_worldgen::feature::{FeatureLevel, Rng, WorldgenContext};
 use mc_worldgen::worldgen_data::WorldgenData;
 
-use beichen_world::LevelAccess as _;
+use beichen_world::LevelAccess;
 use crate::level_ctx::LevelCtx;
 
 // ---------------------------------------------------------------------------
@@ -47,15 +47,15 @@ use crate::level_ctx::LevelCtx;
 /// proto-chunk-only member `add_entity` keeps its default; `block_entity_nbt_mut` serves
 /// `ServerLevel.getBlockEntity` for the features that edit a placed block's entity in place
 /// (`BeehiveDecorator` stores a grown bee tree's occupants, `BeehiveDecorator`).
-pub struct LiveLevel<'a, 'b> {
-    ctx: &'a mut LevelCtx<'b>,
+pub struct LiveLevel<'a, L: LevelAccess> {
+    ctx: &'a mut L,
     /// The block entity a feature is editing: written back to the chunk on the next edit of another cell and
     /// when the level is dropped.
     editing: Option<(BlockPos, mc_nbt::Compound)>,
 }
 
-impl<'a, 'b> LiveLevel<'a, 'b> {
-    pub fn new(ctx: &'a mut LevelCtx<'b>) -> Self {
+impl<'a, L: LevelAccess> LiveLevel<'a, L> {
+    pub fn new(ctx: &'a mut L) -> Self {
         LiveLevel { ctx, editing: None }
     }
 
@@ -82,7 +82,7 @@ impl<'a, 'b> LiveLevel<'a, 'b> {
     }
 }
 
-impl Drop for LiveLevel<'_, '_> {
+impl<L: LevelAccess> Drop for LiveLevel<'_, L> {
     /// The final flush of a staged edit. Not run while unwinding: a panicking feature must not write a
     /// half-built block entity into the world.
     fn drop(&mut self) {
@@ -109,7 +109,20 @@ fn live_heightmap(map: HeightmapType) -> mc_world::HeightmapKind {
     }
 }
 
-impl FeatureLevel for LiveLevel<'_, '_> {
+impl<L: LevelAccess> FeatureLevel for LiveLevel<'_, L> {
+    fn live_tree_shape(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        direction: mc_worldgen::feature::Direction,
+        neighbor_pos: BlockPos,
+        neighbor: BlockState,
+    ) -> Option<BlockState> {
+        Some(beichen_world::blocks::update_shape(
+            self.ctx, pos, state, direction.data3d(), neighbor_pos, neighbor,
+        ))
+    }
+
     /// `ServerLevel.getBlockEntity(pos)` for an in-place edit: the cell's stored compound, or the
     /// `newBlockEntity` skeleton (`id`/`x`/`y`/`z`) for a placed block whose type owns one; `None` for a block
     /// without a block entity. The edit is written back by [`LiveLevel::commit_editing`].
@@ -189,7 +202,7 @@ impl FeatureLevel for LiveLevel<'_, '_> {
 
     fn get_height_readonly(&self, map: HeightmapType, x: i32, z: i32) -> i32 {
         if x < -30_000_000 || z < -30_000_000 || x >= 30_000_000 || z >= 30_000_000 {
-            return self.ctx.level().worldgen.sea_level + 1;
+            return self.ctx.dimension_spec().sea_level + 1;
         }
         let Some(lc) = self.ctx.world().chunk(ChunkPos::new(x >> 4, z >> 4)) else {
             return self.ctx.min_y();
@@ -323,7 +336,7 @@ fn block_entity_id(block: &str) -> Option<&'static str> {
 }
 
 /// The stored biome of a live block position (MC 26.4 16×16×16 biome storage).
-fn biome_at(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> u16 {
+fn biome_at(ctx: &impl LevelAccess, pos: BlockPos) -> u16 {
     ctx.world()
         .biome_at(pos)
         .unwrap_or_else(|| mc_data::synced::biome_id("minecraft:plains").expect("plains biome"))
@@ -335,9 +348,9 @@ fn biome_at(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> u16 {
 /// can draw while the level stays borrowed, then written back so one
 /// stream spans every event exactly like the single `Level.random`
 /// instance (bone-meal success rolls and growth draws share it).
-fn with_level_random<R>(
-    ctx: &mut LevelCtx<'_>,
-    f: impl FnOnce(&mut LevelCtx<'_>, &mut RandomSource) -> R,
+fn with_level_random<L: LevelAccess, R>(
+    ctx: &mut L,
+    f: impl FnOnce(&mut L, &mut RandomSource) -> R,
 ) -> R {
     let mut random = RandomSource::Legacy(ctx.world_ticks_mut().random);
     let out = f(ctx, &mut random);
@@ -350,7 +363,7 @@ fn with_level_random<R>(
 /// `FluidState.createLegacyBlock` (`Level.removeBlock`,
 /// `Level`; `TreeGrower`): the water block when the
 /// cell is water, else air.
-fn fluid_legacy_block(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> BlockState {
+fn fluid_legacy_block(ctx: &impl LevelAccess, pos: BlockPos) -> BlockState {
     if fluid_state_of(ctx.get_block(pos)).is_water() {
         mc_data::block::Block::from_name("minecraft:water")
             .map(|b| b.default_state())
@@ -556,7 +569,7 @@ impl TreeGrower {
 /// are captured for the restore.
 fn find_two_by_two(
     state: BlockState,
-    ctx: &crate::level_ctx::LevelCtx<'_>,
+    ctx: &impl LevelAccess,
     pos: BlockPos,
 ) -> Option<(i32, i32, [(BlockPos, BlockState); 4])> {
     let block = state.block();
@@ -576,7 +589,7 @@ fn find_two_by_two(
 
 /// `TreeGrower.hasFlowers` (`TreeGrower`): any
 /// `BlockTags.FLOWERS` state in the 5×3×5 box around the sapling.
-fn has_flowers(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> bool {
+fn has_flowers(ctx: &impl LevelAccess, pos: BlockPos) -> bool {
     for y in -1..=1 {
         for z in -2..=2 {
             for x in -2..=2 {
@@ -592,23 +605,36 @@ fn has_flowers(ctx: &crate::level_ctx::LevelCtx<'_>, pos: BlockPos) -> bool {
 
 /// `SaplingBlock.advanceTree`'s `TreeGrower.growTree` arm
 /// (`SaplingBlock`) — the `LevelAccess::grow_tree` host hook.
-pub fn grow_tree(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: BlockPos, state: BlockState) -> bool {
-    let Some(grower) = grower_for(state.block().name()) else {
-        return false;
-    };
-    grow_tree_with(ctx, grower, pos, state)
+pub fn grow_tree(ctx: &mut LevelCtx<'_>, pos: BlockPos, state: BlockState) -> bool {
+    let data = ctx.level().worldgen_data.clone();
+    let worldgen = ctx.level().worldgen.clone();
+    grow_tree_in(ctx, pos, state, &worldgen, data.feature_registry())
+}
+
+/// Run growth through the supplied level's own writes, drops, ticks and RNG.
+pub fn grow_tree_in(
+    ctx: &mut impl LevelAccess,
+    pos: BlockPos,
+    state: BlockState,
+    worldgen: &WorldgenContext,
+    registry: &FeatureRegistry,
+) -> bool {
+    let Some(grower) = grower_for(state.block().name()) else { return false };
+    grow_tree_with(ctx, grower, pos, state, worldgen, registry)
 }
 
 /// `AzaleaBlock.performBonemeal` (`AzaleaBlock`):
 /// `TreeGrower.AZALEA.growTree(level, generator, pos, state, random)`.
 pub fn azalea_bonemeal(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: BlockPos, state: BlockState) -> bool {
-    grow_tree_with(ctx, &AZALEA, pos, state)
+    let data = ctx.level().worldgen_data.clone();
+    let worldgen = ctx.level().worldgen.clone();
+    grow_tree_with(ctx, &AZALEA, pos, state, &worldgen, data.feature_registry())
 }
 
 /// `TreeGrower.removeSapling` (`TreeGrower`): the cell's fluid
 /// legacy block at flag 818, which queues the client update and skips the
 /// neighbour update.
-fn remove_sapling(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: BlockPos) {
+fn remove_sapling(ctx: &mut impl LevelAccess, pos: BlockPos) {
     let empty = fluid_legacy_block(ctx, pos);
     ctx.set_block(pos, empty, 818);
 }
@@ -618,53 +644,42 @@ fn remove_sapling(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: BlockPos) {
 /// and restored with flag 260 on a declined placement), then the
 /// single-sapling path (`removeSapling`, placement, and a flag-260 restore
 /// on a declined placement).
-fn grow_tree_with(
-    ctx: &mut crate::level_ctx::LevelCtx<'_>,
+fn grow_tree_with<L: LevelAccess>(
+    ctx: &mut L,
     grower: &TreeGrower,
     pos: BlockPos,
     state: BlockState,
+    worldgen: &WorldgenContext,
+    registry: &FeatureRegistry,
 ) -> bool {
-    with_level_random(ctx, |ctx, random| {
-        let data: Arc<WorldgenData> = ctx.level().worldgen_data.clone();
-        let worldgen: WorldgenContext = ctx.level().worldgen.clone();
-        let registry = data.feature_registry();
-
-        // Mega path: `getConfiguredMegaFeature` draws before any block read.
-        if let Some(mega) = grower.mega_feature(random) {
-            if let Some(feature) = registry.configured_by_id(mega) {
-                if let Some((dx, dz, cells)) = find_two_by_two(state, ctx, pos) {
-                    for (p, _) in cells {
-                        remove_sapling(ctx, p);
-                    }
-                    let origin = offset(pos, dx, dz);
-                    let mut live = LiveLevel::new(ctx);
-                    if feature.place_configured(&mut live, &worldgen, registry, random, origin) {
-                        return true;
-                    }
-                    for (p, saved) in cells {
-                        live.ctx.set_block(p, saved, 260);
-                    }
-                    return false;
-                }
+    // Restore only after committing the feature's draws. Restoring a sapling
+    // can break unsupported neighbors, whose drops draw from the same stream.
+    let place = |ctx: &mut L, feature: &ConfiguredFeature, origin, cells: &[(BlockPos, BlockState)]| {
+        for &(p, _) in cells {
+            remove_sapling(ctx, p);
+        }
+        let grew = with_level_random(ctx, |ctx, random| {
+            feature.place_configured(&mut LiveLevel::new(ctx), worldgen, registry, random, origin)
+        });
+        if !grew {
+            for &(p, saved) in cells {
+                ctx.set_block(p, saved, 260);
             }
         }
-
-        // Single-sapling path.
-        let has_flowers = has_flowers(ctx, pos);
-        let Some(key) = grower.feature(random, has_flowers) else {
-            return false;
-        };
-        let Some(feature) = registry.configured_by_id(key) else {
-            return false;
-        };
-        remove_sapling(ctx, pos);
-        let mut live = LiveLevel::new(ctx);
-        if feature.place_configured(&mut live, &worldgen, registry, random, pos) {
-            return true;
-        }
-        live.ctx.set_block(pos, state, 260);
-        false
-    })
+        grew
+    };
+    let mega = with_level_random(ctx, |_, random| grower.mega_feature(random));
+    if let Some(feature) = mega.and_then(|key| registry.configured_by_id(key))
+        && let Some((dx, dz, cells)) = find_two_by_two(state, ctx, pos)
+    {
+        return place(ctx, feature, offset(pos, dx, dz), &cells);
+    }
+    let flowers = has_flowers(ctx, pos);
+    let single = with_level_random(ctx, |_, random| grower.feature(random, flowers));
+    let Some(feature) = single.and_then(|key| registry.configured_by_id(key)) else {
+        return false;
+    };
+    place(ctx, feature, pos, &[(pos, state)])
 }
 
 fn offset(pos: BlockPos, dx: i32, dz: i32) -> BlockPos {

@@ -463,7 +463,7 @@ fn inventory_tick(server: &mut beichen_state::ServerState, eid: i32, flat: usize
 /// `minecraft:buried_treasure_map`, `minecraft:ocean_monument_map`,
 /// `minecraft:woodland_mansion_map`, etc.; excludes empty `minecraft:map`).
 #[inline]
-pub(super) fn is_map_item(name: &str) -> bool {
+pub(crate) fn is_map_item(name: &str) -> bool {
     name == "minecraft:filled_map" || (name != "minecraft:map" && name.ends_with("_map"))
 }
 
@@ -595,6 +595,33 @@ mod tests {
         assert_eq!(h.highest(), 9, "a larger count wins");
         h.clear();
         assert_eq!(h.highest(), NONE, "empty: NONE");
+    }
+
+    #[test]
+    fn dedicated_explorer_maps_are_map_items() {
+        for name in [
+            "minecraft:filled_map",
+            "minecraft:ocean_monument_map",
+            "minecraft:woodland_mansion_map",
+            "minecraft:buried_trial_chambers_map",
+            "minecraft:jungle_pyramid_map",
+            "minecraft:swamp_hut_map",
+            "minecraft:desert_village_map",
+            "minecraft:plains_village_map",
+            "minecraft:savanna_village_map",
+            "minecraft:snowy_village_map",
+            "minecraft:taiga_village_map",
+            "minecraft:buried_treasure_map",
+            "minecraft:buried_ancient_city_map",
+            "minecraft:buried_mineshaft_map",
+            "minecraft:desert_pyramid_map",
+            "minecraft:abandoned_camp_map",
+            "minecraft:warm_ocean_ruins_map",
+        ] {
+            assert!(is_map_item(name), "{name} must be a map item");
+        }
+        assert!(!is_map_item("minecraft:map"), "the empty map creates a filled map instead");
+        assert!(!is_map_item("minecraft:paper"));
     }
 
     #[test]

@@ -612,15 +612,13 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
         mob.horizontal_collision = r.flags.horizontal;
     }
     // `Entity.checkFallDamage` (`Entity`): first add this
-    // tick's descent (`fallDistance -= (float) ya` unless in water — the
+    // tick's descent (`fallDistance -= ya` in f64 unless in water — the
     // landing tick's movement counts), then a grounded entity runs
     // `Block.fallOn` (`Block`) → `LivingEntity.causeFallDamage`
     // (`LivingEntity`) with the full distance and resets it
     // (`resetFallDistance`). The `on_climbable` branch above already zeroed
     // the distance, so climbing never damages.
-    if !in_water && r.applied.y < 0.0 {
-        e.fall_distance -= (r.applied.y as f32) as f64;
-    }
+    e.fall_distance = mc_rules::fall::accumulate_fall_distance(e.fall_distance, r.applied.y, in_water);
     let mut landing: Option<(f64, mc_data::block::BlockState, BlockPos)> = None;
     if r.on_ground {
         let fell = e.fall_distance;

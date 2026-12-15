@@ -1085,7 +1085,7 @@ pub struct PositionStep {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PositionPath {
     Linear { end: Vec3 },
-    Stepped(Vec<PositionStep>),
+    Stepped { steps: Vec<PositionStep>, start_immediately: bool },
 }
 
 impl PositionPath {
@@ -1093,7 +1093,7 @@ impl PositionPath {
     pub fn end_position(&self) -> Vec3 {
         match self {
             PositionPath::Linear { end } => *end,
-            PositionPath::Stepped(steps) => {
+            PositionPath::Stepped { steps, .. } => {
                 steps.last().map_or(Vec3::ZERO, |s| s.pos)
             }
         }
@@ -1107,13 +1107,17 @@ impl Encode for PositionPath {
                 VarInt(0).encode(out);
                 end.encode(out);
             }
-            PositionPath::Stepped(steps) => {
+            PositionPath::Stepped { steps, start_immediately } => {
                 VarInt(1).encode(out);
                 VarInt(steps.len() as i32).encode(out);
                 for s in steps {
                     s.pos.encode(out);
                     VarInt(s.tick_offset).encode(out);
                 }
+                // Trailing `startImmediately` bool (the stepped path codec
+                // writes it after the steps, unlike the move-packet VecDelta
+                // codec which reads it before them).
+                start_immediately.encode(out);
             }
         }
     }
@@ -1140,7 +1144,8 @@ impl<'a> Decode<'a> for PositionPath {
                         tick_offset: VarInt::decode(r)?.0,
                     });
                 }
-                Ok(PositionPath::Stepped(steps))
+                let start_immediately = bool::decode(r)?;
+                Ok(PositionPath::Stepped { steps, start_immediately })
             }
             // `ByIdMap.continuous(..., OutOfBoundsStrategy.ZERO)` on the type
             // maps an unknown id to `LINEAR`.

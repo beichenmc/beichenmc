@@ -13,6 +13,8 @@
 
 use mc_data::math::BlockPos;
 use mc_physics::BorderBox;
+
+pub use mc_physics::{InvertedClampRange, clamp_checked};
 use mc_protocol::packets::play_clientbound_ui as cbui;
 
 /// `WorldBorder.CLAMP_EPSILON`, `9.999999747378752E-6`: the margin `isWithinBounds(AABB)`
@@ -284,6 +286,22 @@ impl WorldBorderState {
         BlockPos::new(cx.floor() as i32, y.floor() as i32, cz.floor() as i32)
     }
 
+    /// Checked [`Self::clamp_xz_to_bounds`]: `Err` with the inverted range when
+    /// a wall pair is narrower than [`CLAMP_EPSILON`] (the domain vanilla's
+    /// `Math.clamp` rejects with `IllegalArgumentException`). Identical to the
+    /// runtime clamp on every valid range. The runtime [`Self::clamp_xz_to_bounds`]
+    /// keeps the total Mth fallback for server callers; this is for callers
+    /// (the parity probe) that must report the invalid domain instead.
+    pub fn clamp_xz_checked(&self, x: f64, z: f64) -> Result<(f64, f64), InvertedClampRange> {
+        self.bounds().clamp_xz_checked(x, z)
+    }
+
+    /// Checked [`Self::clamp_to_bounds`]; see [`Self::clamp_xz_checked`].
+    pub fn clamp_to_bounds_checked(&self, x: f64, y: f64, z: f64) -> Result<BlockPos, InvertedClampRange> {
+        let (cx, cz) = self.clamp_xz_checked(x, z)?;
+        Ok(BlockPos::new(cx.floor() as i32, y.floor() as i32, cz.floor() as i32))
+    }
+
     /// The footprint of `getCollisionShape()` (`WorldBorder`, `StaticBorderExtent.updateBox`,
     /// `MovingBorderExtent.getCollisionShape`): the walls' cells, `floor(min)` to `ceil(max)`. Everything
     /// outside this box is solid, as a `Shapes.join(INFINITY, box, ONLY_FIRST)`.
@@ -463,6 +481,54 @@ mod tests {
         }
         assert_eq!(b.size, 50.0);
         assert_eq!(b.lerp_ticks_left, 0);
+    }
+
+    /// Checked clamp edge: a border narrower than the epsilon margin inverts
+    /// the `[min, max - CLAMP_EPSILON]` range — vanilla's `Math.clamp` throws
+    /// there. The checked form rejects it with the offending bounds; the
+    /// runtime clamp stays total (min-first fallback) and never panics.
+    #[test]
+    fn checked_clamp_rejects_epsilon_inverted_range() {
+        use super::{clamp_checked, InvertedClampRange, CLAMP_EPSILON};
+        let err = clamp_checked(1000.0, 1000.0, 1000.0 - CLAMP_EPSILON).unwrap_err();
+        assert_eq!(
+            err,
+            InvertedClampRange { min: 1000.0, max: 1000.0 - CLAMP_EPSILON }
+        );
+        // A single-point range is valid and absorbs every value.
+        assert_eq!(clamp_checked(5.0, 5.0, 5.0), Ok(5.0));
+        assert_eq!(clamp_checked(9.0, 5.0, 5.0), Ok(5.0));
+        // NaN bounds never invert (Java comparison semantics); no panic.
+        assert!(clamp_checked(1.0, f64::NAN, 2.0).is_ok());
+        assert!(clamp_checked(1.0, 0.0, f64::NAN).is_ok());
+
+        // Zero-size border at (1000, 1000): walls coincide, max edge pulled in.
+        let mut b = WorldBorderState {
+            center_x: 1000.0,
+            center_z: 1000.0,
+            ..Default::default()
+        };
+        b.set_size(0.0);
+        assert_eq!(
+            b.clamp_xz_checked(1000.0, 1000.0),
+            Err(InvertedClampRange { min: 1000.0, max: 1000.0 - CLAMP_EPSILON })
+        );
+        assert!(b.clamp_to_bounds_checked(1000.0, 64.0, 1000.0).is_err());
+        // Runtime fallback: v >= min and v > max - eps, so the pulled-in max wins.
+        assert_eq!(
+            b.clamp_xz_to_bounds(1000.0, 1000.0),
+            (1000.0 - CLAMP_EPSILON, 1000.0 - CLAMP_EPSILON)
+        );
+        assert_eq!(b.clamp_to_bounds(1000.0, 64.0, 1000.0), mc_data::math::BlockPos::new(999, 64, 999));
+
+        // Valid ranges: checked and runtime clamps agree exactly.
+        let mut wide = WorldBorderState {
+            center_x: 0.0,
+            center_z: 0.0,
+            ..Default::default()
+        };
+        wide.set_size(100.0);
+        assert_eq!(wide.clamp_xz_checked(1000.0, -1000.0), Ok(wide.clamp_xz_to_bounds(1000.0, -1000.0)));
     }
 
     /// A zero-tick move is immediate: the size reaches the target at once and the size packet carries it.

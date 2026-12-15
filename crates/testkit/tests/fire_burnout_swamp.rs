@@ -15,8 +15,9 @@ fn a_fire_in_a_swamp_burns_its_neighbours_out_faster_than_on_the_plains() {
     let _client = FakeClient::connect(&mut srv, "Fire");
     srv.ensure_chunks(BlockPos::new(0, 200, 0), 2);
     srv.ensure_chunks(BlockPos::new(30, 200, 30), 2);
-    srv.cmd("fillbiome -4 200 -4 4 200 4 minecraft:swamp");
-    srv.cmd("fillbiome 26 200 26 34 200 34 minecraft:plains");
+    // 26.4 stores biomes per block, not in quart cells. Paint the fire's own layer.
+    srv.cmd("fillbiome -4 201 -4 4 201 4 minecraft:swamp");
+    srv.cmd("fillbiome 26 201 26 34 201 34 minecraft:plains");
 
     let ctx = srv.server.level_ctx(LevelId::OVERWORLD);
     let in_swamp = fire::increased_burnout_at(&ctx, BlockPos::new(0, 201, 0));

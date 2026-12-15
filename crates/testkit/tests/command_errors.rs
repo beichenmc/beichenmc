@@ -6,8 +6,7 @@
 
 use beichen_testkit::{FakeClient, TestServer};
 
-/// `(command, reply)`: every reply was captured from a vanilla 26.2 dedicated server over RCON
-/// on 2026-10-25.
+/// `(command, reply)`: vanilla RCON captures with the 26.4 time and game-mode grammar.
 const CASES: &[(&str, &str)] = &[
     // `dispatcherUnknownCommand`: no root literal (cursor 0), or an incomplete line (cursor at the end).
     ("foo", "Unknown or incomplete command. See below for errorfoo<--[HERE]"),
@@ -34,15 +33,15 @@ const CASES: &[(&str, &str)] = &[
     ("time rate 5x", "Expected whitespace to end one argument, but found trailing data...ime rate 5x<--[HERE]"),
     ("xp set @s 5x", "Expected whitespace to end one argument, but found trailing data...p set @s 5x<--[HERE]"),
     // `TimeArgument`: number errors at the start, unit and minimum errors after the unit.
-    ("time add abc", "Expected floattime add abc<--[HERE]"),
+    ("time add abc", "Expected doubletime add abc<--[HERE]"),
     ("time add 10x", "Invalid unit...me add 10x<--[HERE]"),
     ("time add 5x5", "Invalid unit...me add 5x5<--[HERE]"),
     ("weather rain 10x", "Invalid unit...r rain 10x<--[HERE]"),
     ("weather rain -1", "The tick count must not be less than 1: found -1...er rain -1<--[HERE]"),
     // `GameModeArgument`: after the word.
-    ("gamemode flying", "Unknown game mode: flying...ode flying<--[HERE]"),
-    ("gamemode flying @a", "Unknown game mode: flying...ode flying @a<--[HERE]"),
-    ("defaultgamemode flying", "Unknown game mode: flying...ode flying<--[HERE]"),
+    ("gamemode flying", "Unknown game mode 'flying'...ode flying<--[HERE]"),
+    ("gamemode flying @a", "Unknown game mode 'flying'...ode flying @a<--[HERE]"),
+    ("defaultgamemode flying", "Unknown game mode 'flying'...ode flying<--[HERE]"),
     // `ResourceArgument`: `(id, registry)`, the id namespaced, the cursor after the identifier.
     ("time query daytime", "Can't find element 'minecraft:daytime' of type 'minecraft:timeline'...ry daytime<--[HERE]"),
     ("time query Day", "Can't find element 'minecraft:' of type 'minecraft:timeline'...ime query Day<--[HERE]"),

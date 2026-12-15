@@ -101,7 +101,7 @@ GRIND_ITEMS = ['minecraft:diamond_sword', 'minecraft:iron_pickaxe', 'minecraft:g
                'minecraft:diamond_helmet', 'minecraft:elytra', 'minecraft:bow', 'minecraft:stick',
                'minecraft:carrot', 'minecraft:enchanted_book', 'minecraft:book', 'minecraft:shield']
 GRIND_ENCHANTS = ANVIL_ENCHANTS[:22] + ['minecraft:vanishing_curse', 'minecraft:binding_curse']
-EN_US = json.loads((Path(__file__).resolve().parents[2] / 'crates' / 'data' / 'assets' / 'en_us.json').read_text(encoding='utf-8'))
+EN_US = json.loads((oracle.DATA_DIR / 'data' / 'en_us.json').read_text(encoding='utf-8'))
 TABLE_BLOCKERS = ['minecraft:stone', 'minecraft:glass', 'minecraft:short_grass', 'minecraft:tinted_glass',
                   'minecraft:iron_bars', 'minecraft:torch']
 MENU_OPS = ['table', 'anvil', 'grindstone']

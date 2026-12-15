@@ -43,6 +43,7 @@ const FLAG_COMPRESSION = 2;
 const PLAY_CB = {
   ADD_ENTITY: 1,
   ADD_ENTITY_MOTION: 2,
+  BLOCK_CHANGED_ACK: 5,
   BLOCK_UPDATE: 9,
   CHUNK_BATCH_FINISHED: 12,
   DAMAGE_EVENT: 26,
@@ -54,6 +55,7 @@ const PLAY_CB = {
   LOGIN: 51,
   MOVE_ENTITY_POS: 55,
   MOVE_ENTITY_POS_ROT: 56,
+  REMOVE_ENTITIES: 79,
   PLAYER_CHAT: 67,
   PLAYER_INFO_UPDATE: 72,
   PLAYER_POSITION: 74,
@@ -71,10 +73,12 @@ const PLAY_SB = {
   CLIENT_TICK_END: 13,
   KEEP_ALIVE: 28,
   MOVE_PLAYER_POS: 30,
+  MOVE_PLAYER_ROT: 32,
   PLAYER_ACTION: 41,
   PLAYER_LOADED: 44,
   SET_CARRIED_ITEM: 54,
   USE_ITEM_ON: 66,
+  USE_ITEM: 67,
 };
 
 export function encodeVarInt(val) {
@@ -148,6 +152,19 @@ export function decodeBlockPos(buf, offset = 0) {
   return { x, y, z };
 }
 
+// VecDeltaCodec.decode against the known base (mirrors the Rust testkit
+// client): a zero axis keeps the base exactly; a non-zero axis steps from
+// the base's 1/4096 quantization.
+function applyVecDelta(ent, xa, ya, za) {
+  const axes = ['x', 'y', 'z'];
+  const deltas = [xa, ya, za];
+  for (let i = 0; i < 3; i++) {
+    if (deltas[i] !== 0) {
+      ent[axes[i]] = (Math.round(ent[axes[i]] * 4096.0) + deltas[i]) / 4096.0;
+    }
+  }
+}
+
 export class Java263Client extends EventEmitter {
   constructor({ host = '127.0.0.1', port = 25565, username = 'DualJava' } = {}) {
     super();
@@ -175,6 +192,7 @@ export class Java263Client extends EventEmitter {
     this.equipmentUpdates = [];
     this.health = 20.0;
     this.actionSeq = 1;
+    this.ackedActionSeq = -1;
     this.errors = [];
     this.closed = false;
   }
@@ -375,6 +393,10 @@ export class Java263Client extends EventEmitter {
       this.parsePlayerInfoUpdate(body);
     } else if (id === PLAY_CB.ADD_ENTITY) {
       this.parseAddEntity(body);
+    } else if (id === PLAY_CB.BLOCK_CHANGED_ACK) {
+      const seq = decodeVarInt(body, 0);
+      if (!seq || seq.nextOffset !== body.length) throw new Error('invalid block action acknowledgement');
+      this.ackedActionSeq = seq.value;
     } else if (id === PLAY_CB.BLOCK_UPDATE) {
       this.blockUpdates++;
       if (body.length >= 9) {
@@ -384,6 +406,25 @@ export class Java263Client extends EventEmitter {
       }
     } else if (id === PLAY_CB.SECTION_BLOCKS_UPDATE) {
       this.blockUpdates++;
+      // Multiple edits in a section arrive together, not as BLOCK_UPDATEs.
+      const section = body.readBigUInt64BE(0);
+      const x = Number(BigInt.asIntN(22, section >> 42n)) * 16;
+      const z = Number(BigInt.asIntN(22, section >> 20n)) * 16;
+      const y = Number(BigInt.asIntN(20, section)) * 16;
+      const count = decodeVarInt(body, 8);
+      if (!count || count.value < 0 || count.value > 4096) throw new Error('invalid section update count');
+      let offset = count.nextOffset;
+      for (let i = 0; i < count.value; i++) {
+        // The wire VarLong holds a u16 block-state id and 12 local bits.
+        const entry = decodeVarInt(body, offset);
+        if (!entry || entry.value < 0) throw new Error('invalid section block update');
+        offset = entry.nextOffset;
+        const packed = entry.value;
+        this.blockUpdateList.push({
+          x: x + ((packed >>> 8) & 15), y: y + (packed & 15),
+          z: z + ((packed >>> 4) & 15), state: packed >>> 12,
+        });
+      }
     } else if (id === PLAY_CB.HURT_ANIMATION || id === PLAY_CB.DAMAGE_EVENT) {
       const eid = decodeVarInt(body, 0);
       if (eid) {
@@ -399,23 +440,84 @@ export class Java263Client extends EventEmitter {
         this.equipmentUpdates.push({ entityId: eid.value, ts: Date.now() });
       }
     } else if (id === PLAY_CB.MOVE_ENTITY_POS || id === PLAY_CB.MOVE_ENTITY_POS_ROT) {
+      // 26.4 ClientboundMoveEntityPacket: VarInt id | VarInt properties
+      // (onGround | stepCount<<1) | VecDelta. Linear VecDelta is 3x i16;
+      // stepped is bool startImmediately + per-step (VarInt ticks, 3x i16),
+      // each step relative to the previous position (VecDeltaCodec base).
       const eid = decodeVarInt(body, 0);
-      if (eid && eid.nextOffset + 6 <= body.length) {
+      const props = eid ? decodeVarInt(body, eid.nextOffset) : null;
+      if (eid && props) {
         const ent = this.entities.get(eid.value);
         if (ent) {
-          ent.x += body.readInt16BE(eid.nextOffset) / 4096.0;
-          ent.y += body.readInt16BE(eid.nextOffset + 2) / 4096.0;
-          ent.z += body.readInt16BE(eid.nextOffset + 4) / 4096.0;
+          const stepCount = props.value >>> 1;
+          let off = props.nextOffset;
+          const deltas = [];
+          let ok = true;
+          if (stepCount === 0) {
+            if (off + 6 > body.length) ok = false;
+            else deltas.push([body.readInt16BE(off), body.readInt16BE(off + 2), body.readInt16BE(off + 4)]);
+          } else {
+            if (off >= body.length) ok = false;
+            else {
+              off += 1; // startImmediately bool
+              for (let i = 0; i < stepCount && ok; i++) {
+                const ticks = decodeVarInt(body, off);
+                if (!ticks || ticks.nextOffset + 6 > body.length) ok = false;
+                else {
+                  off = ticks.nextOffset;
+                  deltas.push([body.readInt16BE(off), body.readInt16BE(off + 2), body.readInt16BE(off + 4)]);
+                  off += 6;
+                }
+              }
+            }
+          }
+          if (ok) {
+            for (const [xa, ya, za] of deltas) {
+              applyVecDelta(ent, xa, ya, za);
+            }
+          }
         }
       }
     } else if (id === PLAY_CB.ENTITY_POSITION_SYNC) {
+      // 26.4: VarInt id | PositionPath | f32 yRot | f32 xRot | f32 yHeadRot | bool.
+      // PositionPath: VarInt type (0 linear: Vec3 end | 1 stepped: VarInt count,
+      // steps of Vec3+VarInt tickOffset, trailing bool startImmediately).
       const eid = decodeVarInt(body, 0);
-      if (eid && eid.nextOffset + 24 <= body.length) {
-        const ent = this.entities.get(eid.value);
-        if (ent) {
-          ent.x = body.readDoubleBE(eid.nextOffset);
-          ent.y = body.readDoubleBE(eid.nextOffset + 8);
-          ent.z = body.readDoubleBE(eid.nextOffset + 16);
+      const ent = eid ? this.entities.get(eid.value) : null;
+      const type = eid ? decodeVarInt(body, eid.nextOffset) : null;
+      if (ent && type) {
+        let off = type.nextOffset;
+        if (type.value === 1) {
+          const count = decodeVarInt(body, off);
+          if (count && count.value > 0) {
+            off = count.nextOffset;
+            let end = null;
+            let ok = true;
+            for (let i = 0; i < count.value && ok; i++) {
+              if (off + 24 > body.length) { ok = false; break; }
+              end = { x: body.readDoubleBE(off), y: body.readDoubleBE(off + 8), z: body.readDoubleBE(off + 16) };
+              off += 24;
+              const tickOffset = decodeVarInt(body, off);
+              if (!tickOffset) ok = false;
+              else off = tickOffset.nextOffset;
+            }
+            if (ok && end) { ent.x = end.x; ent.y = end.y; ent.z = end.z; }
+          }
+        } else if (off + 24 <= body.length) {
+          ent.x = body.readDoubleBE(off);
+          ent.y = body.readDoubleBE(off + 8);
+          ent.z = body.readDoubleBE(off + 16);
+        }
+      }
+    } else if (id === PLAY_CB.REMOVE_ENTITIES) {
+      const count = decodeVarInt(body, 0);
+      if (count) {
+        let off = count.nextOffset;
+        for (let i = 0; i < count.value; i++) {
+          const rid = decodeVarInt(body, off);
+          if (!rid) break;
+          this.entities.delete(rid.value);
+          off = rid.nextOffset;
         }
       }
     } else if (id === PLAY_CB.SYSTEM_CHAT || id === PLAY_CB.PLAYER_CHAT || id === PLAY_CB.DISGUISED_CHAT) {
@@ -480,6 +582,17 @@ export class Java263Client extends EventEmitter {
     });
   }
 
+  rotate(yaw, pitch, onGround = true) {
+    // Both flags share one byte. Vanilla rejects even a single extra byte.
+    const body = Buffer.alloc(9);
+    body.writeFloatBE(yaw, 0);
+    body.writeFloatBE(pitch, 4);
+    body[8] = onGround ? 1 : 0;
+    this.sendPacket(PLAY_SB.MOVE_PLAYER_ROT, body);
+    this.yaw = yaw;
+    this.pitch = pitch;
+  }
+
   move(dx, dy, dz, onGround = true) {
     this.pos.x += dx;
     this.pos.y += dy;
@@ -508,6 +621,15 @@ export class Java263Client extends EventEmitter {
 
   attack(entityId) {
     this.sendPacket(PLAY_SB.ATTACK, encodeVarInt(entityId));
+  }
+
+  useItem(hand = 0) {
+    const rotation = Buffer.allocUnsafe(8);
+    rotation.writeFloatBE(this.yaw, 0);
+    rotation.writeFloatBE(this.pitch, 4);
+    this.sendPacket(PLAY_SB.USE_ITEM, Buffer.concat([
+      encodeVarInt(hand), encodeVarInt(this.actionSeq++), rotation,
+    ]));
   }
 
   placeBlock(x, y, z, face = 1, hand = 0) {

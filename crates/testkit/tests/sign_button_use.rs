@@ -148,6 +148,7 @@ fn button_hold_and_click_sound_follow_their_block_set() {
         "minecraft:crimson_button",
         "minecraft:warped_button",
         "minecraft:bamboo_button",
+        "minecraft:poplar_button",
     ] {
         assert_eq!(misc::button_ticks_to_stay_pressed(name), 30, "{name}");
     }
@@ -177,6 +178,10 @@ fn button_hold_and_click_sound_follow_their_block_set() {
     assert_eq!(
         misc::button_click_sound("minecraft:oak_button", false),
         "minecraft:block.wooden_button.click_off"
+    );
+    assert_eq!(
+        misc::button_click_sound("minecraft:poplar_button", true),
+        "minecraft:block.wooden_button.click_on"
     );
 }
 

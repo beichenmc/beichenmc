@@ -335,7 +335,7 @@ struct ProjectileConfig {
 fn projectile_config(name: &str) -> Option<ProjectileConfig> {
     let default = ProjectileConfig { scale: 0.7, offset: Vec3::new(0.0, 0.1, 0.0), uncertainty: 6.0, power: 1.1, event: 1002, charge: false };
     Some(match name {
-        "minecraft:arrow" | "minecraft:tipped_arrow" | "minecraft:spectral_arrow" | "minecraft:snowball" | "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => default,
+        "minecraft:arrow" | "minecraft:tipped_arrow" | "minecraft:spectral_arrow" | "minecraft:snowball" | "minecraft:ice_ball" | "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => default,
         // `ThrowablePotionItem`, `ExperienceBottleItem`: half the uncertainty, 1.25x the power.
         "minecraft:splash_potion" | "minecraft:lingering_potion" | "minecraft:experience_bottle" => {
             ProjectileConfig { uncertainty: 3.0, power: 1.375, ..default }
@@ -393,6 +393,7 @@ fn projectile_entity(name: &str, stack: &ItemStack) -> EntData {
             }
         }
         "minecraft:snowball" => throwable(ThrowableKind::Snowball),
+        "minecraft:ice_ball" => throwable(ThrowableKind::IceBall),
         "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg" => throwable(ThrowableKind::Egg),
         "minecraft:experience_bottle" => throwable(ThrowableKind::ThrownExpBottle),
         // `ThrowablePotionItem.asProjectile` → each subclass's `createPotion`
@@ -1398,14 +1399,13 @@ pub fn dispense_from(server: &mut beichen_state::ServerState, level: LevelId, po
     let Some(be) = be else { return };
     let mut items = items_from_be(&be, SIZE);
     let Some(slot) = random_slot(&items, &mut server.level_mut(level).world_ticks.random) else {
-        // `levelEvent(1001)` (`DispenserBlock`, `DropperBlock`); only the dispenser also fires
-        // `gameEvent(BLOCK_ACTIVATE)`.
+        // `levelEvent(1001)` (`DispenserBlock`, `DropperBlock`), then
+        // `gameEvent(BLOCK_ACTIVATE)` for both (26.4 oracle evidence: an
+        // empty dropper posts it too).
         broadcast_level_event(server, level, 1001, pos, 0);
-        if !dropper {
-            server
-                .level_ctx(level)
-                .game_event_at(GameEvent::BLOCK_ACTIVATE, pos, GameEventCtx::of_state(Some(state)));
-        }
+        server
+            .level_ctx(level)
+            .game_event_at(GameEvent::BLOCK_ACTIVATE, pos, GameEventCtx::of_state(Some(state)));
         return;
     };
     let stack = items[slot].clone();

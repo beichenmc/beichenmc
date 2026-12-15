@@ -89,6 +89,62 @@ fn a_powered_activator_rail_primes_a_tnt_cart() {
     assert!((0..=80).contains(&f), "primed by the activator rail: fuse {f}");
 }
 
+/// Tick until `eid` is gone (removed), bounded so a cart that never
+/// detonates fails the caller's assertions instead of hanging the suite.
+fn tick_until_gone(srv: &mut TestServer, eid: i32, max_ticks: usize) {
+    for _ in 0..max_ticks {
+        if srv.server.entity_of(eid).is_none_or(|e| e.removed) {
+            return;
+        }
+        srv.tick_n(1);
+    }
+}
+
+/// `MinecartTNT.explode` (`MinecartTNT`) while primed: the entity-based
+/// calculator spares rails and the blocks under them, while ordinary stone
+/// in the same blast still breaks (hunt40 `tnt_tracks`).
+#[test]
+fn a_primed_tnt_cart_spares_its_rails_and_their_supports() {
+    let (mut srv, _c) = boot();
+    srv.cmd("fill 4 201 -2 4 201 2 minecraft:rail");
+    powered_activator(&mut srv, 4, 0);
+    srv.tick_n(2);
+    place(&mut srv, BlockPos::new(6, 201, 0), "minecraft:stone", &[]);
+    place(&mut srv, BlockPos::new(2, 201, 0), "minecraft:stone", &[]);
+    let cart = srv.summon("minecraft:tnt_minecart", 4.5, 201.1, 0.5, "{}");
+    tick_until_gone(&mut srv, cart, 150);
+    assert!(
+        srv.server.entity_of(cart).is_none_or(|e| e.removed),
+        "the primed cart detonated"
+    );
+    assert_eq!(block_at(&srv, 4, 201, 0), "minecraft:activator_rail", "activator rail survives");
+    assert_eq!(block_at(&srv, 4, 201, 1), "minecraft:rail", "plain rail survives");
+    assert_eq!(block_at(&srv, 4, 201, -1), "minecraft:rail", "plain rail survives");
+    assert_eq!(block_at(&srv, 4, 200, 1), "minecraft:stone", "support under a rail survives");
+    assert_eq!(block_at(&srv, 4, 200, 0), "minecraft:redstone_block", "block under the activator rail survives");
+    assert_eq!(block_at(&srv, 6, 201, 0), "minecraft:air", "ordinary nearby stone is destroyed");
+    assert_eq!(block_at(&srv, 2, 201, 0), "minecraft:air", "ordinary nearby stone is destroyed");
+}
+
+/// Negative control: an ordinary primed TNT block explosion uses the plain
+/// TNT calculator, so the same track is destroyed — rail preservation is
+/// specific to the primed minecart, not a global rail immunity.
+#[test]
+fn a_primed_tnt_block_still_destroys_rails() {
+    let (mut srv, _c) = boot();
+    srv.cmd("fill 4 201 -2 4 201 2 minecraft:rail");
+    powered_activator(&mut srv, 4, 0);
+    srv.tick_n(2);
+    let tnt = srv.summon("minecraft:tnt", 4.5, 201.2, 0.5, "{fuse:1s,Motion:[0.0d,0.0d,0.0d]}");
+    tick_until_gone(&mut srv, tnt, 30);
+    assert!(
+        srv.server.entity_of(tnt).is_none_or(|e| e.removed),
+        "the primed TNT detonated"
+    );
+    assert_eq!(block_at(&srv, 4, 201, 0), "minecraft:air", "ordinary TNT destroys the activator rail");
+    assert_eq!(block_at(&srv, 4, 201, 1), "minecraft:air", "ordinary TNT destroys the rail");
+}
+
 // ---------------------------------------------------------------------------
 // R6-20: only pushable entities board a rideable cart
 // ---------------------------------------------------------------------------

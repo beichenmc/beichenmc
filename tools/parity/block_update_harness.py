@@ -48,6 +48,7 @@ class Facts:
         facts = json.loads((Path(resources) / 'facts.json').read_text())
         self.states = facts['states']
         self.defaults = facts['defaults']
+        self.fuel = frozenset(facts['fuel'])
         self.by_block = {}
         for index, state in enumerate(self.states):
             self.by_block.setdefault(state[0], []).append(index)
@@ -165,8 +166,8 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
                 trace_divergences.append(f'{round_dir}: {error}')
         left = oracle.split_cases((round_dir / 'oracle.txt').read_text(encoding='utf-8', errors='replace'))
         right = oracle.split_cases((round_dir / 'probe.txt').read_text(encoding='utf-8', errors='replace'))
-        if len(left) != len(right):
-            raise SystemExit(f'{len(left)} oracle cases, {len(right)} probe cases in {round_dir}')
+        if len(left) != len(round_cases) or len(right) != len(round_cases):
+            raise SystemExit(f'{len(round_cases)} inputs, {len(left)} oracle cases, {len(right)} probe cases in {round_dir}')
         for case, a, b in zip(round_cases, left, right):
             if a and a[0].startswith('error'):
                 oracle_errors.setdefault(a[0], []).append(case)
@@ -210,7 +211,8 @@ def execute(name, cases, args, facts, group=None, unit='blocks', sink=None):
         'blocks': {block: [[case, a, b] for case, a, b in entries[:int(os.environ.get('BLOCK_DIFF_CAP', '5'))]] for block, entries in groups.items()},
         'rng_trace_divergences': trace_divergences,
     }))
-    return total + (1 if trace_divergences and not total else 0)
+    # An oracle failure or an unmapped state is unverified, not a match.
+    return total + skipped + (1 if trace_divergences and not total else 0)
 
 
 def split_cases(text, ignore):

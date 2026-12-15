@@ -48,6 +48,6 @@ fn a_parched_refuses_weakness() {
 }
 #[test]
 fn a_cow_takes_poison_as_the_control() {
-    // A cow is not in `minecraft:ignores_poison_and_regen` (the undead are), so it shows the helper can report `true`.
+    // A cow is not in `minecraft:immune_to_poison`.
     assert!(takes_effect("cow", "minecraft:poison"), "a cow is not refused POISON");
 }

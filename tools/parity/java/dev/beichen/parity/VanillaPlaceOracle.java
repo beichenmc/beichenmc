@@ -40,6 +40,14 @@ public final class VanillaPlaceOracle {
     static final class Placer extends Player {
         static boolean sneaking;
         static boolean creative;
+        static boolean gamemaster;
+
+        /** The placer's permission set: gamemaster only when the case grants it. */
+        @Override public net.minecraft.server.permissions.PermissionSet permissions() {
+            return gamemaster
+                ? net.minecraft.server.permissions.LevelBasedPermissionSet.GAMEMASTER
+                : net.minecraft.server.permissions.LevelBasedPermissionSet.forLevel(net.minecraft.server.permissions.PermissionLevel.byId(0));
+        }
 
         private Placer() {
             super(null, null);
@@ -91,6 +99,7 @@ public final class VanillaPlaceOracle {
         Placer p = VanillaBlockUpdateOracle.make(Placer.class);
         Placer.sneaking = f.get("sneak").getAsBoolean();
         Placer.creative = f.get("creative").getAsBoolean();
+        Placer.gamemaster = f.has("op") && f.get("op").getAsBoolean();
         double x = at.get(0).getAsDouble(), y = at.get(1).getAsDouble(), z = at.get(2).getAsDouble();
         // Player.getDimensions: 0.6 x 1.8, or 1.5 tall while sneaking (`Player`).
         double h = Placer.sneaking ? 1.5 : 1.8;
@@ -104,6 +113,13 @@ public final class VanillaPlaceOracle {
         // `EntityGetter.isUnobstructed` only counts entities whose `blocksBuilding` field is set (`EntityGetter`); the
         // `LivingEntity` constructor sets it (`LivingEntity`), which the allocated placer skips.
         VanillaBlockUpdateOracle.set(Entity.class, p, "blocksBuilding", true);
+        // The allocated placer has no abilities; `Player.canUseGameMasterBlocks`
+        // (read on the placement path) NPEs without one, as every other
+        // oracle's allocated player sets. `mayBuild` keeps its constructor
+        // default; `instabuild` mirrors the creative flag.
+        net.minecraft.world.entity.player.Abilities abilities = new net.minecraft.world.entity.player.Abilities();
+        abilities.instabuild = Placer.creative;
+        VanillaBlockUpdateOracle.set(Player.class, p, "abilities", abilities);
         return p;
     }
 

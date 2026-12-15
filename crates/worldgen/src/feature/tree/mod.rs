@@ -483,10 +483,12 @@ static TREE_BLOCK_TABLE: std::sync::LazyLock<TreeBlockTable> = std::sync::LazyLo
         let is_leaves = leaves_bits.is_some_and(|b| mc_data::tags::bitset_contains(b, blk.0));
         let is_vine = blk.name() == "minecraft:vine";
         let prevents = prevent_bits.is_some_and(|b| mc_data::tags::bitset_contains(b, blk.0));
-        let own_dist = state
-            .property("distance")
-            .and_then(|d| d.parse::<i8>().ok())
-            .unwrap_or(-1);
+        // Scaffolding's unrelated stability property also spells "distance".
+        let own_dist = if is_leaves {
+            state.property("distance").and_then(|d| d.parse::<i8>().ok()).unwrap_or(-1)
+        } else {
+            -1
+        };
         let opt_dist = if prevents { 0 } else { own_dist };
         let leaf_group = if own_dist >= 1 {
             let group_idx = leaf_variants.len() as u16;
@@ -590,6 +592,17 @@ fn update_leaves_with(
                 .expect("bucket is non-empty");
             if bounds.is_inside(pos) {
                 if smallest_distance != 0 {
+                    // Two adjacent leaves can both be next to a log. The first
+                    // queues its neighbor again at distance two before that
+                    // neighbor's distance-one entry is popped. Never overwrite
+                    // a finalized shortest path with that stale queue entry.
+                    if shape.is_full(
+                        (pos.x - bounds.min.x) as usize,
+                        (pos.y - bounds.min.y) as usize,
+                        (pos.z - bounds.min.z) as usize,
+                    ) {
+                        continue;
+                    }
                     let state = level.get_block_state(pos);
                     // `setBlockKnownShape(level, pos, state.setValue(DISTANCE, smallestDistance))`
                     let entry = table.entries[state.0 as usize];
@@ -732,6 +745,9 @@ fn update_shape(
     scheduled: &mut Vec<BlockPos>,
 ) -> BlockState {
     let _ = random;
+    if let Some(updated) = level.live_tree_shape(pos, state, direction, neighbor_pos, neighbor_state) {
+        return updated;
+    }
     let entry = tree_block_entry(state);
     if entry.is_vine() {
         return vine_update_shape(level, pos, state, direction);
@@ -956,6 +972,24 @@ mod vine_shape_tests {
 
     fn stone() -> BlockState {
         crate::feature::blocks::block("minecraft:stone")
+    }
+
+    #[test]
+    fn adjacent_leaves_keep_the_shortest_path_to_parallel_logs() {
+        let mut level = Cells::default();
+        let logs = [BlockPos::new(0, 64, 0), BlockPos::new(1, 64, 0)];
+        let leaf = crate::feature::blocks::block("minecraft:mangrove_leaves");
+        for x in 0..=1 {
+            level.0.insert((x, 64, 0), crate::feature::blocks::block("minecraft:mangrove_log"));
+            level.0.insert((x, 65, 0), leaf);
+            level.0.insert((x, 66, 0), leaf);
+        }
+        let bounds = BoundingBox { min: logs[0], max: BlockPos::new(1, 66, 0) };
+        update_leaves(&mut level, &bounds, &logs, &[], &[]);
+        for x in 0..=1 {
+            assert_eq!(level.0[&(x, 65, 0)].property("distance"), Some("1"));
+            assert_eq!(level.0[&(x, 66, 0)].property("distance"), Some("2"));
+        }
     }
 
     fn vine(faces: &[&str]) -> BlockState {

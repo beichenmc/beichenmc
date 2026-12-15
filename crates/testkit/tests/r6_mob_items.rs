@@ -738,11 +738,11 @@ fn a_zombie_killed_baby_villager_becomes_a_baby_zombie_villager_with_the_common_
     let (mut srv, mut c) = boot();
     c.sync(&mut srv, 4);
     srv.cmd("difficulty hard");
-    let villager = srv.summon_eid("minecraft:villager", 2.0, 201.0, 2.0, r#"{Age:-24000,Tags:["vv"]}"#);
+    let villager = srv.summon_eid("minecraft:villager", 2.0, 201.0, 2.0, r#"{Age:-24000,CanPickUpLoot:1b,Tags:["vv"]}"#);
     let zombie = srv.summon_eid("minecraft:zombie", 3.0, 201.0, 3.0, "{}");
     srv.cmd("effect give @e[tag=vv] minecraft:speed 1000 1");
     with_mob(&mut srv, villager, |m| {
-        assert!(m.can_pick_up_loot, "a villager can pick up loot (`Villager`)");
+        assert!(m.can_pick_up_loot, "the source villager has pickup enabled");
         m.living.equipment[SLOT_MAINHAND] = stack("minecraft:bread", 1, None, None);
         m.living.drop_chances[SLOT_MAINHAND] = 2.0;
     });

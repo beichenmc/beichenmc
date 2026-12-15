@@ -58,7 +58,7 @@ fn mob_xp(entity_type: &str) -> Option<MobXp> {
 
         // `Zombie.getBaseExperienceReward` (Zombie): baby first
         // doubles `xpReward` (5 → `(int)(5 * 2.5)` = 12), then `Mob`'s.
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite"
         | "minecraft:zombie_villager" | "minecraft:zombified_piglin" => Zombie,
 
         // `Chicken.getBaseExperienceReward` (Chicken): jockeys give a
@@ -135,6 +135,7 @@ pub fn should_drop_experience(entity_type: &str, is_baby: bool) -> bool {
         "minecraft:zombie"
         | "minecraft:husk"
         | "minecraft:drowned"
+        | "minecraft:frostbite"
         | "minecraft:zombie_villager"
         | "minecraft:zombified_piglin"
         | "minecraft:hoglin"

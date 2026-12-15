@@ -199,6 +199,36 @@ def drift_case(rng):
     }
 
 
+def minecart_fall_case():
+    """Deterministic regression: a riderless minecart placed off-rail at feet y=64.0 with no
+    floor below, falling for 40 `vtick`s. The first falling tick crosses the binade at 64.0
+    (feet 64.0 - 0.04), where a center-stored position (`feet + half`) cannot represent the
+    result: the move must run on the feet value itself, fall distance included."""
+    x0, z0 = -2.5, 0.5
+    return {
+        'family': 'drift',
+        'start': [fmt(x0), fmt(STAND_Y), fmt(z0)],
+        'yaw': '0.0',
+        'pitch': '0.0',
+        'on_ground': True,
+        'gamemode': GAMEMODE_SURVIVAL,
+        'elytra': False,
+        'allow_flight': False,
+        'border': {'cx': 0.0, 'cz': 0.0, 'size': 59999968.0},
+        'vehicle': {
+            'type': 'minecart',
+            'start': [fmt(x0), fmt(STAND_Y), fmt(z0)],
+            'vel': [fmt(0.2), '0.0', '0.0'],
+            'yaw': '0.0',
+            'pitch': '0.0',
+            'on_ground': False,
+            'driverless': True,
+        },
+        'cells': [],
+        'packets': [{'kind': 'vtick'} for _ in range(40)],
+    }
+
+
 FAMILIES = [('walk', 5), ('dishonest', 3), ('water', 3), ('remount', 2), ('step', 2), ('drift', 2)]
 
 
@@ -210,6 +240,8 @@ def cases(count, seed):
     for i in range(count):
         family = wheel[i % len(wheel)]
         out.append(drift_case(rng) if family == 'drift' else case_of(rng, family))
+    # Appended after the seeded cases so existing case indices (and seeds) are unchanged.
+    out.append(minecart_fall_case())
     return out
 
 

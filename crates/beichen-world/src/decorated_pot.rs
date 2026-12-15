@@ -158,7 +158,13 @@ impl DecoratedPot {
             let mut sherds = Compound::new();
             for (side, key) in self.decorations.sides.iter().zip(SIDE_KEYS) {
                 if let Some(stack) = side {
-                    sherds.insert(key, Tag::Compound(stack_to_nbt(stack)));
+                    // A sherd is an item template. Its default count is
+                    // implicit, unlike an entry in a container inventory.
+                    let mut template = stack_to_nbt(stack);
+                    if stack.count == 1 {
+                        template.remove("count");
+                    }
+                    sherds.insert(key, Tag::Compound(template));
                 }
             }
             tag.insert(TAG_SHERDS, Tag::Compound(sherds));
@@ -288,24 +294,16 @@ impl World {
         self.decorated_pots.iter_mut().find(|(p, _)| *p == pos).map(|(_, d)| d)
     }
 
-    /// Write the live pot state into the chunk compound: `id` and the position, then
-    /// the `saveAdditional` output (the whole compound is rewritten, so no stale key
-    /// survives).
+    /// Use the same overlay as `/data get`: a consumed stack must disappear,
+    /// but components and datapack fields outside the pot codec must survive.
     pub fn persist_decorated_pot(&mut self, pos: BlockPos) {
-        let Some(pot) = self.decorated_pot(pos).cloned() else { return };
-        let id = self
-            .block_entity(pos)
-            .and_then(|t| t.get_str("id").map(|s| s.to_string()))
-            .unwrap_or_else(|| "minecraft:decorated_pot".to_string());
-        let mut tag = Compound::new();
-        tag.insert("id", Tag::String(id));
-        tag.insert("x", Tag::Int(pos.x));
-        tag.insert("y", Tag::Int(pos.y));
-        tag.insert("z", Tag::Int(pos.z));
-        for (k, v) in pot.to_nbt().iter() {
-            tag.insert(k, v.clone());
+        let state = self.block_state(pos);
+        if !is_decorated_pot(state.block().name()) {
+            return;
         }
-        self.set_block_entity(pos, tag);
+        if let Some(std::borrow::Cow::Owned(tag)) = self.live_block_entity_for_state(pos, state) {
+            self.set_block_entity(pos, tag);
+        }
     }
 
     /// Scan a freshly loaded chunk for decorated pot BEs.

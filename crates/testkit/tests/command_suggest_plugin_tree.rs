@@ -26,6 +26,21 @@ fn suggestions(srv: &TestServer, command: &str) -> Vec<String> {
 }
 
 #[test]
+fn plugin_load_completion_only_exposes_loadable_stems_to_admins() {
+    let dir = beichen_testkit::stage_empty_world().unwrap();
+    let mut srv = TestServer::with_profile_no_plugins("vanilla").expect("boot");
+    srv.server.core.config.plugins_dir = Some(dir.path().to_path_buf());
+    for name in ["example.wasm", "example.cwasm", "ex.txt", "ex bad.wasm", ".hidden.wasm"] {
+        std::fs::write(dir.path().join(name), []).unwrap();
+    }
+    assert_eq!(suggestions(&srv, "plugin load "), ["example"]);
+    assert!(suggestions(&srv, "plugin reload ").is_empty());
+    assert!(suggestions(&srv, "plugin unload ").is_empty());
+    let reply = beichen_server::command::suggest::suggest_as(&srv.server, "plugin load ", 1, 3).unwrap();
+    assert!(reply.suggestions.is_empty());
+}
+
+#[test]
 fn greedy_fallback_sibling_does_not_swallow_manifest_literals() {
     let mut srv = TestServer::with_profile("vanilla").expect("boot");
     {

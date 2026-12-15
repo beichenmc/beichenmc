@@ -901,6 +901,7 @@ fn accept_teleportation(
     };
     let level = p.level;
     p.pos = pos;
+    p.step_contact_dy = 0.0;
     p.last_good = pos;
     p.delta = Vec3::default();
     // A teleport ack resets the authoritative position under any buffered
@@ -1556,6 +1557,7 @@ pub(crate) fn move_player(
     // becomes authoritative (the sim only gates, never rewrites).
     let move_level = p.level;
     p.pos = target;
+    p.step_contact_dy = 0.0;
     p.y_rot = y_rot;
     p.x_rot = x_rot;
     p.on_ground = on_ground;
@@ -2875,8 +2877,12 @@ fn handle_move_vehicle(
                 let is_strider = mob.type_name() == "minecraft:strider";
                 if is_happy_ghast || in_water || mob.ai.state.in_water || (is_strider && in_lava) {
                     e.fall_distance = 0.0;
-                } else if client_delta.y < 0.0 {
-                    e.fall_distance -= (client_delta.y as f32) as f64;
+                } else {
+                    e.fall_distance = mc_rules::fall::accumulate_fall_distance(
+                        e.fall_distance,
+                        client_delta.y,
+                        false,
+                    );
                 }
                 if p.on_ground && !is_happy_ghast {
                     let fell = e.fall_distance;

@@ -25,6 +25,15 @@ const OFFER_NBT: &str = concat!(
 );
 
 
+/// Model a fresh trading day even when the imported world's age exceeds half a
+/// day. `/time set` changes the work schedule, not the age used by catch-up.
+fn summon_today(srv: &mut TestServer, z: i32) {
+    let now = srv.server.overworld().world_ticks.game_time();
+    let nbt = OFFER_NBT.strip_prefix('{').unwrap();
+    let out = srv.cmd(&format!("summon minecraft:villager 0 201 {z} {{LastRestock:{now}L,{nbt}"));
+    assert!(out.contains("Summoned"), "summon failed: {out}");
+}
+
 /// The level-1 variant for the career test, which measures the 1 → 2 level-up
 /// (`Villager.increaseMerchantCareer`, `Villager`). The villager
 /// holds a job site there, so `ResetProfession` cannot fire.
@@ -338,8 +347,7 @@ fn working_at_a_job_site_restocks_twice_a_day() {
     // The librarian's own job site next to it: `AcquirePoi` claims it (an
     // employed villager matches its own POI type, `VillagerProfession`).
     srv.cmd("setblock 0 201 1 minecraft:lectern");
-    let out = srv.cmd(&format!("summon minecraft:villager 0 201 2 {OFFER_NBT}"));
-    assert!(out.contains("Summoned"), "summon failed: {out}");
+    summon_today(&mut srv, 2);
     // Hold a JOB_SITE from the first tick: `ResetProfession`
     // (`ResetProfession`) strips a level-1, zero-XP profession
     // from a villager with no job site, which would re-roll these offers.
@@ -451,8 +459,7 @@ fn a_new_day_catches_up_demand_and_resets_uses() {
     srv.cmd("time set 30000");
     srv.give(N, "paper", 96);
     srv.cmd("setblock 0 201 1 minecraft:lectern");
-    let out = srv.cmd(&format!("summon minecraft:villager 0 201 2 {OFFER_NBT}"));
-    assert!(out.contains("Summoned"), "summon failed: {out}");
+    summon_today(&mut srv, 2);
     // Hold a JOB_SITE from the first tick: `ResetProfession`
     // (`ResetProfession`) strips a level-1, zero-XP profession
     // from a villager with no job site, which would re-roll these offers.
@@ -1068,8 +1075,7 @@ fn restock_waits_for_the_work_activity() {
     // re-enter the restock day logic (`Villager.shouldRestock`), so the clock
     // only moves forward.
     srv.cmd("time set 100");
-    let out = srv.cmd(&format!("summon minecraft:villager 0 201 2 {OFFER_NBT}"));
-    assert!(out.contains("Summoned"), "summon failed: {out}");
+    summon_today(&mut srv, 2);
     // Hold a JOB_SITE from the first tick: `ResetProfession`
     // (`ResetProfession`) strips a level-1, zero-XP profession
     // from a villager with no job site, which would re-roll these offers.
@@ -1129,8 +1135,7 @@ fn a_villager_that_strolled_off_walks_back_to_its_job_site_in_work() {
     // `AssignProfessionFromJobSite` adopts it inside the 2.0-block gate
     // (`AssignProfessionFromJobSite`). The villager is already a
     // librarian in `OFFER_NBT`, so the adoption keeps its offer.
-    let out = srv.cmd(&format!("summon minecraft:villager 0 201 3 {OFFER_NBT}"));
-    assert!(out.contains("Summoned"), "summon failed: {out}");
+    summon_today(&mut srv, 3);
     srv.tick_n(40);
     c.sync(&mut srv, 4);
     let (vid, _, _, first0, _) = villager_full(&srv.server);

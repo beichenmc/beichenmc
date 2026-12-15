@@ -142,7 +142,7 @@ fn zip_datapack_lifecycle_commands_alias_and_tab_completion() {
     assert_eq!(count_item_in_inv(&srv, PLAYER, "minecraft:diamond"), before + 3);
 
     // Disable using the `file/` alias -> everything unloads cleanly.
-    let disabled = srv.cmd("datapack disable file/zpack.zip");
+    let disabled = srv.cmd("datapack disable \"file/zpack.zip\"");
     assert_eq!(disabled, "Disabling data pack zpack.zip\nReloading!");
     assert!(!srv.server.core.functions.has(&"ztest:ping".parse().unwrap()));
     assert!(srv.server.core.predicates.get(&"ztest:always".parse().unwrap()).is_none());
@@ -159,7 +159,7 @@ fn zip_datapack_lifecycle_commands_alias_and_tab_completion() {
     );
 
     // Re-enable using the `file/` alias -> everything reloads cleanly.
-    let enabled = srv.cmd("datapack enable file/zpack.zip");
+    let enabled = srv.cmd("datapack enable 'file/zpack.zip'");
     assert_eq!(enabled, "Enabling data pack zpack.zip\nReloading!");
     assert!(srv.server.core.loot_tables.get("ztest:chests/reward").is_some());
     assert!(srv.server.core.functions.has(&"ztest:ping".parse().unwrap()));
@@ -297,12 +297,24 @@ fn zip_loot_overrides_blocks_mobs_chests_overlays_and_filters() {
     let dirt_pos = BlockPos::new(2, 201, 1);
     srv.cmd("setblock 2 201 1 minecraft:dirt");
     c.sync(&mut srv, 2);
-    let drops_before_dirt = ground_drops(&srv).len();
+    // Picking up the previous emerald while digging changes the number
+    // of ground stacks. Compare item totals across both locations.
+    let item_totals = |srv: &TestServer| {
+        let mut totals = std::collections::BTreeMap::new();
+        for (name, count) in ground_drops(srv) {
+            *totals.entry(name).or_insert(0) += count;
+        }
+        for stack in srv.player(PLAYER).inventory.slots.iter().filter_map(|s| s.0.as_ref()) {
+            *totals.entry(stack.item.name().to_owned()).or_insert(0) += stack.count;
+        }
+        totals
+    };
+    let drops_before_dirt = item_totals(&srv);
     c.dig(&mut srv, dirt_pos, 1);
     c.sync(&mut srv, 4);
     assert_eq!(c.block_at(dirt_pos), Some("minecraft:air"));
     assert_eq!(
-        ground_drops(&srv).len(),
+        item_totals(&srv),
         drops_before_dirt,
         "filtered dirt table should drop nothing"
     );
@@ -621,6 +633,11 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
                 "cookingtime": 100
             }"#,
         ),
+        (
+            "data/audit/tags/mob_effect/travel.json",
+            r#"{"values":["minecraft:speed","minecraft:jump_boost","minecraft:speed"]}"#,
+        ),
+        ("data/audit/tags/mob_effect/none.json", r#"{"values":[]}"#),
         // P2-15: function tag for `/schedule clear #tag`
         (
             "data/audit/function/scheduled_ping.mcfunction",
@@ -639,6 +656,20 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
 
     let en = srv.cmd("datapack enable audit_all");
     assert!(en.contains("audit_all"), "enable failed: {en}");
+
+    // 26.4 accepts a tag even in a registry with no built-in tags. Ensure
+    // applying it changes both effects, not just the command feedback.
+    let given = srv.cmd("effect give AuditTester #audit:travel 30");
+    assert_eq!(given, "Applied 2 effect(s) to AuditTester");
+    for id in ["minecraft:speed", "minecraft:jump_boost"] {
+        let query = format!("execute if data entity AuditTester active_effects[{{id:\"{id}\"}}]");
+        assert!(srv.cmd(&query).starts_with("Test passed"), "{id}");
+    }
+    assert_eq!(srv.cmd("effect clear AuditTester #audit:travel"), "Removed 2 effect(s) from AuditTester");
+    assert_eq!(srv.cmd("effect give AuditTester #audit:none"), "No effects were provided");
+    let overlay = srv.server.services.shared_net.tag_overlay().expect("tag sync");
+    let wire = overlay.registry_tags("minecraft:mob_effect").expect("effect registry");
+    assert_eq!(wire.iter().find(|(k, _)| k == "audit:travel").unwrap().1.len(), 2);
 
     // P1-01: custom block tag membership works live after reload
     let granite_id = mc_data::block::Block::from_name("minecraft:granite").unwrap().0;
@@ -743,6 +774,7 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
 
     // Clean up global overlays by disabling audit_all and reloading
     srv.cmd("datapack disable audit_all");
+    assert!(srv.cmd("effect give AuditTester #audit:travel").contains("Can't find tag"));
     assert!(
         srv.server.services.shared_net.worldgen().is_none(),
         "disabling last worldgen pack must clear worldgen overlay"

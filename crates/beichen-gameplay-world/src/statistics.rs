@@ -34,26 +34,35 @@ fn custom_stat_id(stat: &str) -> Option<i32> {
 }
 
 /// `Player.awardStat(StatType.get(value), amount)` for a registry-typed
-/// category (`Stats`). One map increment, no scan: the scoreboard
-/// criteria read the same map, so no per-tick work is needed to make an award
-/// visible.
+/// category (`Stats`). One map increment, no scan. When a
+/// `minecraft.<stat_type>:<entry>` objective exists, `ServerPlayer.awardStat`
+/// adds `amount` to its score (`Scoreboard.forAllObjectives`) — a delta, not
+/// the lifetime counter, so a late-created objective starts at the next award
+/// and a hand-set score keeps its value plus the delta.
 pub fn award_stat(server: &mut beichen_state::ServerState, player_id: i32, category: StatCategory, entry: &str, amount: i32) {
     if amount == 0 {
         return;
     }
-    // The counter increment and the objective write both need the player, so
-    // take the new total and the holder name in one borrow and drop it.
-    let Some((total, holder)) = server.players_mut().players.get_mut(&player_id).map(|p| {
+    // The common case (no objective tracks this entry) is one map increment:
+    // no holder clone, no objective-name allocation. An entry that cannot be
+    // a criterion (past the inline limit) cannot have an objective either.
+    let criteria = beichen_state::scoreboard::StatEntryName::new(entry)
+        .map(|e| beichen_state::scoreboard::Criteria::Stat(category, e));
+    let Some(criteria) = criteria.filter(|c| beichen_state::scoreboard::has_criteria(server.players(), *c)) else {
+        if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+            p.stats.award_stat(category, entry, amount);
+        }
+        return;
+    };
+    let Some(holder) = server.players_mut().players.get_mut(&player_id).map(|p| {
         p.stats.award_stat(category, entry, amount);
-        (p.stats.get_stat(category, entry), p.identity.name.clone())
+        p.identity.name.clone()
     }) else {
         return;
     };
-    // `Scoreboard.forAllObjectives` for this stat: one walk of the objective
-    // list, returning immediately when none tracks this entry (the common
-    // case), so an ordinary award costs a map increment and, only when a stat
-    // objective exists, a name clone.
-    beichen_state::scoreboard::set_stat_criteria(server.players_mut(), &holder, category, entry, total);
+    beichen_state::scoreboard::for_each_criteria(server.players_mut(), criteria, &holder, |s| {
+        s.value = s.value.wrapping_add(amount);
+    });
 }
 
 /// `Player.awardStat(Stats.ITEM_USED.get(item))` — the per-item use counter
@@ -104,16 +113,12 @@ pub fn award_item_dropped(server: &mut beichen_state::ServerState, player_id: i3
     award_stat(server, player_id, StatCategory::DROPPED, item, count);
 }
 
-/// `Player.awardStat(Stat)` — `Player` → `ServerPlayer.awardStat` →
-/// `StatsCounter.increment(this, stat, 1)` + `setValue`'s dirty mark
-/// (`StatsCounter`, `ServerStatsCounter`).
-///
-/// Vanilla marks the stat dirty and lets the client ask; nothing is pushed on
-/// award.
+/// `Player.awardStat(Stats.CUSTOM.get(stat))` — the custom-stat half of
+/// `Player.awardStat` → `ServerPlayer.awardStat`: the counter increment (and
+/// its dirty mark) plus the same delta onto any
+/// `minecraft.custom:<stat>` objective as the registry-typed categories.
 pub fn award(server: &mut beichen_state::ServerState, player_id: i32, stat: &str) {
-    if let Some(p) = server.players_mut().players.get_mut(&player_id) {
-        p.stats.award(stat, 1);
-    }
+    award_stat(server, player_id, StatCategory::CUSTOM, stat, 1);
 }
 
 /// `Player.awardStat(Stats.TALKED_TO_VILLAGER)` (`Villager`,

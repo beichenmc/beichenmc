@@ -226,12 +226,13 @@ fn clone_copies_a_dormant_tick_from_an_unpromoted_source() {
     let mut chunk = Chunk::new(cp, HeightRange::OVERWORLD);
     chunk.set_block(source, stone.default_state());
     chunk.set_block(at(65, 205, 64), stone.default_state());
-    chunk.block_ticks.push(SavedTick { name: stone.name().to_string(), pos: source, delay: 100, priority: 0 });
+    chunk.block_ticks.push(SavedTick { name: stone.name().to_string(), pos: source, delay: 100, priority: 0, extra: None });
     chunk.block_ticks.push(SavedTick {
         name: stone.name().to_string(),
         pos: at(65, 205, 64),
         delay: 100,
         priority: 0,
+        extra: None,
     });
     let world = &mut srv.server.overworld_mut().world;
     world.insert_offline_chunk(chunk);
@@ -268,6 +269,7 @@ fn clone_cannot_overwrite_a_halo_chunks_dormant_tick() {
         pos: target,
         delay: 100,
         priority: 0,
+        extra: None,
     });
     let world = &mut srv.server.overworld_mut().world;
     world.insert_offline_chunk(chunk);

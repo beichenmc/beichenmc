@@ -164,8 +164,9 @@ pub enum Criteria {
     KilledByTeam(u8),
     /// `minecraft.<stat_type>:<entry>` — a `Stat`-backed criterion
     /// (`ObjectiveCriteria.byName`'s fallback, `ObjectiveCriteria`).
-    /// The category's own counters back it, so it is read-only and needs no
-    /// per-tick sampling: an award is already the objective's value.
+    /// Writable like `dummy`: an award adds its delta to the score, so an
+    /// objective created after some awards (or set by hand) is not seeded
+    /// with the lifetime counter. Never sampled per tick.
     Stat(StatCategory, StatEntryName),
 }
 
@@ -259,31 +260,20 @@ impl Criteria {
     }
 
     /// `ObjectiveCriteria.isReadOnly()`: the server writes these
-    /// (`ServerPlayer`).
-    ///
-    /// A `Stat` criterion is server-written too (`registerCustom(name, true)`
-    /// is how vanilla registers a stat criterion), but it is not *sampled*:
-    /// its value is a counter this port writes directly, so
-    /// [`tick_player_criteria`] skips it and the award updates the objective.
+    /// (`ServerPlayer`). A `Stat` criterion (`registerCustom(name, false)`)
+    /// is writable, so `/scoreboard players set` accepts it.
     pub fn is_read_only(self) -> bool {
         matches!(
             self,
-            Self::Health
-                | Self::Food
-                | Self::Air
-                | Self::Armor
-                | Self::Experience
-                | Self::Level
-                | Self::Stat(..)
+            Self::Health | Self::Food | Self::Air | Self::Armor | Self::Experience | Self::Level
         )
     }
 
     /// Whether the value is sampled from player state each tick
-    /// (`ServerPlayer.doTick`'s four recorded values) rather than written by a
-    /// counter this port owns. A `Stat` criterion is read-only but never
-    /// sampled: the counter *is* the value.
+    /// (`ServerPlayer.doTick`'s recorded values). A `Stat` criterion is
+    /// event-driven instead: awards add their delta when they happen.
     pub fn is_sampled(self) -> bool {
-        self.is_read_only() && !matches!(self, Self::Stat(..))
+        self.is_read_only()
     }
 
     /// `ObjectiveCriteria.getDefaultRenderType()`.
@@ -382,6 +372,8 @@ pub struct ScoreTeam {
     pub prefix_text: Option<Text>,
     /// `PlayerTeam.getPlayerSuffix()`, legacy section-coded for the chat line.
     pub suffix: String,
+    /// Keep rich suffix styling for packets and persistence, just like the prefix.
+    pub suffix_text: Option<Text>,
     /// `PlayerTeam.getColor()` as the legacy code `0-9a-f`; `None` after
     /// `color reset` (`PlayerTeam.color` is `Optional<TeamColor>`, `PlayerTeam`).
     pub color: Option<char>,
@@ -411,6 +403,7 @@ impl ScoreTeam {
             prefix: String::new(),
             prefix_text: None,
             suffix: String::new(),
+            suffix_text: None,
             color: None,
             friendly_fire: true,
             see_friendly_invisibles: true,
@@ -455,7 +448,7 @@ impl ScoreTeam {
 
     /// `PlayerTeam.getPlayerSuffix()` as the packet field.
     pub fn suffix_component(&self) -> Text {
-        Text::literal(self.suffix.clone())
+        self.suffix_text.clone().unwrap_or_else(|| Text::literal(self.suffix.clone()))
     }
 
     /// `TeamColor.textColor()` of the stored legacy code.
@@ -1076,36 +1069,6 @@ pub fn has_criteria(players: &PlayerSet, criteria: Criteria) -> bool {
         .any(|o| o.criteria == criteria)
 }
 
-/// `ServerPlayer.awardStat` → the `minecraft.<stat_type>:<entry>` objectives.
-pub fn set_stat_criteria(
-    players: &mut PlayerSet,
-    holder: &str,
-    category: StatCategory,
-    entry: &str,
-    value: i32,
-) {
-    if !players
-        .scoreboard
-        .objectives()
-        .iter()
-        .any(|o| matches!(o.criteria, Criteria::Stat(c, e) if c == category && e.as_str() == entry))
-    {
-        return;
-    }
-    let names: Vec<String> = players
-        .scoreboard
-        .objectives()
-        .iter()
-        .filter(
-            |o| matches!(o.criteria, Criteria::Stat(c, e) if c == category && e.as_str() == entry),
-        )
-        .map(|o| o.name.clone())
-        .collect();
-    for name in names {
-        edit_score(players, holder, &name, &mut |s: &mut Score| s.value = value);
-    }
-}
-
 /// `TeamParameters` of a stored team.
 fn team_parameters(team: &ScoreTeam) -> cbui::TeamParameters {
     cbui::TeamParameters {
@@ -1436,10 +1399,16 @@ fn to_nbt(board: &Scoreboard) -> Compound {
         .map(|o| {
             let mut c = Compound::new();
             c.put_str("Name", o.name.clone());
-            c.put_str("CriteriaName", o.criteria.name());
+            if o.criteria != Criteria::Dummy {
+                c.put_str("CriteriaName", o.criteria.name());
+            }
             c.insert("DisplayName", o.display_name.to_nbt());
-            c.put_str("RenderType", o.render_type.id());
-            c.put_bool("display_auto_update", o.display_auto_update);
+            if o.render_type != RenderType::Integer {
+                c.put_str("RenderType", o.render_type.id());
+            }
+            if o.display_auto_update {
+                c.put_bool("display_auto_update", true);
+            }
             if let Some(f) = &o.number_format {
                 c.insert("format", number_format_to_nbt(f));
             }
@@ -1514,22 +1483,27 @@ fn team_to_nbt(board: &Scoreboard, name: &str, t: &ScoreTeam) -> Compound {
             c.put_str("TeamColor", TEAM_COLOR_NAMES[idx as usize].to_string());
         }
     }
-    c.put_bool("AllowFriendlyFire", t.friendly_fire);
-    c.put_bool("SeeFriendlyInvisibles", t.see_friendly_invisibles);
-    c.insert("MemberNamePrefix", t.prefix_component().to_nbt());
-    c.insert("MemberNameSuffix", t.suffix_component().to_nbt());
-    c.put_str(
-        "NameTagVisibility",
-        visibility_name(t.nametag_visibility).to_string(),
-    );
-    c.put_str(
-        "DeathMessageVisibility",
-        visibility_name(t.death_message_visibility).to_string(),
-    );
-    c.put_str(
-        "CollisionRule",
-        collision_name(t.collision_rule).to_string(),
-    );
+    if !t.friendly_fire {
+        c.put_bool("AllowFriendlyFire", false);
+    }
+    if !t.see_friendly_invisibles {
+        c.put_bool("SeeFriendlyInvisibles", false);
+    }
+    if t.prefix_text.is_some() || !t.prefix.is_empty() {
+        c.insert("MemberNamePrefix", t.prefix_component().to_nbt());
+    }
+    if t.suffix_text.is_some() || !t.suffix.is_empty() {
+        c.insert("MemberNameSuffix", t.suffix_component().to_nbt());
+    }
+    if t.nametag_visibility != cbui::TeamVisibility::Always {
+        c.put_str("NameTagVisibility", visibility_name(t.nametag_visibility));
+    }
+    if t.death_message_visibility != cbui::TeamVisibility::Always {
+        c.put_str("DeathMessageVisibility", visibility_name(t.death_message_visibility));
+    }
+    if t.collision_rule != cbui::TeamCollisionRule::Always {
+        c.put_str("CollisionRule", collision_name(t.collision_rule));
+    }
     let players: Vec<Tag> = board
         .team_members(name)
         .into_iter()
@@ -1565,7 +1539,7 @@ fn from_nbt(data: &Compound, board: &mut Scoreboard) {
             let Some(c) = tag.as_compound() else { continue };
             let (Some(name), Some(criteria)) = (
                 c.get_str("Name"),
-                c.get_str("CriteriaName").and_then(Criteria::by_name),
+                Criteria::by_name(c.get_str("CriteriaName").unwrap_or("dummy")),
             ) else {
                 continue;
             };
@@ -1643,6 +1617,7 @@ fn from_nbt(data: &Compound, board: &mut Scoreboard) {
             if let Some(suffix) = c.get("MemberNameSuffix") {
                 if let Ok(suffix) = Text::from_nbt(suffix) {
                     team.suffix = suffix.to_plain();
+                    team.suffix_text = Some(suffix);
                 }
             }
             team.nametag_visibility = c
@@ -1856,7 +1831,7 @@ mod tests {
     /// `ObjectiveCriteria.byName`'s stat fallback (`ObjectiveCriteria`):
     /// `minecraft.killed:minecraft.zombie` is a valid criterion, names round
     /// trip exactly, an unknown stat type or an over-long entry is refused, and
-    /// a stat criterion is read-only but never sampled.
+    /// a stat criterion is writable but never sampled.
     #[test]
     fn stat_criteria_names_parse_like_vanilla_and_are_never_sampled() {
         for name in [
@@ -1872,10 +1847,10 @@ mod tests {
         ] {
             let c = Criteria::by_name(name).unwrap_or_else(|| panic!("{name} must parse"));
             assert_eq!(c.name(), name, "the criterion name round-trips");
-            assert!(c.is_read_only(), "a stat criterion is server-written");
+            assert!(!c.is_read_only(), "a stat criterion is writable like dummy");
             assert!(
                 !c.is_sampled(),
-                "its value is the counter, not player state"
+                "awards add deltas; it is not sampled from player state"
             );
         }
         let kills = Criteria::by_name("minecraft.killed:minecraft.zombie").expect("kills");
@@ -1919,6 +1894,22 @@ mod tests {
             "last score removes the holder"
         );
         assert!(sb.tracked_holders().is_empty());
+    }
+
+    #[test]
+    fn vanilla_omitted_dummy_criterion_retains_its_sidebar() {
+        let mut data = Compound::default();
+        let mut objective = Compound::default();
+        objective.put_str("Name", "points");
+        objective.put_str("DisplayName", "Points");
+        data.put_list("Objectives", mc_nbt::List::from_vec(vec![Tag::Compound(objective)]));
+        let mut slots = Compound::default();
+        slots.put_str("sidebar", "points");
+        data.insert("DisplaySlots", Tag::Compound(slots));
+        let mut board = Scoreboard::default();
+        from_nbt(&data, &mut board);
+        assert_eq!(board.display_slot(1), Some("points"));
+        assert!(matches!(board.objective("points").unwrap().criteria, Criteria::Dummy));
     }
 
     #[test]
@@ -1969,6 +1960,7 @@ mod tests {
             t.prefix = "[R] ".into();
             t.prefix_text = Some(Text::literal("[R] "));
             t.suffix = " +".into();
+            t.suffix_text = Some(Text::literal(" +").italic());
             t.color = Some('c');
             t.friendly_fire = false;
             t.see_friendly_invisibles = false;
@@ -1988,6 +1980,7 @@ mod tests {
         assert_eq!(t.display_name.to_plain(), "Red Team");
         assert_eq!(t.prefix, "[R] ");
         assert_eq!(t.suffix, " +");
+        assert_eq!(t.suffix_component(), Text::literal(" +").italic());
         assert_eq!(t.color, Some('c'));
         assert!(!t.friendly_fire);
         assert!(!t.see_friendly_invisibles);

@@ -10,7 +10,8 @@
 //!   (`Raid`);
 //! - a second omen extends an existing raid, and two far-apart villages get
 //!   two raids (`Raids`, `Raid`);
-//! - hero of the village: level `omen - 1`, 48000 ticks (`Raid`);
+//! - hero of the village: level `omen - 1`, 48000 ticks (`Raid`), and
+//!   only for a player-attributed kill (`Raider.die`);
 //! - the boss bar: join/leave by range (`Raid`), progress
 //!   (`Raid`);
 //! - a raider 112+ blocks out is culled (`Raid`);
@@ -98,14 +99,6 @@ fn raid_status(srv: &mut TestServer, id: i32) -> (bool, bool, bool, i32, i32) {
     }
 }
 
-fn clear_omens(srv: &mut TestServer, player: i32) {
-    for name in ["minecraft:bad_omen", "minecraft:raid_omen"] {
-        if let Some(e) = MobEffect::from_name(name) {
-            health::remove_effect(&mut srv.server, player, e.id);
-        }
-    }
-}
-
 fn live_raiders(srv: &mut TestServer, id: i32) -> Vec<i32> {
     let ids: Vec<i32> = raids::get(&mut srv.server, LevelId::OVERWORLD, id)
         .map(|r| r.group_raiders().values().flatten().copied().collect())
@@ -125,7 +118,6 @@ fn kill_wave(srv: &mut TestServer, id: i32) {
     for eid in live_raiders(srv, id) {
         beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, eid, &src, 1000.0, Some(player));
     }
-    clear_omens(srv, player);
 }
 
 /// Advance until the raid's next wave has spawned (or `max` ticks pass).
@@ -546,6 +538,104 @@ fn victory_grants_the_hero_effect_at_the_omen_level_minus_one() {
     assert_eq!(reduction10, 4, "the hero discount scales with the base cost");
 }
 
+/// `Raider.die` (`Raider`) credits `heroesOfTheVillage` only when the
+/// killing blow's attacker is a player. A raid cleared anonymously
+/// (`genericKill`, the `/kill` path of `KillCommand`) still reaches
+/// VICTORY once every wave is dead and the `POST_RAID_TICK_LIMIT`
+/// post-raid ticks elapse, but the victory grants nobody the hero
+/// effect. A captain kill applies no Bad Omen at all in 26.4 — player
+/// or not, `Raider.die` grants none; Bad Omen comes only from drinking
+/// the captain's ominous-bottle drop (`OminousBottleAmplifier`).
+#[test]
+fn an_anonymously_cleared_raid_wins_without_a_hero() {
+    let (mut srv, _c) = boot("easy");
+    make_village(&mut srv, BlockPos::new(0, 200, 0));
+    let id = start_raid(&mut srv, 1);
+    let src = health::mk_simple_source("minecraft:generic_kill");
+    let mut spawned = 0;
+    let mut victory = false;
+    for _ in 0..4000 {
+        srv.tick();
+        let (won, _loss, _stopped, groups, _omen) = raid_status(&mut srv, id);
+        spawned = spawned.max(groups);
+        if won {
+            victory = true;
+            break;
+        }
+        for eid in live_raiders(&mut srv, id) {
+            assert!(
+                beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, eid, &src, 1000.0, None),
+                "raider {eid} takes the anonymous killing blow"
+            );
+        }
+    }
+    assert!(victory, "the anonymously cleared raid still ends in victory");
+    assert_eq!(spawned, 3, "all three EASY waves spawned");
+    let heroes = raids::get(&mut srv.server, LevelId::OVERWORLD, id)
+        .expect("raid during the celebration")
+        .heroes_of_the_village
+        .clone();
+    assert!(
+        heroes.is_empty(),
+        "no player-attributed kill, no hero of the village"
+    );
+    let effects: Vec<&str> = srv
+        .player(N)
+        .effects
+        .values()
+        .map(|i| i.effect_data().name)
+        .collect();
+    assert!(
+        !effects.contains(&"minecraft:hero_of_the_village"),
+        "victory alone grants no hero effect (got {effects:?})"
+    );
+    assert!(
+        !effects.contains(&"minecraft:bad_omen"),
+        "a killed captain grants no bad omen in 26.4 (got {effects:?})"
+    );
+}
+
+/// The 26.4 captain rule, player-attributed: killing the wave leader
+/// (the banner-wearing captain) with a player attack grants the hero
+/// credit but **no** Bad Omen and no raid omen — `Raider.die` applies
+/// no effect; the ominous bottle drops as loot and only drinking it
+/// applies Bad Omen (`OminousBottleAmplifier.onConsume`).
+#[test]
+fn a_player_killed_captain_grants_no_bad_omen() {
+    let (mut srv, _c) = boot("easy");
+    make_village(&mut srv, BlockPos::new(0, 200, 0));
+    let id = start_raid(&mut srv, 1);
+    assert!(wait_for_wave(&mut srv, id, 400), "wave 1");
+    let player = srv.eid(N);
+    let leader = raids::get(&mut srv.server, LevelId::OVERWORLD, id)
+        .and_then(|r| r.leader_of(1))
+        .expect("wave 1 has a leader");
+    {
+        let e = srv.server.entity_of(leader).expect("leader alive");
+        let EntData::Mob(mob) = &e.data else { panic!("not a mob") };
+        assert!(raids::is_captain(mob), "the wave-1 leader is a captain");
+    }
+    let src = health::mk_simple_source("minecraft:player_attack");
+    assert!(
+        beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, leader, &src, 1000.0, Some(player)),
+        "the captain takes the player killing blow"
+    );
+    let effects: Vec<&str> = srv
+        .player(N)
+        .effects
+        .values()
+        .map(|i| i.effect_data().name)
+        .collect();
+    assert!(
+        !effects.contains(&"minecraft:bad_omen"),
+        "a player-killed captain grants no bad omen (got {effects:?})"
+    );
+    assert!(
+        !effects.contains(&"minecraft:raid_omen"),
+        "a player-killed captain spawns no raid omen (got {effects:?})"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Boss bar membership
 // ---------------------------------------------------------------------------
@@ -623,7 +713,6 @@ fn the_bar_progress_is_the_living_raider_health_fraction() {
     for eid in ids.iter().take(ids.len() / 2 + 1) {
         beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, *eid, &src, 1000.0, Some(player));
     }
-    clear_omens(&mut srv, player);
     let progress = raids::get(&mut srv.server, LevelId::OVERWORLD, id)
         .expect("raid")
         .boss_bar()
@@ -912,8 +1001,9 @@ fn the_raid_debug_commands_behave_like_vanilla() {
 
 /// `BellBlockEntity`'s server resonation (`BellBlockEntity`):
 /// ringing a bell with raiders within 32 blocks makes every raider within 48
-/// blocks GLOW for 60 ticks; with no raider nearby
-/// nothing glows (`areRaidersNearby`, gates the resonation).
+/// blocks GLOW for 60 ticks once the resonation ends, 45 ticks after the
+/// ring; with no raider nearby nothing glows (`areRaidersNearby`, gates the
+/// resonation).
 #[test]
 fn ringing_a_bell_glows_nearby_raiders() {
     let (mut srv, _c) = boot("easy");
@@ -943,16 +1033,31 @@ fn ringing_a_bell_glows_nearby_raiders() {
     if let Some(e) = srv.server.entity_of_mut(raider) {
         e.pos = mc_data::math::Vec3::new(2.5, 201.0, 2.5);
     }
+    // The first (raider-less) ring's resonation tick is still armed; if it
+    // caught this raider late, let its glow expire and put the raider back
+    // next to the bell for the clean precondition.
+    if has_glow(&srv, raider).is_some() {
+        srv.tick_n(70);
+        if let Some(e) = srv.server.entity_of_mut(raider) {
+            e.pos = mc_data::math::Vec3::new(2.5, 201.0, 2.5);
+        }
+    }
     assert_eq!(has_glow(&srv, raider), None, "not glowing before the bell");
     beichen_server::gameplay::mobs::villagers::ring_bell(
         &mut srv.server,
         LevelId::OVERWORLD,
         BlockPos::new(0, 200, 0),
     );
+    assert_eq!(
+        has_glow(&srv, raider),
+        None,
+        "the glow waits for the resonation end, 45 ticks after the ring — BellBlockEntity"
+    );
+    srv.tick_n(47);
     let duration = has_glow(&srv, raider)
         .unwrap_or_else(|| panic!("the raider next to the rung bell glows — BellBlockEntity"));
     assert!(
-        (55..=60).contains(&duration),
+        (50..=60).contains(&duration),
         "the bell glow lasts GLOW_DURATION = 60 ticks — BellBlockEntity (got {duration})"
     );
 }

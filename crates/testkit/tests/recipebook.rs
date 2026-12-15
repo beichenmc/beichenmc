@@ -153,11 +153,9 @@ fn recipe_command_gives_and_takes() {
     assert_eq!(rm.recipes.len(), 1);
     let gone = srv.cmd(&format!("recipe take {N} minecraft:crafting_table"));
     assert!(gone.contains("No recipes could be forgotten"), "reply: {gone}");
-    // `RecipeCommand` resolves the key with `ResourceKeyArgument.getRecipe`
-    // (`ResourceKeyArgument`): a missing id is `ERROR_INVALID_RECIPE`
-    // = `recipe.notFound` (`ResourceKeyArgument`, en_us `Unknown recipe: %s`).
+    // 26.4 rejects the unknown registry key while parsing and reports its cursor.
     let bad = srv.cmd(&format!("recipe give {N} minecraft:not_a_recipe"));
-    assert!(bad.contains("Unknown recipe: minecraft:not_a_recipe"), "reply: {bad}");
+    assert_eq!(bad, "Can't find element 'minecraft:not_a_recipe' of type 'minecraft:recipe'...t_a_recipe<--[HERE]");
 }
 
 /// `/recipe give *` and `/recipe take *` walk `getLearnableRecipes()`

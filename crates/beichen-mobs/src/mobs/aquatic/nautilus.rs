@@ -23,11 +23,18 @@
 //! - `Nautilus.handleAirSupply` (`Nautilus`): out of water the air
 //!   supply drains and `dryOut` damage lands every 20 ticks; `getMaxAirSupply`
 //!   is 300.
+//! - `CountDownCooldownTicks(ATTACK_TARGET_COOLDOWN)` (CORE,
+//!   `NautilusAi`/`ZombieNautilusAi`): the Brain memory counts down
+//!   one per brain tick and is erased at zero; the variant field is
+//!   mirrored to/from the Brain memory by `living.rs`'s save arms.
 //!
 //! Documented omissions:
 //! - `causeExtraKnockback` on the charge (`ChargeAttack`) is not in
 //!   the port's mob damage path.
 //! - The bucket-food remainder (`water_bucket`) is not modelled.
+//! - The goal-runtime target finder does not yet gate on or re-sample
+//!   `ATTACK_TARGET_COOLDOWN` (`NautilusAi.findNearestValidAttackTarget`);
+//!   the cooldown itself ticks and persists (above).
 
 use mc_ai::goals::{
     attack_target_conditions, BreedGoal, ChargeAttackGoal, HurtByTargetGoal, LookAtPlayerGoal,
@@ -365,10 +372,30 @@ pub fn handle_start_jump(server: &mut beichen_state::ServerState, eid: i32) {
     set_dashing(server, eid, true);
 }
 
+/// `CountDownCooldownTicks(ATTACK_TARGET_COOLDOWN)` (CORE,
+/// `NautilusAi`/`ZombieNautilusAi`): decrement the held cooldown by
+/// one per entity tick and erase it when it reaches zero. The brain
+/// does not tick without AI or after death, so neither does this.
+fn attack_target_cooldown_tick(server: &mut beichen_state::ServerState, eid: i32) {
+    let Some(e) = server.entity_of_mut(eid) else { return };
+    let EntData::Mob(mob) = &mut e.data else { return };
+    if mob.no_ai || mob.living.dead {
+        return;
+    }
+    let cooldown = match &mut mob.variant {
+        MobVariant::Nautilus { attack_target_cooldown, .. }
+        | MobVariant::ZombieNautilus { attack_target_cooldown, .. } => attack_target_cooldown,
+        _ => return,
+    };
+    *cooldown = cooldown.map(|v| v - 1).filter(|v| *v > 0);
+}
+
 /// `AbstractNautilus.tick`'s dash block: a dash ends once the
 /// cooldown drops below 35, and the cooldown counts down with the ready sound
-/// at zero.
+/// at zero. The family tick hook also runs the CORE
+/// `ATTACK_TARGET_COOLDOWN` countdown (`attack_target_cooldown_tick`).
 pub fn dash_tick(server: &mut beichen_state::ServerState, eid: i32) {
+    attack_target_cooldown_tick(server, eid);
     let (dashing, cooldown) = match server.entity_of(eid).map(|e| &e.data) {
         Some(EntData::Mob(m)) => match &m.variant {
             MobVariant::Nautilus { dash, .. } | MobVariant::ZombieNautilus { dash, .. } => {

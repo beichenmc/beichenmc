@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -38,6 +39,62 @@ jobs:
 
       - name: Verify third-party provenance notices
         run: python3 tools/parity/notices_check.py
+
+      - name: Check SMP schedules and differential runner
+        run: |
+          node tools/lockstep/lockstep.js --selftest
+          node tools/smp/soak-lib.check.mjs
+          bash deploy/smp/tests/test-offline.sh
+          python3 tools/parity/test_runner.py
+          python3 -m unittest discover -s tools/save_diff -p 'test_smp_gate.py'
+
+  smp-differential:
+    name: Bot-only SMP / Vanilla 26.4
+    # Never run untrusted PR code on the machine holding the private assets.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && vars.SMP_LAB_ENABLED == 'true'
+    runs-on: [self-hosted, linux, smp-lab]
+    timeout-minutes: 180
+    env:
+      BEICHEN_PARITY_PIN: '26.4'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: build
+        name: Use the operator's pinned local bundle and accepted EULA
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/smp-target"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          echo "SMP_SERVER=$CARGO_TARGET_DIR/debug/beichenmc" >> "$GITHUB_ENV"
+          test -f "$SMP_EULA_FILE"
+          test -f "$BEICHEN_DATA_DIR/meta.json"
+          test -f "$BEICHEN_TEST_WORLD/level.dat"
+          test -f "$SMP_VANILLA_HOME/server-26.4.jar"
+          ln -s "$SMP_VANILLA_HOME" .vanilla-26.4
+          cargo build --locked -p beichen-server --bin beichenmc --no-default-features
+      - name: Run Java differentials
+        run: python3 tools/parity/runner.py run --kind parity --jobs-max 4 --run-dir run/java
+      - name: Check tagged items across both engines
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 tools/smp/lab.py restart --cross --bots 6 --out-dir run/ownership
+          python3 tools/smp/lab.py restart --export --bots 6 --out-dir run/export
+      - name: Capture a real bot report
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tools/smp/lab.py report --out-dir run/bug-lab
+      - name: Round-trip the SMP world
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tools/save_diff.py --smp-gate --ticks 1000
+      - name: Check compound scenarios and replay divergences
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          if ! python3 tools/parity/runner.py run --kind lockstep --only smp_ --jobs-max 2 --run-dir run/smp; then
+            python3 tools/parity/runner.py minimize run/smp
+            exit 1
+          fi
+      - name: Exercise survival with ten offline clients
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 tools/smp/lab.py soak --bots 10 --seconds 300 --out-dir run/soak
 
   build-and-test:
     name: Zero-Asset Build & Unit Tests

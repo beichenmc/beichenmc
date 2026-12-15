@@ -221,6 +221,7 @@ pub fn hurt_sound(mob: &MobData, in_water: bool, baby: bool) -> &'static str {
     match &mob.variant {
         V::Zombie { .. } => "minecraft:entity.zombie.hurt",
         V::Husk { .. } => "minecraft:entity.husk.hurt",
+        V::Frostbite { .. } => "minecraft:entity.frostbite.hurt",
         // `Drowned`: the water/land pair.
         V::Drowned { .. } => {
             if in_water { "minecraft:entity.drowned.hurt_water" } else { "minecraft:entity.drowned.hurt" }
@@ -367,6 +368,7 @@ pub fn death_sound(mob: &MobData, in_water: bool, baby: bool) -> &'static str {
     match &mob.variant {
         V::Zombie { .. } => "minecraft:entity.zombie.death",
         V::Husk { .. } => "minecraft:entity.husk.death",
+        V::Frostbite { .. } => "minecraft:entity.frostbite.death",
         V::Drowned { .. } => {
             if in_water { "minecraft:entity.drowned.death_water" } else { "minecraft:entity.drowned.death" }
         }

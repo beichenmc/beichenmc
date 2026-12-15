@@ -780,6 +780,19 @@ pub trait FeatureLevel {
     /// post-tick state can be reproduced; other levels have no tick queue.
     fn schedule_leaf_tick(&mut self, _pos: BlockPos) {}
 
+    /// A growing tree in an already ticking level needs the host's shape
+    /// rules and tick queues. Proto chunks use the generation rules instead.
+    fn live_tree_shape(
+        &mut self,
+        _pos: BlockPos,
+        _state: BlockState,
+        _direction: Direction,
+        _neighbor_pos: BlockPos,
+        _neighbor: BlockState,
+    ) -> Option<BlockState> {
+        None
+    }
+
     /// `ticks.scheduleTick(pos, fluid, 0)` from worldgen (`SpringFeature`, `GeodeFeature`): the
     /// fluid at `pos` ticks once the chunk is live. `FeatureRegion` records these on the chunk that holds `pos`;
     /// other levels have no tick queue.

@@ -12,7 +12,7 @@
 use mc_data::math::{BlockPos, Vec3};
 use mc_nbt::{Compound, List, Tag};
 
-use crate::entity::living::{effect_from_nbt, effect_to_nbt};
+use crate::entity::living::effect_to_nbt;
 use crate::entity::nbt::{read_vec3, vec3_tag};
 use crate::{shared_flags, Player, GAMEMODE_ADVENTURE, GAMEMODE_CREATIVE, GAMEMODE_SPECTATOR};
 
@@ -193,18 +193,35 @@ fn attribute_entry(inst: &mc_rules::attributes::AttributeInstance) -> Compound {
     entry
 }
 
-/// `AttributeInstance.Packed.LIST_CODEC`: one [`attribute_entry`] per instance the map
-/// HOLDS. `LivingEntity.addAdditionalSaveData` stores `getAttributes().pack()`
-/// and `AttributeMap.pack()` walks `this.attributes`
-/// vanilla's map only contains the instances
-/// `getInstance` created, so the dense port map must filter on materialization or every
-/// player persists all ~40 attributes.
+/// Whether an instance belongs in the player pack (`AttributeMap.pack()` walks
+/// the instances vanilla's map HOLDS). The dense port map seeds every supplier
+/// entry unmaterialized, so materialization alone is the baseline — but a
+/// restored entry stays unmaterialized by design ([`load_attribute`]: the join
+/// tick, not the file, decides the sync set), and vanilla's map holds every
+/// entry it loaded, defaults included. Dropping those lost exactly the
+/// `armor`/`armor_toughness` 0.0 entries of a vanilla-written player file on
+/// the first beichen save (and any command-set base on an attribute the tick
+/// path never touches). So an entry is packed when it is materialized, was
+/// restored from the file, or carries state no untouched supplier entry can
+/// have (a non-supplier base or a permanent modifier).
+fn attribute_is_saved(map: &mc_rules::attributes::AttributeMap, inst: &mc_rules::attributes::AttributeInstance) -> bool {
+    inst.is_materialized()
+        || map.is_persisted(inst.def)
+        || inst.base_value() != inst.supplier_base()
+        || inst.permanent_modifiers().count() > 0
+}
+
+/// `AttributeInstance.Packed.LIST_CODEC`: one [`attribute_entry`] per instance
+/// [`attribute_is_saved`] admits. Untouched supplier entries are not packed:
+/// vanilla's map only contains the instances `getInstance` created (or the
+/// file loaded), so the dense port map must filter or every player persists
+/// all ~40 attributes.
 fn attributes_list(p: &Player) -> List {
     List::from_vec(
         p.attributes
             .instances()
             .iter()
-            .filter(|inst| inst.is_materialized())
+            .filter(|inst| attribute_is_saved(&p.attributes, inst))
             .map(|inst| Tag::Compound(attribute_entry(inst)))
             .collect(),
     )
@@ -395,7 +412,7 @@ pub fn read(root: &Compound) -> Saved {
     }
     if let Some(list) = root.get_list("active_effects") {
         for entry in list.iter() {
-            if let Some(inst) = effect_from_nbt(entry) {
+            if let Some(inst) = mc_rules::effects::parse_instance(entry) {
                 s.effects.push(inst);
             }
         }
@@ -410,7 +427,9 @@ pub fn read(root: &Compound) -> Saved {
 ///
 /// `AttributeMap.apply` runs on a map a fresh `ServerPlayer` owns, so the write must not
 /// mark anything materialized or dirty: which attributes the entity HOLDS comes from the join tick, never from the
-/// file. [`mc_rules::attributes::AttributeMap::restore_persisted`] is that non-marking form.
+/// file. [`mc_rules::attributes::AttributeMap::restore_persisted`] is that non-marking form;
+/// the restore is remembered as persisted instead, so the save pack keeps the entry
+/// ([`attribute_is_saved`]) without the sync set growing.
 fn load_attribute(map: &mut mc_rules::attributes::AttributeMap, a: &AttrSaved) {
     let mut mods = Vec::new();
     for (id, amount, op) in &a.modifiers {
@@ -670,6 +689,32 @@ mod attribute_save_tests {
         let speed = loaded_from(&stale_sprint);
         assert!(!speed.has_modifier("minecraft:sprinting"));
         assert_eq!(speed.permanent_modifiers().count(), 0);
+    }
+
+    /// A vanilla-written player file carries entries beichen's tick path never
+    /// materializes (`armor`/`armor_toughness` at their 0.0 supplier defaults).
+    /// Loading them must not materialize (the sync set is the join tick's), but
+    /// the next save must pack them again — vanilla's map holds every loaded
+    /// entry — while an untouched supplier entry (`scale`) stays unpacked.
+    #[test]
+    fn restored_default_attributes_survive_the_save_filter() {
+        let mut map = attrs::AttributeMap::player();
+        for name in ["armor", "armor_toughness"] {
+            let saved = AttrSaved { name: name.into(), base: 0.0, modifiers: Vec::new() };
+            load_attribute(&mut map, &saved);
+            let inst = map.get(name).expect("restored attribute is in the map");
+            assert!(!inst.is_materialized(), "{name}: the file alone must not materialize");
+            assert!(attribute_is_saved(&map, inst), "{name}: a loaded entry packs again on save");
+        }
+        let scale = map.get("scale").expect("supplier scale");
+        assert!(!attribute_is_saved(&map, scale), "an untouched supplier entry is not packed");
+        // A command-set base on an attribute the tick path never touches also
+        // survives the round-trip (restored persisted, base kept).
+        let health = AttrSaved { name: "max_health".into(), base: 30.0, modifiers: Vec::new() };
+        load_attribute(&mut map, &health);
+        let inst = map.get("max_health").expect("restored max_health");
+        assert_eq!(inst.base_value(), 30.0);
+        assert!(attribute_is_saved(&map, inst));
     }
 
     /// Saves written before the id fix carry `minecraft:minecraft:<name>`; the reader still resolves them.

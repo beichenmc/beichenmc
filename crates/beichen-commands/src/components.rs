@@ -264,6 +264,24 @@ pub fn tag_to_component_public(
     tag_to_component(name, tag)
 }
 
+/// The DFU failure of an integer component codec (`ExtraCodecs` ranges in
+/// `DataComponents`) the shared decoder already rejected, worded as vanilla's
+/// codec words it: a non-number is "Not a number", a negative of a non-negative
+/// codec "Value must be non-negative: …", an out-of-range value the range error.
+fn int_component_error(name: &str, tag: &mc_nbt::Tag, lo: i32, hi: i32, non_negative: bool) -> String {
+    let Some(v) = tag.as_f64() else {
+        return "Not a number".to_string();
+    };
+    let shown = mc_nbt::snbt::to_snbt(tag);
+    if non_negative && v < 0.0 {
+        return format!("Value must be non-negative: {shown}");
+    }
+    if v < lo as f64 || v > hi as f64 {
+        return format!("Value must be within range [{lo};{hi}]: {shown}");
+    }
+    format!("component {name} is malformed or not supported")
+}
+
 pub(crate) fn tag_to_component(
     name: &str,
     tag: &mc_nbt::Tag,
@@ -281,8 +299,20 @@ pub(crate) fn tag_to_component(
         // only runs for one it rejected, and reports why the way vanilla's codec does: the loot-style
         // `{levels:{…}}` wrapper, an unknown id, or a level outside 1..255. Without it the reply was a
         // bare "malformed or not supported".
+        "damage" | "repair_cost" => return Err(int_component_error(name, tag, 0, i32::MAX, true)),
+        "max_damage" => return Err(int_component_error(name, tag, 1, i32::MAX, false)),
+        "max_stack_size" => return Err(int_component_error(name, tag, 1, 99, false)),
+        "ominous_bottle_amplifier" => return Err(int_component_error(name, tag, 0, 4, false)),
+        "rarity" => {
+            return Err(match tag.as_str() {
+                Some(s) => format!("Unknown element name: {s}"),
+                None => format!("component {name} is malformed or not supported"),
+            });
+        }
         "enchantments" | "stored_enchantments" => {
-            let c = tag.as_compound().ok_or("enchantments must be a compound")?;
+            let c = tag
+                .as_compound()
+                .ok_or_else(|| format!("Not a map: {}", mc_nbt::snbt::to_snbt(tag)))?;
             if c.get("levels").is_some() {
                 return Err("Not a number; Failed to get element minecraft:levels".to_string());
             }
@@ -777,4 +807,21 @@ fn log_gamemode_change(ctx: &mut CommandCtx, target: i32, mode: i32) {
     }
     let name = entity_display_name(ctx.server, target);
     player_cmds::send_success(ctx, mc_protocol::Text::translatable_with("commands.gamemode.success.other", vec![name, mode_text]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_components_word_their_codec_errors() {
+        let err = |name: &str, src: &str| tag_to_component(name, &mc_nbt::snbt::parse(src).unwrap()).unwrap_err();
+        assert_eq!(err("minecraft:damage", "x"), "Not a number");
+        assert_eq!(err("minecraft:damage", "-5"), "Value must be non-negative: -5");
+        assert_eq!(err("minecraft:damage", "{durability:5}"), "Not a number");
+        assert_eq!(err("minecraft:max_stack_size", "0"), "Value must be within range [1;99]: 0");
+        assert_eq!(err("minecraft:max_stack_size", "100"), "Value must be within range [1;99]: 100");
+        assert_eq!(err("minecraft:rarity", "nope"), "Unknown element name: nope");
+        assert_eq!(err("minecraft:enchantments", "1"), "Not a map: 1");
+    }
 }

@@ -480,6 +480,22 @@ pub fn squid_post_travel(server: &mut beichen_state::ServerState, eid: i32) {
             &mut mob.variant
     {
         *m = motion;
+        tick_glow(e);
+    }
+}
+
+/// The serial and fused post-travel paths each own exactly one countdown
+/// per step. Only a change to the timer dirties the client's glow metadata.
+pub(crate) fn tick_glow(e: &mut beichen_player::entity::store::NonPlayerEntity) {
+    if let EntData::Mob(mob) = &mut e.data
+        && let MobVariant::GlowSquid { dark_ticks, .. } = &mut mob.variant
+        && *dark_ticks > 0
+    {
+        *dark_ticks -= 1;
+        let remaining = *dark_ticks;
+        e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+            18, mc_protocol::metadata::EntityDataValue::Int(remaining),
+        ));
     }
 }
 
@@ -993,7 +1009,23 @@ pub fn load_from_bucket_tag(server: &mut beichen_state::ServerState, eid: i32, t
                 m.persistence_required = true;
             }
             if let Some(h) = health {
-                m.living.health = h;
+                // `Bucketable.loadDefaultDataFromBucketTag` (`Bucketable`)
+                // calls `LivingEntity.setHealth(tag Health)`, which clamps
+                // to `[0, getMaxHealth()]` (`LivingEntity`, `Mth.clamp`):
+                // a pufferfish bucket carrying Health 7.0 releases at 3.0.
+                // The bound is the mob's live `max_health` attribute, so a
+                // customised max is honoured rather than the type default.
+                // Written as comparisons (not `f32::clamp`) to mirror
+                // `Mth.clamp` exactly: NaN propagates, and a negative
+                // custom max cannot panic.
+                let max_health = m.living.max_health();
+                m.living.health = if h < 0.0 {
+                    0.0
+                } else if h > max_health {
+                    max_health
+                } else {
+                    h
+                };
             }
             match name {
                 // `Axolotl.loadFromBucketTag` (`Axolotl`):

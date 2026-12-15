@@ -130,6 +130,30 @@ fn a_tired_bee_goes_home_by_day() {
     assert_eq!(occupants(&srv), 1, "tiredness sends it in");
 }
 
+#[test]
+fn remembered_sites_survive_unloaded_chunks_but_not_known_air() {
+    let (mut srv, mut c) = boot("1000");
+    let site = BlockPos::new(1024, 201, 0);
+    let eid = srv.summon_eid("bee", NEAR.0, NEAR.1, NEAR.2,
+        "{hive_pos:[I;1024,201,0],flower_pos:[I;1024,201,1]}");
+    c.sync(&mut srv, 24);
+    let world = &srv.server.overworld().world;
+    assert!(world.loaded_block_state(site).is_none());
+    assert_eq!(bee_state(&srv, eid).unwrap().1, Some(site));
+    let flower = |srv: &TestServer| {
+        let bee = srv.server.overworld().entities.iter().find(|e| e.eid == eid && !e.removed).unwrap();
+        let EntData::Mob(m) = &bee.data else { panic!("expected mob") };
+        let MobVariant::Bee { flower_pos, .. } = &m.variant else { panic!("expected bee") };
+        *flower_pos
+    };
+    assert_eq!(flower(&srv), Some(BlockPos::new(1024, 201, 1)));
+    srv.ensure_chunks(site, 1);
+    srv.cmd("fill 1024 201 0 1024 201 1 minecraft:air");
+    c.sync(&mut srv, 24);
+    assert_eq!(bee_state(&srv, eid).unwrap().1, None);
+    assert_eq!(flower(&srv), None);
+}
+
 /// A full hive (three occupants) refuses the bee and drops its `hive_pos`.
 #[test]
 fn a_full_hive_refuses_the_bee_and_drops_its_hive() {

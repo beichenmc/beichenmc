@@ -285,10 +285,15 @@ fn creative_fall_cleared_before_survival_switch() {
     let mut c = FakeClient::connect(&mut srv, "FallSwitch");
     build_platform(&mut srv, 63, 6);
     srv.cmd("gamemode creative FallSwitch");
+    // Vanilla `Player.aiStep`: a flying player resets `fallDistance` every
+    // tick, so a flight descent banks nothing (a creative player who is
+    // merely falling DOES accumulate — `mayfly` only suppresses the landing
+    // damage — and `setGameMode` does not clear the bank either).
+    srv.player_mut("FallSwitch").is_flying = true;
     srv.tp("FallSwitch", 0.5, 80.0, 0.5);
     c.sync(&mut srv, 2);
 
-    // Fall through the air in Creative down to y=65.
+    // Fly down through the air in Creative down to y=65.
     for step in 1..=15 {
         c.move_to(&mut srv, 0.5, 80.0 - step as f64, 0.5, false);
     }
@@ -301,7 +306,7 @@ fn creative_fall_cleared_before_survival_switch() {
     assert_eq!(
         srv.health("FallSwitch"),
         20.0,
-        "fall distance accumulated during Creative flight/fall must be zeroed"
+        "fall distance banked during Creative flight must be zeroed (Player.aiStep flying reset)"
     );
 }
 

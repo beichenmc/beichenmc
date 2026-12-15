@@ -231,7 +231,16 @@ fn ensure_score(server: &mut dyn CommandHost, holder: &str, objective: &str) {
 
 /// `ScoreboardCommand.listObjectives` (ScoreboardCommand).
 fn objectives_list(ctx: &mut CommandCtx) -> Result<(), String> {
-    let names: Vec<Text> = ctx.server.players().scoreboard.objectives().iter().map(Objective::formatted_display_name).collect();
+    // Vanilla lists by the Java HashMap bucket of the internal name,
+    // preserving creation order within a bucket (not the displayed text).
+    let objectives = ctx.server.players().scoreboard.objectives();
+    let mask = (objectives.len() * 4).div_ceil(3).next_power_of_two().max(16) - 1;
+    let mut ordered: Vec<_> = objectives.iter().collect();
+    ordered.sort_by_key(|objective| {
+        let hash = mc_random::java_string_hash(&objective.name) as u32;
+        (hash ^ (hash >> 16)) as usize & mask
+    });
+    let names: Vec<Text> = ordered.into_iter().map(Objective::formatted_display_name).collect();
     let count = names.len() as i32;
     let message = if names.is_empty() {
         tr("commands.scoreboard.objectives.list.empty", vec![])

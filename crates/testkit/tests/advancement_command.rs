@@ -121,7 +121,8 @@ fn unknown_criterion_and_advancement_are_command_errors() {
     let out = srv.cmd(&format!("advancement grant {N} only {ROOT} nope"));
     assert!(out.contains("does not contain the criterion 'nope'"), "reply: {out}");
     let out = srv.cmd(&format!("advancement grant {N} only story/nope"));
-    assert_eq!(out, "Unknown advancement: minecraft:story/nope");
+    // 26.4 `ResourceArgument`: `argument.resource.not_found` over (element, registry).
+    assert_eq!(out, "Can't find element 'minecraft:story/nope' of type 'minecraft:advancement'...story/nope<--[HERE]");
 }
 
 #[test]

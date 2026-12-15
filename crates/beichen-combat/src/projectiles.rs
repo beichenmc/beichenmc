@@ -39,6 +39,9 @@ const THROW_EYE_OFFSET: f64 = 0.10000000149011612;
 fn throwable_for(name: &str) -> Option<(ThrowableKind, f32, f32)> {
     Some(match name {
         "minecraft:snowball" => (ThrowableKind::Snowball, 0.0, 1.5),
+        // `IceBallItem.use` (`IceBallItem`, 26.4) — the same
+        // `spawnProjectileFromRotation` shape as the snowball.
+        "minecraft:ice_ball" => (ThrowableKind::IceBall, 0.0, 1.5),
         // `EggItem.use` (`EggItem`) — all three egg items are
         // `EggItem` (`Items`: egg / blue_egg / brown_egg) and
         // share `spawnProjectileFromRotation(ThrownEgg::new, …, 0.0F, 1.5F,
@@ -141,6 +144,7 @@ pub fn instant_throw(server: &mut ServerState, eid: i32, hand: u8, stack: &ItemS
         // `LingeringPotionItem.use` (NEUTRAL): all `level.playSound(null, player.getX()…)`, the
         // positional overload, volume 0.5, pitch `0.4F / (random.nextFloat() * 0.4F + 0.8F)`.
         "minecraft:snowball" => Some(("minecraft:entity.snowball.throw", SoundSource::Neutral)),
+        "minecraft:ice_ball" => Some(("minecraft:entity.ice_ball.throw", SoundSource::Neutral)),
         "minecraft:wind_charge" => Some(("minecraft:entity.wind_charge.throw", SoundSource::Neutral)),
         "minecraft:experience_bottle" => Some(("minecraft:entity.experience_bottle.throw", SoundSource::Neutral)),
         "minecraft:splash_potion" => Some(("minecraft:entity.splash_potion.throw", SoundSource::Players)),

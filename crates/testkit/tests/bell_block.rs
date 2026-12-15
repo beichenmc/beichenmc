@@ -1,14 +1,16 @@
 //! `BellBlock` (`BellBlock`): placement from the clicked face and walls,
 //! the proper-hit gate, and the ring effects (villagers' `HeardBellTime`).
 //! - `getStateForPlacement`: top click → FLOOR, bottom → CEILING, side
-//!   → WALL(s), FACING = the placer's horizontal direction;
+//!   → WALL(s), falling back to CEILING then FLOOR when no wall supports it;
+//!   FACING = the placer's horizontal direction;
 //! - `isProperHit`: the click must be at or below y 0.8124 of the cell
 //!   and on the right axis (floor along FACING, wall across it, ceiling any);
 //! - `attemptToRing`: the bell sound plus the 32-block villager memory.
-//! - `neighborChanged`: a redstone signal toggles POWERED (the port has no
-//!   redstone signal source yet — `has_neighbor_signal` is a stub — so only the
-//!   state transition rule is pinned here).
+//! - `neighborChanged`: a redstone signal toggles POWERED; the rising edge
+//!   rings the bell and arms the delayed resonation (villagers hear it one
+//!   tick out, raiders glow 45 ticks out for 60 ticks).
 
+use beichen_player::entity::store::EntData;
 use beichen_testkit::{FakeClient, TestServer};
 use beichen_world::blocks::bell;
 use beichen_world::blocks::state_for_placement;
@@ -81,17 +83,33 @@ fn placement_picks_the_attachment_from_the_clicked_face() {
             .expect("a ceiling bell under the stone");
     assert_eq!(bell::attachment(ceiling), "ceiling");
 
-    // A side click with no wall on either side does not place.
+    // A wall-less side click first falls back to the ceiling when both
+    // vertical supports exist.
+    let ceiling_fallback = state_for_placement(&mut srv.server.level_ctx(level), &ctx(beichen_world::blocks::dir::EAST))
+        .expect("a wall-less side click hangs from the ceiling first");
+    assert_eq!(bell::attachment(ceiling_fallback), "ceiling");
+    assert_eq!(bell::facing(ceiling_fallback), "south", "the fallback keeps the placer's direction");
+
+    // Without ceiling support, the same wall-less click falls back to the floor.
+    set(&mut srv, BlockPos::new(4, 202, 0), named("minecraft:air"));
+    let floor_fallback = state_for_placement(&mut srv.server.level_ctx(level), &ctx(beichen_world::blocks::dir::EAST))
+        .expect("a wall-less side click sits on the floor when no ceiling supports it");
+    assert_eq!(bell::attachment(floor_fallback), "floor");
+    assert_eq!(bell::facing(floor_fallback), "south", "the fallback keeps the placer's direction");
+
+    // With neither vertical support nor a wall, the click is genuinely unsupported.
+    set(&mut srv, BlockPos::new(4, 200, 0), named("minecraft:air"));
     assert!(
         state_for_placement(&mut srv.server.level_ctx(level), &ctx(beichen_world::blocks::dir::EAST)).is_none(),
-        "a wall bell needs a sturdy wall"
+        "a wall-less side click needs ceiling or floor support"
     );
-    // With a wall on the west: a single wall bell facing away from it.
+
+    // With a wall on the west: a single wall bell facing into it.
     srv.cmd("setblock 3 201 0 minecraft:stone");
     let wall = state_for_placement(&mut srv.server.level_ctx(level), &ctx(beichen_world::blocks::dir::EAST))
         .expect("a single wall bell against the west wall");
     assert_eq!(bell::attachment(wall), "single_wall");
-    assert_eq!(bell::facing(wall), "east", "facing away from the supporting wall");
+    assert_eq!(bell::facing(wall), "west", "facing into the supporting wall");
     // Both walls sturdy: DOUBLE_WALL.
     srv.cmd("setblock 5 201 0 minecraft:stone");
     let double = state_for_placement(&mut srv.server.level_ctx(level), &ctx(beichen_world::blocks::dir::EAST))
@@ -165,4 +183,72 @@ fn a_bell_without_its_support_pops() {
     let (still, ring2) = bell::powered_by_signal(on, true);
     assert_eq!(still.property("powered"), Some("true"));
     assert!(!ring2, "a held signal does not re-ring");
+}
+
+#[test]
+fn a_redstone_ring_resonates_after_the_delay() {
+    // The redstone rising edge rings through the same timeline as a manual
+    // hit: villagers remember the bell one tick out, raiders glow only when
+    // the resonation ends 45 ticks after the ring, and the glow lasts 60.
+    let (mut srv, mut c) = boot();
+    srv.cmd("setblock 4 200 0 minecraft:stone");
+    let pos = BlockPos::new(4, 201, 0);
+    set(&mut srv, pos, bell_state("floor", "north"));
+    srv.cmd("summon minecraft:pillager 6.5 201.0 0.5 {NoAI:1b,PersistenceRequired:1b}");
+    srv.cmd("summon minecraft:villager 2.5 201.0 0.5 {NoAI:1b,PersistenceRequired:1b}");
+    c.sync(&mut srv, 3);
+    let find = |srv: &TestServer, type_name: &str| {
+        srv.server
+            .overworld()
+            .entities
+            .iter()
+            .find(|e| matches!(&e.data, EntData::Mob(m) if m.type_name() == type_name))
+            .map(|e| e.eid)
+    };
+    let pillager = find(&srv, "minecraft:pillager").expect("the pillager");
+    let villager = find(&srv, "minecraft:villager").expect("the villager");
+    let glowing = beichen_server::gameplay::health::effect_id("minecraft:glowing");
+    let glow = |srv: &TestServer| {
+        srv.server.entity_of(pillager).and_then(|e| match &e.data {
+            EntData::Mob(m) => m.living.effects.get(&glowing).map(|i| i.duration),
+            _ => None,
+        })
+    };
+    let heard_bell = |srv: &TestServer| {
+        srv.server.entity_of(villager).and_then(|e| match &e.data {
+            EntData::Mob(m) => m
+                .ai
+                .brain
+                .as_ref()
+                .and_then(|b| b.get(mc_ai::brain::MemoryModuleType::HeardBellTime).cloned()),
+            _ => None,
+        })
+    };
+    assert_eq!(glow(&srv), None, "not glowing before the ring");
+    assert!(heard_bell(&srv).is_none(), "no bell heard yet");
+
+    // The rising edge: POWERED flips and the bell rings (sound/game event at
+    // the world layer, resonation armed on scheduled ticks).
+    srv.cmd("setblock 5 201 0 minecraft:redstone_block");
+    assert_eq!(state_at(&srv, pos).property("powered"), Some("true"));
+
+    srv.tick_n(3);
+    assert!(
+        matches!(heard_bell(&srv), Some(mc_ai::brain::MemoryValue::Long(_))),
+        "the villager heard the redstone ring within a tick or two"
+    );
+    assert_eq!(glow(&srv), None, "the glow waits for the resonation end");
+
+    srv.tick_n(7);
+    assert_eq!(glow(&srv), None, "still resonating 10 ticks out — BellBlockEntity");
+
+    srv.tick_n(40);
+    let duration = glow(&srv).expect("the raider glows once the resonation ends, 45 ticks out");
+    assert!(
+        (1..=60).contains(&duration),
+        "the glow lasts at most GLOW_DURATION = 60 ticks (got {duration})"
+    );
+
+    srv.tick_n(80);
+    assert_eq!(glow(&srv), None, "the 60-tick glow has expired — BellBlockEntity");
 }

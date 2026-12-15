@@ -15,10 +15,11 @@
 //! ) are ported.
 //!
 //! NOT ported (documented gaps):
-//! - `stepOn`'s `tryShriek` (`SculkShriekerBlock`) — the step
-//!   reaches the shrieker only through the listener path.
 //! - The vibration particle and the `setChanged` persistence (BE state
 //!   persists at chunk unload, the beehive convention).
+//!
+//! `stepOn`'s `tryShriek` (`SculkShriekerBlock`) IS ported — in the
+//! shared step-on table (`blocks::step_on`).
 
 use mc_data::block::{Block, BlockState};
 use mc_data::math::{BlockPos, Vec3};

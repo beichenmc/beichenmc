@@ -66,8 +66,6 @@ fn type_id(name: &str) -> u16 {
 /// `X.registerGoals()` for the family.
 pub fn register_goals(name: &str, mob: &mut MobData) {
     if name == "minecraft:fox" {
-        // `Fox` constructor: `this.setCanPickUpLoot(true)` (Fox), so a fox takes dropped items it walks to.
-        mob.can_pick_up_loot = true;
         crate::mobs::fox::register_prey_targets(mob);
     }
     let goals = &mut mob.ai.goals;

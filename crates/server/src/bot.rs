@@ -133,6 +133,7 @@ pub fn spawn_bot(
         received_move_packet_count: 0,
         received_position_this_tick: false,
         known_move_packet_count: 0,
+        step_contact_dy: 0.0,
         gamemode: crate::player::GAMEMODE_SURVIVAL,
         previous_gamemode: None,
         requested_view_distance: 2,

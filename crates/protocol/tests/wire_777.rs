@@ -174,10 +174,13 @@ fn position_path_linear_and_stepped_bytes() {
     assert_eq!(encoded(&linear), want);
     assert_eq!(decode_all(&want, |r| PositionPath::decode(r)), linear);
 
-    let stepped = PositionPath::Stepped(vec![
-        PositionStep { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, tick_offset: 0 },
-        PositionStep { pos: Vec3 { x: 1.5, y: -1.5, z: 0.5 }, tick_offset: 7 },
-    ]);
+    let stepped = PositionPath::Stepped {
+        steps: vec![
+            PositionStep { pos: Vec3 { x: 0.0, y: 0.0, z: 0.0 }, tick_offset: 0 },
+            PositionStep { pos: Vec3 { x: 1.5, y: -1.5, z: 0.5 }, tick_offset: 7 },
+        ],
+        start_immediately: true,
+    };
     let mut want = vec![0x01, 0x02];
     want.extend_from_slice(&0.0f64.to_be_bytes());
     want.extend_from_slice(&0.0f64.to_be_bytes());
@@ -187,6 +190,7 @@ fn position_path_linear_and_stepped_bytes() {
     want.extend_from_slice(&(-1.5f64).to_be_bytes());
     want.extend_from_slice(&0.5f64.to_be_bytes());
     want.push(0x07);
+    want.push(0x01); // trailing startImmediately
     assert_eq!(encoded(&stepped), want);
     assert_eq!(decode_all(&want, |r| PositionPath::decode(r)), stepped);
 

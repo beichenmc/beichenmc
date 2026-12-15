@@ -123,6 +123,39 @@ pub fn reset_weather_cycle(data: &mut WeatherData) {
 mod tests {
     use super::*;
 
+    /// A field beside the five modeled ones (a newer build's) survives a
+    /// save; the modeled fields take the live values.
+    #[test]
+    fn saving_preserves_unmodeled_weather_fields() {
+        let dir = std::env::temp_dir().join(format!("beichen-weather-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(saved_data_path(&dir).parent().unwrap()).unwrap();
+        let mut existing = to_nbt(&WeatherData::default());
+        existing.put_str("dp_future_field", "keep");
+        let mut root = mc_nbt::Compound::default();
+        root.insert("data", mc_nbt::Tag::Compound(existing));
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        let mut raw0 = Vec::new();
+        mc_nbt::write_named("", &root, &mut raw0).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        use std::io::Write as _;
+        gz.write_all(&raw0).unwrap();
+        std::fs::write(saved_data_path(&dir), gz.finish().unwrap()).unwrap();
+
+        let live = WeatherData { rain_time: 1234, raining: true, ..Default::default() };
+        save(&dir, &live).unwrap();
+        crate::fswriter::drain();
+
+        let bytes = std::fs::read(saved_data_path(&dir)).unwrap();
+        let raw = crate::state::decompress_gzip(&bytes).unwrap();
+        let (_n, root) = mc_nbt::read_named(&raw).unwrap();
+        let data = root.get_compound("data").unwrap();
+        assert_eq!(data.get_str("dp_future_field"), Some("keep"), "the unknown field rides the save");
+        assert_eq!(data.get_int("rain_time"), Some(1234), "the modeled field takes the live value");
+        assert_eq!(load(&dir), live);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A `nextInt(bound)` over a small LCG — the same call shape
     /// `LegacyRandomSource::next_int_bound` provides.
     struct Lcg(u64);
@@ -467,6 +500,7 @@ pub fn load(world_dir: &std::path::Path) -> WeatherData {
         Err(_) => bytes,
     };
     let Ok((_name, root)) = mc_nbt::read_named(&raw) else {
+        tracing::warn!("weather: {} undecodable; starting from the default weather", path.display());
         return WeatherData::default();
     };
     // Vanilla reads `tag.get("data")` (`SavedDataStorage.readTagFromDisk`); the
@@ -480,9 +514,50 @@ pub fn load(world_dir: &std::path::Path) -> WeatherData {
 
 /// Write the level's weather saved data (`NbtIo.writeCompressed`). Errors are
 /// reported, never fatal: losing a rain timer must not stop the server.
+/// Read-modify-write, like `level.dat`: fields beside the five modeled
+/// ones (a newer build's) stay in the file verbatim instead of being
+/// dropped by the first save after a load; an existing file that cannot
+/// be read is warned about, since its unknown fields are then lost.
 pub fn save(world_dir: &std::path::Path, data: &WeatherData) -> std::io::Result<()> {
     let path = saved_data_path(world_dir);
-    let root = to_file_root(data);
+    let mut root = to_file_root(data);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let raw = match crate::state::decompress_gzip(&bytes) {
+                Ok(r) => r,
+                Err(_) => bytes,
+            };
+            match mc_nbt::read_named(&raw) {
+                Ok((_name, existing)) => {
+                    // The wrapped shape is canonical; a root-level file
+                    // (written before the wrapper) carries the fields at
+                    // its root, minus the wrapper's own `DataVersion`.
+                    let base = existing.get_compound("data").cloned().unwrap_or_else(|| {
+                        let mut fields = existing.clone();
+                        fields.remove("DataVersion");
+                        fields
+                    });
+                    if let Some(into) = root.get_compound_mut("data") {
+                        for (k, v) in base.iter() {
+                            if !into.contains_key(k) {
+                                into.insert(k, v.clone());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "weather: {} undecodable, unknown fields cannot be preserved: {e}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!("weather: {} unreadable, unknown fields cannot be preserved: {e}", path.display());
+        }
+    }
     let mut raw = Vec::new();
     mc_nbt::write_named("", &root, &mut raw)
         .map_err(|e| std::io::Error::other(format!("weather nbt: {e:?}")))?;

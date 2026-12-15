@@ -922,7 +922,9 @@ impl LayerEngine {
     }
 
     /// `getDataLayerToWrite` (LayerLightSectionStorage): the layer,
-    /// or None when the section stores no light.
+    /// or None when the section stores no light. A present layer marks
+    /// its section affected, even when the caller writes nothing
+    /// (the sky-seeding touch in `propagate_sources_sky` relies on it).
     fn with_layer_present_mut<T, W: LightWorld + ?Sized>(
         &mut self,
         world: &mut W,
@@ -933,11 +935,17 @@ impl LayerEngine {
         if let Some(slot) = chunk_slot_mut(world, layer, node)
             && slot.exists()
         {
+            if self.track_dirty && self.track_affected {
+                self.affected.insert(node);
+            }
             return Some(f(slot));
         }
         let slot = self.deferred.get_mut(&node)?;
         if !slot.exists() {
             return None;
+        }
+        if self.track_dirty && self.track_affected {
+            self.affected.insert(node);
         }
         Some(f(slot))
     }
@@ -2203,13 +2211,15 @@ impl LayerEngine {
             return;
         }
         // Only the highest scalar is read below: take it straight off the
-        // populated map (or a temporary `fill_from_new`) instead of cloning
-        // the 512-byte map. An absent chunk is an all-sentinel map, whose
-        // highest is `NEG_INF` whatever the level range
-        // (`emptyChunkSources`).
+        // stored map instead of cloning the 512-byte map. The map is read
+        // verbatim (vanilla `getHighestLowestSourceY`): an absent chunk, or
+        // one whose `initializeLightSources` has not run yet, is
+        // all-sentinel and its highest is `NEG_INF` whatever the level
+        // range (`emptyChunkSources`) — filling it on demand here would
+        // read sources vanilla has not computed yet. Callers going through
+        // `initialize_chunk` fill the owning chunk first (see there).
         let highest = sky_top.unwrap_or_else(|| match world.chunk(pos) {
-            Some(c) if c.sky_sources.is_populated() => c.sky_sources.highest_lowest_source_y(),
-            Some(c) => SkyLightSources::fill_from_new(c).highest_lowest_source_y(),
+            Some(c) => c.sky_sources.highest_lowest_source_y(),
             None => NEG_INF,
         });
         // `highestNonSourceY = getHighestLowestSourceY() - 1`, then
@@ -2262,18 +2272,16 @@ impl LayerEngine {
         // 512-byte source maps: own column values as a stack array, and per
         // neighbour just the border facing this chunk plus its
         // highest-lowest scalar. Every value comes from the same accessors
-        // on the same map (populated directly, else a temporary
-        // `fill_from_new` dropped here, else the all-`NEG_INF` absent
-        // default), so seeded levels, boundary enqueues and the
-        // `sources_below` decisions below are unchanged.
+        // on the same stored map, read verbatim (vanilla
+        // `propagateLightSources` reads each chunk's `ChunkSkyLightSources`
+        // as-is): an absent chunk — or one whose `initializeLightSources`
+        // has not run yet, i.e. an unpopulated map — contributes the
+        // all-`NEG_INF` sentinel. Filling a neighbour's map on demand here
+        // diverged from vanilla whenever a chunk lighted before its
+        // neighbour reached `INITIALIZE_LIGHT` (border enqueues and the
+        // `sources_below` break both read neighbour sources).
         let own_arr: [i32; 256] = match world.chunk(pos) {
-            Some(c) if c.sky_sources.is_populated() => {
-                std::array::from_fn(|i| c.sky_sources.lowest_source_y(i & 15, i >> 4))
-            }
-            Some(c) => {
-                let s = SkyLightSources::fill_from_new(c);
-                std::array::from_fn(|i| s.lowest_source_y(i & 15, i >> 4))
-            }
+            Some(c) => std::array::from_fn(|i| c.sky_sources.lowest_source_y(i & 15, i >> 4)),
             None => [NEG_INF; 256],
         };
         let neighbor = |world: &W, dx: i32, dz: i32, border: fn(usize) -> (usize, usize)| -> ([i32; 16], i32) {
@@ -2286,8 +2294,7 @@ impl LayerEngine {
                 (arr, s.highest_lowest_source_y())
             };
             match world.chunk(ChunkPos { x: pos.x + dx, z: pos.z + dz }) {
-                Some(c) if c.sky_sources.is_populated() => snap(&c.sky_sources),
-                Some(c) => snap(&SkyLightSources::fill_from_new(c)),
+                Some(c) => snap(&c.sky_sources),
                 None => ([NEG_INF; 16], NEG_INF),
             }
         };
@@ -2785,6 +2792,19 @@ impl LevelLightEngine {
             let node = sec_node(pos.x, sy, pos.z);
             self.update_section_status_node(world, node, false);
         }
+        // `initializeLightSources` (ChunkStatusTasks.initializeLight) runs
+        // before vanilla's PRE/POST light tasks: fill the OWNING chunk's
+        // source map here so the POST `setLightEnabled` fill reads real
+        // values (the sky reads above now take maps verbatim instead of
+        // filling on demand). Neighbour maps are deliberately NOT filled —
+        // vanilla reads those verbatim, sentinel until that chunk's own
+        // `initializeLightSources`. A caller-supplied `sky_top` hint
+        // already carries the filled highest scalar, so skip the fill then.
+        if sky_top.is_none()
+            && let Some(c) = world.chunk_mut(pos)
+        {
+            c.ensure_sky_sources();
+        }
         // POST_UPDATE: setLightEnabled + retainData(false). Vanilla runs
         // both AFTER the next `runLightUpdates` — `set_light_enabled`
         // triggers one itself when it seeds — so the unretain is deferred
@@ -2822,6 +2842,15 @@ impl LevelLightEngine {
     /// (LevelLightEngine); the sky override fills empty layers
     /// (SkyLightEngine).
     pub fn set_light_enabled<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos, enable: bool) {
+        // Direct callers (snapshot baking) have no `initializeLightSources`
+        // step: fill the owning chunk's map so the enable fill reads real
+        // sources. No-op when already populated (the parity probe fills
+        // its owning chunk at `init`, like the oracle).
+        if enable
+            && let Some(c) = world.chunk_mut(pos)
+        {
+            c.ensure_sky_sources();
+        }
         self.enable_with_sky_top(world, pos, enable, None);
     }
 
@@ -2973,6 +3002,13 @@ impl LevelLightEngine {
 
     /// `propagateLightSources` on both engines (LevelLightEngine).
     pub fn propagate_light_sources<W: LightWorld + ?Sized>(&mut self, world: &mut W, pos: ChunkPos) {
+        // Owning chunk only: the `initializeLightSources`-equivalent fill
+        // for direct callers. Neighbour maps stay verbatim (sentinel until
+        // their own init), matching vanilla's reads inside
+        // `SkyLightEngine.propagateLightSources`.
+        if let Some(c) = world.chunk_mut(pos) {
+            c.ensure_sky_sources();
+        }
         if let Some(e) = &mut self.block {
             e.propagate_sources_block(world, pos);
         }

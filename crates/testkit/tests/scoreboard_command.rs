@@ -58,8 +58,15 @@ fn objectives_add_list_modify_and_remove() {
         "Unknown criterion 'nope'...s add bad nope<--[HERE]"
     );
 
+    // `ComponentArgument` reads one SNBT value: bare `Kill` is already the
+    // complete string component, so the stranded `Count` makes the line a
+    // syntax error. Quoting the two words makes them that one component.
     assert_eq!(
         srv.cmd("scoreboard objectives modify kills displayname Kill Count"),
+        "Incorrect argument for command...name Kill Count<--[HERE]"
+    );
+    assert_eq!(
+        srv.cmd("scoreboard objectives modify kills displayname \"Kill Count\""),
         "Changed the display name of kills to [Kill Count]"
     );
     assert_eq!(
@@ -81,7 +88,7 @@ fn objectives_add_list_modify_and_remove() {
     );
     assert_eq!(
         srv.cmd("scoreboard objectives modify kills numberformat blank"),
-        "Changed default number format of objective kills"
+        "Changed the default number format of objective kills"
     );
 
     assert_eq!(
@@ -93,7 +100,7 @@ fn objectives_add_list_modify_and_remove() {
         "Unknown scoreboard objective 'kills'"
     );
     assert_eq!(
-        srv.cmd("scoreboard objectives modify hp displayname Heart Points"),
+        srv.cmd("scoreboard objectives modify hp displayname \"Heart Points\""),
         "Changed the display name of hp to [Heart Points]"
     );
 }
@@ -381,15 +388,15 @@ fn display_name_and_number_format_per_score() {
     srv.cmd("scoreboard players set ScoreA kills 2");
     assert_eq!(
         srv.cmd("scoreboard players display name ScoreA kills Two"),
-        "Changed display name to Two for ScoreA in [kills]"
+        "Changed the display name to Two for ScoreA in [kills]"
     );
     assert_eq!(
         srv.cmd("scoreboard players display name ScoreA kills"),
-        "Cleared display name for ScoreA in [kills]"
+        "Cleared the display name for ScoreA in [kills]"
     );
     assert_eq!(
         srv.cmd("scoreboard players display numberformat ScoreA kills blank"),
-        "Changed number format for ScoreA in [kills]"
+        "Changed the number format for ScoreA in [kills]"
     );
     assert!(
         srv.server

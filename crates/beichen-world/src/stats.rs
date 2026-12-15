@@ -25,7 +25,11 @@
 //!
 //! `custom` keeps the timers and event counters: `time_since_rest` /
 //! `time_since_death` gain one per tick while alive/awake (`ServerPlayer`),
-//! reset on death (`Player`) and on sleep;
+//! reset on death (`Player`) and on sleep; `play_time` /
+//! `total_world_time` gain one every tick the player is ticked
+//! (`ServerPlayer` — a dedicated server never runs the single-player
+//! pause that splits them), and `leave_game` gains one on every removal
+//! (`PlayerList` — kicks included);
 //! `talked_to_villager` / `traded_with_villager` (`Villager`,
 //! `MerchantResultSlot`), `raid_trigger` / `raid_win` (`Raid`)
 //! and `target_hit` (`TargetBlock`) only ever increment. They reach the
@@ -43,6 +47,16 @@ use uuid::Uuid;
 pub const TIME_SINCE_REST: &str = "minecraft:time_since_rest";
 /// `Stats.TIME_SINCE_DEATH`'s serialized id (`Stats`).
 pub const TIME_SINCE_DEATH: &str = "minecraft:time_since_death";
+/// `Stats.PLAY_TIME`'s serialized id (`Stats`) — ticks the player has
+/// actively been playing (`ServerPlayer`).
+pub const PLAY_TIME: &str = "minecraft:play_time";
+/// `Stats.TOTAL_WORLD_TIME`'s serialized id (`Stats`) — ticks with the
+/// world open (`ServerPlayer`); identical to `PLAY_TIME` on a dedicated
+/// server, which never runs single-player pause.
+pub const TOTAL_WORLD_TIME: &str = "minecraft:total_world_time";
+/// `Stats.LEAVE_GAME`'s serialized id (`Stats`) — every leave, kick
+/// included (`PlayerList`).
+pub const LEAVE_GAME: &str = "minecraft:leave_game";
 /// `Stats.TALKED_TO_VILLAGER`'s serialized id (`Stats`).
 pub const TALKED_TO_VILLAGER: &str = "minecraft:talked_to_villager";
 /// `Stats.TRADED_WITH_VILLAGER`'s serialized id (`Stats`).
@@ -137,9 +151,12 @@ impl StatCategory {
 
 /// Every `minecraft:custom` counter this port keeps, in `Stats` declaration
 /// order (`Stats`).
-pub const CUSTOM_STATS: [&str; 7] = [
+pub const CUSTOM_STATS: [&str; 10] = [
     TIME_SINCE_DEATH,
     TIME_SINCE_REST,
+    PLAY_TIME,
+    TOTAL_WORLD_TIME,
+    LEAVE_GAME,
     TALKED_TO_VILLAGER,
     TRADED_WITH_VILLAGER,
     RAID_TRIGGER,
@@ -158,15 +175,18 @@ pub const USED_ITEMS: [&str; 1] = ["minecraft:knowledge_book"];
 /// `send_stats` can type the `StatEntry`.
 pub const CATEGORY_SEP: char = ':';
 
-/// The `DataVersion` vanilla writes next to `stats` (26.2 protocol 776). The port
-/// never reads it back — it only keeps the file shaped like vanilla's.
-pub const DATA_VERSION: i32 = 776;
+/// Statistics use the save schema version, not the network protocol number.
+/// A protocol-sized value makes Vanilla run legacy migrations on modern keys.
+pub const DATA_VERSION: i32 = mc_data::DATA_VERSION;
 
 /// Known custom stat ids stored inline in [`ServerStatsCounter`] for zero-alloc
 /// per-tick increments (`TIME_SINCE_DEATH`, `TIME_SINCE_REST`, etc.).
-const STATIC_CUSTOM_STATS: [&str; 9] = [
+const STATIC_CUSTOM_STATS: [&str; 12] = [
     TIME_SINCE_DEATH,
     TIME_SINCE_REST,
+    PLAY_TIME,
+    TOTAL_WORLD_TIME,
+    LEAVE_GAME,
     TALKED_TO_VILLAGER,
     TRADED_WITH_VILLAGER,
     SLEEP_IN_BED,
@@ -181,13 +201,16 @@ fn static_custom_index(stat: &str) -> Option<usize> {
     match stat {
         TIME_SINCE_DEATH => Some(0),
         TIME_SINCE_REST => Some(1),
-        TALKED_TO_VILLAGER => Some(2),
-        TRADED_WITH_VILLAGER => Some(3),
-        SLEEP_IN_BED => Some(4),
-        SLEEP_IN_STRAW_BED => Some(5),
-        RAID_TRIGGER => Some(6),
-        RAID_WIN => Some(7),
-        TARGET_HIT => Some(8),
+        PLAY_TIME => Some(2),
+        TOTAL_WORLD_TIME => Some(3),
+        LEAVE_GAME => Some(4),
+        TALKED_TO_VILLAGER => Some(5),
+        TRADED_WITH_VILLAGER => Some(6),
+        SLEEP_IN_BED => Some(7),
+        SLEEP_IN_STRAW_BED => Some(8),
+        RAID_TRIGGER => Some(9),
+        RAID_WIN => Some(10),
+        TARGET_HIT => Some(11),
         _ => None,
     }
 }
@@ -425,8 +448,11 @@ impl ServerStatsCounter {
         out
     }
 
-    /// `ServerPlayer.tick` (`ServerPlayer`): `TIME_SINCE_DEATH` while
-    /// alive, `TIME_SINCE_REST` only while awake. Zero heap allocations.
+    /// `ServerPlayer` (`ServerPlayer`): `TIME_SINCE_DEATH` while
+    /// alive, `TIME_SINCE_REST` only while awake, and both session timers
+    /// (`PLAY_TIME` / `TOTAL_WORLD_TIME`) every tick the player is ticked —
+    /// a dedicated server never runs the single-player pause that splits
+    /// the two. Zero heap allocations.
     #[inline]
     pub fn tick(&mut self, alive: bool, sleeping: bool) {
         if alive {
@@ -435,6 +461,8 @@ impl ServerStatsCounter {
         if !sleeping {
             self.award_static_custom(1, 1);
         }
+        self.award_static_custom(2, 1);
+        self.award_static_custom(3, 1);
     }
 
     /// `ServerPlayer.die` (`ServerPlayer`) and
@@ -449,6 +477,13 @@ impl ServerStatsCounter {
     #[inline]
     pub fn reset_on_sleep(&mut self) {
         self.reset_static_custom(1);
+    }
+
+    /// `PlayerList` (`PlayerList`): every leave, kick or clean
+    /// disconnect, increments `LEAVE_GAME` once before the save.
+    #[inline]
+    pub fn award_on_leave(&mut self) {
+        self.award_static_custom(4, 1);
     }
 
     /// `<world>/players/stats/<uuid>.json` (`ServerStatsCounter::parse`/`save`; the
@@ -578,11 +613,36 @@ mod tests {
         s.tick(false, false);
         assert_eq!(s.get(TIME_SINCE_REST), 2);
         assert_eq!(s.get(TIME_SINCE_DEATH), 2);
+        // The session timers count every tick the player is ticked, dead or
+        // sleeping: a dedicated server has no single-player pause to split
+        // `PLAY_TIME` from `TOTAL_WORLD_TIME` (`ServerPlayer`).
+        assert_eq!(s.get(PLAY_TIME), 3);
+        assert_eq!(s.get(TOTAL_WORLD_TIME), 3);
+        assert_eq!(s.get(LEAVE_GAME), 0, "leaving is no tick work");
         s.reset_on_sleep();
         assert_eq!(s.get(TIME_SINCE_REST), 0);
         s.reset_on_death();
         assert_eq!(s.get(TIME_SINCE_DEATH), 0);
         assert_eq!(s.get(TIME_SINCE_REST), 0);
+    }
+
+    /// `PlayerList` (`PlayerList`): one leave per removal, saved
+    /// with the rest of the counters and counted again on the next quit.
+    #[test]
+    fn leaving_counts_once_per_removal_and_round_trips() {
+        let mut s = ServerStatsCounter::default();
+        s.award_on_leave();
+        assert_eq!(s.get(LEAVE_GAME), 1);
+        let json = s.to_json();
+        let read = ServerStatsCounter::from_json(&json);
+        assert_eq!(read.get(LEAVE_GAME), 1, "the leave counter survives the file: {json}");
+        let mut read = read;
+        read.award_on_leave();
+        assert_eq!(read.get(LEAVE_GAME), 2, "a second session's quit increments, never resets");
+        // The leave is a dirty stat for the final `sendStats` — no scan of
+        // the counter map beyond the dirty set.
+        let dirty = read.take_dirty();
+        assert!(dirty.contains(&(LEAVE_GAME.to_string(), 2)), "dirty carries the leave: {dirty:?}");
     }
 
     #[test]
@@ -602,6 +662,14 @@ mod tests {
         let from_vanilla = ServerStatsCounter::from_json(text);
         assert_eq!(from_vanilla.get(TIME_SINCE_REST), 24000);
         assert_eq!(from_vanilla.get(TIME_SINCE_DEATH), 0);
+        assert_eq!(from_vanilla.get(PLAY_TIME), 99, "a vanilla session timer loads");
+        let saved: serde_json::Value = serde_json::from_str(&from_vanilla.to_json()).unwrap();
+        assert_eq!(saved["DataVersion"], mc_data::DATA_VERSION);
+        assert_eq!(saved["stats"]["minecraft:mined"]["minecraft:stone"], 3);
+        assert_eq!(
+            saved["stats"]["minecraft:custom"]["minecraft:play_time"], 99,
+            "a loaded session timer is written back, never dropped"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -706,12 +774,16 @@ mod tests {
         assert!(s.overflow_dirty.is_empty());
         assert_eq!(s.get(TIME_SINCE_DEATH), 100);
         assert_eq!(s.get(TIME_SINCE_REST), 100);
+        assert_eq!(s.get(PLAY_TIME), 100);
+        assert_eq!(s.get(TOTAL_WORLD_TIME), 100);
         let dirty = s.take_dirty();
         assert_eq!(
             dirty,
             vec![
+                (PLAY_TIME.to_string(), 100),
                 (TIME_SINCE_DEATH.to_string(), 100),
                 (TIME_SINCE_REST.to_string(), 100),
+                (TOTAL_WORLD_TIME.to_string(), 100),
             ]
         );
         assert!(s.take_dirty().is_empty());

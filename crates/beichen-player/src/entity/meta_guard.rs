@@ -45,6 +45,7 @@ const FIXED_KINDS: &[EntityKind] = &[
     EntityKind::ThrownExpBottle,
     EntityKind::WindCharge,
     EntityKind::BreezeWindCharge,
+    EntityKind::IceBall,
     EntityKind::Tnt,
     EntityKind::FallingBlock,
     EntityKind::Firework,
@@ -96,6 +97,7 @@ fn _every_kind_listed(kind: EntityKind) {
         | EntityKind::ThrownExpBottle
         | EntityKind::WindCharge
         | EntityKind::BreezeWindCharge
+        | EntityKind::IceBall
         | EntityKind::Tnt
         | EntityKind::FallingBlock
         | EntityKind::Firework
@@ -227,6 +229,7 @@ fn mob_variant_type(variant: &MobVariant) -> &'static str {
         MobVariant::Zombie { .. } => "zombie",
         MobVariant::Husk { .. } => "husk",
         MobVariant::Drowned { .. } => "drowned",
+        MobVariant::Frostbite { .. } => "frostbite",
         MobVariant::ZombieVillager { .. } => "zombie_villager",
         MobVariant::ZombifiedPiglin { .. } => "zombified_piglin",
         MobVariant::Skeleton => "skeleton",
@@ -485,6 +488,7 @@ fn samples() -> Vec<(String, NonPlayerEntity)> {
         ThrowableKind::ThrownExpBottle,
         ThrowableKind::WindCharge,
         ThrowableKind::BreezeWindCharge,
+        ThrowableKind::IceBall,
     ] {
         add(kind.kind().type_name(), EntData::Throwable { kind, owner, life: 0, stack: stack("minecraft:snowball", 1), accel: 0.0 });
     }
@@ -526,11 +530,11 @@ fn samples() -> Vec<(String, NonPlayerEntity)> {
         fuse: -1,
         owner: None,
     });
-    add("armor_stand", EntData::ArmorStand { invisible: true, marker: true, no_gravity: false, small: false, show_arms: false, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: ARMOR_STAND_DEFAULT_POSE });
-    add("armor_stand (plain)", EntData::ArmorStand { invisible: false, marker: false, no_gravity: true, small: false, show_arms: false, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: ARMOR_STAND_DEFAULT_POSE });
+    add("armor_stand", EntData::ArmorStand { invisible: true, marker: true, no_gravity: false, small: false, show_arms: false, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: ARMOR_STAND_DEFAULT_POSE, saved_extras: None });
+    add("armor_stand (plain)", EntData::ArmorStand { invisible: false, marker: false, no_gravity: true, small: false, show_arms: false, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: ARMOR_STAND_DEFAULT_POSE, saved_extras: None });
     // A stand whose `Pose` NBT moved every part: the six `Rotations` slots must
     // carry these values, not the defaults (153`).
-    add("armor_stand (posed)", EntData::ArmorStand { invisible: false, marker: false, no_gravity: false, small: false, show_arms: true, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: [[90.0, 0.0, 0.0], [0.0, 45.0, 0.0], [-90.0, 0.0, 0.0], [10.0, 20.0, 30.0], [-5.0, 0.0, 5.0], [5.0, 0.0, -5.0]] });
+    add("armor_stand (posed)", EntData::ArmorStand { invisible: false, marker: false, no_gravity: false, small: false, show_arms: true, no_base_plate: false, disabled_slots: 0, health: ARMOR_STAND_MAX_HEALTH, last_hit: 0, equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())), pose: [[90.0, 0.0, 0.0], [0.0, 45.0, 0.0], [-90.0, 0.0, 0.0], [10.0, 20.0, 30.0], [-5.0, 0.0, 5.0], [5.0, 0.0, -5.0]], saved_extras: None });
     add("ender_dragon", EntData::Dragon(Box::new(DragonData::default())));
     add("end_crystal", EntData::Crystal(Box::new(CrystalData::new(Some(bp), true))));
     add("end_crystal (no beam)", EntData::Crystal(Box::new(CrystalData::new(None, false))));
@@ -713,7 +717,7 @@ fn every_mob_variant_maps_to_its_vanilla_type() {
             built.insert(type_name);
         }
     }
-    assert_eq!(built.len(), 89, "one summonable type per MobVariant");
+    assert_eq!(built.len(), 90, "one summonable type per MobVariant");
 }
 
 /// `mc_data::entity_data::classes` (the chain the defaults table walks) equals
@@ -770,6 +774,7 @@ fn fresh_entities_pair_with_only_their_non_default_slots() {
                 last_hit: 0,
                 equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())),
                 pose: ARMOR_STAND_DEFAULT_POSE,
+                saved_extras: None,
             }),
             _ => sample(EntData::Mob(Box::new(
                 MobData::new(type_name).unwrap_or_else(|| panic!("{type_name}")),

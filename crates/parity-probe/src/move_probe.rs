@@ -111,22 +111,19 @@ fn move_packet(k: &Value) -> Result<ServerboundPlay, String> {
 /// The player's move state rendered as the oracle's `pos=… on=… fall=…`.
 fn state_text(server: &Server, eid: i32) -> String {
     match server.probe_move_state(eid) {
-        Some((pos, on_ground, fall, _, _, _, _)) => format!(
-            "pos={},{},{} on={} fall={}",
-            hex64(pos.x),
-            hex64(pos.y),
-            hex64(pos.z),
-            u8::from(on_ground),
-            hex64(fall)
-        ),
+        Some((pos, on_ground, fall, ..)) => position_text(pos, on_ground, fall),
         None => "pos=missing".to_string(),
     }
 }
 
+fn position_text(pos: Vec3, on_ground: bool, fall: f64) -> String {
+    format!("pos={},{},{} on={} fall={}", hex64(pos.x), hex64(pos.y), hex64(pos.z), u8::from(on_ground), hex64(fall))
+}
+
 /// The vehicle state the probe prints, as the oracle's `vehicleState`: feet position, onGround, fall distance and
 /// deltaMovement.
-fn vehicle_text(server: &Server, vehicle: i32) -> String {
-    match server.probe_vehicle_state(vehicle) {
+fn vehicle_text(state: Option<(Vec3, bool, f64, Vec3)>) -> String {
+    match state {
         Some((feet, on_ground, fall, vel)) => format!(
             "veh={},{},{} von={} vfall={} vvel={},{},{}",
             hex64(feet.x),
@@ -279,7 +276,7 @@ fn run_packets(
         // A riderless vehicle (`VanillaMoveOracle`'s `driverless`): placed, never mounted.
         let vj = case.get("vehicle").ok_or("no vehicle")?;
         server.probe_vehicle_place(v, vec_of(vj, "start")?, vec_of(vj, "vel")?, num32(vj, "yaw")?, num32(vj, "pitch")?, flag(vj, "on_ground"));
-        out.push_str(&format!("init ok | {} | {}\n", state_text(server, eid), vehicle_text(server, v)));
+        out.push_str(&format!("init ok | {} | {}\n", state_text(server, eid), vehicle_text(server.probe_vehicle_state(v))));
     } else if let Some(v) = vehicle {
         let vj = case.get("vehicle").ok_or("no vehicle")?;
         let mounted = server.probe_vehicle_mount(
@@ -303,11 +300,18 @@ fn run_packets(
             return Ok(());
         }
         let mount_events = if mount_events.is_empty() { "ok".to_string() } else { mount_events.join(" ; ") };
-        out.push_str(&format!("init {mount_events} | {} | {}\n", state_text(server, eid), vehicle_text(server, v)));
+        out.push_str(&format!("init {mount_events} | {} | {}\n", state_text(server, eid), vehicle_text(server.probe_vehicle_state(v))));
     }
     let packets = case.get("packets").and_then(Value::as_array).ok_or("no packets")?;
     for (index, k) in packets.iter().enumerate() {
         let kind = k.get("kind").and_then(Value::as_str).unwrap_or("");
+        // Rejection disconnects and removes the player synchronously. Keep the
+        // last authoritative state to compare with the oracle on that packet.
+        let (pos, on_ground, fall, ..) = server.probe_move_state(eid).ok_or("missing player before packet")?;
+        // A kick immediately saves and unloads the root vehicle with its
+        // rider. The Java listener records the rejection before teardown.
+        let vehicle_before = vehicle.and_then(|v| server.probe_vehicle_state(v));
+        let mut disconnected = false;
         let head = match kind {
             // The client's tick end resets the per-tick flags, then the connection ticks (`tickPlayer`).
             "tick" => {
@@ -353,16 +357,30 @@ fn run_packets(
                         other => format!("{other:?}"),
                     };
                     events.push(format!("kick {key}"));
+                    disconnected = true;
                 }
                 _ => {}
             }
         }
         let events = if events.is_empty() { "ok".to_string() } else { events.join(" ; ") };
-        out.push_str(&format!("{head} {events} | {}", state_text(server, eid)));
+        let state = if disconnected {
+            if server.probe_move_state(eid).is_some() {
+                return Err("disconnected player still present".into());
+            }
+            position_text(pos, on_ground, fall)
+        } else {
+            state_text(server, eid)
+        };
+        out.push_str(&format!("{head} {events} | {state}"));
         if let Some(v) = vehicle {
-            out.push_str(&format!(" | {}", vehicle_text(server, v)));
+            let current = server.probe_vehicle_state(v);
+            let sampled = if disconnected { current.or(vehicle_before) } else { current };
+            out.push_str(&format!(" | {}", vehicle_text(sampled)));
         }
         out.push('\n');
+        if disconnected {
+            break;
+        }
     }
     Ok(())
 }
@@ -381,9 +399,7 @@ pub fn main(args: &[String]) {
     };
     let profiles = concat!(env!("CARGO_MANIFEST_DIR"), "/../../profiles");
     let mut srv = TestServer::with_profile_empty_world("vanilla", profiles).expect("boot the empty-world server");
-    let client = FakeClient::connect(&mut srv, "MoveProbe");
-    let eid = srv.eid("MoveProbe");
-    drop(client);
+    let mut eid = None;
     let mut out = String::new();
     for (index, line) in text.lines().enumerate() {
         out.push_str(&format!("case {index}\n"));
@@ -394,8 +410,19 @@ pub fn main(args: &[String]) {
                 continue;
             }
         };
-        if let Err(error) = run_case(&mut srv, eid, &case, &mut out) {
+        // A kick really removes the player. Never let one invalid packet
+        // turn every later independent case into a missing-player error.
+        let player = *eid.get_or_insert_with(|| {
+            // A fresh profile cannot restore a previous case's saved mount.
+            let name = format!("MoveProbe{index}");
+            let _client = FakeClient::connect(&mut srv, &name);
+            srv.eid(&name)
+        });
+        if let Err(error) = run_case(&mut srv, player, &case, &mut out) {
             out.push_str(&format!("error {error}\n"));
+        }
+        if !srv.server.players.players.contains_key(&player) {
+            eid = None;
         }
     }
     if let Err(error) = std::fs::write(&args[4], out) {

@@ -338,7 +338,9 @@ public final class VanillaMobCombatOracle {
         VanillaEnchantOracle.set(Mob.class, m, "sensing", new Sensing(m));
         VanillaEnchantOracle.set(Mob.class, m, "navigation", findMethod(type, "createNavigation", Level.class).invoke(m, level));
         VanillaEnchantOracle.set(Mob.class, m, "moveControl", new net.minecraft.world.entity.ai.control.MoveControl(m));
-        VanillaEnchantOracle.set(Mob.class, m, "lookControl", new net.minecraft.world.entity.ai.control.LookControl(m));
+        // 26.4 made LookControl an interface; Mob's constructor installs a StandardLookControl for every mob
+        // (verified against the 26.4 jar for all types this oracle builds, Ghast included).
+        VanillaEnchantOracle.set(Mob.class, m, "lookControl", new net.minecraft.world.entity.ai.control.StandardLookControl(m));
         return m;
     }
 

@@ -968,6 +968,8 @@ pub static POTIONS: &[Potion] = &[
     potion("minecraft:oozing", &[("minecraft:oozing", 3600, 0)]),
     // 45 infested
     potion("minecraft:infested", &[("minecraft:infested", 3600, 0)]),
+    potion("minecraft:freezing", &[("minecraft:freezing", 900, 0)]),
+    potion("minecraft:long_freezing", &[("minecraft:freezing", 1800, 0)]),
 ];
 
 /// `Potion` lookup by registry name (`"minecraft:strong_healing"` or

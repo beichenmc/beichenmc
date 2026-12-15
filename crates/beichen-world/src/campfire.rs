@@ -129,6 +129,22 @@ pub fn cooldown_tick(campfire: &mut Campfire) -> bool {
     changed
 }
 
+/// `CampfireBlockEntity.preRemoveSideEffects` spills the four slots, including
+/// empty ones (the container drop routine picks a position before splitting).
+/// Consume the live slots directly rather than serializing them and reading
+/// them back. A stored campfire may not have been promoted to a ticker yet.
+pub fn pre_remove_side_effects(level: &mut impl LevelAccess, pos: BlockPos) {
+    let world = level.world_mut();
+    let items = if let Some(c) = world.campfire_mut(pos) {
+        std::mem::replace(&mut c.items, std::array::from_fn(|_| empty_stack()))
+    } else {
+        world.block_entity(pos).map(Campfire::from_nbt).unwrap_or_else(Campfire::empty).items
+    };
+    for stack in items {
+        level.drop_item_stack_at(pos, stack);
+    }
+}
+
 /// Write `Items`/`CookingTimes`/`CookingTotalTimes` into the chunk BE
 /// compound (`saveAdditional`).
 pub fn persist(world: &mut World, pos: BlockPos, c: &Campfire) {

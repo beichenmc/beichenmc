@@ -201,6 +201,7 @@ pub fn mob_step_sound(
     use MobVariant as V;
     let fixed = |event: &'static str| Some((event, 0.15, 1.0));
     match &mob.variant {
+        V::Frostbite { .. } => fixed("minecraft:entity.frostbite.step"),
         // `Zombie.getStepSound` (`Zombie`), inherited by Husk, ZombieVillager and ZombifiedPiglin.
         V::Zombie { .. } | V::Husk { .. } | V::ZombieVillager { .. } | V::ZombifiedPiglin { .. } => fixed("minecraft:entity.zombie.step"),
         // `Drowned.getStepSound` (`Drowned`).

@@ -52,7 +52,7 @@ fn a_home_bed_in_another_dimension_is_refused() {
     // The HOME `GlobalPos` names the nether; the villager is in the overworld.
     if let Some(EntData::Mob(mob)) = srv.server.overworld_mut().entities.get_mut(eid).map(|e| &mut e.data) {
         if let MobVariant::Villager { home_dimension, .. } = &mut mob.variant {
-            *home_dimension = 1;
+            *home_dimension = "minecraft:the_nether".to_string();
         }
     }
     srv.cmd("time set 13000");

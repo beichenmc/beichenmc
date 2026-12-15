@@ -104,6 +104,110 @@ fn wither_forms_from_the_skull_pattern() {
     }
 }
 
+/// `MobVariant::Wither`'s `invulnerable_ticks`.
+fn invuln_ticks(srv: &TestServer, eid: i32) -> i32 {
+    match srv.server.entity_of(eid).map(|e| &e.data) {
+        Some(EntData::Mob(m)) => match m.variant {
+            beichen_player::entity::living::MobVariant::Wither {
+                invulnerable_ticks, ..
+            } => invulnerable_ticks,
+            _ => panic!("not a wither"),
+        },
+        _ => panic!("missing wither {eid}"),
+    }
+}
+
+/// Surviving dirt cells of the 18-cell wall plane (y 201..=206, z -1..=1) at `x`.
+fn dirt_wall_survivors(srv: &TestServer, x: i32) -> usize {
+    let mut survivors = 0;
+    for y in 201..=206 {
+        for z in -1..=1 {
+            if srv.block_name(BlockPos::new(x, y, z)) == "minecraft:dirt" {
+                survivors += 1;
+            }
+        }
+    }
+    survivors
+}
+
+/// Frozen-oracle regression: a plain `/summon minecraft:wither` (no NBT)
+/// measures `Invul=0`, Health `300.0f` — the command path carries no spawn
+/// shield, so there is no shield-expiry blast. (The 220-tick shield is the
+/// skull-pattern spawn's `makeInvulnerable`, and an explicit `{Invul:220}`.)
+/// A fresh-wither default of 220 made a plain summon blast where the oracle
+/// never does. AI is frozen after the spawn-state asserts so head fire
+/// cannot muddy the 300-tick wall check; the discriminating asserts are the
+/// spawn state itself.
+#[test]
+fn a_plain_summoned_wither_has_no_spawn_shield_and_never_blasts() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.cmd("gamerule mob_griefing true");
+    let out = srv.cmd("fill 12 201 -1 12 206 1 minecraft:dirt");
+    assert!(!out.contains("Failed"), "near fill: {out}");
+    let out = srv.cmd("fill -10 201 -1 -10 206 1 minecraft:dirt");
+    assert!(!out.contains("Failed"), "remote fill: {out}");
+    let out = srv.cmd("summon minecraft:wither 8.5 201.0 0.5");
+    assert!(out.contains("Summoned"), "wither summon: {out}");
+    let eid = wither_eid(&srv).expect("wither entity");
+    assert_eq!(invuln_ticks(&srv, eid), 0, "plain summon carries no spawn shield");
+    assert_eq!(health(&srv, eid), 300.0, "plain summon spawns at full health");
+    if let Some(e) = srv.server.entity_of_mut(eid) {
+        if let EntData::Mob(m) = &mut e.data {
+            m.no_ai = true;
+        }
+    }
+    srv.tick_n(300);
+    assert_eq!(dirt_wall_survivors(&srv, 12), 18, "no shield, no spawn blast");
+    assert_eq!(dirt_wall_survivors(&srv, -10), 18, "remote patch intact");
+}
+
+#[test]
+fn no_ai_freezes_wither_spawn_shield_and_healing() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.cmd("summon minecraft:wither 8.5 201.0 0.5 {NoAI:1b,Health:100.0f,Invul:220}");
+    let eid = wither_eid(&srv).expect("wither entity");
+    srv.tick_n(25);
+    assert_eq!(invuln_ticks(&srv, eid), 220);
+    assert_eq!(health(&srv, eid), 100.0);
+}
+
+/// An explicit `{Invul:220}` summon does carry the shield: it counts down
+/// with the wall intact, and its expiry is the power-7 blast
+/// (`customServerAiStep` → `ServerLevel.explode(..., MOB)`) that tears into
+/// the dirt wall 3.5 blocks east, while a matching patch beyond blast reach
+/// is untouched. Together with the plain-summon test above this pins the
+/// blast to the explicit shield, not to fresh construction or ambient
+/// wither destruction.
+#[test]
+fn a_wither_summoned_with_explicit_invul_220_blasts_when_the_shield_expires() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.cmd("gamerule mob_griefing true");
+    // Near patch east of the summon point, remote patch west beyond reach.
+    let out = srv.cmd("fill 12 201 -1 12 206 1 minecraft:dirt");
+    assert!(!out.contains("Failed"), "near fill: {out}");
+    let out = srv.cmd("fill -10 201 -1 -10 206 1 minecraft:dirt");
+    assert!(!out.contains("Failed"), "remote fill: {out}");
+    let out = srv.cmd(r#"summon minecraft:wither 8.5 201.0 0.5 {Invul:220}"#);
+    assert!(out.contains("Summoned"), "wither summon: {out}");
+    let eid = wither_eid(&srv).expect("wither entity");
+    assert_eq!(invuln_ticks(&srv, eid), 220, "explicit Invul:220 shield");
+    assert_eq!(health(&srv, eid), 300.0, "explicit-tag summon spawns at full health");
+
+    // Shield still up: nothing has blasted yet.
+    srv.tick_n(100);
+    assert!(invuln_ticks(&srv, eid) > 0, "still invulnerable at tick 100");
+    assert_eq!(dirt_wall_survivors(&srv, 12), 18, "no blast before the shield ends");
+
+    // Shield expiry (220 ticks) fires the blast.
+    srv.tick_n(160);
+    assert_eq!(invuln_ticks(&srv, eid), 0, "shield expired");
+    assert!(dirt_wall_survivors(&srv, 12) < 18, "spawn blast tore into the near wall");
+    assert_eq!(dirt_wall_survivors(&srv, -10), 18, "remote patch beyond blast reach intact");
+}
+
 /// A direct summon (`Invul:0`) with a target: the heads fire `WitherSkull`s
 /// that damage it.
 ///

@@ -131,6 +131,7 @@ fn clock_from_nbt(map: &Compound, key: &str) -> ClockState {
 }
 
 /// `PackedClockStates.CODEC`'s map: one entry per registered clock.
+#[cfg(test)]
 fn clocks_to_nbt(clocks: WorldClocks) -> Compound {
     let mut map = Compound::new();
     map.insert(OVERWORLD_CLOCK, Tag::Compound(clock_to_nbt(clocks.overworld)));
@@ -147,19 +148,97 @@ fn clocks_from_nbt(map: &Compound) -> WorldClocks {
 }
 
 /// Read `<world>/data/minecraft/world_clocks.dat`; `None` when it is absent
-/// or unreadable.
+/// or unreadable. An existing file that cannot be read is warned about:
+/// the next save cannot preserve its unknown clocks (see
+/// [`save_world_clocks`]), and that loss must not be silent.
 pub fn read_world_clocks(world_dir: &Path) -> Option<WorldClocks> {
-    let bytes = std::fs::read(world_dir.join(WORLD_CLOCKS_FILE)).ok()?;
-    let (_name, root) = mc_nbt::read_gzip_named(&bytes).ok()?;
+    let path = world_dir.join(WORLD_CLOCKS_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("world_clocks: {} unreadable: {e}", path.display());
+            return None;
+        }
+    };
+    let (_name, root) = match mc_nbt::read_gzip_named(&bytes) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!("world_clocks: {} undecodable: {e}", path.display());
+            return None;
+        }
+    };
     Some(clocks_from_nbt(root.get_compound("data")?))
 }
 
-/// Write `<world>/data/minecraft/world_clocks.dat`.
+/// The stored clock map with the two modeled clocks refreshed: clocks this
+/// build does not model (datapack-registered clocks, a newer build's
+/// clocks) and unknown fields inside a modeled clock's compound survive a
+/// save verbatim, exactly like `level.dat`'s foreign keys.
+fn merge_clock_map(existing: Option<Compound>, clocks: WorldClocks) -> Compound {
+    let mut map = existing.unwrap_or_default();
+    for (key, state) in [(OVERWORLD_CLOCK, clocks.overworld), (THE_END_CLOCK, clocks.the_end)] {
+        let modeled = clock_to_nbt(state);
+        if map.get(key).is_some() && map.get_compound(key).is_none() {
+            tracing::warn!("world_clocks: clock '{key}' is not a compound; replacing it with the modeled state");
+        }
+        match map.get_compound_mut(key) {
+            Some(existing_clock) => {
+                for modeled_key in ["total_ticks", "partial_tick", "rate", "paused"] {
+                    existing_clock.remove(modeled_key);
+                }
+                for (k, v) in modeled.iter() {
+                    existing_clock.insert(k, v.clone());
+                }
+            }
+            None => {
+                map.insert(key, Tag::Compound(modeled));
+            }
+        }
+    }
+    map
+}
+
+/// The existing `world_clocks.dat` clock map for the merge in
+/// [`save_world_clocks`]: `None` when the file is absent (a fresh world) or
+/// unreadable (warned — its unknown clocks are then lost on this save).
+fn existing_clock_map(path: &Path) -> Option<Compound> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!("world_clocks: {} unreadable, unknown clocks cannot be preserved: {e}", path.display());
+            return None;
+        }
+    };
+    let (_name, root) = match mc_nbt::read_gzip_named(&bytes) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!("world_clocks: {} undecodable, unknown clocks cannot be preserved: {e}", path.display());
+            return None;
+        }
+    };
+    root.get_compound("data").cloned()
+}
+
+/// Write `<world>/data/minecraft/world_clocks.dat`. The merge with the
+/// stored file (which keeps unmodeled clocks) runs on the fs-writer, like
+/// `level.dat`'s read-modify-write.
 pub fn save_world_clocks(world_dir: &Path, clocks: WorldClocks) {
-    let mut root = Compound::new();
-    root.insert("data", Tag::Compound(clocks_to_nbt(clocks)));
-    root.put_int("DataVersion", mc_data::DATA_VERSION);
-    write_wrapped(&world_dir.join(WORLD_CLOCKS_FILE), &root, "world_clocks");
+    let path = world_dir.join(WORLD_CLOCKS_FILE);
+    crate::fswriter::submit(move || {
+        let mut root = Compound::new();
+        root.insert("data", Tag::Compound(merge_clock_map(existing_clock_map(&path), clocks)));
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        let bytes = match mc_nbt::write_gzip_named("", &root) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("world_clocks: encode failed: {e}");
+                return;
+            }
+        };
+        crate::fswriter::write_atomic_now(&path, &bytes, "world_clocks");
+    });
 }
 
 /// The clocks of a world with no `world_clocks.dat`, from its `level.dat`
@@ -332,7 +411,11 @@ pub const FORCED_TICKET_LEVEL: i32 = 31;
 ///
 /// Only FORCED tickets are reconstructed: the port's other persistent ticket
 /// (`PORTAL`, `TicketType`, flags 15) is rebuilt by its own mechanic,
-/// so any other type is skipped rather than guessed at.
+/// so any other type is skipped rather than guessed at. Skipped entries
+/// are NOT discarded from the file: the next [`save_chunk_tickets`] writes
+/// every non-FORCED entry back verbatim (a vanilla boot of the same world
+/// honors them), and the skip is warned about here so the split between
+/// "reconstructed" and "preserved on disk" is never silent.
 pub fn read_chunk_tickets(level_data_dir: &Path) -> FxHashSet<ChunkPos> {
     let mut out = FxHashSet::default();
     let path = level_data_dir.join(CHUNK_TICKETS_FILE);
@@ -343,27 +426,85 @@ pub fn read_chunk_tickets(level_data_dir: &Path) -> FxHashSet<ChunkPos> {
     };
     let Some(data) = root.get_compound("data") else { return out };
     let Some(Tag::List(list)) = data.get("tickets") else { return out };
+    let mut skipped_other_type = 0usize;
+    let mut malformed = 0usize;
     for t in &list.0 {
-        let Tag::Compound(entry) = t else { continue };
+        let Tag::Compound(entry) = t else {
+            malformed += 1;
+            continue;
+        };
         if entry.get_str("type") != Some(TICKET_FORCED) {
+            skipped_other_type += 1;
             continue;
         }
         // `Util.fixedSize(input, 2)`: anything but two ints fails the entry.
-        let Some(&[x, z]) = entry.get_int_array("chunk_pos") else { continue };
+        let Some(&[x, z]) = entry.get_int_array("chunk_pos") else {
+            malformed += 1;
+            continue;
+        };
         out.insert(ChunkPos::new(x, z));
+    }
+    if skipped_other_type > 0 || malformed > 0 {
+        tracing::warn!(
+            "chunk_tickets: {} not reconstructed ({skipped_other_type} non-forced preserved verbatim on the next save, {malformed} malformed dropped)",
+            path.display()
+        );
     }
     out
 }
 
+/// The stored tickets this build does not reconstruct (every entry whose
+/// `type` is not FORCED), kept verbatim for the next save — see
+/// [`read_chunk_tickets`]. An unreadable existing file warns: its
+/// preserved entries are then lost on this save.
+fn preserved_chunk_tickets(path: &Path) -> Vec<Tag> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            tracing::warn!("chunk_tickets: {} unreadable, non-forced tickets cannot be preserved: {e}", path.display());
+            return Vec::new();
+        }
+    };
+    let (_name, root) = match mc_nbt::read_gzip_named(&bytes) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            tracing::warn!("chunk_tickets: {} undecodable, non-forced tickets cannot be preserved: {e}", path.display());
+            return Vec::new();
+        }
+    };
+    let Some(list) = root.get_compound("data").and_then(|d| d.get("tickets")) else {
+        return Vec::new();
+    };
+    let Tag::List(list) = list else { return Vec::new() };
+    let mut malformed = 0usize;
+    let mut preserved = Vec::new();
+    for t in &list.0 {
+        match t {
+            Tag::Compound(entry) if entry.get_str("type") != Some(TICKET_FORCED) => {
+                preserved.push(t.clone());
+            }
+            Tag::Compound(_) => {}
+            _ => malformed += 1,
+        }
+    }
+    if malformed > 0 {
+        tracing::warn!("chunk_tickets: {} discarded {malformed} malformed ticket entries on save", path.display());
+    }
+    preserved
+}
+
 /// Write a level's `data/minecraft/chunk_tickets.dat` from its forced-chunk
-/// set. An empty set is still written, as `{data: {}}`: the `tickets` list is
-/// an `optionalFieldOf` with an empty default (`TicketStorage`).
+/// set, carrying every non-FORCED ticket already on disk over verbatim
+/// (see [`read_chunk_tickets`]). An empty result is still written, as
+/// `{data: {}}`: the `tickets` list is an `optionalFieldOf` with an empty
+/// default (`TicketStorage`).
 pub fn save_chunk_tickets(level_data_dir: &Path, forced: &FxHashSet<ChunkPos>) {
-    let mut data = Compound::new();
+    let path = level_data_dir.join(CHUNK_TICKETS_FILE);
+    let mut tickets = preserved_chunk_tickets(&path);
     if !forced.is_empty() {
         let mut sorted: Vec<&ChunkPos> = forced.iter().collect();
         sorted.sort_unstable_by_key(|c| (c.x, c.z));
-        let mut tickets: Vec<Tag> = Vec::with_capacity(sorted.len());
         for c in sorted {
             let mut entry = Compound::new();
             entry.insert("chunk_pos", Tag::IntArray(vec![c.x, c.z]));
@@ -373,12 +514,15 @@ pub fn save_chunk_tickets(level_data_dir: &Path, forced: &FxHashSet<ChunkPos>) {
             // 0 is the codec default, so it is not written.
             tickets.push(Tag::Compound(entry));
         }
+    }
+    let mut data = Compound::new();
+    if !tickets.is_empty() {
         data.insert("tickets", Tag::List(mc_nbt::List(tickets)));
     }
     let mut root = Compound::new();
     root.insert("data", Tag::Compound(data));
     root.put_int("DataVersion", mc_data::DATA_VERSION);
-    write_wrapped(&level_data_dir.join(CHUNK_TICKETS_FILE), &root, "chunk_tickets");
+    write_wrapped(&path, &root, "chunk_tickets");
 }
 
 fn write_wrapped(path: &Path, root: &Compound, what: &'static str) {
@@ -499,6 +643,98 @@ mod tests {
         let (_n, root) = mc_nbt::read_gzip_named(&bytes).expect("nbt");
         assert!(root.get_compound("data").expect("data").is_empty(), "empty store is {{data: {{}}}}");
         assert!(read_chunk_tickets(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save rewrites the FORCED tickets from the live set but carries
+    /// every other stored ticket (a portal ticket here, with a field this
+    /// build does not model) over verbatim: not reconstructed, not lost.
+    #[test]
+    fn saving_tickets_preserves_non_forced_entries_verbatim() {
+        let dir = std::env::temp_dir().join(format!("beichen-tickets-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(CHUNK_TICKETS_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut portal = Compound::new();
+        portal.insert("chunk_pos", Tag::IntArray(vec![1, 2]));
+        portal.insert("type", Tag::String("minecraft:portal".to_string()));
+        portal.put_int("level", 15);
+        portal.put_int("ticks_left", 5);
+        portal.put_str("dp_future_field", "keep");
+        let mut stale_forced = Compound::new();
+        stale_forced.insert("chunk_pos", Tag::IntArray(vec![9, 9]));
+        stale_forced.insert("type", Tag::String(TICKET_FORCED.to_string()));
+        stale_forced.put_int("level", FORCED_TICKET_LEVEL);
+        let mut data = Compound::new();
+        data.insert(
+            "tickets",
+            Tag::List(mc_nbt::List(vec![
+                Tag::Compound(portal.clone()),
+                Tag::Compound(stale_forced),
+                Tag::String("malformed".into()),
+            ])),
+        );
+        let mut root = Compound::new();
+        root.insert("data", Tag::Compound(data));
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        std::fs::write(&path, mc_nbt::write_gzip_named("", &root).unwrap()).unwrap();
+
+        // Only the portal ticket reconstructs to nothing; the forced set
+        // is the stale entry's position until the save replaces it.
+        assert_eq!(read_chunk_tickets(&dir), FxHashSet::from_iter([ChunkPos::new(9, 9)]));
+
+        let mut forced = FxHashSet::default();
+        forced.insert(ChunkPos::new(3, -7));
+        save_chunk_tickets(&dir, &forced);
+        crate::fswriter::drain();
+        let bytes = std::fs::read(&path).expect("file");
+        let (_n, root) = mc_nbt::read_gzip_named(&bytes).expect("nbt");
+        let Some(Tag::List(list)) = root.get_compound("data").and_then(|d| d.get("tickets")) else {
+            panic!("tickets list");
+        };
+        assert_eq!(list.0.len(), 2, "portal preserved verbatim plus the live forced ticket");
+        assert_eq!(list.0[0], Tag::Compound(portal), "the portal entry is byte-for-byte the stored one");
+        let Tag::Compound(entry) = &list.0[1] else { panic!("forced entry") };
+        assert_eq!(entry.get_int_array("chunk_pos"), Some(&[3, -7][..]));
+        assert_eq!(read_chunk_tickets(&dir), forced);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A datapack-registered clock and an unknown field inside a modeled
+    /// clock survive a `world_clocks.dat` save; the modeled clocks take
+    /// the live values.
+    #[test]
+    fn saving_clocks_preserves_unmodeled_clocks_and_fields() {
+        let dir = std::env::temp_dir().join(format!("beichen-clocks-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(WORLD_CLOCKS_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut overworld = Compound::new();
+        overworld.insert("total_ticks", Tag::Long(111));
+        overworld.put_str("dp_future_field", "keep");
+        let mut custom = Compound::new();
+        custom.insert("total_ticks", Tag::Long(123));
+        custom.put_float("rate", 0.5);
+        let mut map = Compound::new();
+        map.insert(OVERWORLD_CLOCK, Tag::Compound(overworld));
+        map.insert("datapack:custom_clock", Tag::Compound(custom));
+        let mut root = Compound::new();
+        root.insert("data", Tag::Compound(map));
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        std::fs::write(&path, mc_nbt::write_gzip_named("", &root).unwrap()).unwrap();
+
+        save_world_clocks(&dir, WorldClocks::at(6000, 42));
+        crate::fswriter::drain();
+        let bytes = std::fs::read(&path).expect("file");
+        let (_n, root) = mc_nbt::read_gzip_named(&bytes).expect("nbt");
+        let map = root.get_compound("data").expect("clock map");
+        let ow = map.get_compound(OVERWORLD_CLOCK).expect("overworld clock");
+        assert_eq!(ow.get_long("total_ticks"), Some(6000), "the modeled clock takes the live value");
+        assert_eq!(ow.get_str("dp_future_field"), Some("keep"), "its unknown field survives");
+        let custom = map.get_compound("datapack:custom_clock").expect("custom clock preserved");
+        assert_eq!(custom.get_long("total_ticks"), Some(123));
+        assert_eq!(custom.get_float("rate"), Some(0.5));
+        assert_eq!(map.get_compound(THE_END_CLOCK).and_then(|c| c.get_long("total_ticks")), Some(42));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

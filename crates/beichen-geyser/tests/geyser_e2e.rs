@@ -2061,3 +2061,328 @@ async fn v2259_raknet_handshake_negotiates_sctp_profile_and_1_26_70_game_version
     client.disconnect().await;
     running.shutdown().await;
 }
+
+#[test]
+fn translator_handles_interact_respawn_sign_lectern_latency_emote_and_aim_assist() {
+    use beichen_geyser::proto::entities::encode_respawn;
+    use beichen_geyser::proto::io::{BedrockBlockPos, BedrockWriter, Vec3f};
+    use beichen_geyser::proto::packets::{
+        PKT_CLIENT_CAMERA_AIM_ASSIST, PKT_CONTAINER_OPEN, PKT_INTERACT, PKT_LECTERN_UPDATE,
+        PKT_NETWORK_STACK_LATENCY, PKT_PACKET_VIOLATION_WARNING,
+    };
+    use beichen_geyser::proto::world_ui::{
+        decode_network_stack_latency, encode_block_entity_data_v2225, encode_emote,
+        encode_network_stack_latency, BedrockEmote,
+    };
+    use beichen_geyser::translator::SessionTranslator;
+    use mc_nbt::{Compound, Tag};
+
+    let mut ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "TouchPlayer".to_string(),
+        java_username: "B_TouchPlayer".to_string(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000007777").unwrap(),
+        xuid: "2535400000007777".to_string(),
+        device_os: 1,
+        current_input_mode: 2, // Touch
+        language_code: "en_US".to_string(),
+        game_version: "1.26.70".to_string(),
+        skin_id: "Standard_Steve".to_string(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut cfg = GeyserConfig::default();
+    cfg.disable_aim_assist = true;
+    cfg.emote_offhand_swap = true;
+
+    let mut tr = SessionTranslator::new(ident.clone(), &cfg);
+    tr.encoder.player_entity_id = 42;
+    tr.encoder.pos_x = 12.0;
+    tr.encoder.pos_y = 65.0;
+    tr.encoder.pos_z = -4.0;
+
+    // 1. disable_aim_assist emits ClientCameraAimAssist on Java LOGIN.
+    let login_out = tr.on_java_packet(play::clientbound::LOGIN, &[]);
+    assert!(
+        login_out
+            .to_bedrock
+            .iter()
+            .any(|p| p.id == PKT_CLIENT_CAMERA_AIM_ASSIST),
+        "disable_aim_assist=true must emit ClientCameraAimAssist on LOGIN"
+    );
+
+    // 2. PKT_INTERACT action 6 (OpenInventory) replies with ContainerOpen(window=0, type=0xFF).
+    let mut w_open = BedrockWriter::with_capacity(16);
+    w_open.write_u8(6);
+    w_open.write_var_u64(42);
+    let open_out = tr.on_bedrock_packet(&RawBedrockPacket::new(PKT_INTERACT, w_open.into_bytes()));
+    assert_eq!(open_out.to_bedrock.len(), 1);
+    assert_eq!(open_out.to_bedrock[0].id, PKT_CONTAINER_OPEN);
+    assert_eq!(open_out.to_bedrock[0].body[0], 0);
+    assert_eq!(open_out.to_bedrock[0].body[1], 0xFF);
+
+    // 3. PKT_INTERACT action 3 (LeaveVehicle) emits PlayerInput { shift: true }.
+    let mut w_leave = BedrockWriter::with_capacity(16);
+    w_leave.write_u8(3);
+    w_leave.write_var_u64(99);
+    let leave_out =
+        tr.on_bedrock_packet(&RawBedrockPacket::new(PKT_INTERACT, w_leave.into_bytes()));
+    assert_eq!(leave_out.to_java.len(), 1);
+    assert_eq!(leave_out.to_java[0].id, play::serverbound::PLAYER_INPUT);
+    let mut s = leave_out.to_java[0].body.as_slice();
+    let pinp = jsb::PlayerInput::decode(&mut s).unwrap();
+    assert!(pinp.shift);
+
+    // 4. PKT_RESPAWN state=2 -> ClientCommand { action: 0 } (Perform Respawn); state=0 ignored.
+    let respawn_ready = encode_respawn(Vec3f::new(0.0, 64.0, 0.0), 2, 42);
+    let r_out = tr.on_bedrock_packet(&respawn_ready);
+    assert_eq!(r_out.to_java.len(), 1);
+    assert_eq!(r_out.to_java[0].id, play::serverbound::CLIENT_COMMAND);
+    let mut s = r_out.to_java[0].body.as_slice();
+    let cmd = jsb::ClientCommand::decode(&mut s).unwrap();
+    assert_eq!(cmd.action, 0);
+    let respawn_search = encode_respawn(Vec3f::new(0.0, 64.0, 0.0), 0, 42);
+    assert!(tr.on_bedrock_packet(&respawn_search).to_java.is_empty());
+
+    // 5. PKT_BLOCK_ENTITY_DATA for Sign (front + back text) -> two SignUpdate packets (slot 1 & 0).
+    let mut sign_nbt = Compound::new();
+    sign_nbt.insert("id", Tag::String("Sign".to_string()));
+    let mut front = Compound::new();
+    front.insert("Text", Tag::String("Hello\nBedrock\r\nLine3\nLine4\nIgnored".to_string()));
+    sign_nbt.insert("FrontText", Tag::Compound(front));
+    let mut back = Compound::new();
+    back.insert("Text", Tag::String("BackLine1\nBackLine2".to_string()));
+    sign_nbt.insert("BackText", Tag::Compound(back));
+    let be_pkt = encode_block_entity_data_v2225(BedrockBlockPos::new(10, 70, -5), &sign_nbt);
+    let sign_out = tr.on_bedrock_packet(&be_pkt);
+    assert_eq!(sign_out.to_java.len(), 2);
+    assert_eq!(sign_out.to_java[0].id, play::serverbound::SIGN_UPDATE);
+    assert_eq!(sign_out.to_java[1].id, play::serverbound::SIGN_UPDATE);
+    let mut s0 = sign_out.to_java[0].body.as_slice();
+    let su_front = jsb::SignUpdate::decode(&mut s0).unwrap();
+    assert_eq!(su_front.slot, 1);
+    assert_eq!(su_front.lines, ["Hello", "Bedrock", "Line3", "Line4"]);
+    let mut s1 = sign_out.to_java[1].body.as_slice();
+    let su_back = jsb::SignUpdate::decode(&mut s1).unwrap();
+    assert_eq!(su_back.slot, 0);
+    assert_eq!(su_back.lines, ["BackLine1", "BackLine2", "", ""]);
+
+    // 6. PKT_LECTERN_UPDATE -> ContainerButtonClick (100 + page, or 3 for drop_book).
+    let _ = tr.encoder.encode_open_container_override(
+        7,
+        25, // Lectern
+        BedrockBlockPos::new(1, 64, 1),
+        -1,
+        1,
+        17,
+    );
+    let mut w_lec = BedrockWriter::with_capacity(16);
+    w_lec.write_u8(4);
+    w_lec.write_u8(10);
+    w_lec.write_s_block_pos(BedrockBlockPos::new(1, 64, 1));
+    let lec_out =
+        tr.on_bedrock_packet(&RawBedrockPacket::new(PKT_LECTERN_UPDATE, w_lec.into_bytes()));
+    assert_eq!(lec_out.to_java.len(), 1);
+    assert_eq!(
+        lec_out.to_java[0].id,
+        play::serverbound::CONTAINER_BUTTON_CLICK
+    );
+    let mut sl = lec_out.to_java[0].body.as_slice();
+    let btn = jsb::ContainerButtonClick::decode(&mut sl).unwrap();
+    assert_eq!(btn.container_id, 7);
+    assert_eq!(btn.button_id, 104);
+
+    // Protocol 944 carries the trailing `drop_book: bool` -> Java BUTTON_TAKE_BOOK (3).
+    let mut tr944 = SessionTranslator::with_protocol(
+        ident.clone(),
+        &cfg,
+        beichen_geyser::proto::codec::PROTOCOL_944,
+    );
+    let _ = tr944.encoder.encode_open_container_override(
+        7,
+        25, // Lectern
+        BedrockBlockPos::new(1, 64, 1),
+        -1,
+        1,
+        17,
+    );
+    let mut w_take = BedrockWriter::with_capacity(16);
+    w_take.write_u8(0);
+    w_take.write_u8(10);
+    w_take.write_s_block_pos(BedrockBlockPos::new(1, 64, 1));
+    w_take.write_bool(true);
+    let take_out =
+        tr944.on_bedrock_packet(&RawBedrockPacket::new(PKT_LECTERN_UPDATE, w_take.into_bytes()));
+    let mut sl = take_out.to_java[0].body.as_slice();
+    let take_btn = jsb::ContainerButtonClick::decode(&mut sl).unwrap();
+    assert_eq!(take_btn.button_id, 3);
+
+    // 7. PKT_NETWORK_STACK_LATENCY client echo (from_server=false).
+    let lat_pkt = encode_network_stack_latency(123_456_789, false);
+    let lat_out = tr.on_bedrock_packet(&lat_pkt);
+    assert_eq!(lat_out.to_bedrock.len(), 1);
+    assert_eq!(lat_out.to_bedrock[0].id, PKT_NETWORK_STACK_LATENCY);
+    assert_eq!(
+        decode_network_stack_latency(&lat_out.to_bedrock[0].body).unwrap(),
+        (123_456_789, false)
+    );
+
+    // 8. PKT_EMOTE on Touch triggers SWAP_ITEM_WITH_OFFHAND (action=8); Mouse/KB does not.
+    let emote_pkt = encode_emote(&BedrockEmote {
+        entity_runtime_id: 42,
+        emote_id: "test-emote".to_string(),
+        emote_length: 40,
+        xuid: "2535400000007777".to_string(),
+        platform_id: String::new(),
+        flags: 0,
+    });
+    let emote_out = tr.on_bedrock_packet(&emote_pkt);
+    assert_eq!(emote_out.to_java.len(), 1);
+    assert_eq!(emote_out.to_java[0].id, play::serverbound::PLAYER_ACTION);
+    let mut se = emote_out.to_java[0].body.as_slice();
+    let pa = jsb::PlayerAction::decode(&mut se).unwrap();
+    assert_eq!(pa.action, 8);
+
+    ident.current_input_mode = 1; // Mouse/KB
+    let mut tr_kb = SessionTranslator::new(ident, &cfg);
+    assert!(tr_kb.on_bedrock_packet(&emote_pkt).to_java.is_empty());
+
+    // 9. PKT_PACKET_VIOLATION_WARNING is safely decoded without panic or bogus Java output.
+    let mut w_viol = BedrockWriter::with_capacity(24);
+    w_viol.write_var_i32(0);
+    w_viol.write_var_i32(1);
+    w_viol.write_var_i32(0x38);
+    w_viol.write_string("test-context");
+    let v_out = tr.on_bedrock_packet(&RawBedrockPacket::new(
+        PKT_PACKET_VIOLATION_WARNING,
+        w_viol.into_bytes(),
+    ));
+    assert!(v_out.to_java.is_empty());
+}
+
+#[test]
+fn translator_item_stack_request_workstations_enchant_trade_anvil_and_grindstone() {
+    use beichen_geyser::proto::inventory::{
+        decode_item_stack_response, encode_item_stack_request, ItemStackRequestAction,
+        ItemStackRequestEntry, ItemStackResponseStatus,
+    };
+    use beichen_geyser::proto::io::BedrockBlockPos;
+    use beichen_geyser::translator::SessionTranslator;
+
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "CraftPlayer".to_string(),
+        java_username: "B_CraftPlayer".to_string(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000008888").unwrap(),
+        xuid: "2535400000008888".to_string(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".to_string(),
+        game_version: "1.26.70".to_string(),
+        skin_id: "Standard_Steve".to_string(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut tr = SessionTranslator::new(ident, &GeyserConfig::default());
+
+    // 1. Enchanting Table (type=3): CraftRecipeOptional recipe_network_id=2 -> ContainerButtonClick(button=1)
+    let _ = tr.encoder.encode_open_container_override(
+        3,
+        3,
+        BedrockBlockPos::new(0, 64, 0),
+        -1,
+        2,
+        13,
+    );
+    let enc_req = encode_item_stack_request(&[ItemStackRequestEntry {
+        request_id: 10,
+        actions: vec![ItemStackRequestAction::CraftRecipeOptional {
+            recipe_network_id: 2,
+            filter_string_index: -1,
+        }],
+        filter_strings: Vec::new(),
+        filter_cause: 0,
+    }]);
+    let enc_out = tr.on_bedrock_packet(&enc_req);
+    assert_eq!(enc_out.to_java.len(), 1);
+    assert_eq!(
+        enc_out.to_java[0].id,
+        play::serverbound::CONTAINER_BUTTON_CLICK
+    );
+    let mut s = enc_out.to_java[0].body.as_slice();
+    let btn = jsb::ContainerButtonClick::decode(&mut s).unwrap();
+    assert_eq!(btn.container_id, 3);
+    assert_eq!(btn.button_id, 1);
+
+    // 2. Merchant / Trading (type=15): CraftRecipe recipe_network_id=3 -> SelectTrade(item=2)
+    let _ = tr.encoder.encode_open_container_override(
+        4,
+        15,
+        BedrockBlockPos::new(0, 64, 0),
+        99,
+        3,
+        19,
+    );
+    let trade_req = encode_item_stack_request(&[ItemStackRequestEntry {
+        request_id: 11,
+        actions: vec![ItemStackRequestAction::CraftRecipe {
+            recipe_network_id: 3,
+            times_crafted: 1,
+        }],
+        filter_strings: Vec::new(),
+        filter_cause: 0,
+    }]);
+    let trade_out = tr.on_bedrock_packet(&trade_req);
+    assert_eq!(trade_out.to_java.len(), 1);
+    assert_eq!(trade_out.to_java[0].id, play::serverbound::SELECT_TRADE);
+    let mut s = trade_out.to_java[0].body.as_slice();
+    let sel = jsb::SelectTrade::decode(&mut s).unwrap();
+    assert_eq!(sel.item, 2);
+
+    // 3. Anvil (type=5): CraftRecipeOptional filter_string_index=0 -> RenameItem("Excalibur")
+    let _ = tr.encoder.encode_open_container_override(
+        5,
+        5,
+        BedrockBlockPos::new(0, 64, 0),
+        -1,
+        3,
+        9,
+    );
+    let anvil_req = encode_item_stack_request(&[ItemStackRequestEntry {
+        request_id: 12,
+        actions: vec![ItemStackRequestAction::CraftRecipeOptional {
+            recipe_network_id: 0,
+            filter_string_index: 0,
+        }],
+        filter_strings: vec!["Excalibur".to_string()],
+        filter_cause: 0,
+    }]);
+    let anvil_out = tr.on_bedrock_packet(&anvil_req);
+    assert_eq!(anvil_out.to_java.len(), 1);
+    assert_eq!(anvil_out.to_java[0].id, play::serverbound::RENAME_ITEM);
+    let mut s = anvil_out.to_java[0].body.as_slice();
+    let ren = jsb::RenameItem::decode(&mut s).unwrap();
+    assert_eq!(ren.name, "Excalibur");
+
+    // 4. Grindstone & Loom craft markers return ItemStackResponseStatus::Ok.
+    let gs_req = encode_item_stack_request(&[ItemStackRequestEntry {
+        request_id: 13,
+        actions: vec![
+            ItemStackRequestAction::CraftGrindstone {
+                recipe_network_id: 0,
+                times_crafted: 1,
+                cost: 0,
+            },
+            ItemStackRequestAction::CraftLoom {
+                pattern_id: "cre".to_string(),
+                times_crafted: 1,
+            },
+        ],
+        filter_strings: Vec::new(),
+        filter_cause: 0,
+    }]);
+    let gs_out = tr.on_bedrock_packet(&gs_req);
+    let resps = decode_item_stack_response(&gs_out.to_bedrock[0].body).unwrap();
+    assert_eq!(resps.len(), 1);
+    assert_eq!(resps[0].status, ItemStackResponseStatus::Ok);
+}

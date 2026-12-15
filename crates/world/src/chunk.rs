@@ -128,6 +128,12 @@ pub struct BlendingPacked {
     pub min_section: i32,
     pub max_section: i32,
     pub heights: Option<Vec<f32>>,
+    /// Keys inside the stored `blending_data` compound that are not part
+    /// of the packed codec (`min_section`/`max_section`/`heights`): a newer
+    /// vanilla build or a datapack may add fields there, and a
+    /// load-mutate-save round trip must not silently drop them. Written
+    /// back after the modeled fields; empty for chunks this build blends.
+    pub extra: Compound,
 }
 
 /// A level-height chunk column (16×`height`×16).
@@ -140,6 +146,8 @@ pub struct SavedTick {
     pub pos: BlockPos,
     pub delay: i32,
     pub priority: i32,
+    /// Extension fields belonging to this pending tick, not to its location.
+    pub extra: Option<Arc<Compound>>,
 }
 
 /// Compact representation of a chunk's `Status` NBT string (`minecraft:full`, etc.).
@@ -395,6 +403,24 @@ impl PartialEq<Vec<(BlockPos, Compound)>> for BlockEntities {
 pub struct ChunkCold {
     pub block_entity_ids: Option<FxHashMap<BlockPos, u64>>,
     pub post_processing: Option<Box<[Vec<u16>]>>,
+    /// Unknown keys of a stored section compound, keyed by section Y
+    /// (the `Y` byte). The keys `block_states`/`biomes` appear here only
+    /// as a sub-compound of the *container's* unknown keys (everything in
+    /// the stored `block_states`/`biomes` compound besides `palette`/
+    /// `data`); they are merged back into the modeled containers on save,
+    /// never emitted as a replacement container. Allocated only when a
+    /// stored section carries such keys — the common chunk pays nothing.
+    pub section_extra: Option<FxHashMap<i32, Compound>>,
+    /// Stored light layers of section rows that own no content section
+    /// (the border rows just outside the content range, plus any row
+    /// outside the light range), keyed by section Y. Recorded at decode
+    /// time for every stored light-only row; on save a row's recorded
+    /// layer is written only when the live slot holds no layer
+    /// (`Absent`/`Empty` — e.g. dropped by light-engine bookkeeping), so
+    /// genuine relighting always wins and an untouched stored row is
+    /// never lost. Content rows never record here: their live slot is
+    /// authoritative.
+    pub orphan_light: Option<FxHashMap<i32, SectionLight>>,
 }
 
 #[derive(Clone)]
@@ -515,9 +541,75 @@ impl Chunk {
             && c.post_processing
                 .as_deref()
                 .is_none_or(|slots| slots.iter().all(Vec::is_empty))
+            && c.section_extra.as_ref().is_none_or(FxHashMap::is_empty)
+            && c.orphan_light.as_ref().is_none_or(FxHashMap::is_empty)
         {
             self.cold = None;
         }
+    }
+
+    /// Unknown keys stored with section `sec_y` (see `ChunkCold::section_extra`),
+    /// if any. The `block_states`/`biomes` entries, when present, hold the
+    /// container compounds' unknown keys.
+    pub fn section_extra(&self, sec_y: i32) -> Option<&Compound> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.section_extra.as_ref())
+            .and_then(|m| m.get(&sec_y))
+    }
+
+    /// Record unknown keys for section `sec_y` (an empty compound records
+    /// nothing). Replaces any previously recorded set for the section.
+    pub fn set_section_extra(&mut self, sec_y: i32, extra: Compound) {
+        if extra.is_empty() {
+            return;
+        }
+        let cold = self.cold.get_or_insert_with(Default::default);
+        cold.section_extra
+            .get_or_insert_with(FxHashMap::default)
+            .insert(sec_y, extra);
+    }
+
+    /// Whether section `sec_y` carries preserved unknown keys (so its
+    /// stored row must be written even when it owns no content or light).
+    pub fn has_section_extra(&self, sec_y: i32) -> bool {
+        self.section_extra(sec_y).is_some()
+    }
+
+    /// Every section's preserved unknown keys, keyed by section Y — the
+    /// cold-chunk tier's freeze/thaw walks this to round-trip them.
+    pub fn section_extras(&self) -> Option<&FxHashMap<i32, Compound>> {
+        self.cold.as_deref().and_then(|c| c.section_extra.as_ref())
+    }
+
+    /// Stored light layers of the light-only row at section Y `sec_y`
+    /// (see `ChunkCold::orphan_light`), if a stored row carried any.
+    pub fn orphan_light(&self, sec_y: i32) -> Option<&SectionLight> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.orphan_light.as_ref())
+            .and_then(|m| m.get(&sec_y))
+    }
+
+    /// Record the stored light layers of a light-only row at section Y
+    /// `sec_y`. A pair with no existing layer records nothing; a repeat
+    /// row replaces the previous record (last row wins, like the DOM).
+    pub fn set_orphan_light(&mut self, sec_y: i32, light: SectionLight) {
+        if !light.sky.exists() && !light.block.exists() {
+            return;
+        }
+        let cold = self.cold.get_or_insert_with(Default::default);
+        cold.orphan_light
+            .get_or_insert_with(FxHashMap::default)
+            .insert(sec_y, light);
+    }
+
+    /// Every light-only row's preserved stored light, keyed by section
+    /// Y — the cold-chunk tier's freeze/thaw walks this to round-trip
+    /// them, and the NBT writer emits rows outside the light range
+    /// from it.
+    pub fn orphan_lights(&self) -> Option<&FxHashMap<i32, SectionLight>> {
+        self.cold.as_deref().and_then(|c| c.orphan_light.as_ref())
     }
 
     /// Cache generation (see `cache_generation` field docs).
@@ -844,6 +936,9 @@ impl Chunk {
         // the block entity's triggered data slot mirrors the placed state.
         if kind == "minecraft:crafter" {
             tag.put_int("triggered", i32::from(state.property("triggered") == Some("true")));
+        } else if kind == "minecraft:comparator" {
+            // A new unpowered comparator exposes zero even before its first update.
+            tag.put_int("OutputSignal", 0);
         }
         self.block_entities.push((pos, tag));
         self.cold

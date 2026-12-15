@@ -12,7 +12,7 @@ use crate::teleport::{
     teleport_victim, tp_selector_at,
 };
 use crate::{
-    access_cmds, admin_cmds, advancement_cmds, anticheat_cmds, attribute_cmds, bossbar_cmds,
+    access_cmds, admin_cmds, advancement_cmds, anticheat_cmds, attribute_cmds, bossbar_cmds, bug_cmds,
     clear_cmds, clone_cmds, compute_cmds, data_cmds, datapack_cmds, dialog_cmds, enchant_cmds,
     entity_cmds, entity_motion_cmds, experience_cmds, fetchprofile_cmds, fillbiome_cmds,
     functions, help_cmd, item_cmds, lang_msg, locate_cmds, loot_cmds, message_cmds, misc_cmds,
@@ -682,6 +682,9 @@ impl Dispatcher {
         anticheat_cmds::register(self);
         // `/plugin` — runtime WASM plugin list/load/reload/unload control.
         plugin_cmds::register(self);
+        // Opt-in beta bug intake (`/bug`, `/bugreports`); registers only when
+        // BEICHEN_BUG_REPORTS=1|true|yes is set in the server environment.
+        bug_cmds::register(self);
     }
 }
 

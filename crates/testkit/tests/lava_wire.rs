@@ -19,11 +19,6 @@ use mc_protocol::packets::play_clientbound_world as wp;
 const N: &str = "LavaBot";
 const OBS: &str = "LavaObs";
 
-/// `minecraft:entity.generic.extinguish_fire` (`registries.json`).
-const EXTINGUISH_FIRE: i32 = 704;
-/// `minecraft:entity.generic.burn` (`registries.json`).
-const BURN: i32 = 699;
-
 fn boot() -> (TestServer, FakeClient, FakeClient) {
     let mut srv = TestServer::with_profile("vanilla").expect("boot");
     srv.setup_platform();
@@ -40,7 +35,7 @@ fn boot() -> (TestServer, FakeClient, FakeClient) {
 fn extinguish_sounds(c: &FakeClient) -> Vec<wp::Sound> {
     c.all::<wp::Sound>()
         .into_iter()
-        .filter(|s| s.sound == SoundEvent::Reference(EXTINGUISH_FIRE + 1))
+        .filter(|s| s.sound == SoundEvent::named("minecraft:entity.generic.extinguish_fire"))
         .collect()
 }
 
@@ -83,8 +78,8 @@ fn a_lava_death_on_fire_plays_the_extinguish_sound_after_the_burn() {
         "volume 0.7 (Entity)"
     );
     let ids = sound_ids(&obs);
-    let burn = ids.iter().rposition(|s| *s == SoundEvent::Reference(BURN + 1));
-    let ext = ids.iter().position(|s| *s == SoundEvent::Reference(EXTINGUISH_FIRE + 1));
+    let burn = ids.iter().rposition(|s| *s == SoundEvent::named("minecraft:entity.generic.burn"));
+    let ext = ids.iter().position(|s| *s == SoundEvent::named("minecraft:entity.generic.extinguish_fire"));
     assert!(
         matches!((burn, ext), (Some(b), Some(e)) if b < e),
         "the killing hit's burn precedes the extinguish (lavaHurt inside the \

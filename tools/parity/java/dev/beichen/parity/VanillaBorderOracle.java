@@ -36,7 +36,10 @@ import net.minecraft.world.phys.Vec3;
  * <li>{@code pkt <kind> <fields>} for each packet the op sends (center, size, lerp, warn_delay, warn_distance; the
  *     listener mapping of PlayerList; damage, safe zone and absolute size send nothing);</li>
  * <li>{@code q <k> <result>} per query: {@code 1}/{@code 0} for the {@code isWithinBounds} overloads, the
- *     {@code clampToBounds}/{@code clampVec3ToBound} results, {@code getDistanceToBorder}, the
+ *     {@code clampToBounds}/{@code clampVec3ToBound} results — or {@code clamp-invalid <minX> <maxX-eps>
+ *     <minZ> <maxZ-eps>} (IEEE-bit hex) when a wall pair is narrower than the clamp epsilon and vanilla's
+ *     {@code Math.clamp} would throw; the case then continues with its remaining ops and queries),
+ *     {@code getDistanceToBorder}, the
  *     {@code isInsideCloseToBorder} test, the {@code getCollisionShape} membership of a point, and the border damage
  *     of a player at a point (the {@code LivingEntity.baseTick} expression, LivingEntity);</li>
  * <li>{@code init …} the {@code ClientboundInitializeBorderPacket} of the final state.</li>
@@ -44,6 +47,8 @@ import net.minecraft.world.phys.Vec3;
  * Doubles print as the 16 hex digits of their IEEE bits.
  */
 public final class VanillaBorderOracle {
+    /** {@code WorldBorder.CLAMP_EPSILON} (upstream package-private; same literal the Rust side uses). */
+    static final double CLAMP_EPSILON = 9.999999747378752E-6;
     static final double PLAYER_HALF_WIDTH = 0.6 / 2.0;
     static final double PLAYER_HEIGHT = 1.8;
 
@@ -138,6 +143,22 @@ public final class VanillaBorderOracle {
         }
     }
 
+    /**
+     * The invalid-domain marker for a clamp query on a border narrower than {@link #CLAMP_EPSILON}:
+     * {@code clampVec3ToBound} clamps into {@code [min, max - eps]} with {@code Math.clamp}, which throws
+     * {@code IllegalArgumentException} when that range is inverted. Reporting the marker per query keeps
+     * the rest of the case (every other op and query) instead of discarding it to one oracle-error line.
+     * Both ranges print (X then Z, min then pulled-in max) as IEEE-bit hex, matching the probe exactly.
+     */
+    static String clampInvalid(WorldBorder b) {
+        double minX = b.getMinX(0.0F), maxX = b.getMaxX(0.0F) - CLAMP_EPSILON;
+        double minZ = b.getMinZ(0.0F), maxZ = b.getMaxZ(0.0F) - CLAMP_EPSILON;
+        if (minX <= maxX && minZ <= maxZ) {
+            return null;
+        }
+        return "clamp-invalid " + bits(minX) + " " + bits(maxX) + " " + bits(minZ) + " " + bits(maxZ);
+    }
+
     static String query(WorldBorder b, JsonObject q) throws Exception {
         return switch (q.get("q").getAsString()) {
             case "bpos" -> b.isWithinBounds(new BlockPos(q.get("x").getAsInt(), q.get("y").getAsInt(), q.get("z").getAsInt()))
@@ -148,14 +169,26 @@ public final class VanillaBorderOracle {
             case "xz" -> b.isWithinBounds(d(q, "x"), d(q, "z")) ? "1" : "0";
             case "xzm" -> b.isWithinBounds(d(q, "x"), d(q, "z"), d(q, "m")) ? "1" : "0";
             case "clampb" -> {
+                String inv = clampInvalid(b);
+                if (inv != null) {
+                    yield inv;
+                }
                 BlockPos p = b.clampToBounds(new BlockPos(q.get("x").getAsInt(), q.get("y").getAsInt(), q.get("z").getAsInt()));
                 yield p.getX() + " " + p.getY() + " " + p.getZ();
             }
             case "clampd" -> {
+                String inv = clampInvalid(b);
+                if (inv != null) {
+                    yield inv;
+                }
                 BlockPos p = b.clampToBounds(d(q, "x"), d(q, "y"), d(q, "z"));
                 yield p.getX() + " " + p.getY() + " " + p.getZ();
             }
             case "clampv" -> {
+                String inv = clampInvalid(b);
+                if (inv != null) {
+                    yield inv;
+                }
                 Vec3 v = b.clampVec3ToBound(new Vec3(d(q, "x"), d(q, "y"), d(q, "z")));
                 yield bits(v.x) + " " + bits(v.y) + " " + bits(v.z);
             }

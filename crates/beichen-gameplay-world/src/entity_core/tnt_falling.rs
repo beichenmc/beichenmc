@@ -1067,16 +1067,19 @@ pub fn tick_falling_block(server: &mut beichen_state::ServerState, eid: i32, res
             _ => return,
         }
     };
-    // Track fall distance from downward motion.
+    // Track fall distance from this tick's actual movement (`Entity.checkFallDamage`
+    // accumulation), not the post-step velocity: the step's drag scales the
+    // velocity down every tick and restitution zeroes it on the landing tick,
+    // dropping the clipped final descent. The parallel landing hook re-enters
+    // with zero applied movement, so it adds nothing there.
     {
         let e = match server.entity_of_mut(eid) {
             Some(e) => e,
             None => return,
         };
         if let EntData::FallingBlock { fall_distance, .. } = &mut e.data {
-            if e.vel.y < 0.0 {
-                *fall_distance -= e.vel.y;
-            }
+            *fall_distance =
+                mc_rules::fall::accumulate_fall_distance(*fall_distance, result.applied.y, false);
         }
     }
     let on_ground = result.on_ground;
@@ -1087,6 +1090,11 @@ pub fn tick_falling_block(server: &mut beichen_state::ServerState, eid: i32, res
         }
         return;
     }
+    // Landing cell override for a powder that entered water mid-fall:
+    // water has no collision shape, so `onGround` only fires at the
+    // column's bottom — but a concrete powder hardens in the first
+    // water cell it touches (the surface cell), never at the bottom.
+    let mut water_landing: Option<BlockPos> = None;
     if !on_ground {
         // Timeout / out-of-world (`FallingBlockEntity: time > 100 &&
         // outside height || time > 600` → drop + discard).
@@ -1103,8 +1111,26 @@ pub fn tick_falling_block(server: &mut beichen_state::ServerState, eid: i32, res
             if let Some(e) = server.entity_of_mut(eid) {
                 e.removed = true;
             }
+            return;
         }
-        return;
+        // Concrete powder only — sand and friends keep falling through
+        // the water to the bottom (no queries, no allocation for them).
+        if state.block().name().ends_with("_concrete_powder") {
+            let feet_post = server.entity_of(eid).map(|e| e.feet_pos()).unwrap_or_default();
+            let feet_pre = Vec3::new(
+                feet_post.x - result.applied.x,
+                feet_post.y - result.applied.y,
+                feet_post.z - result.applied.z,
+            );
+            let world = &server.level(level).world;
+            water_landing = powder_water_entry_cell(feet_pre, feet_post, |p| {
+                beichen_world::fluid::fluid_cell(world.block_state(p))
+                    .is_some_and(|fluid| fluid.kind.is_water())
+            });
+        }
+        if water_landing.is_none() {
+            return;
+        }
     }
     // `FrogspawnBlock.entityInside` (`FrogspawnBlock`): a falling
     // block destroys frogspawn it overlaps — the pad is not sturdy, so the
@@ -1215,7 +1241,8 @@ pub fn tick_falling_block(server: &mut beichen_state::ServerState, eid: i32, res
     // replaceable under a `DirectionalPlaceContext` (EMPTY stack), the block
     // below must not be free (or this is concrete stuck in water), and the
     // falling state must survive here.
-    let pos = block_pos_of(server.entity_of(eid).map(|e| e.pos).unwrap_or_default());
+    let pos = water_landing
+        .unwrap_or_else(|| block_pos_of(server.entity_of(eid).map(|e| e.pos).unwrap_or_default()));
     let cur = server.level(level).world.block_state(pos);
     let replaceable = falling_block_can_replace(cur);
     let below = server
@@ -1288,6 +1315,58 @@ pub fn tick_falling_block(server: &mut beichen_state::ServerState, eid: i32, res
     }
     if let Some(e) = server.entity_of_mut(eid) {
         e.removed = true;
+    }
+}
+
+/// First water cell a falling powder's feet entered this tick, swept over
+/// the cells between the pre-move and post-move feet positions in the
+/// feet column. Falling at terminal velocity (~2 blocks/tick) a powder
+/// can cross a one-cell water layer within a single move — its
+/// post-move feet cell is already below the water, so a post-move-only
+/// check would place it a cell (or, in a deep column, at the bottom)
+/// too low; scanning the spanned cells in movement order returns the
+/// surface cell it first touched. The span is this tick's displacement
+/// (gravity-bounded, a few cells); an absurd span (teleport-scale
+/// motion) degrades to checking the post-move feet cell only, so the
+/// scan never marches unboundedly through the world.
+pub(super) fn powder_water_entry_cell<F: Fn(BlockPos) -> bool>(
+    feet_pre: Vec3,
+    feet_post: Vec3,
+    is_water: F,
+) -> Option<BlockPos> {
+    let x = feet_post.x.floor() as i32;
+    let z = feet_post.z.floor() as i32;
+    let y_pre = feet_pre.y.floor() as i32;
+    let y_post = feet_post.y.floor() as i32;
+    if y_pre.abs_diff(y_post) > 8 {
+        let cell = BlockPos::new(x, y_post, z);
+        return is_water(cell).then_some(cell);
+    }
+    if y_pre >= y_post {
+        // Falling (the norm): first entered is the highest spanned cell.
+        let mut y = y_pre;
+        loop {
+            let cell = BlockPos::new(x, y, z);
+            if is_water(cell) {
+                return Some(cell);
+            }
+            if y == y_post {
+                return None;
+            }
+            y -= 1;
+        }
+    } else {
+        let mut y = y_pre;
+        loop {
+            let cell = BlockPos::new(x, y, z);
+            if is_water(cell) {
+                return Some(cell);
+            }
+            if y == y_post {
+                return None;
+            }
+            y += 1;
+        }
     }
 }
 

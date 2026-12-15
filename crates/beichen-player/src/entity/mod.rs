@@ -267,7 +267,7 @@ pub fn tracking_range_for(entity_type: &str) -> f64 {
         | "minecraft:snowball" | "minecraft:egg" | "minecraft:ender_pearl"
         | "minecraft:splash_potion" | "minecraft:lingering_potion"
         | "minecraft:experience_bottle" | "minecraft:wind_charge"
-        | "minecraft:breeze_wind_charge" | "minecraft:firework_rocket"
+        | "minecraft:breeze_wind_charge" | "minecraft:ice_ball" | "minecraft:firework_rocket"
         | "minecraft:fireball" | "minecraft:small_fireball" | "minecraft:dragon_fireball"
         | "minecraft:wither_skull" => 4,
         "minecraft:tnt" | "minecraft:falling_block" | "minecraft:area_effect_cloud" => 10,
@@ -289,7 +289,7 @@ pub fn tracking_range_for(entity_type: &str) -> f64 {
         // `EntityType` `.clientTrackingRange(n)` (EntityType): zombie
         // and creeper 8, slime/sheep/cow/pig 10.
         "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned"
-        | "minecraft:creeper" => 8,
+        | "minecraft:frostbite" | "minecraft:creeper" => 8,
         "minecraft:slime" | "minecraft:magma_cube" | "minecraft:sheep" | "minecraft:cow"
         | "minecraft:mooshroom" | "minecraft:pig" => 10,
         _ => 5,
@@ -319,7 +319,7 @@ pub fn update_interval_for(entity_type: &str) -> u32 {
         | "minecraft:falling_block" => 20,
         "minecraft:snowball" | "minecraft:egg" | "minecraft:ender_pearl"
         | "minecraft:splash_potion" | "minecraft:lingering_potion"
-        | "minecraft:experience_bottle" | "minecraft:firework_rocket"
+        | "minecraft:experience_bottle" | "minecraft:ice_ball" | "minecraft:firework_rocket"
         | "minecraft:tnt" => 10,
         // `EntityType` `.updateInterval(10)` for every hurting projectile
         // (`FIREBALL`, `SMALL_FIREBALL`, `DRAGON_FIREBALL`).
@@ -472,13 +472,15 @@ impl SteppedTracker {
     }
 
     /// `getPositionPath`: the steps plus the current position, or a linear path when there
-    /// are none.
-    pub fn position_path(&mut self, current: Vec3) -> wp::PositionPath {
+    /// are none. `start_immediately` is the entity's `needsSync` for this pass:
+    /// a needs-sync snap clears the steps, so the client must begin applying
+    /// the path this tick rather than the next.
+    pub fn position_path(&mut self, current: Vec3, start_immediately: bool) -> wp::PositionPath {
         self.add_step(current);
         if self.steps.is_empty() {
             wp::PositionPath::Linear { end: current }
         } else {
-            wp::PositionPath::Stepped(self.steps.clone())
+            wp::PositionPath::Stepped { steps: self.steps.clone(), start_immediately }
         }
     }
 
@@ -496,7 +498,7 @@ impl SteppedTracker {
 pub fn try_encode_path(codec: &VecDeltaCodec, path: &wp::PositionPath) -> Option<wp::VecDelta> {
     match path {
         wp::PositionPath::Linear { end } => codec.try_encode(*end).map(|(xa, ya, za)| wp::VecDelta::Linear { xa, ya, za }),
-        wp::PositionPath::Stepped(steps) => {
+        wp::PositionPath::Stepped { steps, start_immediately } => {
             let mut base = codec.base;
             let mut out = Vec::with_capacity(steps.len());
             for s in steps {
@@ -504,7 +506,7 @@ pub fn try_encode_path(codec: &VecDeltaCodec, path: &wp::PositionPath) -> Option
                 out.push(wp::VecDeltaStep { ticks: s.tick_offset, xa, ya, za });
                 base = s.pos;
             }
-            Some(wp::VecDelta::Stepped { steps: out, start_immediately: false })
+            Some(wp::VecDelta::Stepped { steps: out, start_immediately: *start_immediately })
         }
     }
 }
@@ -1308,9 +1310,10 @@ fn send_changes_inner(
         // `PositionPath position = interpolationTracker.getPositionPath(currentPosition); clear();`
         // (ServerEntity) on the non-passenger branch; the passenger branch only
         // `clear()`s it (ServerEntity).
+        let needs_sync_now = tr.needs_sync;
         let path = match tr.stepped.as_mut() {
             Some(st) if !is_passenger => {
-                let path = st.position_path(pos);
+                let path = st.position_path(pos, needs_sync_now);
                 st.clear();
                 path
             }
@@ -1331,18 +1334,22 @@ fn send_changes_inner(
         let mut packet: Option<(i32, Bytes)> = None;
         let mut sent_position = false;
         let mut sent_rotation = false;
+        let mut sent_head = false;
         match kind {
             MovePacket::PositionSync => {
                 if has_viewers {
                     // `ClientboundEntityPositionSyncPacket.of` (ServerEntity, 229):
-                    // the absolute position with the entity's float rotations.
+                    // the absolute position with the entity's float rotations
+                    // (body AND head yaw). The head yaw rides this packet, so
+                    // `lastSentYHeadRot` advances with it below and no separate
+                    // RotateHead follows on the same pass.
                     let body = encode_entity_packet(|b| {
                         wp::EntityPositionSync {
                             id: tr.eid,
                             position: path,
                             y_rot,
                             x_rot,
-                            y_head_rot: y_rot,
+                            y_head_rot,
                             on_ground,
                         }
                         .encode(b);
@@ -1351,6 +1358,7 @@ fn send_changes_inner(
                 }
                 sent_position = true;
                 sent_rotation = true;
+                sent_head = true;
             }
             MovePacket::Pos { delta, rot: true } => {
                 if has_viewers {
@@ -1454,6 +1462,9 @@ fn send_changes_inner(
         if sent_rotation {
             tr.last_sent_y_rot = y_rot_b;
             tr.last_sent_x_rot = x_rot_b;
+        }
+        if sent_head {
+            tr.last_sent_y_head_rot = pack_degrees(y_head_rot);
         }
         // `wasRiding` (ServerEntity, 198).
         tr.was_riding = is_passenger;
@@ -1629,6 +1640,38 @@ mod move_packet_tests {
         );
     }
 
+    /// `ClientboundEntityPositionSyncPacket.of` carries the entity's head yaw
+    /// itself: the packet's yHeadRot field is the head yaw (not body yaw), and
+    /// no separate RotateHead follows on the same pass.
+    #[test]
+    fn position_sync_carries_head_yaw_without_a_rotate_head() {
+        let mut tr = tracked("minecraft:zombie");
+        tr.teleport_delay = 401; // forces PositionSync in choose_move_packet
+        let mut out = Vec::new();
+        send_changes(
+            &mut tr, Vec3::new(0.0, 64.0, 0.0), 30.0, 10.0, -70.0, true, Vec3::default(), None, None, false,
+            |_, id, body| out.push((id, body)),
+        );
+        assert_eq!(out.len(), 1, "only the sync packet leaves this pass");
+        assert_eq!(out[0].0, wp::EntityPositionSync::ID);
+        let body = &out[0].1;
+        let n = body.len();
+        // Trailing fields: yRot | xRot | yHeadRot | onGround.
+        assert_eq!(&body[n - 13..n - 9], &30.0f32.to_be_bytes());
+        assert_eq!(&body[n - 5..n - 1], &(-70.0f32).to_be_bytes(), "sync carries the head yaw, not body yaw");
+        assert_eq!(body[n - 1], 1);
+        // Next pass at the same rotations: no RotateHead trail either.
+        let mut out2 = Vec::new();
+        send_changes(
+            &mut tr, Vec3::new(0.0, 64.0, 0.0), 30.0, 10.0, -70.0, true, Vec3::default(), None, None, false,
+            |_, id, body| out2.push((id, body)),
+        );
+        assert!(
+            out2.iter().all(|(id, _)| *id != wp::RotateHead::ID),
+            "no redundant RotateHead after the sync carried the head yaw"
+        );
+    }
+
     /// `SteppedInterpolationTracker` (SteppedInterpolationTracker): a step is recorded
     /// with the ticks since the previous one, and `clear` restarts the count.
     #[test]
@@ -1638,15 +1681,18 @@ mod move_packet_tests {
         let p = Vec3::new(1.0, 64.0, 0.0);
         // First `updateTracking` makes `ticksSinceLastStep` 0: no step yet, a linear path.
         st.update_tracking(p, &mut sync);
-        assert_eq!(st.position_path(p), wp::PositionPath::Linear { end: p });
+        assert_eq!(st.position_path(p, false), wp::PositionPath::Linear { end: p });
         st.clear();
         for _ in 0..3 {
             st.update_tracking(p, &mut sync);
         }
         let q = Vec3::new(2.0, 64.0, 0.0);
         assert_eq!(
-            st.position_path(q),
-            wp::PositionPath::Stepped(vec![wp::PositionStep { pos: q, tick_offset: 3 }]),
+            st.position_path(q, true),
+            wp::PositionPath::Stepped {
+                steps: vec![wp::PositionStep { pos: q, tick_offset: 3 }],
+                start_immediately: true,
+            },
         );
     }
 
@@ -1674,10 +1720,13 @@ mod move_packet_tests {
     #[test]
     fn stepped_path_encodes_relative_to_each_step() {
         let codec = VecDeltaCodec::default();
-        let path = wp::PositionPath::Stepped(vec![
-            wp::PositionStep { pos: Vec3::new(0.5, 0.0, 0.0), tick_offset: 2 },
-            wp::PositionStep { pos: Vec3::new(1.0, 0.0, 0.0), tick_offset: 1 },
-        ]);
+        let path = wp::PositionPath::Stepped {
+            steps: vec![
+                wp::PositionStep { pos: Vec3::new(0.5, 0.0, 0.0), tick_offset: 2 },
+                wp::PositionStep { pos: Vec3::new(1.0, 0.0, 0.0), tick_offset: 1 },
+            ],
+            start_immediately: true,
+        };
         let delta = try_encode_path(&codec, &path).expect("in range");
         assert_eq!(
             delta,
@@ -1686,7 +1735,7 @@ mod move_packet_tests {
                     wp::VecDeltaStep { ticks: 2, xa: 2048, ya: 0, za: 0 },
                     wp::VecDeltaStep { ticks: 1, xa: 2048, ya: 0, za: 0 },
                 ],
-                start_immediately: false,
+                start_immediately: true,
             },
         );
     }

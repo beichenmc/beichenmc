@@ -783,6 +783,10 @@ impl CommandHost for Server {
         crate::gameplay::chest_loot::unpack_loot_table(self, level, pos, player_id)
     }
 
+    fn unpack_vehicle_loot_table(&mut self, eid: i32) {
+        crate::gameplay::chest_loot::unpack_entity_loot_table(self, eid, None);
+    }
+
     fn unpack_pot_loot_table(&mut self, level: LevelId, pos: BlockPos) {
         crate::gameplay::decorated_pot::unpack_loot_table(self, level, pos);
     }

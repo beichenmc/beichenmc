@@ -228,6 +228,26 @@ public final class ParityData {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
         var facts = facts();
+        // Ask the running registry for the placement predicate, including
+        // waterlogged variants. Numeric spread odds are not needed by setup.
+        var fire = net.minecraft.world.level.block.Blocks.FIRE;
+        var canBurn = fire.getClass().getDeclaredMethod("canBurn", BlockState.class);
+        canBurn.setAccessible(true);
+        var fuel = new JsonArray();
+        for (var state : Block.BLOCK_STATE_REGISTRY) {
+            if ((boolean) canBurn.invoke(fire, state)) fuel.add(Block.getId(state));
+        }
+        facts.add("fuel", fuel);
+        // Block ids whose same-named item is a `BlockItem` (the placement
+        // harness cycles these as its item names; every other block name —
+        // `air`, fluids, portals — has no such item and cannot be placed).
+        var blockItems = new JsonArray();
+        for (var id : new TreeSet<>(BuiltInRegistries.BLOCK.keySet())) {
+            if (BuiltInRegistries.ITEM.getValue(id) instanceof net.minecraft.world.item.BlockItem) {
+                blockItems.add(id.toString());
+            }
+        }
+        facts.add("block_items", blockItems);
         Files.writeString(Path.of(path), facts.toString(), StandardCharsets.UTF_8);
         System.out.println("facts " + facts.getAsJsonArray("states").size() + " states, "
             + facts.getAsJsonObject("defaults").size() + " blocks");

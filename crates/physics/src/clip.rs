@@ -57,6 +57,30 @@ pub struct BlockHit {
     pub world_border: bool,
 }
 
+/// The max-edge margin `WorldBorder.clampVec3ToBound` keeps off the wall
+/// (`WorldBorder.CLAMP_EPSILON`).
+const BORDER_EDGE_EPS: f64 = 9.999999747378752E-6;
+
+/// A rejected clamp domain: `min > max`. Java's `Math.clamp` throws
+/// `IllegalArgumentException` for this range; the checked clamp surfaces it
+/// as a value instead of panicking. Carries the offending bounds so callers
+/// (the parity probe/oracle pair) can report the invalid domain explicitly.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InvertedClampRange {
+    pub min: f64,
+    pub max: f64,
+}
+
+/// Checked clamp with `Math.clamp` semantics: `Err` iff `min > max` (NaN
+/// bounds never invert — every comparison is false — so they fall through
+/// to the value branch exactly like Java). Never panics.
+pub fn clamp_checked(value: f64, min: f64, max: f64) -> Result<f64, InvertedClampRange> {
+    if min > max {
+        return Err(InvertedClampRange { min, max });
+    }
+    Ok(if value < min { min } else if value > max { max } else { value })
+}
+
 /// A world border's XZ extent: `WorldBorder.getMinX/getMaxX/getMinZ/getMaxZ`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BorderBox {
@@ -74,11 +98,27 @@ impl BorderBox {
 
     /// `WorldBorder.clampVec3ToBound` (`WorldBorder`), X and Z: `Mth.clamp` into the box,
     /// the max edge pulled in by the vanilla `9.999999747378752E-6`. `Mth.clamp`'s
-    /// `v < lo ? lo : v > hi ? hi : v` never panics on an inverted box.
+    /// `v < lo ? lo : v > hi ? hi : v` never panics on an inverted box: a box
+    /// narrower than the epsilon falls back to that order (min first). This is
+    /// the runtime path (`clip_including_border`); parity callers that must
+    /// report the invalid domain use [`Self::clamp_xz_checked`] instead.
     pub fn clamp_xz(&self, x: f64, z: f64) -> (f64, f64) {
-        const EDGE_EPS: f64 = 9.999999747378752E-6;
         let mth = |v: f64, lo: f64, hi: f64| if v < lo { lo } else if v > hi { hi } else { v };
-        (mth(x, self.min_x, self.max_x - EDGE_EPS), mth(z, self.min_z, self.max_z - EDGE_EPS))
+        (
+            mth(x, self.min_x, self.max_x - BORDER_EDGE_EPS),
+            mth(z, self.min_z, self.max_z - BORDER_EDGE_EPS),
+        )
+    }
+
+    /// Checked [`Self::clamp_xz`]: `Err` (X axis first) when a wall pair is
+    /// narrower than the epsilon margin, i.e. `min > max - epsilon`, the
+    /// domain Java's `Math.clamp` rejects. Valid ranges clamp identically
+    /// to [`Self::clamp_xz`].
+    pub fn clamp_xz_checked(&self, x: f64, z: f64) -> Result<(f64, f64), InvertedClampRange> {
+        Ok((
+            clamp_checked(x, self.min_x, self.max_x - BORDER_EDGE_EPS)?,
+            clamp_checked(z, self.min_z, self.max_z - BORDER_EDGE_EPS)?,
+        ))
     }
 
     /// `WorldBorder.isWithinBounds(double, double, double)` (`WorldBorder`): the box grown by `margin` on every side.

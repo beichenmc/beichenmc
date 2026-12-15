@@ -1621,13 +1621,16 @@ pub fn on_raider_hurt(server: &mut beichen_state::ServerState, eid: i32) {
 
 /// `Raider.die` (`Raider`): leader removal, the hero grant for a
 /// player kill, and the group-map removal. Runs before the generic death
-/// drops.
+/// drops. A captain kill does **not** apply Bad Omen in 26.4 — the captain
+/// drops an ominous bottle instead (the loot table's `is_captain` arm),
+/// and Bad Omen comes from drinking that bottle
+/// (`OminousBottleAmplifier.onConsume`, applied on consume).
 pub fn on_raider_died(server: &mut beichen_state::ServerState, eid: i32, killer: Option<i32>) {
-    let (level, raid_id, wave, leader, captain) = {
+    let (level, raid_id, wave, leader) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
         let Some(r) = raider(mob) else { return };
-        (e.level, r.raid_id, r.wave, r.patrol_leader, is_captain(mob))
+        (e.level, r.raid_id, r.wave, r.patrol_leader)
     };
     if let Some(raid_id) = raid_id {
         with_raid_mut(server, level, raid_id, |raid, server| {
@@ -1641,22 +1644,6 @@ pub fn on_raider_died(server: &mut beichen_state::ServerState, eid: i32, killer:
             }
             raid.remove_from_raid(server, eid, false);
         });
-    }
-    // Project rule (pre-1.21 vanilla): a raid captain killed by a player
-    // applies Bad Omen I for 120000 ticks. 26.2's `Raider.die`
-    // (`Raider`) no longer does this — the ominous-bottle drop
-    // below replaced it — but the milestone asks for the classic effect, so
-    // the port keeps it on top of the bottle.
-    if captain
-        && let Some(killer) = killer
-        && server.players().players.contains_key(&killer)
-        && let Some(effect) = mc_rules::effects::MobEffect::from_name("minecraft:bad_omen")
-    {
-        beichen_combat::health::apply_effect(
-            server,
-            killer,
-            mc_rules::effects::MobEffectInstance::with_details(effect, 120_000, 0, false, true, true),
-        );
     }
 }
 

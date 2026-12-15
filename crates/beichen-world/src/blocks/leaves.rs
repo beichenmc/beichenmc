@@ -80,8 +80,18 @@ pub fn leaf_distance(server: &impl LevelAccess, state: BlockState, pos: BlockPos
     set(state, "distance", DISTANCE_NAMES[d as usize])
 }
 
+/// Whether a shape update must schedule the delay-1 distance retick: only
+/// when the stored distance disagrees with the neighbour-implied one
+/// (`distance_at(neighbor) + 1`, uncapped). A neighbour-implied 8 (air,
+/// stone) disagrees with every stored distance, so it schedules; an exactly
+/// matching distance (including 7 against a distance-7 neighbour) does not —
+/// scheduling there anyway consumed a sub-tick number per shape update.
+fn leaf_needs_retick(cur: u32, neighbor_distance: u32) -> bool {
+    cur != neighbor_distance
+}
+
 /// `LeavesBlock.updateShape`: a delay-1 retick when the neighbour's distance disagrees with
-/// the stored one. The waterlogged water reschedule is the generic pass in `blocks::update_shape`
+/// the stored one (see [`leaf_needs_retick`]). The waterlogged water reschedule is the generic pass in `blocks::update_shape`
 /// (`LeavesBlock` is in `WATER_RESCHEDULE_CLASSES`); doing it here as well scheduled a second, deduplicated tick and
 /// consumed an extra sub-tick number per shape update. `distanceFromNeighbor` is NOT capped at 7:
 /// a neighbour at distance 7 (air, stone) gives 8, which differs from every stored distance, so the tick is scheduled.
@@ -89,7 +99,7 @@ pub fn leaf_distance(server: &impl LevelAccess, state: BlockState, pos: BlockPos
 pub fn leaf_shape(server: &mut impl crate::access::ShapeContext, state: BlockState, pos: BlockPos, neighbor_state: BlockState) -> BlockState {
     let cur: u32 = u32::from(facts(state).distance);
     let neighbor_distance = distance_at(neighbor_state) + 1;
-    if neighbor_distance != 1 || cur != neighbor_distance {
+    if leaf_needs_retick(cur, neighbor_distance) {
         schedule_tick(server, pos, state.block(), 1);
     }
     state
@@ -205,6 +215,22 @@ mod tests {
             }
         }
         assert!(logs > 0);
+    }
+
+    /// The retick predicate over the full (stored, neighbour-implied) grid:
+    /// schedules exactly on disagreement, including the uncapped neighbour
+    /// distance 8 against a stored 7; exact matches (7 against 7, 4 against 4)
+    /// never schedule.
+    #[test]
+    fn retick_only_on_distance_disagreement() {
+        for cur in 0..=7u32 {
+            for nd in 1..=8u32 {
+                assert_eq!(leaf_needs_retick(cur, nd), cur != nd, "cur={cur} nd={nd}");
+            }
+        }
+        assert!(leaf_needs_retick(7, 8), "air/stone neighbour (nd=8) against stored 7 still schedules");
+        assert!(!leaf_needs_retick(7, 7), "distance-7 neighbour against stored 7 does not schedule");
+        assert!(!leaf_needs_retick(4, 4), "matching distance does not schedule");
     }
 
     #[test]

@@ -5,9 +5,10 @@
 //!
 //! `AbstractCauldronBlock.useItemOn` (`AbstractCauldronBlock`)
 //! dispatches on the held stack: tags first, then the item, then DEFAULT
-//! (TRY_WITH_EMPTY_HAND). Ported subset: the EMPTY/WATER/LAVA/POWDER_SNOW
-//! bucket and bottle paths (dye/banner/shulker-box cleaning is not part of
-//! this milestone).
+//! (TRY_WITH_EMPTY_HAND). Ported: the EMPTY/WATER/LAVA/POWDER_SNOW bucket
+//! and bottle paths, filled-bucket topping/replacement across contents,
+//! and the water-cauldron washes (dyed leather, patterned banners, dyed
+//! shulker boxes).
 
 use crate::host::WorldOps as _;
 use mc_data::math::{BlockPos, Vec3};
@@ -119,7 +120,10 @@ pub fn set_hand(server: &mut beichen_state::ServerState, eid: i32, hand: u8, sta
 
 /// `AbstractCauldronBlock.useItemOn` — the arm's `InteractionResult`: `CONSUME`
 /// for an under-water lava or powder-snow fill, `TRY_WITH_EMPTY_HAND` when
-/// nothing applies (the empty-hand interaction runs next).
+/// nothing applies (the empty-hand interaction runs next). Filled buckets
+/// dispatch ahead of the per-content arms (`CauldronInteractions.emptyBucket`
+/// is registered for every content); the water arm then handles bucket/
+/// bottle extraction, water-potion topping and the dye washes.
 pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8, pos: BlockPos, stack: &ItemStack) -> InteractionResult {
     // The cauldron lives in the acting player's level (nether/end cauldrons
     // must not read or write the overworld).
@@ -128,60 +132,45 @@ pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
     let name = state.block().name();
     let level = state.property("level").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
     let held = stack.item.name();
-    // `CauldronInteractions.isUnderWater` (`CauldronInteractions`): the fluid above is in
-    // `FluidTags.WATER` — lava above does not count (`physics().waterlogged` is that predicate).
-    let under_water = {
-        let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
-        server.level(lvl).world.block_state(above).physics().waterlogged
+    // A filled bucket replaces any content, even the same fluid at maximum
+    // level. Only lava and powder snow refuse to empty under water.
+    let fill = match held {
+        "minecraft:water_bucket" => Some(("minecraft:water_cauldron", "minecraft:item.bucket.empty")),
+        "minecraft:lava_bucket" => Some(("minecraft:lava_cauldron", "minecraft:item.bucket.empty_lava")),
+        "minecraft:powder_snow_bucket" => Some(("minecraft:powder_snow_cauldron", "minecraft:item.bucket.empty_powder_snow")),
+        _ => None,
     };
-    match name {
-        "minecraft:cauldron" => {
-            // EMPTY dispatcher (`CauldronInteractions`).
-            if is_water_potion(stack) {
-                // Potion of water → water cauldron (bottle back).
-                set_block_name(server, lvl, pos, "minecraft:water_cauldron", &[("level", "1")]);
-                create_filled_result(server, eid, hand, glass_bottle());
-                play_block_sound(server, lvl, pos, "minecraft:item.bottle.empty");
-                // `CauldronInteractions`.
-                cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
-                return InteractionResult::Success;
-            }
-            match held {
-                "minecraft:water_bucket" => {
-                    set_block_name(server, lvl, pos, "minecraft:water_cauldron", &[("level", "3")]);
-                    create_filled_result(server, eid, hand, bucket());
-                    play_block_sound(server, lvl, pos, "minecraft:item.bucket.empty");
-                    // `CauldronInteractions.emptyBucket` via
-                    // `fillWaterInteraction`.
-                    cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
-                    InteractionResult::Success
-                }
-                "minecraft:lava_bucket" => {
-                    if under_water {
-                        // `fillLavaInteraction`: CONSUME under water.
-                        return InteractionResult::Consume;
-                    }
-                    set_block_name(server, lvl, pos, "minecraft:lava_cauldron", &[]);
-                    create_filled_result(server, eid, hand, bucket());
-                    play_block_sound(server, lvl, pos, "minecraft:item.bucket.empty_lava");
-                    // `CauldronInteractions.emptyBucket`.
-                    cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
-                    InteractionResult::Success
-                }
-                "minecraft:powder_snow_bucket" => {
-                    if under_water {
-                        return InteractionResult::Consume;
-                    }
-                    set_block_name(server, lvl, pos, "minecraft:powder_snow_cauldron", &[("level", "3")]);
-                    create_filled_result(server, eid, hand, bucket());
-                    play_block_sound(server, lvl, pos, "minecraft:item.bucket.empty_powder_snow");
-                    // `CauldronInteractions.emptyBucket`.
-                    cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
-                    InteractionResult::Success
-                }
-                _ => InteractionResult::TryWithEmptyHand,
-            }
+    if let Some((target, sound)) = fill {
+        if held != "minecraft:water_bucket"
+            && server.level(lvl).world.block_state(BlockPos::new(pos.x, pos.y + 1, pos.z)).physics().waterlogged
+        {
+            return InteractionResult::Consume;
         }
+        let props: &[(&str, &str)] = if target == "minecraft:lava_cauldron" { &[] } else { &[("level", "3")] };
+        set_block_name(server, lvl, pos, target, props);
+        create_filled_result(server, eid, hand, bucket());
+        play_block_sound(server, lvl, pos, sound);
+        cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
+        crate::statistics::award(server, eid, "minecraft:fill_cauldron");
+        crate::statistics::award_item_used(server, eid, held);
+        return InteractionResult::Success;
+    }
+    if matches!(name, "minecraft:cauldron" | "minecraft:water_cauldron") && level < 3 && is_water_potion(stack) {
+        let next = ["1", "2", "3"][level as usize];
+        set_block_name(server, lvl, pos, "minecraft:water_cauldron", &[("level", next)]);
+        create_filled_result(server, eid, hand, glass_bottle());
+        play_block_sound(server, lvl, pos, "minecraft:item.bottle.empty");
+        cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
+        crate::statistics::award(server, eid, "minecraft:use_cauldron");
+        // The water top-up arm reads the original stack *after* consumption.
+        // On the last survival potion its item is now air. The empty-cauldron
+        // arm, in contrast, captures the potion before exchanging it.
+        let consumed_last = level > 0 && stack.count == 1
+            && server.players().players.get(&eid).is_some_and(|p| p.gamemode != beichen_player::GAMEMODE_CREATIVE);
+        crate::statistics::award_item_used(server, eid, if consumed_last { "minecraft:air" } else { held });
+        return InteractionResult::Success;
+    }
+    match name {
         "minecraft:water_cauldron" => match held {
             "minecraft:bucket" => {
                 if level != 3 {
@@ -192,36 +181,22 @@ pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
                 play_block_sound(server, lvl, pos, "minecraft:item.bucket.fill");
                 // `CauldronInteractions.fillBucket`.
                 cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PICKUP, pos);
+                crate::statistics::award(server, eid, "minecraft:use_cauldron");
+                crate::statistics::award_item_used(server, eid, held);
                 InteractionResult::Success
             }
             "minecraft:glass_bottle" => {
-                // `lowerFillLevel` — level-1 (removed at 0).
-                let new_level = (level - 1).max(0);
-                if new_level == 0 {
-                    set_block_name(server, lvl, pos, "minecraft:cauldron", &[]);
-                } else {
-                    set_block_name(server, lvl, pos, "minecraft:water_cauldron", &[("level", &new_level.to_string())]);
-                }
+                lower_fill_level(server, lvl, pos, level);
                 let bottle = water_potion().unwrap_or_else(empty_stack);
                 create_filled_result(server, eid, hand, bottle);
                 play_block_sound(server, lvl, pos, "minecraft:item.bottle.fill");
                 // `CauldronInteractions` (the WATER/GLASS_BOTTLE arm).
                 cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PICKUP, pos);
+                crate::statistics::award(server, eid, "minecraft:use_cauldron");
+                crate::statistics::award_item_used(server, eid, held);
                 InteractionResult::Success
             }
-            "minecraft:potion" if is_water_potion(stack) => {
-                if level == 3 {
-                    return InteractionResult::TryWithEmptyHand;
-                }
-                let new_level = (level + 1).min(3);
-                set_block_name(server, lvl, pos, "minecraft:water_cauldron", &[("level", &new_level.to_string())]);
-                create_filled_result(server, eid, hand, glass_bottle());
-                play_block_sound(server, lvl, pos, "minecraft:item.bottle.empty");
-                // `CauldronInteractions` (the WATER/POTION arm).
-                cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PLACE, pos);
-                InteractionResult::Success
-            }
-            _ => InteractionResult::TryWithEmptyHand,
+            _ => wash(server, eid, hand, pos, level, stack),
         },
         "minecraft:lava_cauldron" => {
             if held == "minecraft:bucket" {
@@ -230,6 +205,8 @@ pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
                 play_block_sound(server, lvl, pos, "minecraft:item.bucket.fill_lava");
                 // `CauldronInteractions.fillBucket`.
                 cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PICKUP, pos);
+                crate::statistics::award(server, eid, "minecraft:use_cauldron");
+                crate::statistics::award_item_used(server, eid, held);
                 InteractionResult::Success
             } else {
                 InteractionResult::TryWithEmptyHand
@@ -242,6 +219,8 @@ pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
                 play_block_sound(server, lvl, pos, "minecraft:item.bucket.fill_powder_snow");
                 // `CauldronInteractions.fillBucket`.
                 cauldron_game_event(server, lvl, beichen_world::game_event::GameEvent::FLUID_PICKUP, pos);
+                crate::statistics::award(server, eid, "minecraft:use_cauldron");
+                crate::statistics::award_item_used(server, eid, held);
                 InteractionResult::Success
             } else {
                 InteractionResult::TryWithEmptyHand
@@ -249,6 +228,66 @@ pub fn use_cauldron(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
         }
         _ => InteractionResult::TryWithEmptyHand,
     }
+}
+
+fn is_dyed_leather(stack: &ItemStack) -> bool {
+    matches!(stack.patch.get(mc_data::components::DYED_COLOR), Some(DataComponent::DyedColor(_)))
+        && matches!(
+            stack.item.name(),
+            "minecraft:leather_helmet"
+                | "minecraft:leather_chestplate"
+                | "minecraft:leather_leggings"
+                | "minecraft:leather_boots"
+                | "minecraft:leather_horse_armor"
+                | "minecraft:wolf_armor"
+        )
+}
+
+/// Wash a single item without losing unrelated components such as a
+/// shulker's inventory. Only banners can split into two different stacks.
+fn wash(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    hand: u8,
+    pos: BlockPos,
+    level: i32,
+    stack: &ItemStack,
+) -> InteractionResult {
+    use mc_data::components::{BANNER_PATTERNS, DYED_COLOR};
+    let name = stack.item.name();
+    let stat = if name.ends_with("_shulker_box") {
+        let mut washed = stack.clone();
+        washed.item = mc_data::item::Item::from_name("minecraft:shulker_box").expect("shulker box");
+        set_hand(server, eid, hand, washed);
+        "minecraft:clean_shulker_box"
+    } else if is_dyed_leather(stack) {
+        let mut washed = stack.clone();
+        washed.patch.clear(DYED_COLOR);
+        set_hand(server, eid, hand, washed);
+        "minecraft:clean_armor"
+    } else if name.ends_with("_banner") {
+        let mut washed = stack.clone();
+        let Some((_, DataComponent::BannerPatterns(layers))) =
+            washed.patch.added_mut().iter_mut().find(|(id, _)| *id == BANNER_PATTERNS)
+        else {
+            return InteractionResult::TryWithEmptyHand;
+        };
+        if layers.pop().is_none() {
+            return InteractionResult::TryWithEmptyHand;
+        }
+        if layers.is_empty() {
+            washed.patch.clear(BANNER_PATTERNS);
+        }
+        washed.count = 1;
+        create_filled_result(server, eid, hand, washed);
+        "minecraft:clean_banner"
+    } else {
+        return InteractionResult::TryWithEmptyHand;
+    };
+    let lvl = server.player_level(eid);
+    lower_fill_level(server, lvl, pos, level);
+    crate::statistics::award(server, eid, stat);
+    InteractionResult::Success
 }
 
 /// `BottleItem.use` (`BottleItem`): a live `AreaEffectCloud`

@@ -283,11 +283,9 @@ fn float_and_move(server: &mut beichen_state::ServerState, eid: i32) -> Vec3 {
     let aabb = vehicle_shared::entity_aabb_of(e.kind, e.pos);
     let ctx = mc_physics::EntityCtx::moving(e.pos.y - height / 2.0, false);
     let (movement, flags) = mc_physics::collide(aabb, e.vel, 0.0, e.on_ground, &getter, &[], Some(ctx));
-    e.pos = Vec3::new(
-        e.pos.x + movement.x,
-        e.pos.y + movement.y,
-        e.pos.z + movement.z,
-    );
+    if mc_physics::kinematics::should_apply_movement(e.vel, movement) {
+        e.pos = Vec3::new(e.pos.x + movement.x, e.pos.y + movement.y, e.pos.z + movement.z);
+    }
     e.on_ground = flags.on_ground;
     movement
 }

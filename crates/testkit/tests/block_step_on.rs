@@ -217,6 +217,36 @@ fn standing_on_a_shrieker_warns_and_shrieks() {
     assert!(!shrieking(&srv, shrieker), "the 90-tick response clears SHRIEKING");
 }
 
+/// Vanilla reports Y=203 throughout a silent client's travel, even when
+/// the temporary downward collision at 201.5 activates the shrieker.
+#[test]
+fn silent_travel_contacts_a_shrieker_without_moving_the_packet_anchor() {
+    let (mut srv, _c) = boot();
+    let shrieker = BlockPos::new(0, 201, 0);
+    place(&mut srv, shrieker, "minecraft:sculk_shrieker", &[("can_summon", "true")]);
+    srv.server.core.config.difficulty = "normal".to_string();
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.tick_n(2);
+
+    // Teleport 1.5 blocks above the shrieker top (201.5) and send NO move
+    // packets (no client sync): travel alone must reach the block.
+    srv.tp(N, 0.5, 203.0, 0.5);
+    assert!(!shrieking(&srv, shrieker), "airborne over the shrieker: no stepOn yet");
+    let mut landed = false;
+    for _ in 0..30 {
+        srv.tick();
+        if shrieking(&srv, shrieker) {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "the shrieker must receive stepOn during travel");
+    assert_eq!(srv.player(N).pos.y, 203.0, "travel does not change the packet anchor");
+    assert_eq!(srv.player(N).fall_distance, 0.0, "no packet descent to bank");
+    assert!(srv.player(N).on_ground, "the landing grounds the player");
+    assert_eq!(be_warning_level(&srv, shrieker), 1, "the warn ladder took the first rung");
+}
+
 /// At warning level 3 the step's warn takes the ladder to 4 and the response
 /// spawns a warden (`trySummonWarden`, `SculkShriekerBlockEntity`).
 #[test]
@@ -344,6 +374,7 @@ fn a_player_stepping_on_an_egg_breaks_it() {
                 living: true,
                 player: true,
                 warden: false,
+                entity_type_name: "minecraft:player",
                 delta: mc_data::math::Vec3::ZERO,
                 position: mc_data::math::Vec3::new(0.5, 202.0, 0.5),
                 entity: eid,

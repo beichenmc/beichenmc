@@ -145,6 +145,15 @@ pub struct DragonData {
     pub in_wall: bool,
     /// The per-phase instance fields (`phases/* Java`).
     pub phase_state: DragonPhaseState,
+    /// `Mob.noAi` (`Mob`) — the `NoAI` flag. A NoAI dragon's phase/flight
+    /// AI is frozen while it lives (`isDeadOrDying` still ticks death).
+    pub no_ai: bool,
+    /// Unowned shared `LivingEntity`/`Mob` NBT the dragon does not model
+    /// (`PersistenceRequired`, `attributes`, `active_effects`, `HurtTime`,
+    /// `CanPickUpLoot`, …), captured by `nbt::entity_from_nbt` minus the
+    /// common/passenger keys and the dragon's own save keys, and written
+    /// back verbatim on save. `None` on a freshly spawned dragon.
+    pub saved_extras: Option<Box<mc_nbt::Compound>>,
 }
 
 impl DragonData {
@@ -174,6 +183,8 @@ impl DragonData {
             y_head_rot: 0.0,
             in_wall: false,
             phase_state: DragonPhaseState::default(),
+            no_ai: false,
+            saved_extras: None,
         }
     }
 

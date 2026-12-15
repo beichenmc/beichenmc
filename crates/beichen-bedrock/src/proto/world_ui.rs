@@ -1338,7 +1338,10 @@ fn decode_text_cereal(
         2 => {
             let msg = r.read_string(4096)?;
             let p_count = r.read_var_u32()? as usize;
-            for _ in 0..p_count.min(32) {
+            if p_count > 32 {
+                return Err(crate::proto::io::BedrockIoError::LengthLimit(p_count, 32));
+            }
+            for _ in 0..p_count {
                 let _ = r.read_string(512)?;
             }
             if include_queue {
@@ -2439,5 +2442,34 @@ mod tests {
         assert_eq!(pkt.id, PKT_EMOTE);
         let decoded = decode_emote(&pkt.body).unwrap();
         assert_eq!(decoded, emote);
+    }
+
+    #[test]
+    fn text_v2259_category2_roundtrip_and_param_limit() {
+        use crate::proto::packets::BedrockTextType;
+
+        for ty in [
+            BedrockTextType::Translation,
+            BedrockTextType::Popup,
+            BedrockTextType::JukeboxPopup,
+        ] {
+            let p2225 = encode_text_v2225(ty, "", "Now playing: Pigstep");
+            let p2259 = encode_text_v2259(ty, "", "Now playing: Pigstep");
+            // v2259 appends `queue: bool` (+1 byte) after parameters in category 2.
+            assert_eq!(p2259.body.len(), p2225.body.len() + 1);
+            let (d_ty, d_src, d_msg) = decode_text_v2259(&p2259.body).unwrap();
+            assert_eq!(d_ty, ty);
+            assert!(d_src.is_empty());
+            assert_eq!(d_msg, "Now playing: Pigstep");
+        }
+
+        // Category 2 with p_count > 32 must be rejected cleanly instead of misaligning `queue`.
+        let mut bad = BedrockWriter::with_capacity(32);
+        bad.write_bool(false);
+        bad.write_u8(2);
+        bad.write_u8(BedrockTextType::Translation as u8);
+        bad.write_string("chat.type.text");
+        bad.write_var_u32(33);
+        assert!(decode_text_v2259(bad.as_slice()).is_err());
     }
 }

@@ -84,6 +84,8 @@ mod spear_mobs_advancement;
 mod spectator;
 #[path = "../sprint_fov.rs"]
 mod sprint_fov;
+#[path = "../stats_session.rs"]
+mod stats_session;
 #[path = "../straw_bed.rs"]
 mod straw_bed;
 #[path = "../straw_bed_sleep.rs"]

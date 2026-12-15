@@ -91,7 +91,10 @@ public final class VanillaLootOracle {
         NoStructures() { super(null, null, null); }
         @Override public net.minecraft.world.level.levelgen.structure.StructureStart getStructureAt(final BlockPos pos,
             final net.minecraft.core.HolderSet<net.minecraft.world.level.levelgen.structure.Structure> structures) {
-            return net.minecraft.world.level.levelgen.structure.StructureStart.INVALID_START;
+            // 26.4 deleted StructureStart.INVALID_START: PiecesContainer now
+            // requires at least one piece (probed: List.of() throws), and a
+            // null-container start NPEs in getPieces(), so absence is null.
+            return null;
         }
     }
 

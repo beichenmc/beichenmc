@@ -21,13 +21,10 @@ use mc_protocol::packets::play_clientbound_world as wp;
 const N: &str = "WaterBot";
 const OBS: &str = "WaterObs";
 
-/// `minecraft:entity.generic.extinguish_fire` (`registries.json`, the wire id is +1).
-const EXTINGUISH_FIRE: i32 = 704;
-
 fn extinguish_sounds(c: &FakeClient) -> Vec<wp::Sound> {
     c.all::<wp::Sound>()
         .into_iter()
-        .filter(|s| s.sound == SoundEvent::Reference(EXTINGUISH_FIRE + 1))
+        .filter(|s| s.sound == SoundEvent::named("minecraft:entity.generic.extinguish_fire"))
         .collect()
 }
 

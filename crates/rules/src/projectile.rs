@@ -92,10 +92,11 @@ pub fn shoot_from_rotation<R: rand::Rng>(
     random: &mut R,
 ) -> (Vec3, f32, f32) {
     // Look vector: `Mth.sin`/`Mth.cos` of the rotation in radians, the `* 0.017453292F` factor converting degrees first
-    // (`Projectile`).
-    let xd = -crate::mth::sin((y_rot * DEG_TO_RAD) as f64) * crate::mth::cos((x_rot * DEG_TO_RAD) as f64);
-    let yd = -crate::mth::sin(((x_rot + y_offset) * DEG_TO_RAD) as f64);
-    let zd = crate::mth::cos((y_rot * DEG_TO_RAD) as f64) * crate::mth::cos((x_rot * DEG_TO_RAD) as f64);
+    // (`Projectile`). The float overloads (`sin_f32`/`cos_f32`) — widening into the truncating double
+    // overloads diverges from the 26.4 oracle on most launches.
+    let xd = -crate::mth::sin_f32(y_rot * DEG_TO_RAD) * crate::mth::cos_f32(x_rot * DEG_TO_RAD);
+    let yd = -crate::mth::sin_f32((x_rot + y_offset) * DEG_TO_RAD);
+    let zd = crate::mth::cos_f32(y_rot * DEG_TO_RAD) * crate::mth::cos_f32(x_rot * DEG_TO_RAD);
     let movement = shoot(Vec3::new(xd as f64, yd as f64, zd as f64), power, uncertainty, random);
     // Paper `Projectile` #2: `if (!sourceMovement.isFinite())
     // sourceMovement = Vec3.ZERO;`.
@@ -135,10 +136,11 @@ pub fn shot_rotation(movement: Vec3) -> (f32, f32) {
 pub fn calculate_view_vector(x_rot: f32, y_rot: f32) -> Vec3 {
     let real_x_rot = x_rot * DEG_TO_RAD;
     let real_y_rot = -y_rot * DEG_TO_RAD;
-    let y_cos = crate::mth::cos(real_y_rot as f64);
-    let y_sin = crate::mth::sin(real_y_rot as f64);
-    let x_cos = crate::mth::cos(real_x_rot as f64);
-    let x_sin = crate::mth::sin(real_x_rot as f64);
+    // The float overloads, as in `shoot_from_rotation` (see `crate::mth::sin_f32`).
+    let y_cos = crate::mth::cos_f32(real_y_rot);
+    let y_sin = crate::mth::sin_f32(real_y_rot);
+    let x_cos = crate::mth::cos_f32(real_x_rot);
+    let x_sin = crate::mth::sin_f32(real_x_rot);
     Vec3::new((y_sin * x_cos) as f64, (-x_sin) as f64, (y_cos * x_cos) as f64)
 }
 
@@ -222,9 +224,9 @@ pub fn multishot_angles(count: usize, max_angle: f32) -> Vec<f32> {
 /// The riptide launch velocity (`TridentItem`): the look direction scaled to the riptide strength. The
 /// caller pushes it onto the player (`Entity.push`).
 pub fn riptide_push(x_rot: f32, y_rot: f32, strength: f32) -> Vec3 {
-    let mut xd = -crate::mth::sin((y_rot * DEG_TO_RAD) as f64) * crate::mth::cos((x_rot * DEG_TO_RAD) as f64);
-    let mut yd = -crate::mth::sin((x_rot * DEG_TO_RAD) as f64);
-    let mut zd = crate::mth::cos((y_rot * DEG_TO_RAD) as f64) * crate::mth::cos((x_rot * DEG_TO_RAD) as f64);
+    let mut xd = -crate::mth::sin_f32(y_rot * DEG_TO_RAD) * crate::mth::cos_f32(x_rot * DEG_TO_RAD);
+    let mut yd = -crate::mth::sin_f32(x_rot * DEG_TO_RAD);
+    let mut zd = crate::mth::cos_f32(y_rot * DEG_TO_RAD) * crate::mth::cos_f32(x_rot * DEG_TO_RAD);
     let dist = (xd * xd + yd * yd + zd * zd).sqrt();
     xd *= strength / dist;
     yd *= strength / dist;
@@ -863,6 +865,66 @@ mod tests {
         assert_eq!(crossbow_charge_duration(3), 10);
         assert_eq!(crossbow_power_for_time(25, 0), 1.0);
         assert_eq!(crossbow_power_for_time(12, 0), 0.48);
+    }
+
+    /// A stub whose `f64` draws are all `0.5`, so every `triangle` spread is
+    /// exactly zero and the launch is the bare look vector.
+    struct HalfRng;
+    impl rand::RngCore for HalfRng {
+        fn next_u32(&mut self) -> u32 {
+            (self.next_u64() >> 32) as u32
+        }
+        fn next_u64(&mut self) -> u64 {
+            1 << 63
+        }
+        fn fill_bytes(&mut self, dst: &mut [u8]) {
+            dst.fill(0);
+        }
+    }
+
+    /// Pitch exactly 90°: the π/2 residue of the sine table must not leak
+    /// into the view vector (26.4 oracle, `parity_projectile` seed
+    /// 3517751475823558877 — 18 launches diverge by that residue alone).
+    #[test]
+    fn view_vector_pitch_90_drops_pi_residue() {
+        assert_eq!(crate::mth::cos_f32(90.0 * DEG_TO_RAD), 0.0);
+        assert_eq!(crate::mth::sin_f32(90.0 * DEG_TO_RAD), 1.0);
+        let view = calculate_view_vector(90.0, 33.0);
+        assert_eq!(view.x, 0.0);
+        assert_eq!(view.z, 0.0);
+        assert_eq!(view.y, -1.0);
+        // Yaw 45 at pitch 0: table entries 57344 / 8192 (nearest-step indices).
+        let view = calculate_view_vector(0.0, 45.0);
+        assert_eq!(view.x as f32, f32::from_bits(0xbf35_04f3));
+        assert_eq!(view.z as f32, f32::from_bits(0x3f35_04f3));
+        assert_eq!(view.y, 0.0);
+    }
+
+    #[test]
+    fn riptide_push_pitch_90_is_straight_down() {
+        let v = riptide_push(90.0, 33.0, 2.0);
+        assert_eq!(v.x, 0.0);
+        assert_eq!(v.z, 0.0);
+        assert_eq!(v.y.to_bits(), (-2.0f64).to_bits());
+    }
+
+    /// The first oracle `from_rot` case (xRot -45, yRot 90, seed 2): with
+    /// zero spread the z momentum is exactly the known shooter z — the
+    /// π/2 residue in dir.z must not shift it by ~2.6e-16.
+    #[test]
+    fn shoot_from_rotation_yaw_90_drops_pi_residue() {
+        let (delta, _, _) = shoot_from_rotation(
+            -45.0,
+            90.0,
+            0.0,
+            3.0,
+            1.0,
+            Vec3::new(0.25, 0.0, -0.5),
+            false,
+            false,
+            &mut HalfRng,
+        );
+        assert_eq!(delta.z.to_bits(), (-0.5f64).to_bits());
     }
 
     #[test]

@@ -81,7 +81,7 @@ fn under_limits_the_height_and_bad_targets_fail_with_the_vanilla_text() {
 
     assert_eq!(
         srv.cmd("spreadplayers 0 0 6 12 under -100 false @a"),
-        "Invalid maxHeight -100; expected higher than world minimum -64"
+        "Invalid maxHeight '-100'; expected higher than world minimum -64"
     );
     // `EntityArgument.getEntities` on a name nobody has (EntityArgument).
     assert_eq!(srv.cmd("spreadplayers 0 0 6 12 false Nobody"), "No entity was found");

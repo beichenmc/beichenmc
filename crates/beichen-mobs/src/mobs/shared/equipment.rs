@@ -443,6 +443,8 @@ fn preferred_weapon_tag(mob: &MobData) -> Option<&'static str> {
             Some("skeleton_preferred_weapons")
         }
         "minecraft:drowned" => Some("drowned_preferred_weapons"),
+        // `#frostbite_preferred_weapons` (`ItemTags`) is `{ice_ball}`.
+        "minecraft:frostbite" => Some("frostbite_preferred_weapons"),
         "minecraft:pillager" => Some("pillager_preferred_weapons"),
         _ => None,
     }
@@ -534,7 +536,7 @@ pub fn wants_to_pick_up(mob: &MobData, is_passenger: bool, stack: &ItemStack) ->
     let ty = mob.type_name();
     let zombie = matches!(
         ty,
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:zombie_villager" | "minecraft:zombified_piglin"
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" | "minecraft:zombie_villager" | "minecraft:zombified_piglin"
     );
     let can_hold = if zombie {
         !(item_in_tag(name, "minecraft:eggs") && mob.variant.is_baby() && is_passenger)
@@ -549,7 +551,7 @@ pub fn wants_to_pick_up(mob: &MobData, is_passenger: bool, stack: &ItemStack) ->
     match ty {
         "minecraft:zombified_piglin" => true,
         "minecraft:drowned" => !item_in_tag(name, "minecraft:spears") && name != "minecraft:glow_ink_sac",
-        "minecraft:zombie" | "minecraft:husk" | "minecraft:zombie_villager" => name != "minecraft:glow_ink_sac",
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:frostbite" | "minecraft:zombie_villager" => name != "minecraft:glow_ink_sac",
         _ => !item_in_tag(name, "minecraft:spears"),
     }
 }

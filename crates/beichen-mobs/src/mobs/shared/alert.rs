@@ -27,6 +27,7 @@ fn in_alert_class(alerter: &str, other: &str) -> bool {
             "minecraft:zombie"
                 | "minecraft:husk"
                 | "minecraft:drowned"
+                | "minecraft:frostbite"
                 | "minecraft:zombie_villager"
                 | "minecraft:zombified_piglin"
         )

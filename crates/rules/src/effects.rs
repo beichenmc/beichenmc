@@ -116,6 +116,8 @@ pub enum EffectKind {
     /// (`RaidOmenMobEffect`). The raid itself is world logic; the
     /// engine sees [`TickOutcome::Expire`] after the apply.
     RaidOmen,
+    /// The environment tick combines this with powder snow and thawing.
+    Freezing,
 }
 
 /// Static per-effect table row (`MobEffects`).
@@ -275,7 +277,9 @@ const MOD_UNLUCK: &[AttributeModifier] = &[modifier(
     AttributeOp::AddValue,
 )];
 
-/// All `MobEffect`s indexed by registry id (0..=39).
+pub const FREEZING: u16 = 40;
+
+/// All `MobEffect`s indexed by registry id (0..=40).
 /// Source: `MobEffects` + `generated/reports/registries.json`.
 pub static MOB_EFFECTS: &[MobEffect] = &[
     // 0 speed
@@ -644,6 +648,14 @@ pub static MOB_EFFECTS: &[MobEffect] = &[
         EffectKind::Passive,
         &[],
     ),
+    effect(
+        "minecraft:freezing",
+        FREEZING,
+        EffectCategory::Harmful,
+        10415854,
+        EffectKind::Freezing,
+        &[],
+    ),
 ];
 
 impl MobEffect {
@@ -735,7 +747,7 @@ impl MobEffect {
             EffectKind::Poison => apply_every(25i32.wrapping_shr(amp as u32), tick_count),
             EffectKind::Wither => apply_every(40i32.wrapping_shr(amp as u32), tick_count),
             EffectKind::HealOrHarm { .. } | EffectKind::Saturation => tick_count >= 1,
-            EffectKind::Hunger | EffectKind::Absorption => true,
+            EffectKind::Hunger | EffectKind::Absorption | EffectKind::Freezing => true,
             EffectKind::RaidOmen => tick_count == 1,
         }
     }
@@ -1082,7 +1094,7 @@ fn apply_effect_tick(
     ctx: &EffectTickCtx,
 ) -> Option<Option<TickAction>> {
     match effect.kind {
-        EffectKind::Passive => Some(None),
+        EffectKind::Passive | EffectKind::Freezing => Some(None),
         EffectKind::Regeneration => {
             if ctx.health < ctx.max_health {
                 Some(Some(TickAction::Heal(1.0)))
@@ -1467,28 +1479,16 @@ pub fn add_effect(
 /// `LivingEntity.canBeAffected` (`LivingEntity`) — the
 /// entity-type-tag gates.
 pub fn can_be_affected(entity_type: EntityType, new_effect: &MobEffectInstance) -> bool {
-    let effect = new_effect.effect_data();
-    if tags::contains(
-        "minecraft:entity_type",
-        "immune_to_infested",
-        entity_type.0,
-    ) {
-        return effect.id != MOB_EFFECTS[38].id; // infested
-    } else if tags::contains(
-        "minecraft:entity_type",
-        "immune_to_oozing",
-        entity_type.0,
-    ) {
-        return effect.id != MOB_EFFECTS[37].id; // oozing
-    }
-    if tags::contains(
-        "minecraft:entity_type",
-        "ignores_poison_and_regen",
-        entity_type.0,
-    ) {
-        return effect.id != MOB_EFFECTS[9].id && effect.id != MOB_EFFECTS[18].id;
-    }
-    true
+    // Immunities overlap: test only the tag for the incoming effect.
+    let tag = match new_effect.effect {
+        9 => "immune_to_regeneration",
+        18 => "immune_to_poison",
+        37 => "immune_to_oozing",
+        38 => "immune_to_infested",
+        FREEZING => "immune_to_freezing",
+        _ => return true,
+    };
+    !tags::contains("minecraft:entity_type", tag, entity_type.0)
 }
 
 /// `LivingEntity.isInvertedHealAndHarm` (`LivingEntity`).
@@ -1636,10 +1636,15 @@ pub fn parse_instance(tag: &mc_nbt::Tag) -> Option<MobEffectInstance> {
 }
 
 fn parse_details(c: &mc_nbt::Compound, effect_id: u16) -> Option<MobEffectInstance> {
-    let amplifier = c.get("amplifier").and_then(|t| t.as_f64()).unwrap_or(0.0) as i32;
+    let amplifier = match c.get("amplifier") {
+        // NBT's byte is signed; the effect codec uses the full unsigned range.
+        Some(mc_nbt::Tag::Byte(b)) => i32::from(*b as u8),
+        value => value.and_then(|t| t.as_f64()).unwrap_or(0.0) as i32,
+    };
     let duration = c.get("duration").and_then(|t| t.as_f64()).unwrap_or(0.0) as i32;
     let ambient = c.get_bool("ambient").unwrap_or(false);
-    let show_particles = c.get_bool("show_particles").unwrap_or(true);
+    // Older engine saves wrote the instance field name instead of the codec key.
+    let show_particles = c.get_bool("show_particles").or_else(|| c.get_bool("visible")).unwrap_or(true);
     let show_icon = c
         .get("show_icon")
         .and_then(|t| t.as_f64().map(|v| v != 0.0).or_else(|| t.as_str().map(|s| s == "true")))
@@ -1732,6 +1737,7 @@ mod tests {
         assert_eq!(MobEffect::from_name("oozing").unwrap().id, 37);
         assert_eq!(MobEffect::from_name("infested").unwrap().id, 38);
         assert_eq!(MobEffect::from_name("breath_of_the_nautilus").unwrap().id, 39);
+        assert_eq!(MobEffect::from_name("freezing").unwrap().id, 40);
     }
 
     #[test]
@@ -1987,6 +1993,11 @@ mod tests {
         let player = EntityType::from_name("minecraft:player").unwrap();
         assert!(is_inverted_heal_and_harm(zombie));
         assert!(!is_inverted_heal_and_harm(player));
+        for name in ["regeneration", "poison", "freezing"] {
+            let effect = inst(name, 60, 0);
+            assert!(!can_be_affected(zombie, &effect), "{name}");
+            assert!(can_be_affected(player, &effect), "{name}");
+        }
     }
 
     #[test]

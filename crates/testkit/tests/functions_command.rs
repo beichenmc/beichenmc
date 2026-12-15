@@ -35,6 +35,33 @@ fn out_storage(srv: &mut TestServer) -> String {
 }
 
 #[test]
+fn debug_profiles_the_requested_ticks_and_traces_the_executed_function_path() {
+    let root = beichen_testkit::stage_empty_world().expect("isolated server root");
+    let world = root.path().join("world");
+    let mut srv = TestServer::over_world(&world).expect("boot");
+    write_pack(&world, "trace", &[
+        ("data/test/function/outer.mcfunction", "function test:inner\nreturn 3\nsay unreachable\n"),
+        ("data/test/function/inner.mcfunction", "data modify storage test:out count set value 7\n"),
+    ]);
+    srv.cmd("reload");
+    assert!(srv.cmd("debug stop").contains("hasn't started"));
+    assert!(srv.cmd("debug start").contains("Started tick profiling"));
+    assert!(srv.cmd("debug start").contains("already started"));
+    srv.tick_n(3);
+    let stop = srv.cmd("debug stop");
+    assert!(stop.contains("3 tick(s)"), "{stop}");
+    let profile = fs::read_dir(root.path().join("debug")).unwrap().next().unwrap().unwrap().path();
+    assert!(fs::read_to_string(profile).unwrap().contains("Tick span: 3 ticks"));
+    let reply = srv.cmd("debug function test:outer");
+    assert!(reply.contains("Traced 3 command(s)"), "{reply}");
+    let file = world.parent().unwrap().join("debug").join(reply.split_whitespace().last().unwrap());
+    let trace = fs::read_to_string(&file).expect("read trace");
+    assert!(trace.contains("[F] test:inner") && trace.contains("[R] 3"), "{trace}");
+    assert!(!trace.contains("unreachable"));
+    assert!(out_storage(&mut srv).contains("count: 7"));
+}
+
+#[test]
 fn functions_load_from_world_datapacks_and_run_with_function_command() {
     let mut srv = TestServer::new().expect("boot");
     let world = srv.server.core.config.world_dir.clone();
@@ -199,7 +226,14 @@ fn schedule_function_fires_after_its_delay_and_clear_cancels_it() {
 
     srv.cmd("schedule function test:gone 2t");
     let cleared = srv.cmd("schedule clear test:gone");
-    assert!(cleared.contains("test:gone"), "clear reply missing the function: {cleared}");
+    // The reply must be the cleared-success message, not merely echo the id:
+    // a parse failure that never reaches the handler still echoes the input
+    // (`Invalid syntax ... test:gone`), which a bare `contains` cannot tell
+    // apart from success while the event stays queued and fires below.
+    assert!(
+        cleared.contains("Removed") || cleared.contains("cleared.success"),
+        "clear did not succeed: {cleared}"
+    );
     srv.tick_n(4);
     assert!(!out_storage(&mut srv).contains("gone: 1"), "cleared schedule still ran");
 }

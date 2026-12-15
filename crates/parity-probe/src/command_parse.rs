@@ -31,16 +31,17 @@ fn row(server: &Server, input: &str, op: u8) -> Value {
         Some(parsed) if parsed.ok => json!({"ok": true, "nodes": []}),
         _ => {
             let (message, cursor) = dispatcher.parse_failure(input, op);
-            json!({"ok": false, "error": message, "cursor": utf16(input, cursor)})
+            // `usize::MAX` is the no-cursor sentinel: vanilla reports cursor -1 for an error thrown
+            // over a sub-parse's own text (a repeated item component, a particle's options, an
+            // invalid scoreboard operation).
+            let cursor = if cursor == usize::MAX { -1_i64 } else { utf16(input, cursor) as i64 };
+            json!({"ok": false, "error": message, "cursor": cursor})
         }
     };
-    // `suggest_as` strips a leading slash (the client never sends one); its offsets are relative to the stripped
-    // text, so they move back onto the input the oracle was given.
-    let trimmed = input.trim_start_matches('/');
-    let shift = input.len() - trimmed.len();
+    // The suggestion packet already uses UTF-16 offsets including the leading slash.
     let (start, end, list) = match suggest_as(server, input, 0, op) {
         Some(answer) if !answer.suggestions.is_empty() => {
-            let start = answer.start as usize + shift;
+            let start = answer.start as usize;
             let end = start + answer.length as usize;
             let list: Vec<String> = answer
                 .suggestions
@@ -50,7 +51,7 @@ fn row(server: &Server, input: &str, op: u8) -> Value {
                     None => entry.text,
                 })
                 .collect();
-            (utf16(input, start), utf16(input, end), list)
+            (start, end, list)
         }
         _ => (0, 0, Vec::new()),
     };

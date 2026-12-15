@@ -383,6 +383,12 @@ pub fn use_item(server: &mut beichen_state::ServerState, player_id: i32, hand: u
         interact_swing(server, player_id, hand, crate::entities::Prediction::Predicted);
         return;
     }
+    // `FilledMapItem.use` (`MapItem`): SUCCESS — the client shows the held
+    // map; the dedicated explorer/treasure map items share the class.
+    if crate::maps::render::is_map_item(name) {
+        interact_swing(server, player_id, hand, crate::entities::Prediction::Predicted);
+        return;
+    }
 
     // `KnowledgeBookItem.use` (`KnowledgeBookItem`): consume one,
     // unlock every recipe in the `recipes` component, credit `ITEM_USED`. A
@@ -1155,13 +1161,6 @@ pub fn use_on(
     if name == "minecraft:ender_eye" {
         return ender_eye_use_on(server, eid, hand, hit);
     }
-    // `CampfireBlock.useItemOn` (`CampfireBlock`, 26.3): a
-    // `minecraft:douses_campfires` item (the shovels, `ItemTags`)
-    // clicking a LIT campfire douses it — the block's `useItemOn`, so it runs
-    // before the item's own `useOn` and consumes the click.
-    if let Some(result) = douse_campfire_use_item_on(server, eid, hand, hit, stack) {
-        return result;
-    }
     // `Item.useOn` (`Item`): the stack's `block_transformer`
     // component is what makes an axe strip/scrape/unwax, a shovel flatten and a
     // hoe till — the tables live in
@@ -1565,6 +1564,7 @@ pub fn fresh_armor_stand() -> beichen_player::entity::store::EntData {
             equipment: Box::new(std::array::from_fn(|_| beichen_world::items_nbt::empty_stack())),
             // `ArmorStand()` → `ArmorStandPose.DEFAULT` (`ArmorStand`).
             pose: beichen_player::entity::store::ARMOR_STAND_DEFAULT_POSE,
+            saved_extras: None,
     }
 }
 
@@ -2471,7 +2471,7 @@ fn drop_block_interact_loot(
 /// (`ServerPlayerGameMode`) and its `SUCCESS` consumes the click.
 /// 26.2 had this inside `ShovelItem.useOn` (`ShovelItem`); 26.3
 /// moved it onto the block and restricted it to the tag.
-fn douse_campfire_use_item_on(
+pub(crate) fn douse_campfire_use_item_on(
     server: &mut beichen_state::ServerState,
     eid: i32,
     hand: u8,
@@ -2488,7 +2488,7 @@ fn douse_campfire_use_item_on(
     }
     let level = server.player_level(eid);
     let state = server.level(level).world.block_state(hit.pos);
-    if !state.block().name().ends_with("campfire") || state.property("lit") != Some("true") {
+    if state.property("lit") != Some("true") {
         return None;
     }
     // `if (!level.isClientSide()) level.levelEvent(null, 1009, pos, 0)`

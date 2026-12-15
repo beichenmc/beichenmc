@@ -886,10 +886,49 @@ pub fn taming_step_for(server: &mut beichen_state::ServerState, eid: i32) {
     }
 }
 
+/// `TraderLlama.customServerAiStep` (`TraderLlama`):
+/// `if (despawnDelay > 0 && !isTame() && !isLeashed()
+/// && --despawnDelay == 0) discard()`. A tamed or leashed
+/// llama (e.g. one leashed to its wandering trader) never
+/// counts down. Returns `true` when the llama was discarded.
+fn trader_llama_despawn_tick(server: &mut beichen_state::ServerState, eid: i32) -> bool {
+    let next = {
+        let Some(m) = interact::mob_ref(server, eid) else { return false };
+        let MobVariant::TraderLlama { tame, despawn_delay, .. } = &m.variant else {
+            return false;
+        };
+        if *tame
+            || *despawn_delay <= 0
+            || m.leash.as_ref().is_some_and(|l| l.is_leashed())
+        {
+            return false;
+        }
+        despawn_delay - 1
+    };
+    if let Some(m) = interact::mob_mut(server, eid) {
+        if let MobVariant::TraderLlama { despawn_delay, .. } = &mut m.variant {
+            *despawn_delay = next;
+        }
+    }
+    if next == 0 {
+        crate::entities::remove_entity(server, eid);
+        return true;
+    }
+    false
+}
+
 /// The per-tick `AbstractHorse.tick` bookkeeping
 /// (`AbstractHorse`): the `standCounter` countdown
 /// (`if (standCounter > 0 && --standCounter <= 0) clearStanding()`).
+/// The trader llama's `DespawnDelay` countdown (above, a no-op for
+/// every other equine) runs first. On the parallel path this entry is
+/// reached for trader llamas only via Stage 0 `pre_tick` routing
+/// (`needs_stage0_pre_tick` in `mobs/parallel.rs`) — the pure-local
+/// parallel stand countdown covers every other equine arm.
 pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
+    if trader_llama_despawn_tick(server, eid) {
+        return;
+    }
     let counter = {
         let Some(m) = interact::mob_ref(server, eid) else { return };
         match &m.variant {

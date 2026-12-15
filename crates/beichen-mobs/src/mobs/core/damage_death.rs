@@ -743,6 +743,17 @@ pub fn hurt_mob_dealt(
         // `LivingEntity.die` (`LivingEntity`); the totem check above already decided this.
         die(server, eid, &source, attacker);
     }
+    // GlowSquid.hurtServer resets its glow even on damage without an attacker.
+    if let Some(e) = server.entity_of_mut(eid)
+        && let EntData::Mob(m) = &mut e.data
+        && let MobVariant::GlowSquid { dark_ticks, .. } = &mut m.variant
+        && *dark_ticks != 100
+    {
+        *dark_ticks = 100;
+        e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+            18, mc_protocol::metadata::EntityDataValue::Int(100),
+        ));
+    }
     // `Squid.hurtServer` (`Squid`): `super.hurtServer(...) && getLastHurtByMob()
     // != null` → `spawnInk()`, after the death branch (the squid is still in the store then).
     if let Some(EntData::Mob(m)) = server.entity_of(eid).map(|e| &e.data)
@@ -1174,9 +1185,10 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
     // `Villager.die` (`Villager`): the witnesses' gossip + POI
     // release.
     villagers::on_death(server, eid, killer);
-    // `Raider.die` (`Raider`): leader/hero/group-map bookkeeping
-    // plus the captain's bad omen. Runs before the generic death drops, as
-    // vanilla does before `super.die`.
+    // `Raider.die` (`Raider`): leader/hero/group-map bookkeeping.
+    // No Bad Omen is granted for a captain kill — the captain's ominous
+    // bottle comes from the loot below. Runs before the generic death
+    // drops, as vanilla does before `super.die`.
     crate::raids::on_raider_died(server, eid, killer);
     // `LivingEntity.die` (`LivingEntity`): the source entity's
     // `killedEntity` runs before the victim's death loot and XP, and `false`
@@ -1201,6 +1213,7 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
                 "minecraft:zombie"
                 | "minecraft:husk"
                 | "minecraft:drowned"
+                | "minecraft:frostbite"
                 | "minecraft:zombie_villager"
                 | "minecraft:zombified_piglin",
             ) => zombie::killed_entity(server, att, eid, type_name),

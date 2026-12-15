@@ -937,7 +937,7 @@ impl ServerState {
 
     #[inline]
     pub fn world_age_wire(&self) -> i64 {
-        self.core.tick_count as i64
+        self.overworld().world_ticks.game_time()
     }
 
     pub fn entity_sound_source(&self, eid: i32) -> SoundSource {

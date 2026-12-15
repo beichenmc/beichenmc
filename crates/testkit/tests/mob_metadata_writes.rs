@@ -333,7 +333,9 @@ fn tadpole_age_locked_reaches_the_client() {
     );
 }
 
-/// `ZombieVillager.DATA_VILLAGER_DATA_FINALIZED` (21) is `getVillagerDataFinalized`
+/// `ZombieVillager.DATA_VILLAGER_DATA_FINALIZED` (22 in 26.4; 26.4's
+/// `DATA_FROSTBITE_CONVERSION_ID` at 19 shifted the zombie-family slots +1,
+/// so 21 is now `DATA_VILLAGER_DATA`) is `getVillagerDataFinalized`
 /// (`ZombieVillager`), saved as `VillagerDataFinalized` and also derived from a
 /// present `VillagerData` on load. The emit used to be a constant, so a client kept
 /// the "not finalized" state of a zombie villager that carries a rolled type.
@@ -358,19 +360,19 @@ fn zombie_villager_finalized_flag_reaches_the_client() {
     c.sync_settled(&mut srv, 2);
 
     assert_eq!(
-        received(&c, with_data, 21).last(),
+        received(&c, with_data, 22).last(),
         Some(&EntityDataValue::Boolean(true)),
         "a zombie villager loaded with `VillagerData` is finalized (`ZombieVillager`); \
          saw {:?}, pairing arrived: {}",
-        received(&c, with_data, 21),
+        received(&c, with_data, 22),
         c.entities.contains_key(&with_data)
     );
     // A fresh zombie villager is not finalized, and `false` is the serializer
     // default, so a client that receives no slot at all holds exactly that value.
     assert!(
-        matches!(received(&c, plain, 21).last(), None | Some(EntityDataValue::Boolean(false))),
+        matches!(received(&c, plain, 22).last(), None | Some(EntityDataValue::Boolean(false))),
         "a fresh zombie villager is not finalized, saw {:?}",
-        received(&c, plain, 21)
+        received(&c, plain, 22)
     );
 }
 

@@ -357,26 +357,7 @@ impl RegionPresenceIndex {
 
 /// Region directory resolution — mirrors `ChunkStore::open`'s candidates.
 fn region_dir(world_dir: &Path) -> PathBuf {
-    let candidates = [
-        world_dir.join("region"),
-        world_dir.join("dimensions").join("minecraft").join("overworld").join("region"),
-        world_dir.to_path_buf(),
-    ];
-    candidates
-        .iter()
-        .find(|d| {
-            d.is_dir()
-                && std::fs::read_dir(d)
-                    .map(|mut r| {
-                        r.any(|e| {
-                            e.map(|e| e.file_name().to_string_lossy().ends_with(".mca"))
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false)
-        })
-        .cloned()
-        .unwrap_or_else(|| world_dir.join("region"))
+    mc_world::anvil::storage_subdir(world_dir, "minecraft:overworld", "region")
 }
 
 /// Partition key: the region coordinate pair for a chunk.
@@ -1592,7 +1573,16 @@ fn exec_write(
             // The NBT encode runs here, off the tick thread.
             let has_tag = if let Some(tag) = tag {
                 nbt_scratch.clear();
-                let _ = mc_nbt::write_named("", &tag, nbt_scratch);
+                // A failed encode must refuse the write, not store the
+                // partial bytes: an empty/partial entity chunk would
+                // silently replace the stored entities with nothing.
+                if let Err(e) = mc_nbt::write_named("", &tag, nbt_scratch) {
+                    let _ = resp.send(IoResp::EntitiesSaved {
+                        pos,
+                        error: Some(format!("entity chunk {pos:?} encode failed, stored entry untouched: {e}")),
+                    });
+                    return false;
+                }
                 true
             } else {
                 false

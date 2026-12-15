@@ -217,15 +217,21 @@ fn tick(server: &mut impl LevelAccess, pos: BlockPos) {
 /// (`Decorated`) chunk has no live ticker, and a chunk outside block-ticking
 /// range is skipped.
 pub fn tick_level(server: &mut impl LevelAccess) {
+    tick_level_where(server, World::should_tick_block_entity_at);
+}
+
+/// Offline oracle levels tick all cells, without loading chunks or installing tickets.
+pub fn tick_level_unfiltered(server: &mut impl LevelAccess) {
+    tick_level_where(server, |_, _| true);
+}
+
+fn tick_level_where(server: &mut impl LevelAccess, ticking: impl Fn(&World, BlockPos) -> bool) {
     let world = server.world();
     let positions: Vec<BlockPos> = world
         .moving_pistons
         .iter()
         .map(|(p, _)| *p)
-        .filter(|pos| {
-            let cp = chunk_of(*pos);
-            world.is_ticking(cp) && world.should_tick_blocks_at(cp)
-        })
+        .filter(|pos| ticking(world, *pos))
         .collect();
     for pos in positions {
         tick(server, pos);

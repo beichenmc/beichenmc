@@ -1,7 +1,7 @@
 //! Chunk ⇄ Anvil NBT conversion (`storage
 //! SerializableChunkData`, `parse`/`write`).
 //!
-//! `LastUpdate`, `InhabitedTime`, `Status`, `sections` (list of `{Y,
+//! `LastUpdate`, `InhabitedTime`, `status`, `sections` (list of `{Y,
 //! block_states:{palette,data}, biomes:{palette,data}, BlockLight,
 //! SkyLight}`), `isLightOn`, `block_entities`, `entities`, `Heightmaps`
 //! (`WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`,
@@ -21,7 +21,7 @@ use mc_nbt::{Compound, List, Tag};
 use crate::chunk::{BlendingPacked, Chunk, HeightRange};
 use crate::container::{ContainerKind, PalettedContainer};
 use crate::heightmap::{HeightmapKind, HEIGHTMAP_KINDS};
-use crate::light::{LightData, LAYER_BYTES};
+use crate::light::{LightData, LAYER_BYTES, SectionLight};
 use crate::section::Section;
 
 /// Anvil `DataVersion` for 26.1.2 (`DetectedVersion`: DataVersion 4790).
@@ -37,29 +37,6 @@ pub enum ChunkNbtError {
     NotAChunk,
     #[error("paletted container error: {0}")]
     Container(#[from] crate::container::ContainerError),
-}
-
-/// A palette list as NbtOps writes it: a list holding any compound is a compound list,
-/// and its bare-string entries are wrapped as `{"": id}` (`NbtOps.EMPTY_KEY`). The 26.3
-/// reference regions show exactly this: 298 map-form palettes, 9302 string-only ones, and
-/// no palette mixing the two shapes at the list level.
-fn palette_list(entries: Vec<Tag>) -> List {
-    if !entries.iter().any(|t| matches!(t, Tag::Compound(_))) {
-        return List(entries);
-    }
-    List(
-        entries
-            .into_iter()
-            .map(|t| match t {
-                Tag::String(id) => {
-                    let mut c = Compound::new();
-                    c.put_str("", &id);
-                    Tag::Compound(c)
-                }
-                other => other,
-            })
-            .collect(),
-    )
 }
 
 /// Synced biome index -> registry name (`biomes.holderByNameCodec` reversed).
@@ -336,8 +313,10 @@ fn read_blending(tag: &Compound) -> Option<BlendingPacked> {
 /// split out so the streaming reader runs it on the one field it
 /// materializes.
 fn read_blending_packed(b: &Compound) -> Option<BlendingPacked> {
-    let min_section = b.get_int("min_section")?;
-    let max_section = b.get_int("max_section")?;
+    let (Some(min_section), Some(max_section)) = (b.get_int("min_section"), b.get_int("max_section")) else {
+        tracing::warn!("blending_data: min_section/max_section missing or not ints; blending data discarded");
+        return None;
+    };
     let heights = match b.get("heights") {
         None => None,
         Some(Tag::List(list)) => {
@@ -346,7 +325,10 @@ fn read_blending_packed(b: &Compound) -> Option<BlendingPacked> {
                 match v {
                     Tag::Float(f) => out.push(*f),
                     Tag::Double(d) => out.push(*d as f32),
-                    _ => return None,
+                    _ => {
+                        tracing::warn!("blending_data heights: non-numeric entry; blending data discarded");
+                        return None;
+                    }
                 }
             }
             if out.len() != BLENDING_CELL_COLUMN_COUNT {
@@ -355,9 +337,20 @@ fn read_blending_packed(b: &Compound) -> Option<BlendingPacked> {
             }
             Some(out)
         }
-        Some(_) => return None,
+        Some(_) => {
+            tracing::warn!("blending_data heights: not a list; blending data discarded");
+            return None;
+        }
     };
-    Some(BlendingPacked { min_section, max_section, heights })
+    // Keys a newer build or a datapack added beside the modeled three are
+    // kept verbatim and written back on save (see `BlendingPacked::extra`).
+    let mut extra = Compound::new();
+    for (k, v) in b.iter() {
+        if !matches!(k, "min_section" | "max_section" | "heights") {
+            extra.insert(k, v.clone());
+        }
+    }
+    Some(BlendingPacked { min_section, max_section, heights, extra })
 }
 
 /// Old-region bitmap probe. Only a negative is final on the projected path:
@@ -377,7 +370,7 @@ pub(crate) fn chunk_bytes_have_blending(bytes: &[u8], range: HeightRange) -> boo
     let Ok((_, root)) = mc_nbt::read_named(bytes) else { return false };
     let upgraded = datafix_chunk_in(&root, range == HeightRange::OVERWORLD);
     let tag = upgraded.as_ref().unwrap_or(&root);
-    if tag.get_str("Status").unwrap_or("").is_empty() || read_blending(tag).is_none() {
+    if stored_status(tag).is_empty() || read_blending(tag).is_none() {
         return false;
     }
     // Palette decoding is the only fallible part of building the Chunk.
@@ -401,16 +394,27 @@ fn blending_to_nbt(b: &BlendingPacked) -> Compound {
     if let Some(heights) = &b.heights {
         c.insert("heights", Tag::List(List(heights.iter().map(|h| Tag::Float(*h)).collect())));
     }
+    for (k, v) in b.extra.iter() {
+        if !matches!(k, "min_section" | "max_section" | "heights") {
+            c.insert(k, v.clone());
+        }
+    }
     c
 }
 
+// Vanilla 26.4 writes lowercase `status`. Older worlds, including those
+// produced by the first 26.4 BeichenMC release, use `Status` instead.
+fn stored_status(tag: &Compound) -> &str {
+    tag.get_str("status").or_else(|| tag.get_str("Status")).unwrap_or("")
+}
+
 /// `SerializableChunkData.parse` (SerializableChunkData) adapted to
-/// our flat `Chunk` model. Returns `Ok(None)` for tags without `Status`
+/// our flat `Chunk` model. Returns `Ok(None)` for tags without a status
 /// (vanilla returns null → the chunk is regenerated/skipped).
 pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk>, ChunkNbtError> {
     let upgraded = datafix_chunk_in(tag, range == HeightRange::OVERWORLD);
     let tag = upgraded.as_ref().unwrap_or(tag);
-    let status = tag.get_str("Status").unwrap_or("");
+    let status = stored_status(tag);
     if status.is_empty() {
         return Ok(None);
     }
@@ -429,8 +433,12 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
     };
 
     if let Some(sections_tag) = tag.get_list("sections") {
+        let mut non_compound_sections = 0usize;
         for entry in sections_tag.0.iter() {
-            let Some(section_tag) = as_compound(entry) else { continue };
+            let Some(section_tag) = as_compound(entry) else {
+                non_compound_sections += 1;
+                continue;
+            };
             let y = section_tag.get_byte("Y").unwrap_or(0) as i32;
             // Sections outside the content range may still carry light
             // data (`LevelLightEngine.getMinLightSection` border rows).
@@ -438,7 +446,24 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
             let content_idx = (y >= min_section
                 && y <= min_section + chunk.range.section_count() as i32 - 1)
                 .then_some((y - min_section) as usize);
-            let (states, biomes) = read_section_palettes(section_tag, pos, y)?;
+            let (states, biomes, states_extra, biomes_extra) =
+                read_section_palettes(section_tag, pos, y)?;
+            for key in ["block_states", "biomes"] {
+                if section_tag.get(key).is_some() && section_tag.get_compound(key).is_none() {
+                    tracing::warn!(
+                        "chunk {}:{} section {y}: '{key}' is not a compound; container discarded",
+                        pos.x, pos.z
+                    );
+                }
+            }
+            for key in ["SkyLight", "BlockLight"] {
+                if section_tag.get(key).is_some() && section_tag.get_byte_array(key).is_none() {
+                    tracing::warn!(
+                        "chunk {}:{} section {y}: '{key}' is not a byte array; light layer discarded",
+                        pos.x, pos.z
+                    );
+                }
+            }
             let sky = nibble_layer(section_tag, "SkyLight").unwrap_or(LightData::Absent);
             let block = nibble_layer(section_tag, "BlockLight").unwrap_or(LightData::Absent);
             // One index space for content and border rows: the light
@@ -446,19 +471,55 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
             // length is `light_sections`, so the content check above
             // only decides whether the row also owns block/biome data.
             let light_idx = (y - chunk.range.min_light_section()) as usize;
+            // Unknown section keys (and the containers' unknown keys)
+            // survive a load-mutate-save round trip: on save they are
+            // merged back into this section's row (see `chunk_to_nbt`).
+            let mut extra = Compound::new();
+            for (k, v) in section_tag.iter() {
+                if !matches!(k, "Y" | "block_states" | "biomes" | "SkyLight" | "BlockLight") {
+                    extra.insert((*k).to_string(), v.clone());
+                }
+            }
+            if !states_extra.is_empty() {
+                extra.insert("block_states", Tag::Compound(states_extra));
+            }
+            if !biomes_extra.is_empty() {
+                extra.insert("biomes", Tag::Compound(biomes_extra));
+            }
+            // A light-only row (no content section owns it) also records
+            // its stored layers: on save they are the fallback for a
+            // slot the light engine left without a layer, so an
+            // untouched stored border row (e.g. the End's Y=-1 row,
+            // below `min_y`) round-trips instead of vanishing. A live
+            // layer always wins over the record.
+            if content_idx.is_none() {
+                chunk.set_orphan_light(y, SectionLight { sky: sky.clone(), block: block.clone() });
+            }
             if light_idx < chunk.light.len() {
                 chunk.light[light_idx].sky = sky;
                 chunk.light[light_idx].block = block;
+                chunk.set_section_extra(y, extra);
             } else {
+                // Outside the light range there is no live slot, but the
+                // row itself is preserved (recorded light + unknown
+                // keys above) and re-emitted on save after the modeled
+                // rows — the warning records that it has no live slot.
                 tracing::warn!(
                     "chunk {}:{}: section {y} outside light range",
                     pos.x,
                     pos.z
                 );
+                chunk.set_section_extra(y, extra);
             }
             if let Some(i) = content_idx {
                 chunk.set_section(i, Some(Section::new(states, biomes).into_shared_arc()));
             }
+        }
+        if non_compound_sections > 0 {
+            tracing::warn!(
+                "chunk {}:{}: discarded {non_compound_sections} non-compound section entries",
+                pos.x, pos.z
+            );
         }
     }
 
@@ -473,6 +534,12 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
             }
         }
     } else {
+        if tag.get("Heightmaps").is_some() {
+            tracing::warn!(
+                "chunk {}:{}: 'Heightmaps' is not a compound; heightmaps recomputed and the stored value discarded on save",
+                pos.x, pos.z
+            );
+        }
         chunk.prime_heightmaps();
     }
 
@@ -481,22 +548,33 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
     }
 
     // `SerializableChunkData.read` → `unpackTicks` (`SerializableChunkData`): the pending block and fluid ticks.
-    chunk.block_ticks = read_saved_ticks(tag, "block_ticks");
-    chunk.fluid_ticks = read_saved_ticks(tag, "fluid_ticks");
+    chunk.block_ticks = read_saved_ticks(tag, "block_ticks", pos);
+    chunk.fluid_ticks = read_saved_ticks(tag, "fluid_ticks", pos);
     // `SerializableChunkData.read` → `addPackedPostProcess` (SerializableChunkData:
     // 306-309): one short list per section; an empty or missing list is no marks.
     if let Some(lists) = tag.get_list("PostProcessing") {
         let count = chunk.range.section_count();
+        let mut dropped_non_short = 0usize;
+        let mut dropped_sections = 0usize;
         for (section, entry) in lists.0.iter().enumerate() {
             let Tag::List(offsets) = entry else { continue };
             if section >= count {
+                dropped_sections = lists.0.len() - section;
                 break;
             }
             for v in &offsets.0 {
                 if let Tag::Short(p) = v {
                     chunk.push_post_processing(section, *p as u16);
+                } else {
+                    dropped_non_short += 1;
                 }
             }
+        }
+        if dropped_non_short > 0 || dropped_sections > 0 {
+            tracing::warn!(
+                "chunk {}:{}: PostProcessing discarded {dropped_non_short} non-short entries and {dropped_sections} sections beyond the section count",
+                pos.x, pos.z
+            );
         }
     }
 
@@ -505,7 +583,7 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
     for (k, v) in tag.iter() {
         match k {
             "DataVersion" | "xPos" | "yPos" | "zPos" | "LastUpdate" | "InhabitedTime"
-            | "Status" | "sections" | "isLightOn" | "block_entities" | "PostProcessing" | "blending_data"
+            | "status" | "Status" | "sections" | "isLightOn" | "block_entities" | "PostProcessing" | "blending_data"
             | "block_ticks" | "fluid_ticks" => {}
             "Heightmaps" => {
                 if let Some(stripped) = strip_final_heightmaps(v) {
@@ -536,30 +614,33 @@ fn chunk_missing_heightmap(chunk: &mut Chunk, kind: HeightmapKind) {
     chunk.heightmaps = maps;
 }
 
+/// The section's two paletted containers plus each container compound's
+/// unknown keys (everything besides `palette`/`data`), kept verbatim so a
+/// load-mutate-save round trip writes them back into the containers.
 fn read_section_palettes(
     section: &Compound,
     pos: ChunkPos,
     y: i32,
-) -> Result<(PalettedContainer, PalettedContainer), ChunkNbtError> {
-    let states = match section.get_compound("block_states") {
+) -> Result<(PalettedContainer, PalettedContainer, Compound, Compound), ChunkNbtError> {
+    let (states, states_extra) = match section.get_compound("block_states") {
         Some(c) => unpack_container(c, ContainerKind::Blocks, |e| tag_to_block_state(e, pos, y))?,
-        None => PalettedContainer::new(ContainerKind::Blocks, BlockState::AIR.0),
+        None => (PalettedContainer::new(ContainerKind::Blocks, BlockState::AIR.0), Compound::new()),
     };
-    let biomes = match section.get_compound("biomes") {
+    let (biomes, biomes_extra) = match section.get_compound("biomes") {
         Some(c) => unpack_container(c, ContainerKind::Biomes, |e| biome_from_nbt(e, pos, y))?,
-        None => PalettedContainer::new(ContainerKind::Biomes, crate::biome_plains()),
+        None => (PalettedContainer::new(ContainerKind::Biomes, crate::biome_plains()), Compound::new()),
     };
-    Ok((states, biomes))
+    Ok((states, biomes, states_extra, biomes_extra))
 }
 
 fn unpack_container(
     c: &Compound,
     kind: ContainerKind,
     mut value_of: impl FnMut(&Tag) -> Option<u16>,
-) -> Result<PalettedContainer, ChunkNbtError> {
+) -> Result<(PalettedContainer, Compound), ChunkNbtError> {
     let palette_list = c.get_list("palette").map(|l| l.0.as_slice()).unwrap_or(&[]);
     let data = c.get_long_array("data");
-    Ok(PalettedContainer::unpack(
+    let container = PalettedContainer::unpack(
         kind,
         palette_list,
         data,
@@ -569,7 +650,13 @@ fn unpack_container(
             ContainerKind::Biomes => crate::biome_plains(),
         },
         "chunk NBT",
-    )?)
+    )?;
+    let extra = c
+        .iter()
+        .filter(|(k, _)| !matches!(*k, "palette" | "data"))
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect::<Compound>();
+    Ok((container, extra))
 }
 
 /// `block_entities` entries into `chunk.block_entities` (`BlockEntity.loadStatic`,
@@ -578,8 +665,12 @@ fn unpack_container(
 /// (it is small) instead of decoding it field by field.
 fn block_entities_from_list(list: &List, chunk: &mut Chunk) {
     let mut skipped = 0usize;
+    let mut unknown_ids: Vec<String> = Vec::new();
     for entry in list.0.iter() {
-        let Some(c) = as_compound(entry) else { continue };
+        let Some(c) = as_compound(entry) else {
+            skipped += 1;
+            continue;
+        };
         // Entries without coordinates are skipped as well: `getPosFromTag`
         // (BlockEntity) would default them to 0,0,0, and this port
         // sends every stored entry in the chunk packet.
@@ -592,15 +683,28 @@ fn block_entities_from_list(list: &List, chunk: &mut Chunk) {
                 chunk.block_entities.push((pos, c.clone()));
                 chunk.assign_block_entity_id(pos);
             }
-            _ => skipped += 1,
+            _ => {
+                skipped += 1;
+                if let Some(id) = c.get_str("id")
+                    && unknown_ids.len() < 4
+                    && !unknown_ids.iter().any(|u| u.as_str() == id)
+                {
+                    unknown_ids.push(id.to_string());
+                }
+            }
         }
     }
     if skipped > 0 {
         tracing::warn!(
-            "chunk {}:{}: skipped {skipped} block entit{} without a known type or coordinates",
+            "chunk {}:{}: skipped {skipped} block entit{} without a known type or coordinates{}",
             chunk.pos.x,
             chunk.pos.z,
-            if skipped == 1 { "y" } else { "ies" }
+            if skipped == 1 { "y" } else { "ies" },
+            if unknown_ids.is_empty() {
+                String::new()
+            } else {
+                format!(" (ids: {})", unknown_ids.join(", "))
+            }
         );
     }
 }
@@ -668,27 +772,47 @@ fn stream_sections(cur: &mut mc_nbt::Cursor<'_>, chunk: &mut Chunk) -> Result<()
 
 /// `SerializableChunkData.write` (SerializableChunkData).
 /// The `SavedTick` list under `key` (`SavedTick.codec`: `i` the name, `x`/`y`/`z`, `t` the delay, `p` the priority).
-fn read_saved_ticks(tag: &Compound, key: &str) -> Vec<crate::chunk::SavedTick> {
+fn read_saved_ticks(tag: &Compound, key: &str, pos: ChunkPos) -> Vec<crate::chunk::SavedTick> {
     let Some(list) = tag.get_list(key) else { return Vec::new() };
-    saved_ticks_from_list(list)
+    saved_ticks_from_list(list, &format!("chunk {}:{} {key}", pos.x, pos.z))
 }
 
 /// `SavedTick.codec` entries of an already-decoded list (`unpackTicks`).
 /// Shared with the streaming reader, which materializes tick lists (they are
-/// tiny) instead of decoding them field by field.
-fn saved_ticks_from_list(list: &List) -> Vec<crate::chunk::SavedTick> {
-    list.0
-        .iter()
-        .filter_map(|entry| {
-            let Tag::Compound(t) = entry else { return None };
+/// tiny) instead of decoding them field by field. Preserve extension tags on
+/// valid entries. Malformed entries cannot run; warn rather than skip silently.
+fn saved_ticks_from_list(list: &List, ctx: &str) -> Vec<crate::chunk::SavedTick> {
+    let mut malformed = 0usize;
+    let mut out = Vec::with_capacity(list.0.len());
+    for entry in list.0.iter() {
+        let Tag::Compound(t) = entry else {
+            malformed += 1;
+            continue;
+        };
+        let Some(tick) = (|| -> Option<crate::chunk::SavedTick> {
             Some(crate::chunk::SavedTick {
                 name: t.get_str("i")?.to_string(),
                 pos: BlockPos::new(t.get_int("x")?, t.get_int("y")?, t.get_int("z")?),
                 delay: t.get_int("t")?,
                 priority: t.get_int("p")?,
+                extra: if t.len() > 6 {
+                    let extra = t.iter().filter(|(k, _)| !matches!(*k, "i" | "x" | "y" | "z" | "t" | "p"))
+                        .map(|(k, v)| (k.to_owned(), v.clone())).collect::<Compound>();
+                    Some(std::sync::Arc::new(extra))
+                } else {
+                    None
+                },
             })
-        })
-        .collect()
+        })() else {
+            malformed += 1;
+            continue;
+        };
+        out.push(tick);
+    }
+    if malformed > 0 {
+        tracing::warn!("{ctx}: discarded {malformed} malformed saved tick entries");
+    }
+    out
 }
 
 /// The tick list under `key` as `SavedTick.codec` writes it; an empty list writes no key.
@@ -699,7 +823,7 @@ fn write_saved_ticks(tag: &mut Compound, key: &str, ticks: &[crate::chunk::Saved
     let entries = ticks
         .iter()
         .map(|t| {
-            let mut c = Compound::new();
+            let mut c = t.extra.as_deref().cloned().unwrap_or_default();
             c.insert("i", Tag::String(t.name.clone()));
             c.put_int("x", t.pos.x);
             c.put_int("y", t.pos.y);
@@ -710,6 +834,42 @@ fn write_saved_ticks(tag: &mut Compound, key: &str, ticks: &[crate::chunk::Saved
         })
         .collect();
     tag.insert(key, Tag::List(List::from_vec(entries)));
+}
+
+/// The layer a save writes for one light layer: the live layer when it
+/// is writable (`SerializableChunkData` skips `Absent`/`Empty` layers),
+/// else the recorded stored layer of a light-only row (see
+/// `Chunk::set_orphan_light`), else nothing. A live layer — including a
+/// genuine relight — always wins; the record only fills a slot the
+/// light engine left without a layer, so an untouched stored border
+/// row round-trips instead of vanishing.
+fn written_layer<'a>(live: &'a LightData, orphan: Option<&'a LightData>) -> Option<&'a LightData> {
+    if !matches!(live, LightData::Absent | LightData::Empty) {
+        Some(live)
+    } else {
+        orphan.filter(|l| !matches!(l, LightData::Absent | LightData::Empty))
+    }
+}
+
+/// Section Ys of preserved rows outside the modeled light rows
+/// (`min_light_section..min_light_section + light.len()`), ascending:
+/// rows recorded at decode with no live slot (stored light and/or
+/// unknown keys), re-emitted after the modeled rows on save so both
+/// writers place them identically.
+fn outside_light_rows(chunk: &Chunk) -> Vec<i32> {
+    let min = chunk.range.min_light_section();
+    let max_excl = min + chunk.light.len() as i32;
+    let outside = |y: i32| y < min || y >= max_excl;
+    let mut ys: Vec<i32> = Vec::new();
+    if let Some(m) = chunk.orphan_lights() {
+        ys.extend(m.keys().copied().filter(|y| outside(*y)));
+    }
+    if let Some(m) = chunk.section_extras() {
+        ys.extend(m.keys().copied().filter(|y| outside(*y)));
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    ys
 }
 
 pub fn chunk_to_nbt(chunk: &Chunk) -> Compound {
@@ -725,7 +885,8 @@ pub fn chunk_to_nbt(chunk: &Chunk) -> Compound {
     tag.put_int("zPos", chunk.pos.z);
     tag.put_long("LastUpdate", chunk.last_update);
     tag.put_long("InhabitedTime", chunk.inhabited_time);
-    tag.put_str("Status", chunk.status.as_str());
+    tag.remove("Status");
+    tag.put_str("status", chunk.status.as_str());
 
     // sections list: one row per light section with content or light.
     let mut sections = List(Vec::new());
@@ -746,17 +907,37 @@ pub fn chunk_to_nbt(chunk: &Chunk) -> Compound {
             None => None,
         };
         let light = chunk.light_for(light_idx);
-        let has_light = light.sky.exists() || light.block.exists();
-        if section.is_none() && !has_light {
+        // Light-only rows fall back to their recorded stored layers
+        // when the live slot holds none (see `written_layer`).
+        let orphan = if content_idx.is_none() { chunk.orphan_light(sec_y) } else { None };
+        let sky_layer = written_layer(&light.sky, orphan.map(|o| &o.sky));
+        let block_layer = written_layer(&light.block, orphan.map(|o| &o.block));
+        let has_light = sky_layer.is_some() || block_layer.is_some();
+        // Preserved unknown section keys: the container-only entries
+        // (`block_states`/`biomes` sub-compounds) ride on the modeled
+        // containers and need a content section to attach to; plain
+        // unknown keys keep their row alive on their own.
+        let section_extra = chunk.section_extra(sec_y);
+        let has_section_extra = section_extra
+            .is_some_and(|e| e.iter().any(|(k, _)| !matches!(k, "block_states" | "biomes")));
+        if section.is_none() && !has_light && !has_section_extra {
             continue;
         }
         let mut st = Compound::new();
         if let Some(section) = section {
             let (palette, data) = section.states.pack(|v| mc_data::block::block_state_to_tag(BlockState(v)));
             let mut bs = Compound::new();
-            bs.insert("palette", Tag::List(palette_list(palette)));
+            // The NBT list writer wraps strings exactly once in a mixed palette.
+            bs.insert("palette", Tag::List(List(palette)));
             if let Some(data) = data {
                 bs.put_long_array("data", data);
+            }
+            if let Some(sub) = section_extra.and_then(|e| e.get_compound("block_states")) {
+                for (k, v) in sub.iter() {
+                    if !matches!(k, "palette" | "data") {
+                        bs.insert(k, v.clone());
+                    }
+                }
             }
             st.insert("block_states", Tag::Compound(bs));
 
@@ -766,20 +947,63 @@ pub fn chunk_to_nbt(chunk: &Chunk) -> Compound {
             if let Some(data) = data {
                 bi.put_long_array("data", data);
             }
+            if let Some(sub) = section_extra.and_then(|e| e.get_compound("biomes")) {
+                for (k, v) in sub.iter() {
+                    if !matches!(k, "palette" | "data") {
+                        bi.insert(k, v.clone());
+                    }
+                }
+            }
             st.insert("biomes", Tag::Compound(bi));
         }
         // `SerializableChunkData` skips empty layers (`!isEmpty()`):
         // homogeneous-0 (`Empty`) and absent layers write nothing; material
         // layers (even all-zero `Data`) and `Filled` layers write bytes.
-        if !matches!(&light.block, LightData::Absent | LightData::Empty) {
+        if let Some(layer) = block_layer {
             let mut buf = Vec::with_capacity(LAYER_BYTES);
-            light.block.write_bytes(&mut buf);
+            layer.write_bytes(&mut buf);
             st.put_byte_array("BlockLight", buf.iter().map(|&b| b as i8).collect());
         }
-        if !matches!(&light.sky, LightData::Absent | LightData::Empty) {
+        if let Some(layer) = sky_layer {
             let mut buf = Vec::with_capacity(LAYER_BYTES);
-            light.sky.write_bytes(&mut buf);
+            layer.write_bytes(&mut buf);
             st.put_byte_array("SkyLight", buf.iter().map(|&b| b as i8).collect());
+        }
+        if let Some(extra) = section_extra {
+            for (k, v) in extra.iter() {
+                if !matches!(k, "Y" | "block_states" | "biomes" | "SkyLight" | "BlockLight") {
+                    st.insert(k, v.clone());
+                }
+            }
+        }
+        if !st.is_empty() {
+            st.put_byte("Y", sec_y as i8);
+            sections.0.push(Tag::Compound(st));
+        }
+    }
+    // Preserved rows outside the modeled light rows (recorded light
+    // and/or unknown keys, no live slot): emitted after the modeled
+    // rows, ascending — the streaming writer does the same.
+    for sec_y in outside_light_rows(chunk) {
+        let mut st = Compound::new();
+        if let Some(orphan) = chunk.orphan_light(sec_y) {
+            if let Some(layer) = written_layer(&orphan.block, None) {
+                let mut buf = Vec::with_capacity(LAYER_BYTES);
+                layer.write_bytes(&mut buf);
+                st.put_byte_array("BlockLight", buf.iter().map(|&b| b as i8).collect());
+            }
+            if let Some(layer) = written_layer(&orphan.sky, None) {
+                let mut buf = Vec::with_capacity(LAYER_BYTES);
+                layer.write_bytes(&mut buf);
+                st.put_byte_array("SkyLight", buf.iter().map(|&b| b as i8).collect());
+            }
+        }
+        if let Some(extra) = chunk.section_extra(sec_y) {
+            for (k, v) in extra.iter() {
+                if !matches!(k, "Y" | "block_states" | "biomes" | "SkyLight" | "BlockLight") {
+                    st.insert(k, v.clone());
+                }
+            }
         }
         if !st.is_empty() {
             st.put_byte("Y", sec_y as i8);
@@ -927,6 +1151,13 @@ fn write_saved_ticks_stream(
     out.push(mc_nbt::tag_id::COMPOUND);
     out.extend_from_slice(&(ticks.len() as i32).to_be_bytes());
     for t in ticks {
+        if let Some(extra) = &t.extra {
+            for (key, value) in extra.iter() {
+                out.push(value.id());
+                mc_nbt::mutf8::write_utf(out, key)?;
+                mc_nbt::binary::write_tag_payload(value, out)?;
+            }
+        }
         write_ascii_key(out, mc_nbt::tag_id::STRING, "i");
         mc_nbt::mutf8::write_utf(out, &t.name)?;
         write_ascii_key(out, mc_nbt::tag_id::INT, "x");
@@ -944,7 +1175,7 @@ fn write_saved_ticks_stream(
     Ok(())
 }
 
-fn write_blending_stream(out: &mut Vec<u8>, b: &BlendingPacked) {
+fn write_blending_stream(out: &mut Vec<u8>, b: &BlendingPacked) -> Result<(), mc_nbt::Error> {
     write_ascii_key(out, mc_nbt::tag_id::COMPOUND, "blending_data");
     write_ascii_key(out, mc_nbt::tag_id::INT, "min_section");
     out.extend_from_slice(&b.min_section.to_be_bytes());
@@ -963,7 +1194,42 @@ fn write_blending_stream(out: &mut Vec<u8>, b: &BlendingPacked) {
             }
         }
     }
+    // Preserved unknown keys, after the modeled fields — the same order
+    // `blending_to_nbt` emits, so DOM and streaming bytes stay identical.
+    for (k, v) in b.extra.iter() {
+        if matches!(k, "min_section" | "max_section" | "heights") {
+            continue;
+        }
+        out.push(v.id());
+        if v.id() != 0 {
+            mc_nbt::mutf8::write_utf(out, k)?;
+            mc_nbt::binary::write_tag_payload(v, out)?;
+        }
+    }
     out.push(mc_nbt::tag_id::END);
+    Ok(())
+}
+
+/// Write preserved unknown entries (verbatim tags) into the compound being
+/// streamed, skipping the modeled `skip` keys — the streaming twin of the
+/// DOM merges in `chunk_to_nbt`, in the same order, so both writers emit
+/// byte-identical section rows.
+fn write_preserved_entries(
+    out: &mut Vec<u8>,
+    entries: &Compound,
+    skip: &[&str],
+) -> Result<(), mc_nbt::Error> {
+    for (k, v) in entries.iter() {
+        if skip.contains(&k) {
+            continue;
+        }
+        out.push(v.id());
+        if v.id() != 0 {
+            mc_nbt::mutf8::write_utf(out, k)?;
+            mc_nbt::binary::write_tag_payload(v, out)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_sections_stream(
@@ -987,9 +1253,20 @@ fn write_sections_stream(
             None => None,
         };
         let light = chunk.light_for(light_idx);
-        let has_block_light = !matches!(&light.block, LightData::Absent | LightData::Empty);
-        let has_sky_light = !matches!(&light.sky, LightData::Absent | LightData::Empty);
-        if section.is_none() && !has_block_light && !has_sky_light {
+        // Light-only rows fall back to their recorded stored layers
+        // when the live slot holds none (see `written_layer`).
+        let orphan = if content_idx.is_none() { chunk.orphan_light(sec_y) } else { None };
+        let block_layer = written_layer(&light.block, orphan.map(|o| &o.block));
+        let sky_layer = written_layer(&light.sky, orphan.map(|o| &o.sky));
+        let has_block_light = block_layer.is_some();
+        let has_sky_light = sky_layer.is_some();
+        // Mirrors `chunk_to_nbt`: plain unknown section keys keep their
+        // row alive; container-only unknown keys ride the modeled
+        // containers below and do not.
+        let section_extra = chunk.section_extra(sec_y);
+        let has_section_extra = section_extra
+            .is_some_and(|e| e.iter().any(|(k, _)| !matches!(k, "block_states" | "biomes")));
+        if section.is_none() && !has_block_light && !has_sky_light && !has_section_extra {
             continue;
         }
         written_sections += 1;
@@ -1016,21 +1293,20 @@ fn write_sections_stream(
                     if enc.is_compound {
                         out.extend_from_slice(&enc.bytes);
                     } else {
-                        // `palette_list` wraps bare strings as `{"": id}` and `mc_nbt::binary::write_list`
-                        // escapes 1-entry `{""}` compounds as `{"": {"": id}}` so `read_list` unwraps
-                        // back to `{"": id}`. Mirror the exact wire bytes.
-                        out.extend_from_slice(&[
-                            mc_nbt::tag_id::COMPOUND, 0, 0,
-                            mc_nbt::tag_id::STRING, 0, 0,
-                        ]);
+                        // Mixed NBT lists use one {"": id} wrapper. A second
+                        // wrapper makes Vanilla replace the block with air.
+                        out.extend_from_slice(&[mc_nbt::tag_id::STRING, 0, 0]);
                         out.extend_from_slice(&enc.bytes);
-                        out.extend_from_slice(&[mc_nbt::tag_id::END, mc_nbt::tag_id::END]);
+                        out.push(mc_nbt::tag_id::END);
                     }
                 }
             }
             if !pack.longs.is_empty() {
                 write_ascii_key(out, mc_nbt::tag_id::LONG_ARRAY, "data");
                 write_u64s_be_payload(out, &pack.longs);
+            }
+            if let Some(sub) = section_extra.and_then(|e| e.get_compound("block_states")) {
+                write_preserved_entries(out, sub, &["palette", "data"])?;
             }
             out.push(mc_nbt::tag_id::END);
 
@@ -1056,20 +1332,67 @@ fn write_sections_stream(
                 write_ascii_key(out, mc_nbt::tag_id::LONG_ARRAY, "data");
                 write_u64s_be_payload(out, &pack.longs);
             }
+            if let Some(sub) = section_extra.and_then(|e| e.get_compound("biomes")) {
+                write_preserved_entries(out, sub, &["palette", "data"])?;
+            }
             out.push(mc_nbt::tag_id::END);
         }
 
-        if has_block_light {
+        if let Some(layer) = block_layer {
             write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "BlockLight");
             out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
-            light.block.write_bytes(out);
+            layer.write_bytes(out);
         }
-        if has_sky_light {
+        if let Some(layer) = sky_layer {
             write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "SkyLight");
             out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
-            light.sky.write_bytes(out);
+            layer.write_bytes(out);
         }
 
+        if let Some(extra) = section_extra {
+            write_preserved_entries(
+                out,
+                extra,
+                &["Y", "block_states", "biomes", "SkyLight", "BlockLight"],
+            )?;
+        }
+
+        write_ascii_key(out, mc_nbt::tag_id::BYTE, "Y");
+        out.push(sec_y as i8 as u8);
+        out.push(mc_nbt::tag_id::END);
+    }
+
+    // Preserved rows outside the modeled light rows, after the modeled
+    // rows and ascending — matching the DOM writer.
+    for sec_y in outside_light_rows(chunk) {
+        let orphan = chunk.orphan_light(sec_y);
+        let block_layer = orphan.and_then(|o| written_layer(&o.block, None));
+        let sky_layer = orphan.and_then(|o| written_layer(&o.sky, None));
+        let extra = chunk.section_extra(sec_y);
+        let has_extra = extra.is_some_and(|e| {
+            e.iter().any(|(k, _)| !matches!(k, "Y" | "block_states" | "biomes" | "SkyLight" | "BlockLight"))
+        });
+        if block_layer.is_none() && sky_layer.is_none() && !has_extra {
+            continue;
+        }
+        written_sections += 1;
+        if let Some(layer) = block_layer {
+            write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "BlockLight");
+            out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
+            layer.write_bytes(out);
+        }
+        if let Some(layer) = sky_layer {
+            write_ascii_key(out, mc_nbt::tag_id::BYTE_ARRAY, "SkyLight");
+            out.extend_from_slice(&(LAYER_BYTES as i32).to_be_bytes());
+            layer.write_bytes(out);
+        }
+        if let Some(extra) = extra {
+            write_preserved_entries(
+                out,
+                extra,
+                &["Y", "block_states", "biomes", "SkyLight", "BlockLight"],
+            )?;
+        }
         write_ascii_key(out, mc_nbt::tag_id::BYTE, "Y");
         out.push(sec_y as i8 as u8);
         out.push(mc_nbt::tag_id::END);
@@ -1270,7 +1593,7 @@ pub fn write_chunk_nbt_bytes_with_ticks(
                 "blending_data" if chunk.blending.is_some() => {
                     emitted |= F_BLENDING;
                     if let Some(b) = &chunk.blending {
-                        write_blending_stream(out, b);
+                        write_blending_stream(out, b)?;
                     }
                 }
                 "xPos" => {
@@ -1298,9 +1621,10 @@ pub fn write_chunk_nbt_bytes_with_ticks(
                     write_ascii_key(out, mc_nbt::tag_id::LONG, "InhabitedTime");
                     out.extend_from_slice(&chunk.inhabited_time.to_be_bytes());
                 }
-                "Status" => {
+                "Status" => continue,
+                "status" => {
                     emitted |= F_STATUS;
-                    write_ascii_key(out, mc_nbt::tag_id::STRING, "Status");
+                    write_ascii_key(out, mc_nbt::tag_id::STRING, "status");
                     write_ascii_str_payload(out, chunk.status.as_str());
                 }
                 "sections" => {
@@ -1354,7 +1678,7 @@ pub fn write_chunk_nbt_bytes_with_ticks(
         }
         if (emitted & F_BLENDING) == 0 {
             if let Some(b) = &chunk.blending {
-                write_blending_stream(out, b);
+                write_blending_stream(out, b)?;
             }
         }
         if (emitted & F_XPOS) == 0 {
@@ -1378,7 +1702,7 @@ pub fn write_chunk_nbt_bytes_with_ticks(
             out.extend_from_slice(&chunk.inhabited_time.to_be_bytes());
         }
         if (emitted & F_STATUS) == 0 {
-            write_ascii_key(out, mc_nbt::tag_id::STRING, "Status");
+            write_ascii_key(out, mc_nbt::tag_id::STRING, "status");
             write_ascii_str_payload(out, chunk.status.as_str());
         }
         if (emitted & F_SECTIONS) == 0 {
@@ -1547,7 +1871,7 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
             b"zPos" => Z_POS_B,
             b"LastUpdate" => LAST_UPDATE_B,
             b"InhabitedTime" => INHABITED_B,
-            b"Status" => STATUS_B,
+            b"status" | b"Status" => STATUS_B,
             b"isLightOn" => IS_LIGHT_ON_B,
             b"sections" => SECTIONS_B,
             b"block_entities" => BLOCK_ENTITIES_B,
@@ -1576,7 +1900,7 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
             (b"zPos", 3) => chunk.pos.z = cur.i32()?,
             (b"LastUpdate", 4) => chunk.last_update = cur.i64()?,
             (b"InhabitedTime", 4) => chunk.inhabited_time = cur.i64()?,
-            (b"Status", 8) => status = cur.string()?,
+            (b"status" | b"Status", 8) => status = cur.string()?,
             (b"isLightOn", 1) => chunk.light_correct = cur.i8()? != 0,
             (b"sections", 9) => stream_sections(&mut cur, &mut chunk)?,
             (b"block_entities", 9) => {
@@ -1589,12 +1913,14 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
             (b"PostProcessing", 9) => stream_post_processing(&mut cur, &mut chunk)?,
             (b"block_ticks", 9) => {
                 if let Tag::List(list) = cur.read_tag(id)? {
-                    chunk.block_ticks = saved_ticks_from_list(&list);
+                    let ctx = format!("chunk {}:{} block_ticks", chunk.pos.x, chunk.pos.z);
+                    chunk.block_ticks = saved_ticks_from_list(&list, &ctx);
                 }
             }
             (b"fluid_ticks", 9) => {
                 if let Tag::List(list) = cur.read_tag(id)? {
-                    chunk.fluid_ticks = saved_ticks_from_list(&list);
+                    let ctx = format!("chunk {}:{} fluid_ticks", chunk.pos.x, chunk.pos.z);
+                    chunk.fluid_ticks = saved_ticks_from_list(&list, &ctx);
                 }
             }
             (b"blending_data", 10) => {
@@ -1614,6 +1940,10 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
                     }
                 } else {
                     heightmaps_present = false;
+                    tracing::warn!(
+                        "chunk {}:{}: 'Heightmaps' is not a compound; heightmaps recomputed and the stored value discarded on save",
+                        chunk.pos.x, chunk.pos.z
+                    );
                 }
                 if let Some(stripped) = strip_final_heightmaps(&value) {
                     chunk.extra.insert("Heightmaps", stripped);
@@ -1624,7 +1954,7 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
             // payload and keep the default. `yPos` is always skipped
             // (`chunk_from_nbt` never reads it).
             (b"DataVersion" | b"xPos" | b"yPos" | b"zPos" | b"LastUpdate" | b"InhabitedTime"
-            | b"Status" | b"isLightOn" | b"sections" | b"block_entities" | b"PostProcessing"
+            | b"status" | b"Status" | b"isLightOn" | b"sections" | b"block_entities" | b"PostProcessing"
             | b"block_ticks" | b"fluid_ticks" | b"blending_data", _) => cur.skip(id)?,
             // Everything else is preserved verbatim in `extra` (except empty
             // `{starts:{}, References:{}}` structures skeleton, synthesized on save).
@@ -1664,9 +1994,10 @@ fn stream_chunk(bytes: &[u8], range: HeightRange) -> Result<StreamOut, Bail> {
 
 
 /// One `sections` element (a compound), decoded into `chunk`. Unknown keys
-/// are validated-and-skipped, and a wrong wire type for `Y`/`block_states`/
-/// `biomes`/`SkyLight`/`BlockLight` defaults exactly like the `get_*`
-/// accessors returning `None`.
+/// are materialized into the section's preserved extras (merged back on
+/// save, exactly like the DOM reader), and a wrong wire type for
+/// `Y`/`block_states`/`biomes`/`SkyLight`/`BlockLight` defaults exactly
+/// like the `get_*` accessors returning `None` (with a warning).
 
 
 fn stream_section_element(
@@ -1684,6 +2015,11 @@ fn stream_section_element(
     let mut block = LightData::Absent;
     let mut states: Option<PalettedContainer> = None;
     let mut biomes: Option<PalettedContainer> = None;
+    let mut states_extra = Compound::new();
+    let mut biomes_extra = Compound::new();
+    // Unknown section keys, materialized verbatim (last occurrence wins,
+    // like the DOM's `Compound` reader) and merged back on save.
+    let mut extra = Compound::new();
 
     cur.compound_begin()?;
     while let Some((id, key)) = cur.next_key()? {
@@ -1691,8 +2027,18 @@ fn stream_section_element(
             (b"Y", 1) => {
                 let _ = cur.i8()?;
             }
-            (b"block_states", 10) => states = Some(stream_container(cur, ContainerKind::Blocks, chunk.pos, y32)?),
-            (b"biomes", 10) => biomes = Some(stream_container(cur, ContainerKind::Biomes, chunk.pos, y32)?),
+            (b"block_states", 10) => {
+                let (container, container_extra) =
+                    stream_container(cur, ContainerKind::Blocks, chunk.pos, y32)?;
+                states = Some(container);
+                states_extra = container_extra;
+            }
+            (b"biomes", 10) => {
+                let (container, container_extra) =
+                    stream_container(cur, ContainerKind::Biomes, chunk.pos, y32)?;
+                biomes = Some(container);
+                biomes_extra = container_extra;
+            }
             (b"SkyLight", 7) => sky = stream_nibble_layer(cur, "SkyLight")?,
             (b"BlockLight", 7) => block = stream_nibble_layer(cur, "BlockLight")?,
             // A wrong-typed modeled key is still its LAST occurrence:
@@ -1701,36 +2047,71 @@ fn stream_section_element(
             (b"block_states", _) => {
                 cur.skip(id)?;
                 states = None;
+                states_extra = Compound::new();
+                tracing::warn!(
+                    "chunk {}:{} section {y32}: 'block_states' is not a compound; container discarded",
+                    chunk.pos.x, chunk.pos.z
+                );
             }
             (b"biomes", _) => {
                 cur.skip(id)?;
                 biomes = None;
+                biomes_extra = Compound::new();
+                tracing::warn!(
+                    "chunk {}:{} section {y32}: 'biomes' is not a compound; container discarded",
+                    chunk.pos.x, chunk.pos.z
+                );
             }
             (b"SkyLight", _) => {
                 cur.skip(id)?;
                 sky = LightData::Absent;
+                tracing::warn!(
+                    "chunk {}:{} section {y32}: 'SkyLight' is not a byte array; light layer discarded",
+                    chunk.pos.x, chunk.pos.z
+                );
             }
             (b"BlockLight", _) => {
                 cur.skip(id)?;
                 block = LightData::Absent;
+                tracing::warn!(
+                    "chunk {}:{} section {y32}: 'BlockLight' is not a byte array; light layer discarded",
+                    chunk.pos.x, chunk.pos.z
+                );
             }
-            (_, _) => cur.skip(id)?,
+            (_, _) => {
+                let owned = mc_nbt::Cursor::decode_key(key)?;
+                let value = cur.read_tag(id)?;
+                extra.insert(owned, value);
+            }
         }
     }
     cur.compound_end();
+    if !states_extra.is_empty() {
+        extra.insert("block_states", Tag::Compound(states_extra));
+    }
+    if !biomes_extra.is_empty() {
+        extra.insert("biomes", Tag::Compound(biomes_extra));
+    }
 
     // Same order as the DOM: palettes first, then light rows, then content.
     let states = states.unwrap_or_else(|| PalettedContainer::new(ContainerKind::Blocks, BlockState::AIR.0));
     let biomes = biomes.unwrap_or_else(|| PalettedContainer::new(ContainerKind::Biomes, crate::biome_plains()));
+    // Light-only rows record their stored layers as the save-time
+    // fallback for a slot left without a layer (see the DOM reader).
+    if content_idx.is_none() {
+        chunk.set_orphan_light(y32, SectionLight { sky: sky.clone(), block: block.clone() });
+    }
     if light_idx < chunk.light.len() {
         chunk.light[light_idx].sky = sky;
         chunk.light[light_idx].block = block;
+        chunk.set_section_extra(y32, extra);
     } else {
         tracing::warn!(
             "chunk {}:{}: section {y32} outside light range",
             chunk.pos.x,
             chunk.pos.z
         );
+        chunk.set_section_extra(y32, extra);
     }
     if let Some(i) = content_idx {
         chunk.set_section(i, Some(Section::new(states, biomes).into_shared_arc()));
@@ -1763,9 +2144,13 @@ fn stream_container(
     kind: ContainerKind,
     pos: ChunkPos,
     sec_y: i32,
-) -> Result<PalettedContainer, Bail> {
+) -> Result<(PalettedContainer, Compound), Bail> {
     let mut palette: Vec<u16> = Vec::new();
     let mut data: Option<Vec<i64>> = None;
+    // Unknown container keys, materialized verbatim (last occurrence wins,
+    // like the DOM's `Compound`) so the caller can merge them back into
+    // the container on save — exactly what `unpack_container` preserves.
+    let mut extra = Compound::new();
 
     cur.compound_begin()?;
     while let Some((id, key)) = cur.next_key()? {
@@ -1782,11 +2167,15 @@ fn stream_container(
                 cur.skip(id)?;
                 data = None;
             }
-            (_, _) => cur.skip(id)?,
+            (_, _) => {
+                let owned = mc_nbt::Cursor::decode_key(key)?;
+                let value = cur.read_tag(id)?;
+                extra.insert(owned, value);
+            }
         }
     }
     cur.compound_end();
-    Ok(PalettedContainer::unpack(
+    let container = PalettedContainer::unpack(
         kind,
         &palette,
         data.as_deref(),
@@ -1796,7 +2185,8 @@ fn stream_container(
             ContainerKind::Biomes => crate::biome_plains(),
         },
         "chunk NBT",
-    )?)
+    )?;
+    Ok((container, extra))
 }
 
 /// The `palette` list of a `block_states`/`biomes` container, resolved to
@@ -1923,6 +2313,8 @@ fn stream_biome(cur: &mut mc_nbt::Cursor<'_>, pos: ChunkPos, sec_y: i32) -> Resu
 /// and non-short elements drop exactly like the DOM's `filter_map`.
 fn stream_post_processing(cur: &mut mc_nbt::Cursor<'_>, chunk: &mut Chunk) -> Result<(), Bail> {
     let (element_id, count) = cur.list_begin()?;
+    let mut dropped_non_short = 0usize;
+    let mut dropped_sections = 0usize;
     for section in 0..count {
         match element_id {
             9 => {
@@ -1946,6 +2338,7 @@ fn stream_post_processing(cur: &mut mc_nbt::Cursor<'_>, chunk: &mut Chunk) -> Re
                     }
                     _ => {
                         // Non-Short elements: `filter_map` drops them all.
+                        dropped_non_short += inner_count as usize;
                         for _ in 0..inner_count {
                             cur.skip(inner_id)?;
                         }
@@ -1954,6 +2347,7 @@ fn stream_post_processing(cur: &mut mc_nbt::Cursor<'_>, chunk: &mut Chunk) -> Re
                 cur.list_end();
                 if !has_slot {
                     // `get_mut` missed → the DOM `break`s the outer loop.
+                    dropped_sections = (count - section) as usize;
                     for _ in (section + 1)..count {
                         cur.skip(element_id)?;
                     }
@@ -1966,11 +2360,18 @@ fn stream_post_processing(cur: &mut mc_nbt::Cursor<'_>, chunk: &mut Chunk) -> Re
             }
             _ => {
                 // Non-list element: the DOM `continue`s to the next entry.
+                dropped_non_short += 1;
                 cur.skip(element_id)?;
             }
         }
     }
     cur.list_end();
+    if dropped_non_short > 0 || dropped_sections > 0 {
+        tracing::warn!(
+            "chunk {}:{}: PostProcessing discarded {dropped_non_short} non-short entries and {dropped_sections} sections beyond the section count",
+            chunk.pos.x, chunk.pos.z
+        );
+    }
     Ok(())
 }
 
@@ -2065,18 +2466,25 @@ mod tests {
             pos: BlockPos::new(-108, 120, 210),
             delay: 5,
             priority: 0,
+            extra: Some(std::sync::Arc::new({
+                let mut data = Compound::new();
+                data.put_long("dp_timer", 42);
+                data
+            })),
         });
         chunk.fluid_ticks.push(crate::chunk::SavedTick {
             name: "minecraft:water".into(),
             pos: BlockPos::new(-110, 65, 208),
             delay: 3,
             priority: -1,
+            extra: None,
         });
         chunk.mark_post_processing(BlockPos::new(-110, 65, 208));
         chunk.blending = Some(BlendingPacked {
             min_section: -4,
             max_section: 20,
             heights: Some(vec![64.0; 16]),
+            extra: Compound::new(),
         });
         chunk.extra.put_str("custom_extra", "keep_me");
         let mut old_hm = Compound::new();
@@ -2095,6 +2503,15 @@ mod tests {
         write_chunk_nbt_bytes(&chunk, &mut stream_bytes).unwrap();
 
         assert_eq!(stream_bytes, dom_bytes, "streaming chunk NBT writer diverged from DOM");
+        // Vanilla unwraps one layer before applying the block-state codec.
+        // Our backwards-compatible reader also accepts a second layer, so
+        // merely asserting a successful native reload misses this corruption.
+        let (_, wire) = mc_nbt::read_named(&stream_bytes).unwrap();
+        let section = wire.get_list("sections").unwrap().iter().filter_map(as_compound)
+            .find(|s| s.get_byte("Y") == Some(4)).unwrap();
+        let palette = section.get_compound("block_states").unwrap().get_list("palette").unwrap();
+        assert!(palette.iter().any(|entry| as_str(entry) == Some("minecraft:stone")));
+        assert!(palette.iter().filter_map(as_compound).all(|c| c.get_str("id").is_some()));
 
         let empty = Chunk::new(ChunkPos { x: 0, z: 0 }, HeightRange::OVERWORLD);
         let mut dom_empty = Vec::new();
@@ -2102,5 +2519,290 @@ mod tests {
         let mut stream_empty = Vec::new();
         write_chunk_nbt_bytes(&empty, &mut stream_empty).unwrap();
         assert_eq!(stream_empty, dom_empty, "streaming empty chunk NBT diverged from DOM");
+    }
+
+    /// Unknown keys a newer vanilla build or a datapack stored in a chunk —
+    /// at the root, in a section row, inside the `block_states`/`biomes`
+    /// containers, in a border (light-only) row, and inside
+    /// `blending_data` — must survive a load-mutate-save round trip through
+    /// both the DOM and the streaming codecs, with their tag types intact.
+    #[test]
+    fn unknown_nbt_keys_round_trip_through_load_mutate_save() {
+        let pos = ChunkPos::new(2, -3);
+        let mut chunk = Chunk::new(pos, HeightRange::OVERWORLD);
+        let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+        chunk.set_block(BlockPos::new(35, 64, -45), stone);
+        chunk.blending = Some(BlendingPacked {
+            min_section: -4,
+            max_section: 20,
+            heights: None,
+            extra: Compound::new(),
+        });
+        let mut tag = chunk_to_nbt(&chunk);
+
+        // Root-level unknowns of every tag type.
+        let mut nested = Compound::new();
+        nested.put_str("inner", "value");
+        let unknowns: Vec<(&str, Tag)> = vec![
+            ("dp_byte", Tag::Byte(-3)),
+            ("dp_short", Tag::Short(300)),
+            ("dp_int", Tag::Int(-70_000)),
+            ("dp_long", Tag::Long(9_000_000_000)),
+            ("dp_float", Tag::Float(1.5)),
+            ("dp_double", Tag::Double(-2.25)),
+            ("dp_string", Tag::String("datapack".into())),
+            ("dp_byte_array", Tag::ByteArray(vec![1, -2, 3])),
+            ("dp_int_array", Tag::IntArray(vec![4, 5, 6])),
+            ("dp_long_array", Tag::LongArray(vec![7, 8])),
+            ("dp_list", Tag::List(List::from_vec(vec![
+                Tag::String("a".into()),
+                Tag::String("b".into()),
+            ]))),
+            ("dp_compound", Tag::Compound(nested)),
+        ];
+        for (k, v) in &unknowns {
+            tag.insert(*k, v.clone());
+        }
+        // Section-row and container unknowns on the Y=4 row, plus a
+        // border row (Y=-5) carrying only an unknown key.
+        tag.get_mut("blending_data")
+            .and_then(Tag::as_compound_mut)
+            .expect("blending_data")
+            .insert("dp_blend_note", Tag::Long(4242));
+        let sections = tag.get_list_mut("sections").expect("sections");
+        let mut found_row = false;
+        for entry in sections.0.iter_mut() {
+            let Tag::Compound(sec) = entry else { continue };
+            if sec.get_byte("Y") == Some(4) {
+                found_row = true;
+                sec.put_str("dp_section_note", "keep-me");
+                sec.insert("dp_section_ints", Tag::IntArray(vec![11, 12]));
+                sec.get_compound_mut("block_states")
+                    .expect("block_states")
+                    .put_str("dp_container_note", "states-keep");
+                sec.get_compound_mut("biomes")
+                    .expect("biomes")
+                    .insert("dp_biome_note", Tag::Int(99));
+            }
+        }
+        assert!(found_row, "the stone section row exists");
+        let mut border = Compound::new();
+        border.put_byte("Y", -5);
+        border.put_str("dp_border_note", "border-keep");
+        sections.0.push(Tag::Compound(border));
+
+        // Load, mutate (an unrelated block edit), and save again.
+        let mut loaded = chunk_from_nbt(&tag, HeightRange::OVERWORLD)
+            .unwrap()
+            .expect("chunk with a status");
+        let dirt = state_from_name_and_props("minecraft:dirt", &[]).unwrap();
+        loaded.set_block(BlockPos::new(36, 64, -45), dirt);
+
+        let assert_preserved = |saved: &Compound, via: &str| {
+            for (k, want) in &unknowns {
+                assert_eq!(saved.get(k), Some(want), "{via}: root key {k} preserved with its type");
+            }
+            let blending = saved.get_compound("blending_data").expect("blending_data");
+            assert_eq!(blending.get_long("dp_blend_note"), Some(4242), "{via}: blending unknown");
+            let sections = saved.get_list("sections").expect("sections");
+            let row = |y: i8| {
+                sections.0.iter().find_map(|e| match e {
+                    Tag::Compound(s) if s.get_byte("Y") == Some(y) => Some(s),
+                    _ => None,
+                })
+            };
+            let sec4 = row(4).unwrap_or_else(|| panic!("{via}: section Y=4 row present"));
+            assert_eq!(sec4.get_str("dp_section_note"), Some("keep-me"), "{via}: section unknown");
+            assert_eq!(sec4.get_int_array("dp_section_ints"), Some(&[11, 12][..]), "{via}: section unknown");
+            let bs = sec4.get_compound("block_states").expect("block_states");
+            assert_eq!(bs.get_str("dp_container_note"), Some("states-keep"), "{via}: container unknown");
+            let bi = sec4.get_compound("biomes").expect("biomes");
+            assert_eq!(bi.get_int("dp_biome_note"), Some(99), "{via}: container unknown");
+            let border = row(-5).unwrap_or_else(|| panic!("{via}: border row present"));
+            assert_eq!(border.get_str("dp_border_note"), Some("border-keep"), "{via}: border unknown");
+        };
+
+        // DOM save.
+        let dom_tag = chunk_to_nbt(&loaded);
+        assert_preserved(&dom_tag, "DOM");
+
+        // Streaming save: byte-identical to the DOM writer, same keys.
+        let mut dom_bytes = Vec::new();
+        mc_nbt::write_named("", &dom_tag, &mut dom_bytes).unwrap();
+        let mut stream_bytes = Vec::new();
+        write_chunk_nbt_bytes(&loaded, &mut stream_bytes).unwrap();
+        assert_eq!(stream_bytes, dom_bytes, "streaming writer diverged from DOM with preserved unknowns");
+        let (_n, stream_tag) = mc_nbt::read_named(&stream_bytes).unwrap();
+        assert_preserved(&stream_tag, "streaming");
+
+        // Reload through both readers: the in-memory preserved sets match.
+        let via_dom = chunk_from_nbt(&dom_tag, HeightRange::OVERWORLD)
+            .unwrap()
+            .expect("chunk");
+        let (via_stream, streamed) =
+            chunk_from_nbt_bytes_path(&stream_bytes, HeightRange::OVERWORLD);
+        assert!(streamed, "the canonical chunk takes the streaming reader");
+        let via_stream = via_stream.unwrap().expect("chunk");
+        for reloaded in [&via_dom, &via_stream] {
+            let extra = reloaded.section_extra(4).expect("section extras recorded");
+            assert_eq!(extra.get_str("dp_section_note"), Some("keep-me"));
+            assert_eq!(
+                extra.get_compound("block_states").and_then(|c| c.get_str("dp_container_note")),
+                Some("states-keep")
+            );
+            assert_eq!(
+                extra.get_compound("biomes").and_then(|c| c.get_int("dp_biome_note")),
+                Some(99)
+            );
+            assert_eq!(
+                reloaded.section_extra(-5).and_then(|e| e.get_str("dp_border_note")),
+                Some("border-keep")
+            );
+            assert_eq!(
+                reloaded.blending.as_ref().and_then(|b| b.extra.get_long("dp_blend_note")),
+                Some(4242)
+            );
+            for (k, want) in &unknowns {
+                assert_eq!(reloaded.extra.get(k), Some(want), "root key {k} in extra");
+            }
+        }
+    }
+
+    /// A stored light-only border row outside the content range (the
+    /// End's Y=-1 row: below `min_y`, inside the light range) and a row
+    /// outside the light range carry only light layers + unknown keys.
+    /// They must survive load → (live slot cleared by light-engine
+    /// bookkeeping) → save through both codecs, while a genuine live
+    /// relight of the border slot wins over the stored record.
+    #[test]
+    fn end_light_only_border_section_round_trips_after_slot_cleared() {
+        let range = HeightRange::for_dimension("minecraft:the_end");
+        let pos = ChunkPos::new(-5, 3);
+        let mut base = Chunk::new(pos, range);
+        let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+        base.set_block(BlockPos::new(-72, 64, 56), stone);
+        let mut tag = chunk_to_nbt(&base);
+
+        let sky_pattern: Vec<i8> = (0..LAYER_BYTES).map(|i| ((i * 7) % 256) as u8 as i8).collect();
+        let block_pattern: Vec<i8> = (0..LAYER_BYTES).map(|i| ((i * 11 + 3) % 256) as u8 as i8).collect();
+        let sections = tag.get_list_mut("sections").expect("sections");
+        let mut border = Compound::new();
+        border.put_byte_array("SkyLight", sky_pattern.clone());
+        border.put_str("dp_border_note", "border-keep");
+        border.put_byte("Y", -1);
+        sections.0.push(Tag::Compound(border));
+        let mut outside = Compound::new();
+        outside.put_byte_array("BlockLight", block_pattern.clone());
+        outside.put_int("dp_high", 17);
+        outside.put_byte("Y", 17);
+        sections.0.push(Tag::Compound(outside));
+
+        let row = |saved: &Compound, y: i8| {
+            saved
+                .get_list("sections")
+                .expect("sections")
+                .0
+                .iter()
+                .find_map(|e| match e {
+                    Tag::Compound(s) if s.get_byte("Y") == Some(y) => Some(s.clone()),
+                    _ => None,
+                })
+        };
+        let assert_rows = |saved: &Compound, via: &str| {
+            let border = row(saved, -1).unwrap_or_else(|| panic!("{via}: Y=-1 row present"));
+            assert_eq!(border.get_byte_array("SkyLight"), Some(&sky_pattern[..]), "{via}: border SkyLight");
+            assert_eq!(border.get_str("dp_border_note"), Some("border-keep"), "{via}: border unknown");
+            assert!(border.get("block_states").is_none(), "{via}: border row stays light-only");
+            let outside = row(saved, 17).unwrap_or_else(|| panic!("{via}: Y=17 row present"));
+            assert_eq!(outside.get_byte_array("BlockLight"), Some(&block_pattern[..]), "{via}: outside BlockLight");
+            assert_eq!(outside.get_int("dp_high"), Some(17), "{via}: outside unknown");
+        };
+
+        // DOM load; the light engine leaves the border slot without a
+        // layer, an unrelated block changes, and the save must still
+        // carry the stored border row.
+        let mut loaded = chunk_from_nbt(&tag, range).unwrap().expect("chunk with a status");
+        assert!(loaded.orphan_light(-1).is_some(), "stored border light recorded at decode");
+        loaded.light[0].sky = LightData::Absent;
+        loaded.light[0].block = LightData::Absent;
+        let dirt = state_from_name_and_props("minecraft:dirt", &[]).unwrap();
+        loaded.set_block(BlockPos::new(-71, 64, 56), dirt);
+        let dom = chunk_to_nbt(&loaded);
+        assert_rows(&dom, "DOM");
+
+        // Streaming save is byte-identical to the DOM save.
+        let mut dom_bytes = Vec::new();
+        mc_nbt::write_named("", &dom, &mut dom_bytes).unwrap();
+        let mut stream_bytes = Vec::new();
+        write_chunk_nbt_bytes(&loaded, &mut stream_bytes).unwrap();
+        assert_eq!(stream_bytes, dom_bytes, "streaming writer diverged with orphan rows");
+
+        // Streaming load records the same rows.
+        let mut tag_bytes = Vec::new();
+        mc_nbt::write_named("", &tag, &mut tag_bytes).unwrap();
+        let (via_stream, used) = chunk_from_nbt_bytes_path(&tag_bytes, range);
+        assert!(used, "canonical End chunk takes the streaming reader");
+        let mut loaded = via_stream.unwrap().expect("chunk with a status");
+        loaded.light[0].sky = LightData::Empty;
+        assert_rows(&chunk_to_nbt(&loaded), "streaming load");
+
+        // A genuine relight of the border slot wins over the record.
+        let mut relit = chunk_from_nbt(&tag, range).unwrap().expect("chunk with a status");
+        relit.light[0].sky = LightData::Filled(7);
+        let saved = chunk_to_nbt(&relit);
+        let border = row(&saved, -1).expect("Y=-1 row present after relight");
+        assert_eq!(border.get_byte_array("SkyLight"), Some(&[0x77i8; LAYER_BYTES][..]), "live relight wins");
+
+        // Idempotent: reload the saved form, clear again, save again.
+        let mut again = chunk_from_nbt(&dom, range).unwrap().expect("chunk with a status");
+        again.light[0].sky = LightData::Absent;
+        assert_rows(&chunk_to_nbt(&again), "second round trip");
+    }
+
+    /// Malformed saved-tick entries (non-compound, missing codec fields)
+    /// are discarded — with a warning, not a panic — while well-formed
+    /// entries, including one carrying an unknown field, still load.
+    #[test]
+    fn malformed_saved_ticks_are_discarded_valid_ones_kept() {
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        chunk.block_ticks.push(crate::chunk::SavedTick {
+            name: "minecraft:oak_leaves".into(),
+            pos: BlockPos::new(1, 64, 1),
+            delay: 3,
+            priority: 0,
+            extra: None,
+        });
+        let mut tag = chunk_to_nbt(&chunk);
+        let mut extra_field = Compound::new();
+        extra_field.put_str("i", "minecraft:water");
+        extra_field.put_int("x", 2);
+        extra_field.put_int("y", 63);
+        extra_field.put_int("z", 2);
+        extra_field.put_int("t", 1);
+        extra_field.put_int("p", 0);
+        extra_field.put_str("dp_unknown", "keep-me");
+        let mut missing = Compound::new();
+        missing.put_str("i", "minecraft:fire");
+        tag.insert(
+            "block_ticks",
+            Tag::List(List::from_vec(vec![
+                Tag::String("not-a-tick".into()),
+                Tag::Compound(missing),
+                Tag::Compound(extra_field),
+            ])),
+        );
+
+        let loaded = chunk_from_nbt(&tag, HeightRange::OVERWORLD)
+            .unwrap()
+            .expect("chunk with a status");
+        assert_eq!(loaded.block_ticks.len(), 1);
+        assert_eq!(loaded.block_ticks[0].name, "minecraft:water");
+        let saved = chunk_to_nbt(&loaded);
+        let tick = saved.get_list("block_ticks").unwrap().iter().find_map(as_compound).unwrap();
+        assert_eq!(tick.get_str("dp_unknown"), Some("keep-me"));
+        let mut bytes = Vec::new();
+        write_chunk_nbt_bytes(&loaded, &mut bytes).unwrap();
+        let streamed = chunk_from_nbt_bytes(&bytes, HeightRange::OVERWORLD).unwrap().unwrap();
+        assert_eq!(streamed.block_ticks, loaded.block_ticks);
     }
 }

@@ -790,3 +790,56 @@ fn changed_light_sections_skip_unchanged_neighbors_and_capture_real_edits() {
         "Absent->Empty/Filled section created in neighbor (0,0) must survive take_light_changed_chunks and emit"
     );
 }
+
+/// Vanilla reads neighbour `ChunkSkyLightSources` verbatim during
+/// `propagateLightSources` / `getLowestSourceY`: a neighbour chunk that
+/// has not run `initializeLightSources` yet contributes the all-sentinel
+/// map, exactly like an absent chunk — its blocks must not be consulted
+/// for sources. Fill-on-demand here shadowed border columns whenever a
+/// chunk lighted before its neighbour reached `INITIALIZE_LIGHT`
+/// (parity_light mismatches above ledges/canopies).
+#[test]
+fn uninitialized_neighbor_sources_read_as_absent() {
+    let stone = World::state("minecraft:stone");
+    let build = |with_neighbor: bool| {
+        let mut w = World { chunks: HashMap::new() };
+        let mut own = Chunk::new(ChunkPos { x: 0, z: 0 }, HeightRange::OVERWORLD);
+        // Ground slab: every own column's sky source bottoms at y=61.
+        for x in 0..16 {
+            for z in 0..16 {
+                own.set_block(BlockPos { x, y: 60, z }, stone);
+            }
+        }
+        w.chunks.insert((0, 0), own);
+        if with_neighbor {
+            let mut n = Chunk::new(ChunkPos { x: 1, z: 0 }, HeightRange::OVERWORLD);
+            // Ledge over the shared border column (world x=16): if its
+            // sources were computed on demand, lowest=66 there would
+            // change the owning chunk's border seeding/enqueues.
+            for z in 0..16 {
+                n.set_block(BlockPos { x: 16, y: 65, z }, stone);
+            }
+            w.chunks.insert((1, 0), n);
+        }
+        let mut engine = LevelLightEngine::new(true, true);
+        engine.initialize_chunk(&mut w, ChunkPos { x: 0, z: 0 }, false);
+        engine.run_updates(&mut w);
+        (w, engine)
+    };
+    let (with_neighbor, engine_a) = build(true);
+    let (without, engine_b) = build(false);
+    // Open sky above the slab on the border column.
+    assert_eq!(with_neighbor.sky_at(&engine_a, BlockPos { x: 15, y: 61, z: 8 }), 15);
+    for y in 56..=72 {
+        for x in 0..16 {
+            for z in 0..16 {
+                let pos = BlockPos { x, y, z };
+                assert_eq!(
+                    with_neighbor.sky_at(&engine_a, pos),
+                    without.sky_at(&engine_b, pos),
+                    "uninitialized neighbour must read as absent at {pos:?}"
+                );
+            }
+        }
+    }
+}

@@ -154,7 +154,7 @@ pub fn save_player(server: &beichen_state::ServerState, eid: i32) {
 }
 
 /// The recipe book as playerdata `recipeBook` (`recipes` = the unlocked ids; `toBeDisplayed` is
-/// the list of recipes still flagged as new, which the port does not track yet: empty).
+/// the subset still flagged as new — `recipe_highlight`, loaded back by `on_join`).
 pub fn recipe_book_tag(server: &beichen_state::ServerState, eid: i32) -> Option<mc_nbt::Compound> {
     let uuid = uuid_of(server, eid)?;
     let st = server.players().advancements.players.get(&uuid)?;
@@ -170,7 +170,13 @@ pub fn recipe_book_tag(server: &beichen_state::ServerState, eid: i32) -> Option<
         )),
     );
     // `RecipeBookSettings.MAP_CODEC` — the four types' `open`/`filtering`
-    // flags (`RecipeBookSettings.TypeSettings.*_MAP_CODEC`).
+    // flags (`RecipeBookSettings.TypeSettings.*_MAP_CODEC`). Each flag is an
+    // `optionalFieldOf(..., false)`: the codec omits a flag still at its
+    // default, so a closed, unfiltered book saves no boolean keys at all
+    // (a vanilla-written player file with every flag false has neither
+    // `isGuiOpen` nor its seven siblings). Writing explicit `false` bytes
+    // was pure extra data — harmless on reload (the reader defaults absent
+    // to false) but not vanilla's file shape. Only a true flag is written.
     let s = st.book_settings;
     for (open, filtering, pair) in [
         ("isGuiOpen", "isFilteringCraftable", s.crafting),
@@ -178,8 +184,12 @@ pub fn recipe_book_tag(server: &beichen_state::ServerState, eid: i32) -> Option<
         ("isBlastingFurnaceGuiOpen", "isBlastingFurnaceFilteringCraftable", s.blast_furnace),
         ("isSmokerGuiOpen", "isSmokerFilteringCraftable", s.smoker),
     ] {
-        rb.insert(open, mc_nbt::Tag::Byte(i8::from(pair.open)));
-        rb.insert(filtering, mc_nbt::Tag::Byte(i8::from(pair.filtering)));
+        if pair.open {
+            rb.insert(open, mc_nbt::Tag::Byte(1));
+        }
+        if pair.filtering {
+            rb.insert(filtering, mc_nbt::Tag::Byte(1));
+        }
     }
     Some(rb)
 }
@@ -1142,6 +1152,13 @@ pub fn any_entity_info(server: &beichen_state::ServerState, eid: i32) -> Option<
                 let _ = stack;
                 None
             },
+            ..Default::default()
+        }),
+        // Arrows as a direct entity (`player_hurt_entity`'s `damage.type.direct_entity`
+        // over `#minecraft:arrows`, `adventure/shoot_arrow`).
+        beichen_player::entity::store::EntData::Arrow { .. } => Some(EntityInfo {
+            type_name: Some(e.kind.type_name()),
+            pos: Some([e.pos.x, e.pos.y, e.pos.z]),
             ..Default::default()
         }),
         // Throwables and explosion sources — `fall_after_explosion`'s `cause` is a wind charge

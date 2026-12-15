@@ -859,8 +859,9 @@ impl LevelCtx<'_> {
         // `Level.destroyBlock` (`Level`) runs `Block.spawnDestroyParticles`, whose default is
         // `levelEvent(2001, pos, getId(state))` (`Block`) and whose `StrawBedBlock` override is
         // `levelEvent(2014, …)` (`StrawBedBlock`). The breaker path (`playerWillDestroy`, `Block`)
-        // always sends 2001. Break particles + sound; fire blocks handle their own removal (vanilla skips it).
-        if announce && !matches!(state.block().name(), "minecraft:fire" | "minecraft:soul_fire") {
+        // always sends 2001. Break particles + sound — fire blocks included
+        // (the place oracle shows `L 2001` for fire destroyed here).
+        if announce {
             match particles_except {
                 Some(player) => {
                     self.effects.push_player_level_event(
@@ -1093,13 +1094,9 @@ impl LevelCtx<'_> {
         // `unpackLootTable`): an untouched trial-chamber pot rolls
         // `pots/trial_chamber` when it breaks.
         crate::decorated_pot::on_removed(self, pos, state);
-        // `CampfireBlockEntity.preRemoveSideEffects` (`CampfireBlockEntity`)
-        // spills `getItems()`; the live slot list goes into the compound first
-        // (`saveAdditional`).
-        if state.block().name().ends_with("campfire") {
-            if let Some(c) = self.level.world.campfire(pos).cloned() {
-                beichen_world::campfire::persist(&mut self.level.world, pos, &c);
-            }
+        if matches!(state.block().name(), "minecraft:campfire" | "minecraft:soul_campfire") {
+            beichen_world::campfire::pre_remove_side_effects(self, pos);
+            return;
         }
         // `PistonMovingBlockEntity.preRemoveSideEffects`
         // (`PistonMovingBlockEntity`) is `finalTick`
@@ -1179,7 +1176,6 @@ impl LevelCtx<'_> {
             let size = match name {
                 "minecraft:furnace" | "minecraft:blast_furnace" | "minecraft:smoker" => 3,
                 "minecraft:brewing_stand" => 5,
-                "minecraft:campfire" | "minecraft:soul_campfire" => beichen_world::campfire::NUM_SLOTS,
                 "minecraft:chiseled_bookshelf" => 6,
                 _ if beichen_world::shelf::is_shelf(name) => 3,
                 _ => return,

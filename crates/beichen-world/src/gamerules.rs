@@ -299,6 +299,25 @@ pub mod rules {
 /// `GameRuleMap.TYPE`'s id — the file lives under the world's `data/`.
 pub const SAVED_FILE: &str = "data/minecraft/game_rules.dat";
 
+/// Rules registered only under an experiment feature flag the default set lacks:
+/// `registerInteger("max_minecart_speed", …, 8, 1, 1000,
+/// FeatureFlagSet.of(FeatureFlags.MINECART_IMPROVEMENTS))` (`GameRules`), and
+/// `DEFAULT_FLAGS = VANILLA_SET` (`FeatureFlags`) does not enable
+/// `MINECART_IMPROVEMENTS`. Such a rule does not exist on a default dedicated
+/// server — `new GameRules(enabledFeatures, map)` strips it and
+/// `GameRuleCommand.buildRuleArguments` builds no literal for it — but the
+/// generated command report (`CommandsReport`, every feature enabled) carries
+/// it. This is the one list both sides consult: the `/gamerule` registrar
+/// builds no literal for a gated rule, and consumers projecting the generated
+/// report onto a default-features server drop its subtree by the same names.
+pub const EXPERIMENT_GATED_RULES: &[&str] = &["max_minecart_speed"];
+
+/// Whether `rule` (either spelling) is experiment-gated: absent from a
+/// default-features world's rule set entirely (see [`EXPERIMENT_GATED_RULES`]).
+pub fn is_experiment_gated(rule: &str) -> bool {
+    EXPERIMENT_GATED_RULES.contains(&unnamespace(rule))
+}
+
 /// The 26.3 rule set (the same 59 rules as 26.2) with each rule's `GameRuleType` (`GameRules`).
 ///
 /// `bool` rules are `registerBoolean(..., GameRuleType.BOOL, Codec.BOOL)`;
@@ -438,7 +457,7 @@ pub fn to_nbt(values: &FxHashMap<String, i64>) -> mc_nbt::Compound {
         // to consult, so the gated rule is written only when the caller
         // explicitly holds a value for it (which only happens when someone
         // set it, i.e. the flag was on).
-        if *rule == "max_minecart_speed" && !values.contains_key(*rule) {
+        if is_experiment_gated(rule) && !values.contains_key(*rule) {
             continue;
         }
         let v = values
@@ -645,7 +664,7 @@ pub fn load_file(world_dir: &std::path::Path, values: &mut FxHashMap<String, i64
         // (`FeatureFlags`) excludes `MINECART_IMPROVEMENTS`, which is
         // why the oracle's file has no `max_minecart_speed` key at all —
         // filling it made every save write a rule vanilla never writes.
-        if *rule == "max_minecart_speed" {
+        if is_experiment_gated(rule) {
             continue;
         }
         values.entry((*rule).to_string()).or_insert_with(|| vanilla_default(rule));
@@ -659,8 +678,33 @@ pub fn load_file(world_dir: &std::path::Path, values: &mut FxHashMap<String, i64
 /// (`SavedDataStorage.scheduleSave` rides `MinecraftServer.saveEverything`).
 pub fn save_file(world_dir: &std::path::Path, values: &FxHashMap<String, i64>) {
     let path = world_dir.join(SAVED_FILE);
+    // Read-modify-write, like `level.dat`: rule keys this build does not
+    // model (a newer build's rules, a datapack-carried entry) stay in the
+    // file verbatim instead of being dropped by the first save after a
+    // load. The modeled rules are overlaid with the live values.
+    let mut data = to_nbt(values);
+    match std::fs::read(&path) {
+        Ok(bytes) => match mc_nbt::read_gzip_named(&bytes) {
+            Ok((_name, existing)) => {
+                if let Some(existing_data) = existing.get_compound("data") {
+                    for (k, v) in existing_data.iter() {
+                        if !data.contains_key(k) {
+                            data.insert(k, v.clone());
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("game_rules: {} undecodable, unknown rules cannot be preserved: {e}", path.display());
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!("game_rules: {} unreadable, unknown rules cannot be preserved: {e}", path.display());
+        }
+    }
     let mut root = mc_nbt::Compound::new();
-    root.insert("data", mc_nbt::Tag::Compound(to_nbt(values)));
+    root.insert("data", mc_nbt::Tag::Compound(data));
     root.put_int("DataVersion", mc_data::DATA_VERSION);
     let bytes = match mc_nbt::write_gzip_named("", &root) {
         Ok(b) => b,
@@ -737,5 +781,42 @@ mod tests {
         assert!(!is_rule("do_fire_tick"));
         assert!(!RULES.contains(&"do_fire_tick"));
         assert!(is_rule("fire_spread_radius_around_player"));
+    }
+
+    /// A stored rule this build does not model (a newer build's rule, with
+    /// a non-integer value) survives the next save verbatim, while the
+    /// modeled rules take the live values.
+    #[test]
+    fn saving_preserves_unmodeled_rules_verbatim() {
+        let dir = std::env::temp_dir()
+            .join(format!("beichen-gamerules-preserve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join(SAVED_FILE);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut existing = Compound::new();
+        existing.put_byte("minecraft:advance_time", 0);
+        existing.insert("minecraft:future_rule", Tag::String("keep".into()));
+        existing.put_int("datapack:custom_rule", 17);
+        let mut root = Compound::new();
+        root.insert("data", Tag::Compound(existing));
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        std::fs::write(&path, mc_nbt::write_gzip_named("", &root).unwrap()).unwrap();
+
+        let mut values = defaults();
+        values.insert(rules::ADVANCE_TIME.into(), 1);
+        save_file(&dir, &values);
+        crate::fswriter::drain();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let (_n, root) = mc_nbt::read_gzip_named(&bytes).unwrap();
+        let data = root.get_compound("data").unwrap();
+        assert_eq!(data.get_byte("minecraft:advance_time"), Some(1), "live value wins");
+        assert_eq!(
+            data.get("minecraft:future_rule"),
+            Some(&Tag::String("keep".into())),
+            "the unmodeled rule rides the save verbatim"
+        );
+        assert_eq!(data.get_int("datapack:custom_rule"), Some(17));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -253,14 +253,15 @@ def registry_samples(registries, registry, allow_tag, allow_inline=False):
 def pools(parser, props, registries):
     """(valid samples, bad samples) for one argument node."""
     props = props or {}
-    if parser == 'brigadier:bool':
+    if parser in ('brigadier:bool', 'minecraft:bool'):
         return BOOLS, BAD_BOOLS
-    if parser == 'brigadier:integer' or parser == 'brigadier:long':
+    if parser in ('brigadier:integer', 'brigadier:long', 'minecraft:integer', 'minecraft:long'):
         return int_samples(props)
-    if parser in ('brigadier:double', 'brigadier:float'):
+    if parser in ('brigadier:double', 'brigadier:float', 'minecraft:double', 'minecraft:float'):
         return double_samples(props)
-    if parser == 'brigadier:string':
-        kind = props.get('type', 'word')
+    if parser in ('brigadier:string', 'minecraft:greedy_string', 'minecraft:quoted_string', 'minecraft:word'):
+        kind = {'minecraft:greedy_string': 'greedy', 'minecraft:quoted_string': 'phrase'}.get(
+            parser, props.get('type', 'word'))
         if kind == 'greedy':
             return ['hello world', 'a', '@a x', '"q" r', ''], []
         if kind == 'phrase':
@@ -401,10 +402,14 @@ def walk(tree, registries, limit_per_root=0):
                 tokens.append(name)
                 kinds.append(None)
             else:
-                valid, bad = pools(child['parser'], child.get('properties'), registries)
-                pick = valid[0]
-                tokens.append(pick)
-                kinds.append((valid, bad, child['parser'], name))
+                if 'argument' in child:
+                    props = child['argument']
+                    parser = props['type']
+                else:
+                    parser, props = child['parser'], child.get('properties')
+                valid, bad = pools(parser, props, registries)
+                tokens.append(valid[0])
+                kinds.append((valid, bad, parser, name))
             rec(child, tokens, kinds, redirects, counter)
             tokens.pop()
             kinds.pop()

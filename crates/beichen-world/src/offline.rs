@@ -15,7 +15,7 @@
 //! from a block that a shape update pops are not produced (no block state
 //! changes with them).
 
-use mc_data::block::{state_from_name_and_props, BlockState};
+use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_protocol::item::ItemStack;
 use mc_protocol::Identifier;
@@ -201,17 +201,7 @@ impl LevelAccess for OfflineLevel {
         if old.is_air() {
             return false;
         }
-        let replacement = match old.block().name() {
-            "minecraft:lava" => state_from_name_and_props("minecraft:lava", &[("level", "0")]),
-            "minecraft:water" => state_from_name_and_props("minecraft:water", &[("level", "0")]),
-            _ if old.property("waterlogged") == Some("true") => {
-                state_from_name_and_props("minecraft:water", &[("level", "0")])
-            }
-            _ => Some(BlockState::AIR),
-        }
-        .unwrap_or(BlockState::AIR);
-        self.set_block(pos, replacement, flags::UPDATE_ALL);
-        true
+        self.set_block(pos, crate::update::legacy_block_for(old), flags::UPDATE_ALL).is_some()
     }
 
     fn broadcast_level_event_at(&mut self, _event: i32, _pos: BlockPos, _data: i32) {}

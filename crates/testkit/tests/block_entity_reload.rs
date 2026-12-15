@@ -70,7 +70,21 @@ fn reboot_remote(world: &TempWorld) -> TestServer {
     srv
 }
 
-/// Age the remote chunk past the unload grace and run exactly the housekeeping tick that evicts it.
+/// Age the remote chunk past the unload grace and tick until the housekeeping sweep evicts it.
+///
+/// The sweep (`World::tick_with_unload_budget`) evicts an unpinned chunk once
+/// `unviewed_ticks > 200`, but the production `wants_housekeeping` gate is O(1):
+/// it runs the full sweep only when the maintained `max_unviewed_ticks` upper
+/// bound (plus the fast-tick age accumulator) reaches the grace, and only the
+/// `cfg(test)` unit-test build still scans chunk ages directly. Poking the
+/// counter ages the chunk without publishing that bound (it is private;
+/// `tick_fast` republishes real ages every 20 ticks), so the ticks right after
+/// the poke may take the countdown-only fast path. The chunk is unpinned and
+/// outside every ticket, so one flush cycle publishes its age and the next
+/// sweep evicts it — tick until that happens instead of assuming one tick.
+/// The 60-tick bound covers the 20-tick flush cycle, the sweep tick itself,
+/// and margin for a save queued before the sweep (which defers eviction until
+/// its `Saved` answer lands).
 fn force_unload(srv: &mut TestServer, pos: BlockPos) {
     let cp = chunk(pos);
     srv.server
@@ -80,11 +94,9 @@ fn force_unload(srv: &mut TestServer, pos: BlockPos) {
         .get_mut(&cp)
         .expect("remote chunk resident")
         .unviewed_ticks = 200;
-    srv.tick();
-    assert!(
-        !srv.server.overworld().world.chunks.contains_key(&cp),
-        "the remote chunk unloads"
-    );
+    srv.tick_until("the remote chunk unloads", 60, |s| {
+        !s.overworld().world.chunks.contains_key(&cp)
+    });
     // The unload queued its region write; do not let the following load race it.
     srv.cmd("save-all flush");
 }

@@ -120,6 +120,8 @@ pub fn soil_random_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Blo
     if rate <= 0 || (rate > 1 && game_time % rate as i64 != 0) {
         return;
     }
+    // Moisture changes update the client but do not produce a vibration.
+    // Only the transition to dirt below emits BLOCK_CHANGE.
     if !wet {
         if moisture > 0 {
             if let Some(new_state) = state.with_property("moisture", MOISTURE_NAMES[moisture as usize - 1]) {
@@ -141,6 +143,13 @@ fn turn_to_dirt(server: &mut impl LevelAccess, pos: BlockPos) {
     server.push_entities_up_from_soil(pos);
     let dirt = Block::from_name("minecraft:dirt").map(|b| b.default_state()).unwrap_or(BlockState::AIR);
     server.set_block(pos, dirt, 3);
+    // `FarmBlock.turnToDirt`'s `setBlock(pos, dirt, 3)` posts `BLOCK_CHANGE`
+    // through `Level.setBlock` (flag 512 not set), Context.of(newState).
+    server.game_event_at(
+        crate::game_event::GameEvent::BLOCK_CHANGE,
+        pos,
+        crate::game_event::GameEventCtx::of_state(Some(dirt)),
+    );
 }
 
 /// `FarmlandBlock.MOISTURE` property values (`0..=7`, `IntegerProperty` over
@@ -349,10 +358,13 @@ pub fn is_seagrass(name: &str) -> bool {
     matches!(name, "minecraft:seagrass" | "minecraft:tall_seagrass")
 }
 
-/// `SeagrassBlock.mayPlaceOn` (`SeagrassBlock`): a full-face sturdy top that is not in
-/// `#minecraft:cannot_support_seagrass`.
+/// `SeagrassBlock.canSurvive` (`SeagrassBlock`): `mayPlaceOn` (a full-face
+/// sturdy top that is not in `#minecraft:cannot_support_seagrass`) and
+/// water at the plant's own cell — the tall seagrass rule below already
+/// carried the fluid half; the single plant dropped it.
 pub fn seagrass_survives(server: &impl crate::access::ShapeContext, pos: BlockPos) -> bool {
     let below = at(server, BlockPos::new(pos.x, pos.y - 1, pos.z));
     sturdy(server, BlockPos::new(pos.x, pos.y - 1, pos.z), dir::UP)
         && !mc_data::tags::block_contains("minecraft:cannot_support_seagrass", below.block().0)
+        && super::is_water_fluid(server, pos)
 }

@@ -2278,7 +2278,7 @@ fn read_status(
         return Ok(None);
     };
     let (_name, tag) = mc_nbt::read_named(bytes).map_err(|e| anyhow!("nbt {pos:?}: {e}"))?;
-    Ok(tag.get_str("Status").map(str::to_string))
+    Ok(tag.get_str("status").or_else(|| tag.get_str("Status")).map(str::to_string))
 }
 
 #[cfg(test)]
@@ -2562,7 +2562,7 @@ mod tests {
         for pos in rect.positions() {
             let actual = read(&mut stream_files, pos);
             let expected = read(&mut single_files, pos);
-            assert_eq!(actual.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+            assert_eq!(actual.get_str("status"), Some("minecraft:full"), "{pos:?}");
             assert!(actual.get("sections") == expected.get("sections"), "sections/light differ at {pos:?}");
             assert_eq!(actual.get("isLightOn"), expected.get("isLightOn"), "{pos:?}");
             if pos.x > rect.x0 && pos.x < rect.x1 && pos.z > rect.z0 && pos.z < rect.z1 {
@@ -2662,7 +2662,7 @@ mod tests {
                 let file = reg.get_or_open((pos.x >> 5, pos.z >> 5), false).unwrap().unwrap();
                 let bytes = file.read_chunk(pos, &mut scratch).unwrap().unwrap();
                 let (_, tag) = mc_nbt::read_named(bytes).unwrap();
-                assert_eq!(tag.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+                assert_eq!(tag.get_str("status"), Some("minecraft:full"), "{pos:?}");
                 assert_eq!(tag.get_byte("isLightOn"), Some(1), "missing light on boundary {pos:?}");
                 if bx > -32 && bx < 32 && bz > -32 && bz < 32 {
                     if let Some(lists) = tag.get_list("PostProcessing") {
@@ -2738,7 +2738,7 @@ mod tests {
             let file = reg.get_or_open((pos.x >> 5, pos.z >> 5), false).unwrap().unwrap();
             let bytes = file.read_chunk(pos, &mut scratch).unwrap().unwrap();
             let (_, tag) = mc_nbt::read_named(bytes).unwrap();
-            assert_eq!(tag.get_str("Status"), Some("minecraft:full"), "{pos:?}");
+            assert_eq!(tag.get_str("status"), Some("minecraft:full"), "{pos:?}");
             assert_eq!(tag.get_byte("isLightOn"), Some(1), "{pos:?}");
 
             let chunk = store.load(pos).unwrap().expect("chunk present on disk");
@@ -2812,6 +2812,7 @@ mod tests {
                     pos: BlockPos::new(1, 70, 1),
                     delay: 1,
                     priority: 0,
+                    extra: None,
                 });
             }
             resident.insert(pos, c);

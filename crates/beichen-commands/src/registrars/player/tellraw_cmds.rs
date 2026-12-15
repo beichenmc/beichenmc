@@ -12,13 +12,13 @@ use crate::{ArgumentKind, CommandCtx, Dispatcher, NodeKind};
 const OP: u8 = 2;
 
 /// `ComponentArgument.parse` + `snbt_component`: the raw SNBT source line. The decode error is a
-/// Brigadier parse failure at the argument's end cursor (`results` empty, the context line follows).
+/// Brigadier parse failure pointing to the start of the invalid component.
 fn component_at(ctx: &CommandCtx, at: usize) -> Result<Text, String> {
     let raw = &ctx.parsed.args[at];
     let end = ctx.arg_end(at);
     let tag = mc_nbt::snbt::parse(raw)
         .map_err(|e| crate::parse_error(ctx, end, "argument.component.invalid", &[&e.to_string()]))?;
-    crate::snbt_component(&tag).map_err(|e| crate::parse_error(ctx, end, "argument.component.invalid", &[&e]))
+    crate::snbt_component(&tag).map_err(|e| crate::parse_error(ctx, ctx.arg_start(at), "argument.component.invalid", &[&e]))
 }
 
 pub fn register(d: &mut Dispatcher) {

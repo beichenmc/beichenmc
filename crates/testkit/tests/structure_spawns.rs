@@ -10,7 +10,11 @@
 //! - the nether-brick rule is what gates it: the same fortress position over a
 //!   non-brick floor answers the biome list, and a nether-brick floor outside
 //!   the fortress does too;
-//! - a pillager outpost's `bounding_box: full` monster override gives pillagers.
+//! - a pillager outpost's `bounding_box: full` monster override gives pillagers;
+//! - a swamp hut's `bounding_box: piece` overrides give witch (monster)
+//!   and cat (creature) inside the hut piece;
+//! - an ocean monument's `bounding_box: full` override gives guardians
+//!   and turns axolotls/underground water creatures off inside it.
 //!
 //! The worldgen half (start parsing, weights, every structure's JSON) is
 //! `crates/worldgen/tests/structure_spawns.rs`.
@@ -23,6 +27,9 @@ use beichen_testkit::TestServer;
 use beichen_world::chunkgen::ChunkGenerator;
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_protocol::Identifier;
+use mc_worldgen::structure::placement::{
+    FrequencyReductionMethod, PlacementBase, RandomSpreadStructurePlacement, RandomSpreadType,
+};
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles")
@@ -59,6 +66,49 @@ fn names(list: &[mc_worldgen::mob_spawns::SpawnerData]) -> Vec<&'static str> {
 /// `NaturalSpawner.mobsAt` for the monster category at `pos`.
 fn monsters_at(srv: &TestServer, level: LevelId, pos: BlockPos) -> Vec<&'static str> {
     names(spawning::spawn_candidates_at(&srv.server, level, MobCategory::Monster, pos))
+}
+
+/// `NaturalSpawner.mobsAt` for an arbitrary category at `pos`.
+fn candidates_at(
+    srv: &TestServer,
+    level: LevelId,
+    category: MobCategory,
+    pos: BlockPos,
+) -> Vec<&'static str> {
+    names(spawning::spawn_candidates_at(&srv.server, level, category, pos))
+}
+
+/// The potential chunks of a `random_spread` set over the spacing grid
+/// `[-grid, grid]^2` for `seed` (`RandomSpreadStructurePlacement.
+/// getPotentialStructureChunk`): the only chunks that can start the set's
+/// structures, biome permitting.
+fn random_spread_potential(
+    seed: i64,
+    spacing: i32,
+    separation: i32,
+    salt: i32,
+    spread_type: RandomSpreadType,
+    grid: i32,
+) -> Vec<ChunkPos> {
+    let placement = RandomSpreadStructurePlacement {
+        base: PlacementBase {
+            locate_offset: (0, 0, 0),
+            frequency_reduction_method: FrequencyReductionMethod::Default,
+            frequency: 1.0,
+            salt,
+            exclusion_zone: None,
+        },
+        spacing,
+        separation,
+        spread_type,
+    };
+    let mut chunks = Vec::new();
+    for gx in -grid..=grid {
+        for gz in -grid..=grid {
+            chunks.push(placement.potential_chunk_in_grid(seed, gx, gz));
+        }
+    }
+    chunks
 }
 
 /// A fortress piece position and its chunk: seed 20260930 starts a fortress at
@@ -231,4 +281,103 @@ fn an_outpost_piece_on_the_live_server_lists_only_pillagers() {
     }
     let inside = inside.expect("an outpost piece in chunk 38,-114");
     assert_eq!(monsters_at(&srv, level, inside), vec!["minecraft:pillager"]);
+}
+
+/// A generated swamp hut piece on the live server answers the hut's
+/// `bounding_box: piece` overrides: witch for monsters, cat for creatures
+/// (`generator.started_structures` over the hut set's potential chunks for
+/// the profile seed, swamp permitting).
+#[test]
+fn a_hut_piece_on_the_live_server_lists_a_witch_and_a_cat() {
+    let srv = TestServer::with_profile_dir("test-generate", fixtures_dir())
+        .expect("boot the overworld profile");
+    let level = LevelId::OVERWORLD;
+    let generator = srv.server.level(level).world.generator.as_ref().expect("a generating overworld");
+    let seed = srv.server.level(level).world.level_dat.seed;
+    // `swamp_huts` (`structure_set/swamp_huts.json`): spacing 32,
+    // separation 8, salt 14357620, linear spread.
+    let mut inside = None;
+    'search: for chunk in random_spread_potential(seed, 32, 8, 14357620, RandomSpreadType::Linear, 10) {
+        if !generator.started_structures(chunk).iter().any(|s| s == "minecraft:swamp_hut") {
+            continue;
+        }
+        generate(generator, chunk);
+        let is_hut = |name: &str| name == "minecraft:swamp_hut";
+        for x in (chunk.x << 4)..(chunk.x << 4) + 16 {
+            for z in (chunk.z << 4)..(chunk.z << 4) + 16 {
+                for y in -64..=200 {
+                    let pos = BlockPos::new(x, y, z);
+                    if generator.structure_piece_at(pos, &is_hut) {
+                        inside = Some(pos);
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let inside = inside.expect("a swamp hut piece within the scanned grid cells");
+    assert_eq!(
+        monsters_at(&srv, level, inside),
+        vec!["minecraft:witch"],
+        "the hut overrides monsters with a witch at {inside:?}"
+    );
+    assert_eq!(
+        candidates_at(&srv, level, MobCategory::Creature, inside),
+        vec!["minecraft:cat"],
+        "and creatures with a cat at {inside:?}"
+    );
+}
+
+/// A generated ocean monument on the live server answers its
+/// `bounding_box: full` override: guardians for monsters, and nothing for
+/// axolotls/underground water creatures (the empty overrides in
+/// `structure/monument.json` turn those categories off inside it).
+#[test]
+fn a_monument_on_the_live_server_lists_only_guardians() {
+    let srv = TestServer::with_profile_dir("test-generate", fixtures_dir())
+        .expect("boot the overworld profile");
+    let level = LevelId::OVERWORLD;
+    let generator = srv.server.level(level).world.generator.as_ref().expect("a generating overworld");
+    let seed = srv.server.level(level).world.level_dat.seed;
+    // `ocean_monuments` (`structure_set/ocean_monuments.json`): spacing 32,
+    // separation 5, salt 10387313, triangular spread. The 58x58 building is
+    // rotated around the start, so piece coverage is scanned over the
+    // generated neighbourhood, not just the start chunk.
+    let mut inside = None;
+    'search: for chunk in
+        random_spread_potential(seed, 32, 5, 10387313, RandomSpreadType::Triangular, 10)
+    {
+        if !generator.started_structures(chunk).iter().any(|s| s == "minecraft:monument") {
+            continue;
+        }
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                generate(generator, ChunkPos::new(chunk.x + dx, chunk.z + dz));
+            }
+        }
+        let is_monument = |name: &str| name == "minecraft:monument";
+        for x in (chunk.x << 4) - 64..(chunk.x << 4) + 80 {
+            for z in (chunk.z << 4) - 64..(chunk.z << 4) + 80 {
+                for y in 30..=70 {
+                    let pos = BlockPos::new(x, y, z);
+                    if generator.structure_piece_at(pos, &is_monument) {
+                        inside = Some(pos);
+                        break 'search;
+                    }
+                }
+            }
+        }
+    }
+    let inside = inside.expect("a monument piece within the scanned grid cells");
+    assert_eq!(
+        monsters_at(&srv, level, inside),
+        vec!["minecraft:guardian"],
+        "the monument overrides monsters with guardians at {inside:?}"
+    );
+    for category in [MobCategory::Axolotls, MobCategory::UndergroundWaterCreature] {
+        assert!(
+            candidates_at(&srv, level, category, inside).is_empty(),
+            "the monument turns {category:?} off at {inside:?}"
+        );
+    }
 }

@@ -1,3 +1,4 @@
+pub mod bug_cmds;
 pub mod dialog_cmds;
 pub mod experience_cmds;
 pub mod fetchprofile_cmds;

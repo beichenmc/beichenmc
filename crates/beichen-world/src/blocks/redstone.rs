@@ -542,8 +542,8 @@ pub fn crafter_tick_empty(server: &mut impl LevelAccess, pos: BlockPos) -> bool 
 
 
 /// `DispenserBlock.tick` → `dispenseFrom` (`DispenserBlock`) for a dispenser or dropper whose 9 slots are
-/// empty: `getRandomSlot` is -1, so `levelEvent(1001, pos, 0)`. Only the dispenser then posts `gameEvent(BLOCK_ACTIVATE,
-/// pos, of(blockState))` (`DispenserBlock`); the dropper's branch has no game event (`DropperBlock`).
+/// empty: `getRandomSlot` is -1, so `levelEvent(1001, pos, 0)`, then `gameEvent(BLOCK_ACTIVATE,
+/// pos, of(blockState))` for BOTH blocks (the 26.4 oracle emits it for an empty dropper too).
 /// A missing block entity is an empty one here (vanilla's `setBlock` creates it). Returns `false` when a slot holds an
 /// item, which dispenses through the host (`DispenseItemBehavior` spawns entities).
 pub fn dispenser_tick_empty(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) -> bool {
@@ -552,9 +552,7 @@ pub fn dispenser_tick_empty(server: &mut impl LevelAccess, pos: BlockPos, state:
         return false;
     }
     server.broadcast_level_event_at(1001, pos, 0);
-    if state.block().name() == "minecraft:dispenser" {
-        server.game_event_at(GameEvent::BLOCK_ACTIVATE, pos, GameEventCtx::of_state(Some(state)));
-    }
+    server.game_event_at(GameEvent::BLOCK_ACTIVATE, pos, GameEventCtx::of_state(Some(state)));
     true
 }
 

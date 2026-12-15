@@ -44,9 +44,11 @@ fn raid_omen_in_a_village_creates_a_raid() {
     srv.ensure_chunks(BlockPos::new(0, 200, 0), 3);
     make_village(&mut srv, BlockPos::new(0, 200, 0));
 
-    // `bad_omen` (killing a captain's ominous bottle / the effect command):
-    // the village tick converts it to `raid_omen` and stores the position
-    // (`BadOmenMobEffect`).
+    // `bad_omen` (drinking a captain's ominous-bottle drop / the effect
+    // command): the village tick converts it to `raid_omen` and stores
+    // the position (`BadOmenMobEffect`). A captain kill itself grants
+    // no Bad Omen in 26.4 — only consuming the bottle does
+    // (`OminousBottleAmplifier.onConsume`).
     let eid = srv.eid(N);
     let bad = MobEffect::from_name("minecraft:bad_omen").expect("bad_omen registered");
     health::apply_effect(
@@ -280,21 +282,6 @@ fn kill(srv: &mut TestServer, eid: i32, player: i32) {
         beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, eid, &src, 1000.0, Some(player)),
         "raider {eid} takes the killing blow"
     );
-    clear_omens(srv, player);
-}
-
-/// The project rule `gameplay::raids::on_raider_died` keeps from pre-1.21
-/// vanilla: a captain killed by a player applies Bad Omen. The viewer stands
-/// in the village for the whole test, so the village tick would turn that
-/// into a second raid omen and extend this level-1 raid with a bonus wave;
-/// the helper clears it between kills (the assertion below covers the rule
-/// itself).
-fn clear_omens(srv: &mut TestServer, player: i32) {
-    for name in ["minecraft:bad_omen", "minecraft:raid_omen"] {
-        if let Some(eff) = MobEffect::from_name(name) {
-            health::remove_effect(&mut srv.server, player, eff.id);
-        }
-    }
 }
 
 fn has_effect(srv: &TestServer, player: i32, name: &str) -> bool {
@@ -419,9 +406,10 @@ fn a_whole_small_raid_on_easy_ends_in_victory_and_the_hero_effect() {
         "the village POI is still claimed"
     );
 
-    // The captain rule, verified once before the loop: `on_raider_died`
-    // applies Bad Omen to the player killer (the milestone's pre-1.21 rule on
-    // top of 26.2's ominous-bottle drop).
+    // The captain rule, verified once before the loop: in 26.4 a captain
+    // kill applies **no** Bad Omen to the player killer — `Raider.die`
+    // grants only the hero credit; the Bad Omen must come from drinking
+    // the captain's ominous-bottle drop (`OminousBottleAmplifier`).
     let leader = raids::get(&mut srv.server, LevelId::OVERWORLD, raid_id)
         .and_then(|r| r.leader_of(1))
         .expect("wave 1 has a leader");
@@ -436,8 +424,14 @@ fn a_whole_small_raid_on_easy_ends_in_victory_and_the_hero_effect() {
         beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, leader, &src, 1000.0, Some(player)),
         "the captain takes the killing blow"
     );
-    assert!(has_effect(&srv, player, "minecraft:bad_omen"), "the captain grants bad omen");
-    clear_omens(&mut srv, player);
+    assert!(
+        !has_effect(&srv, player, "minecraft:bad_omen"),
+        "a player-killed captain grants no bad omen (26.4: the bottle drop does)"
+    );
+    assert!(
+        !has_effect(&srv, player, "minecraft:raid_omen"),
+        "a player-killed captain spawns no raid omen either"
+    );
 
     // Kill every wave as it arrives; the wave 2/3 groups spawn after their
     // 300-tick cooldown (`Raid.DEFAULT_PRE_RAID_TICKS`).

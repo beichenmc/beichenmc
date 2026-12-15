@@ -35,7 +35,18 @@ fn hit(kind: &str) -> Ink {
         .expect("squid");
     c.clear_journal();
     c.attack(&mut srv, eid);
+    // The attack barrier can take a variable number of server ticks.
+    let before = beichen_player::entity::nbt::entity_to_nbt(srv.server.entity_of(eid).expect("hit squid"));
     c.sync(&mut srv, 4);
+    let saved = beichen_player::entity::nbt::entity_to_nbt(srv.server.entity_of(eid).expect("live squid"));
+    if kind == "glow_squid" {
+        let remaining = saved.get_int("DarkTicksRemaining").expect("glow countdown");
+        let hit = before.get_int("DarkTicksRemaining").expect("hit glow countdown");
+        assert!((5..=100).contains(&hit), "hit glow squid must dim: {hit}");
+        assert_eq!(remaining, hit - 4, "glow countdown must decrement once per tick");
+    } else {
+        assert!(saved.get("DarkTicksRemaining").is_none());
+    }
     let sounds: Vec<wp::Sound> = c.all::<wp::Sound>();
     let glow_squirt = SoundEvent::named("minecraft:entity.glow_squid.squirt");
     let squid_squirt = SoundEvent::named("minecraft:entity.squid.squirt");

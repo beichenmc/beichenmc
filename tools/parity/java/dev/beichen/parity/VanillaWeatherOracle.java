@@ -25,7 +25,6 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.gamerules.GameRules;
 import net.minecraft.world.level.saveddata.WeatherData;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.world.Difficulty;
@@ -138,7 +137,7 @@ public final class VanillaWeatherOracle {
         VanillaBlockUpdateOracle.World w = VanillaBlockUpdateOracle.build(f);
         if (f.has("biome")) {
             var key = ResourceKey.create(Registries.BIOME, Identifier.parse(f.get("biome").getAsString()));
-            w.registries = worldRegistries();
+            w.registries = ParityData.access;
             w.biome = w.registries.lookupOrThrow(Registries.BIOME).getOrThrow(key);
         }
         if (f.has("gamerules")) {
@@ -165,23 +164,6 @@ public final class VanillaWeatherOracle {
         }
     }
 
-    /** The world registries (biomes, dimension types) loaded from the vanilla data pack, as `loadDimensionType` does. */
-    static net.minecraft.core.RegistryAccess worldRegistries() throws Exception {
-        var repo = net.minecraft.server.packs.repository.ServerPacksSource.createVanillaTrustedRepository();
-        repo.reload();
-        repo.setSelected(java.util.List.of("vanilla"));
-        var resources = new net.minecraft.server.packs.resources.MultiPackResourceManager(
-            net.minecraft.server.packs.PackType.SERVER_DATA, repo.openAllSelected());
-        var layers = net.minecraft.server.RegistryLayer.createRegistryAccess();
-        var staticTags = net.minecraft.tags.TagLoader.loadTagsForExistingRegistries(
-            resources, layers.getLayer(net.minecraft.server.RegistryLayer.STATIC));
-        var context = net.minecraft.tags.TagLoader.buildUpdatedLookups(
-            layers.getAccessForLoading(net.minecraft.server.RegistryLayer.WORLD), staticTags);
-        var world = net.minecraft.resources.RegistryDataLoader.load(
-            resources, context, net.minecraft.resources.RegistryDataLoader.WORLD_REGISTRIES, Runnable::run).join();
-        staticTags.forEach(net.minecraft.core.Registry.PendingTags::apply);
-        return world;
-    }
 
     /**
      * The strike family: `ServerLevel.tickThunder` (ServerLevel) for each call's chunk, with the
@@ -200,9 +182,22 @@ public final class VanillaWeatherOracle {
         w.entities = new ArrayList<>();
         w.spawned = w.entities;
         w.skyAt = p -> skyLightAt(w, p);
-        w.poi = rodPois(w, Files.createTempDirectory("strike-poi"));
+        w.registries = ParityData.access;
+        Path dir = Files.createTempDirectory("strike-poi");
+        try (PoiManager manager = rodPois(w, dir)) {
+            w.poi = manager;
+            strikeCalls(f, result, w);
+        } finally {
+            try (var walk = Files.walk(dir)) {
+                for (Path path : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                    Files.delete(path);
+                }
+            }
+        }
+    }
+
+    static void strikeCalls(JsonObject f, StringBuilder result, VanillaBlockUpdateOracle.World w) throws Exception {
         var key = ResourceKey.create(Registries.BIOME, Identifier.parse(f.get("biome").getAsString()));
-        w.registries = worldRegistries();
         w.biome = w.registries.lookupOrThrow(Registries.BIOME).getOrThrow(key);
         List<LivingEntity> mobs = new ArrayList<>();
         for (var m : f.getAsJsonArray("mobs")) {
@@ -264,18 +259,17 @@ public final class VanillaWeatherOracle {
 
     /** The lightning rods of the case as POI records (`PoiTypes.LIGHTNING_ROD`), the source of `findLightningRod`. */
     static PoiManager rodPois(VanillaBlockUpdateOracle.World w, Path dir) throws Exception {
+        // 26.4 PoiManager(RegionStorageInfo, Path, DataFixer, boolean,
+        // HolderGetter.Provider, ServerLevel) — see VanillaPortalOracle.
         PoiManager manager = new PoiManager(
             new RegionStorageInfo("strike", w.dimension(), "poi"),
             dir,
             DataFixers.getDataFixer(),
             true,
             w.registryAccess(),
-            new ChunkIOErrorReporter() {
-                @Override public void reportChunkLoadFailure(Throwable t, RegionStorageInfo i, net.minecraft.world.level.ChunkPos p) { throw new IllegalStateException(t); }
-                @Override public void reportChunkSaveFailure(Throwable t, RegionStorageInfo i, net.minecraft.world.level.ChunkPos p) { throw new IllegalStateException(t); }
-            },
             w);
-        var rod = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(PoiTypes.LIGHTNING_ROD);
+        var rod = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(
+            PoiTypes.LIGHTNING_ROD.unwrapKey().orElseThrow());
         for (var e : new TreeMap<BlockPos, BlockState>(w.cells).entrySet()) {
             if (e.getValue().is(BlockTags.LIGHTNING_RODS)) manager.add(e.getKey(), rod);
         }

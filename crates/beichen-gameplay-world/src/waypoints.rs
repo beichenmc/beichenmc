@@ -1530,11 +1530,13 @@ pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
     }
     let level = server.player_level(eid);
     with_manager(server, level, |m, world, out| {
-        if receive {
-            receive_changed(m, world, out, eid);
-        }
+        // Transmit before receive: the order `take_pending_update` returns them in (registry order), and
+        // the order the waypoint parity harness pins (vanilla's hash-set iteration order is not stable).
         if transmit {
             transmit_changed(m, world, out, eid);
+        }
+        if receive {
+            receive_changed(m, world, out, eid);
         }
         if remake {
             m.remake_connections(world, out, eid);

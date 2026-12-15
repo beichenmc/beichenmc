@@ -34,13 +34,16 @@ fn run_case(srv: &mut TestServer, names: &[String], line: &str) -> Result<Vec<St
         return Err(format!("{} players, {} slots", players.len(), names.len()));
     }
     for (i, name) in names.iter().enumerate() {
-        match players.get(i) {
-            Some(p) => {
-                srv.tp(name, f64_of(p, "x")?, f64_of(p, "y")?, f64_of(p, "z")?);
-                let spectator = flag(p, "spectator")?;
-                srv.player_mut(name).gamemode = if spectator { GAMEMODE_SPECTATOR } else { GAMEMODE_SURVIVAL };
-            }
-            None => srv.player_mut(name).gamemode = GAMEMODE_SPECTATOR,
+        let spectator = if let Some(p) = players.get(i) {
+            srv.tp(name, f64_of(p, "x")?, f64_of(p, "y")?, f64_of(p, "z")?);
+            flag(p, "spectator")?
+        } else {
+            true
+        };
+        let mode = if spectator { GAMEMODE_SPECTATOR } else { GAMEMODE_SURVIVAL };
+        if srv.player(name).gamemode != mode {
+            let eid = srv.eid(name);
+            srv.server.set_gamemode(eid, mode);
         }
     }
     let mut eids = Vec::new();

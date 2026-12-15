@@ -135,21 +135,21 @@ fn modify_accepts_the_inline_snbt_modifier_form() {
     let (mut srv, _c) = boot();
     srv.cmd(&format!("item replace entity {N} hotbar.0 with minecraft:stone 3"));
     let out = srv.cmd(&format!(
-        "item modify entity {N} hotbar.0 {{function:\"minecraft:set_count\",count:7}}"
+        "item modify entity {N} hotbar.0 {{type:\"minecraft:set_count\",count:7}}"
     ));
     assert!(!out.contains("Failed to parse"), "{out}");
     let out = srv.cmd(&format!("execute if items entity {N} hotbar.0 minecraft:stone"));
     assert!(out.contains("Test passed. Count: 7"), "{out}");
 }
 
-/// The inline block may hold spaces (`{function: "minecraft:set_count", count: 2}` is one
+/// The inline block may hold spaces (`{type: "minecraft:set_count", count: 2}` is one
 /// argument), which the argument's token span has to keep together.
 #[test]
 fn inline_modifier_keeps_a_spaced_snbt_block_one_argument() {
     let (mut srv, _c) = boot();
     srv.cmd(&format!("item replace entity {N} hotbar.0 with minecraft:stone 3"));
     let out = srv.cmd(&format!(
-        "item modify entity {N} hotbar.0 {{function: \"minecraft:set_count\", count: 2}}"
+        "item modify entity {N} hotbar.0 {{type: \"minecraft:set_count\", count: 2}}"
     ));
     assert!(!out.contains("Failed to parse"), "{out}");
     let out = srv.cmd(&format!("execute if items entity {N} hotbar.0 minecraft:stone"));
@@ -168,7 +168,11 @@ fn inline_modifier_rejects_a_bad_function_with_the_parse_error() {
     assert!(out.contains("Failed to parse structure"), "{out}");
     let out = srv.cmd(&format!("item modify entity {N} hotbar.0 [1,2]"));
     assert!(out.contains("Failed to parse structure"), "{out}");
-    // The slot is untouched after both failures.
+    for modifier in [r#"{function:"minecraft:set_count",count:7}"#, r#"[{function:"minecraft:set_count",count:7}]"#] {
+        let out = srv.cmd(&format!("item modify entity {N} hotbar.0 {modifier}"));
+        assert!(out.contains("Failed to parse structure"), "{out}");
+    }
+    // A malformed inline sequence must not change the slot either.
     let out = srv.cmd(&format!("execute if items entity {N} hotbar.0 minecraft:stone"));
     assert!(out.contains("Test passed. Count: 3"), "{out}");
 }
@@ -181,7 +185,7 @@ fn inline_modifier_list_is_a_sequence_applied_in_order() {
     let (mut srv, _c) = boot();
     srv.cmd(&format!("item replace entity {N} hotbar.0 with minecraft:stone 3"));
     let out = srv.cmd(&format!(
-        "item modify entity {N} hotbar.0 [{{function:\"minecraft:set_count\",count:4}},{{function:\"minecraft:set_count\",count:6}}]"
+        "item modify entity {N} hotbar.0 [{{type:\"minecraft:set_count\",count:4}},{{type:\"minecraft:set_count\",count:6}}]"
     ));
     assert!(!out.contains("Failed to parse"), "{out}");
     let out = srv.cmd(&format!("execute if items entity {N} hotbar.0 minecraft:stone"));

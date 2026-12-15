@@ -876,6 +876,14 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
     let y1 = (aabb.max_y - 1.0e-7).floor() as i32;
     let z0 = aabb.min_z.floor() as i32;
     let z1 = (aabb.max_z - 1.0e-7).floor() as i32;
+    // `Entity.baseTick` clears `isInPowderSnow` ahead of the inside-block
+    // scan; `PowderSnowBlock.entityInside` sets it again for this tick.
+    // Later readers this tick (the freezing section below and the subclass
+    // conversion trackers in `post_travel`) must see this tick's value, so
+    // the clear lives here and not in the freezing section.
+    if let Some(e) = server.entity_of_mut(eid) {
+        e.is_in_powder_snow = false;
+    }
     for x in x0..=x1 {
         for y in y0..=y1 {
             for z in z0..=z1 {
@@ -1678,7 +1686,7 @@ pub const BASE_TICKS_REQUIRED_TO_FREEZE: i32 = 140;
 /// (`health::player_can_freeze`).
 pub fn entity_can_freeze(type_name: &str) -> bool {
     let id = mc_data::registry::protocol_id("minecraft:entity_type", type_name).unwrap_or(0) as u16;
-    !mc_data::tags::contains("minecraft:entity_type", "freeze_immune_entity_types", id)
+    !mc_data::tags::contains("minecraft:entity_type", "immune_to_freezing", id)
 }
 
 /// The `LivingEntity.aiStep` freezing math (`LivingEntity`):
@@ -1702,29 +1710,24 @@ pub fn freezing_step(
 
 /// The non-player `LivingEntity.aiStep` freezing section
 /// (`LivingEntity`): the `isInPowderSnow` flag is this
-/// tick's scan result and resets here (vanilla clears it at the top of the
-/// next `Entity.baseTick`, `Entity`).
+/// tick's scan result; it is cleared at the top of the next
+/// `Entity.baseTick` scan (`Entity`), not here, so subclass tick
+/// trackers running later this tick still read this tick's value.
 pub(super) fn freeze_tick_non_player(server: &mut beichen_state::ServerState, eid: i32) {
-    let (type_name, ticks, in_powder, tick_count) = {
-        let Some(e) = server.entity_of(eid) else {
-            return;
-        };
-        (
-            e.kind.type_name(),
-            e.ticks_frozen,
-            e.is_in_powder_snow,
-            e.tick_count(),
-        )
+    let Some(e) = server.entity_of(eid) else { return };
+    let freezing = match &e.data {
+        EntData::Mob(m) => m.living.effects.get(&mc_rules::effects::FREEZING),
+        _ => None,
     };
-    let can_freeze = entity_can_freeze(&type_name);
-    let (ticks, hurt) = freezing_step(ticks, in_powder, can_freeze, tick_count);
-    let changed = server
-        .entity_of(eid)
-        .map(|e| e.ticks_frozen != ticks)
-        .unwrap_or(false);
+    if e.ticks_frozen == 0 && !e.is_in_powder_snow && freezing.is_none() {
+        return;
+    }
+    let (ticks, hurt) = beichen_state::entity_util::mob_freezing_step(
+        e.ticks_frozen, e.is_in_powder_snow, entity_can_freeze(e.kind.type_name()), e.tick_count(), freezing,
+    );
+    let changed = e.ticks_frozen != ticks;
     if let Some(e) = server.entity_of_mut(eid) {
         e.ticks_frozen = ticks;
-        e.is_in_powder_snow = false;
         if changed {
             // The `ticks frozen` synched value (`Entity`, id 7).
             e.push_meta(EntityDataItem::new(7, EntityDataValue::Int(ticks)));
@@ -2579,7 +2582,21 @@ pub(super) fn explode_minecart_tnt_owned(server: &mut beichen_state::ServerState
     );
     let interaction =
         explosion::block_interaction(explosion::ExplosionInteraction::Tnt, drop_decay);
-    explode_at_owned(
+    // `MinecartTNT.explode` (`MinecartTNT`) blasts through an
+    // entity-based calculator: while the cart is primed (`fuse >= 0`) its
+    // block hook spares rails and the blocks under them (zero resistance,
+    // never blown up); an unprimed cart (fall/collision/flaming detonation)
+    // keeps the plain TNT calculator and destroys rails like any blast.
+    let primed = matches!(
+        server.entity_of(eid).map(|e| &e.data),
+        Some(EntData::MinecartTnt { fuse, .. }) if *fuse >= 0
+    );
+    let calc = if primed {
+        explosion::TNT_MINECART_CALCULATOR
+    } else {
+        explosion::TNT_CALCULATOR
+    };
+    explode_at_owned_with(
         server,
         level,
         pos,
@@ -2589,6 +2606,7 @@ pub(super) fn explode_minecart_tnt_owned(server: &mut beichen_state::ServerState
         Some(eid),
         owner,
         false,
+        calc,
     );
     mark_removed(server, eid, beichen_player::entity::store::RemovalCause::Explode);
 }

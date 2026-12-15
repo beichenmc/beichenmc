@@ -117,6 +117,7 @@ fn type_default(type_name: &str, index: u8) -> Option<Option<EntityDataValue>> {
         // `new ItemStack(this.getDefaultItem())` (`ThrowableItemProjectile`);
         // each concrete projectile names its item.
         ("minecraft:snowball", 8) => Some(Some(default_stack("minecraft:snowball"))),
+        ("minecraft:ice_ball", 8) => Some(Some(default_stack("minecraft:ice_ball"))),
         ("minecraft:egg", 8) => Some(Some(default_stack("minecraft:egg"))),
         ("minecraft:ender_pearl", 8) => Some(Some(default_stack("minecraft:ender_pearl"))),
         ("minecraft:experience_bottle", 8) => Some(Some(default_stack("minecraft:experience_bottle"))),

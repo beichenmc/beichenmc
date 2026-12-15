@@ -552,6 +552,15 @@ pub fn tick_dragon(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     }
 
+    // `Mob.isNoAi` (`Mob`) with its AI frozen: the phase/flight tick below
+    // is skipped while the dragon lives (the death animation above still
+    // runs). Part layout is not AI — the boxes derive from the frozen
+    // position — so it still runs and hits land where the dragon sits.
+    if with_data(server, eid, |d| d.no_ai).unwrap_or(false) {
+        layout_parts(server, eid);
+        return;
+    }
+
     let level = level_of(server, eid);
     check_crystals(server, eid, level);
 

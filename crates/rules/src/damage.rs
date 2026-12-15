@@ -534,10 +534,12 @@ pub fn is_blocking(
 /// exceed 1 by rounding; `acos` then gives NaN, which vanilla compares as "within the reduction angle".
 pub fn blocking_angle(victim_x: f64, victim_z: f64, victim_yaw_deg: f32, source_x: f64, source_z: f64) -> f64 {
     // calculateViewVector(0, yRot): realYRot = -yRot * 0.017453292F; xCos = Mth.cos(0) = 1.0F and xSin = 0, so the
-    // view is (ySin, 0, yCos).
+    // view is (ySin, 0, yCos). The float overloads `Mth.sin(float)`/`cos(float)` index the sine table by
+    // rounding the float product to the nearest step (see `crate::mth::sin_f32`); widening into the
+    // truncating double overloads diverges from the 26.4 oracle (92/250 block angles).
     let real_y_rot = -victim_yaw_deg * 0.017_453_292_f32;
-    let view_x = f64::from(crate::mth::sin(f64::from(real_y_rot)));
-    let view_z = f64::from(crate::mth::cos(f64::from(real_y_rot)));
+    let view_x = f64::from(crate::mth::sin_f32(real_y_rot));
+    let view_z = f64::from(crate::mth::cos_f32(real_y_rot));
     let dx = source_x - victim_x;
     let dz = source_z - victim_z;
     let dist = (dx * dx + dz * dz).sqrt();
@@ -1129,4 +1131,52 @@ pub fn knockback_velocity(
         },
         current_vel.2 / 2.0 - delta_z,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::blocking_angle;
+
+    /// The oracle compares `(float) angle` bits (`VanillaCombatOracle`).
+    fn angle_bits(yaw: f32, sx: f64, sz: f64) -> u32 {
+        (blocking_angle(0.5, 0.5, yaw, sx, sz) as f32).to_bits()
+    }
+
+    /// `VanillaCombatOracle` `block` cases (seed 2060869065098049205): the
+    /// oracle angle bits below are reproducible only with the float
+    /// overloads' nearest-step indexing — truncating the widened double
+    /// products diverges on yaw 45 / 12.5 / 179.5 (92 of 250 cases).
+    #[test]
+    fn blocking_angle_matches_oracle_angles() {
+        assert_eq!(angle_bits(45.0, 2.431852, -0.017638), 0x4027_8d36);
+        assert_eq!(angle_bits(179.5, -1.240711, -0.484847), 0x3f86_0aa3);
+        assert_eq!(angle_bits(12.5, 1.85118, -0.974555), 0x4027_8dea);
+        assert_eq!(angle_bits(-30.0, 0.5, -1.5), 0x4027_8dbc);
+        assert_eq!(angle_bits(270.0, -0.5, -1.232051), 0x4006_0a92);
+        assert_eq!(angle_bits(359.25, 2.218813, -0.522586), 0x4006_09d6);
+        assert_eq!(angle_bits(90.0, -1.5, 0.5), 0x0000_0000);
+        // Coincident source: the zero vector normalizes to zero, `acos(0)`.
+        assert_eq!(angle_bits(0.0, 0.5, 0.5), 0x3fc9_0fdb);
+    }
+
+    /// A dead-ahead source at yaw 359.25 rounds the dot product above 1;
+    /// `acos` is NaN (the oracle prints `nan`, and NaN compares as within
+    /// the reduction angle in `damage_reduction_resolve`).
+    #[test]
+    fn blocking_angle_is_nan_when_dot_overshoots() {
+        assert!(blocking_angle(0.5, 0.5, 359.25, 0.526179, 2.499829).is_nan());
+    }
+
+    /// The float overloads round the product to the nearest table step:
+    /// yaw 12.5 / 179.5 land one step below truncation (indices 63260 /
+    /// 32859, not 63261 / 32860), yaw 45 lands exactly on 57344.
+    #[test]
+    fn float_trig_rounds_to_nearest_table_step() {
+        let deg = 0.017_453_292_f32;
+        assert_eq!(crate::mth::sin_f32(-12.5 * deg).to_bits(), 0xbe5d_ad40);
+        assert_eq!(crate::mth::sin_f32(-179.5 * deg).to_bits(), 0xbc0e_f0cf);
+        assert_eq!(crate::mth::cos_f32(-179.5 * deg).to_bits(), 0xbf7f_fd81);
+        assert_eq!(crate::mth::sin_f32(-45.0 * deg).to_bits(), 0xbf35_04f3);
+        assert_eq!(crate::mth::cos_f32(-45.0 * deg).to_bits(), 0x3f35_04f3);
+    }
 }

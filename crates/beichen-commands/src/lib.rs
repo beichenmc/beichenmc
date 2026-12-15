@@ -77,7 +77,7 @@ pub use registrars::item::{
 };
 pub(crate) use registrars::item::{item_slots, nbt_path_arg};
 pub use registrars::player::{
-    dialog_cmds, experience_cmds, fetchprofile_cmds, message_cmds, misc_cmds, particle_cmds,
+    bug_cmds, dialog_cmds, experience_cmds, fetchprofile_cmds, message_cmds, misc_cmds, particle_cmds,
     player_cmds, posteffect_cmds, sound_cmds, spawn_cmds, spread_cmds, tellraw_cmds, title_cmds,
     transfer_cmds,
 };

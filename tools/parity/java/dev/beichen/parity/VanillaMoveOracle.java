@@ -162,9 +162,25 @@ public final class VanillaMoveOracle {
         }
     }
 
+    /** A ghast sends its still-timeout packet straight through the chunk map
+     * on dismount, bypassing ServerChunkCache. This case has one observer. */
+    static final class Tracking extends net.minecraft.server.level.ChunkMap {
+        Listener listener;
+
+        private Tracking() {
+            super(null, null, null, null, null, null, null, null, null, null, 0, false);
+        }
+
+        @Override
+        public void sendToTrackingPlayers(Entity entity, Packet<? super net.minecraft.network.protocol.game.ClientGamePacketListener> packet) {
+            listener.send(packet);
+        }
+    }
+
     /** The connection of a case: records the teleports and the kicks the move path sends. */
     static final class Listener extends ServerGamePacketListenerImpl {
         List<String> events;
+        boolean disconnected;
 
         Listener() {
             super(null, null, null, null);
@@ -190,6 +206,7 @@ public final class VanillaMoveOracle {
         public void disconnect(Component reason) {
             String key = reason.getContents() instanceof TranslatableContents t ? t.getKey() : reason.getString();
             events.add("kick " + key);
+            disconnected = true;
         }
 
         @Override
@@ -335,7 +352,9 @@ public final class VanillaMoveOracle {
         VanillaCombatOracle.setAny(p, "interpolationHandler", net.minecraft.world.entity.InterpolationHandler.NO_OP);
         VanillaCombatOracle.setAny(p, "stuckSpeedMultiplier", Vec3.ZERO);
         VanillaCombatOracle.setAny(p, "lastKnownClientMovement", Vec3.ZERO);
-        VanillaCombatOracle.setAny(p, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction(java.util.Set.of()));
+        // 26.4's EntityFluidInteraction has only the no-arg constructor (it tracks the fluids it scans itself);
+        // the field is inert here either way — Mover overrides updateFluidInteraction, so nothing ever calls it.
+        VanillaCombatOracle.setAny(p, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
         VanillaCombatOracle.setAny(p, "server", level.server);
         VanillaEnchantOracle.set(net.minecraft.server.level.ServerLevel.class, level, "server", level.server);
         VanillaCombatOracle.setAny(p, "position", Vec3.ZERO);
@@ -375,6 +394,9 @@ public final class VanillaMoveOracle {
         // `handleMoveVehicle` sees the vehicle as the root vehicle the player controls (`lastVehicle` is set by the first tick).
         Entity vehicle = null;
         if (c.has("vehicle")) {
+            Tracking tracking = VanillaBlockUpdateOracle.make(Tracking.class);
+            tracking.listener = l;
+            VanillaCombatOracle.setAny(level.getChunkSource(), "chunkMap", tracking);
             JsonObject vj = c.getAsJsonObject("vehicle");
             vehicle = vehicleType(vj.get("type").getAsString()).create(level, EntitySpawnReason.LOAD);
             vehicle.setId(2);
@@ -456,6 +478,8 @@ public final class VanillaMoveOracle {
                 out.append(" | ").append(vehicleState(vehicle));
             }
             out.append('\n');
+            // No later packets can be delivered over a closed connection.
+            if (l.disconnected) break;
             index++;
         }
         return out.toString();

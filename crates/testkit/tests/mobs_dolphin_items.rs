@@ -70,7 +70,7 @@ fn dolphin_takes_a_nearby_item_and_tosses_it_back() {
     let (mut srv, mut c) = boot();
     c.sync(&mut srv, 4);
     water_pit(&mut srv, 2, 201, 0);
-    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {Tags:["d"]}"#);
+    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {CanPickUpLoot:1b,Tags:["d"]}"#);
     assert!(s.contains("Summoned"), "dolphin summon: {s}");
     let s = srv.cmd(
         r#"summon minecraft:item 4.5 201.5 2.5 {Item:{id:"minecraft:cod",count:1},Tags:["i"]}"#,
@@ -115,7 +115,7 @@ fn dolphin_ignores_an_item_still_on_pickup_delay() {
     let (mut srv, mut c) = boot();
     c.sync(&mut srv, 4);
     water_pit(&mut srv, 2, 201, 0);
-    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {Tags:["d"]}"#);
+    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {CanPickUpLoot:1b,Tags:["d"]}"#);
     assert!(s.contains("Summoned"), "dolphin summon: {s}");
     let s = srv.cmd(
         r#"summon minecraft:item 4.5 201.5 2.5 {Item:{id:"minecraft:cod",count:1},PickupDelay:200s,Tags:["i"]}"#,
@@ -136,7 +136,7 @@ fn dolphin_ignores_an_item_out_of_water() {
     let (mut srv, mut c) = boot();
     c.sync(&mut srv, 4);
     water_pit(&mut srv, 2, 201, 0);
-    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {Tags:["d"]}"#);
+    let s = srv.cmd(r#"summon minecraft:dolphin 3.5 201.0 1.5 {CanPickUpLoot:1b,Tags:["d"]}"#);
     assert!(s.contains("Summoned"), "dolphin summon: {s}");
     let s = srv.cmd(
         r#"summon minecraft:item 9.5 201.5 9.5 {Item:{id:"minecraft:cod",count:1},Tags:["i"]}"#,

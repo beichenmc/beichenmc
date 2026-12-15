@@ -72,10 +72,7 @@ fn golden_apple_cures_a_weakened_zombie_villager_and_discounts_its_offers() {
     // takes entity targets (`EffectCommands`), and a bare mob
     // type name resolves to the single matching entity.
     let out = srv.cmd("effect give @e[type=minecraft:zombie_villager,limit=1] minecraft:weakness 60 0 true");
-    // `commands.effect.give.success.single` = "Applied effect %s to %s"
-    // (`EffectCommands`); `/give`'s "Gave %s %s to %s" is a different
-    // command and used to be asserted here by mistake.
-    assert!(out.contains("Applied effect"), "the weakness applies: {out}");
+    assert_eq!(out, "Applied 1 effect(s) to Zombie Villager");
     srv.give(N, "golden_apple", 1);
     c.hold(&mut srv, "golden_apple");
     c.interact_entity(&mut srv, zv, 0);

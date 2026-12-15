@@ -11,7 +11,7 @@
 
 use mc_data::math::BlockPos;
 
-use crate::environment::BedRuleSpec;
+use crate::environment::{BedGate, BedRuleSpec};
 
 /// `DimensionType` fields this server reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -136,13 +136,120 @@ impl DimensionSpec {
         if let Some(val) = overlay_doc {
             return Some(Self::from_json(type_id, &val, wire_id));
         }
-        crate::environment::dimension_type(type_id).map(|t| Self::from_json(type_id, t, wire_id))
+        if let Some(t) = crate::environment::dimension_type(type_id) {
+            return Some(Self::from_json(type_id, t, wire_id));
+        }
+        // Zero-asset checkouts have no extracted corpus (`dimension_types.json`
+        // is gitignored generated data). The four vanilla dimension types are
+        // fixed protocol facts — the same values the corpus carries — so fall
+        // back to them instead of panicking (`for_type`'s old `expect`).
+        Self::builtin(type_id, wire_id)
     }
 
     /// The spec of the corpus dimension type `key` (checked by the callers above).
     fn for_type(key: &str) -> DimensionSpec {
-        let t = crate::environment::dimension_type(key).expect("the caller checked the dimension type");
-        Self::from_json(key, t, None)
+        Self::builtin(key, None)
+            .or_else(|| Self::builtin("minecraft:overworld", None))
+            .expect("the builtin overworld spec exists")
+    }
+
+    /// Built-in spec for a vanilla dimension type, used only when the extracted
+    /// corpus is absent. Values match the corpus `dimension_type/*.json` facts
+    /// the corpus tests pin (heights, ambient light, spawn-light bounds, bed /
+    /// respawn-anchor / fluid rules); a present corpus always wins above.
+    fn builtin(key: &str, overlay_wire_id: Option<i32>) -> Option<DimensionSpec> {
+        const EXPLODING_BED: BedRuleSpec = BedRuleSpec {
+            can_sleep: BedGate::Never,
+            can_set_spawn: BedGate::Never,
+            destroy_on_use: true,
+            destroy_on_leave: false,
+            error_message: None,
+        };
+        let mut spec = match key {
+            "minecraft:overworld" | "minecraft:overworld_caves" => DimensionSpec {
+                dimension_type: if key == "minecraft:overworld_caves" { 1 } else { 0 },
+                sea_level: 63,
+                coordinate_scale: 1.0,
+                min_y: -64,
+                max_y: 320,
+                logical_height: 384,
+                has_ceiling: key == "minecraft:overworld_caves",
+                has_skylight: true,
+                has_fixed_time: false,
+                has_ender_dragon_fight: false,
+                bed_rule: BedRuleSpec::CAN_SLEEP_WHEN_DARK,
+                straw_bed_rule: BedRuleSpec::DESTROY_ON_LEAVE,
+                respawn_anchor_works: false,
+                water_evaporates: false,
+                fast_lava: false,
+                infiniburn_tag: "infiniburn_overworld",
+                owns_level_dat: true,
+                ambient_light: 0.0,
+                monster_spawn_block_light_limit: 0,
+                monster_spawn_light_min: 0,
+                monster_spawn_light_max_exclusive: 8,
+                piglins_zombify: true,
+                day_timeline: true,
+                in_portal_dimension: true,
+            },
+            "minecraft:the_end" => DimensionSpec {
+                dimension_type: 2,
+                sea_level: 0,
+                coordinate_scale: 1.0,
+                min_y: 0,
+                max_y: 256,
+                logical_height: 256,
+                has_ceiling: false,
+                has_skylight: true,
+                has_fixed_time: true,
+                has_ender_dragon_fight: true,
+                bed_rule: EXPLODING_BED,
+                straw_bed_rule: EXPLODING_BED,
+                respawn_anchor_works: false,
+                water_evaporates: false,
+                fast_lava: false,
+                infiniburn_tag: "infiniburn_end",
+                owns_level_dat: false,
+                ambient_light: 0.25,
+                monster_spawn_block_light_limit: 0,
+                monster_spawn_light_min: 15,
+                monster_spawn_light_max_exclusive: 16,
+                piglins_zombify: true,
+                day_timeline: false,
+                in_portal_dimension: false,
+            },
+            "minecraft:the_nether" => DimensionSpec {
+                dimension_type: 3,
+                sea_level: 32,
+                coordinate_scale: 8.0,
+                min_y: 0,
+                max_y: 256,
+                logical_height: 128,
+                has_ceiling: true,
+                has_skylight: false,
+                has_fixed_time: true,
+                has_ender_dragon_fight: false,
+                bed_rule: EXPLODING_BED,
+                straw_bed_rule: EXPLODING_BED,
+                respawn_anchor_works: true,
+                water_evaporates: true,
+                fast_lava: true,
+                infiniburn_tag: "infiniburn_nether",
+                owns_level_dat: false,
+                ambient_light: 0.1,
+                monster_spawn_block_light_limit: 15,
+                monster_spawn_light_min: 7,
+                monster_spawn_light_max_exclusive: 8,
+                piglins_zombify: false,
+                day_timeline: false,
+                in_portal_dimension: true,
+            },
+            _ => return None,
+        };
+        if let Some(wire_id) = overlay_wire_id {
+            spec.dimension_type = wire_id;
+        }
+        Some(spec)
     }
 
     fn from_json(key: &str, t: &serde_json::Value, overlay_wire_id: Option<i32>) -> DimensionSpec {

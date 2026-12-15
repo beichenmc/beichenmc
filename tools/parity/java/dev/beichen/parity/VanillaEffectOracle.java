@@ -76,7 +76,7 @@ public final class VanillaEffectOracle {
 
         @Override
         public void setHealth(final float health) {
-            this.hp = net.minecraft.util.Mth.clamp(health, 0.0F, this.getMaxHealth());
+            this.hp = Math.clamp(health, 0.0F, this.getMaxHealth());
         }
         Victim() {
             super(null, null);
@@ -197,7 +197,7 @@ public final class VanillaEffectOracle {
 
         @Override
         public void setHealth(final float health) {
-            this.hp = net.minecraft.util.Mth.clamp(health, 0.0F, this.getMaxHealth());
+            this.hp = Math.clamp(health, 0.0F, this.getMaxHealth());
         }
         Melee() {
             super(null, null, null, null);
@@ -283,6 +283,7 @@ public final class VanillaEffectOracle {
         VanillaCombatOracle.setAny(e, "position", new Vec3(0.5, 64.0, 0.5));
         VanillaCombatOracle.setAny(e, "random", RandomSource.create(1L));
         VanillaCombatOracle.setAny(e, "level", level);
+        VanillaCombatOracle.setAny(e, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
         VanillaCombatOracle.setAny(e, "attributes", new AttributeMap(
             player ? Player.createAttributes().build() : LivingEntity.createLivingAttributes().build()));
         VanillaCombatOracle.setAny(e, "activeEffects", new HashMap<Holder<MobEffect>, MobEffectInstance>());

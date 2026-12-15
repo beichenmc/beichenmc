@@ -62,20 +62,14 @@ impl Target {
         effects::is_inverted_heal_and_harm(EntityType::from_name(self.type_name).expect("entity type"))
     }
 
-    /// The box the glue tests: `player_hitbox` (health.rs:77) for a player, the centre box of `potion_mob_targets` (mobs/mod.rs)
-    /// for a store mob (`feet + h/2` is the stored centre; it is folded back here).
+    /// The box the glue tests: `Entity.makeBoundingBox` from the position (`feet`) with the dimensions' float
+    /// width and height. Built from `feet` directly, not via the store centre (`feet.y + h/2` folded back):
+    /// that round trip loses 1 ulp of `feet.y` for some heights (the oracle's box bottom is `feet.y` exactly).
     fn bounds(&self) -> Aabb {
         let et = EntityType::from_name(self.type_name).expect("entity type");
-        let (w, h) = (et.width() as f64, et.height() as f64);
-        if self.is_player() {
-            let f = self.feet;
-            // Entity.makeBoundingBox with the dimensions' float width and height (player 0.6F x 1.8F, half 0.3F).
-            let (half, height) = (et.width() as f64 / 2.0, et.height() as f64);
-            return Aabb::new(f.x - half, f.y, f.z - half, f.x + half, f.y + height, f.z + half);
-        }
-        let centre = Vec3::new(self.feet.x, self.feet.y + h / 2.0, self.feet.z);
-        let feet_y = centre.y - h / 2.0;
-        Aabb::new(centre.x - w / 2.0, feet_y, centre.z - w / 2.0, centre.x + w / 2.0, feet_y + h, centre.z + w / 2.0)
+        let f = self.feet;
+        let (half, height) = (et.width() as f64 / 2.0, et.height() as f64);
+        Aabb::new(f.x - half, f.y, f.z - half, f.x + half, f.y + height, f.z + half)
     }
 
     fn entity_type(&self) -> EntityType {
@@ -85,6 +79,9 @@ impl Target {
 
 /// `AreaEffectCloud` state the server keeps in `EntData::AreaCloud` (store position = the centre).
 struct Cloud {
+    /// The cloud's feet position, retained because the oracle prints it (`cloud.getY`): recovering it as
+    /// `store.y - 0.25` loses 1 ulp of the feet for some positions.
+    feet: Vec3,
     store: Vec3,
     radius: f32,
     duration: i32,
@@ -180,12 +177,12 @@ fn tick_cloud(c: &mut Cloud, targets: &mut [Target], tick_count: i32) {
     }
     let immune = |victims: &[(usize, i32)], i: usize| victims.iter().any(|(v, until)| *v == i && tick_count < *until);
     // getEntitiesOfClass(LivingEntity, cloud box) (AreaEffectCloud): the box is the cloud's scalable(radius*2, 0.5)
-    // at its position, with the stored centre folded back to the feet (`pos.y ± 0.25`).
+    // at its position (`feet.y .. feet.y + 0.5`, not the stored centre ± 0.25, which loses 1 ulp).
     let mut candidates: Vec<(usize, Option<bool>, f64, f64)> = Vec::new();
     if kind == CloudTick::Apply {
         let r = new_radius as f64;
         let s = c.store;
-        let cloud_box = Aabb::new(s.x - r, s.y - 0.25, s.z - r, s.x + r, s.y + 0.25, s.z + r);
+        let cloud_box = Aabb::new(s.x - r, c.feet.y, s.z - r, s.x + r, c.feet.y + 0.5, s.z + r);
         for (i, t) in targets.iter().enumerate() {
             if !t.affected() || immune(&c.victims, i) {
                 continue;
@@ -349,6 +346,7 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
                 .map(|i| i.with_scaled_duration(scale))
                 .collect();
             cloud = Some(Cloud {
+                feet: cloud_feet,
                 store: cloud_pos,
                 radius: params.radius,
                 duration: params.duration,
@@ -388,12 +386,12 @@ fn run_case(case: &Value) -> Result<Vec<String>, String> {
     state_lines(&mut lines, &targets);
 
     if let Some(mut c) = cloud {
-        // The cloud as spawned: its feet are the stored centre less half its 0.5 height.
+        // The cloud as spawned, at its feet (`cloud.getX/Y/Z` in the oracle).
         lines.push(format!(
             "cloud pos={} {} {} r={} dur={} wait={} rpt={} ruse={}",
-            hex64(c.store.x),
-            hex64(c.store.y - 0.25),
-            hex64(c.store.z),
+            hex64(c.feet.x),
+            hex64(c.feet.y),
+            hex64(c.feet.z),
             hex32(c.radius),
             c.duration,
             c.wait_time,

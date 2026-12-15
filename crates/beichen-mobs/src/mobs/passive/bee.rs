@@ -606,7 +606,8 @@ fn validate_flower(server: &mut beichen_state::ServerState, eid: i32, flower: Op
         return;
     }
     let level = server.entity_level(eid);
-    if bee_flowers::attracts_bees(server.level(level).world.block_state(flower)) {
+    let Some(state) = server.level(level).world.loaded_block_state(flower) else { return };
+    if bee_flowers::attracts_bees(state) {
         return;
     }
     let cooldown = server.entity_random(eid).map(|r| 20 + r.next_int(40)).unwrap_or(40);
@@ -789,8 +790,8 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     validate_flower(server, eid, bee.flower_pos);
     let Some(hive) = bee.hive_pos else { return };
     let level = server.entity_level(eid);
-    let name = server.level(level).world.block_state(hive).block().name();
-    if name != "minecraft:beehive" && name != "minecraft:bee_nest" {
+    let Some(state) = server.level(level).world.loaded_block_state(hive) else { return };
+    if !state.is_in_tag("minecraft:beehives") {
         // `ValidateHiveGoal` (`Bee`): the hive is gone, so `dropHive` (`Bee`).
         drop_hive(server, eid, false);
     }

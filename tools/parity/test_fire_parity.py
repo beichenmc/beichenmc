@@ -6,27 +6,23 @@ netherrack, magma, soul sand or bedrock; the fuel is planks, logs, leaves, wool,
 and waterlogged slabs. A script lights it the way players do: flint and steel or a fire charge (`set`, flags 11, the
 state `BaseFireBlock.getState` gives), soul fire on a soul base, or a lava random tick next to fuel (`rtick`).
 Then the scheduled ticks run forward (`full`, with the cells, queued ticks and side effects of every tick), and
-sometimes a neighbour is broken or replaced (`set`). The flammability table is read from `FireBlock.bootStrap` in the
-pinned tree, not copied.
+sometimes a neighbour is broken or replaced (`set`). Placement uses the burn predicate
+of the pinned registry, exported by the Java oracle for every state.
 
     tools/parity/test_fire_parity.py --count 300 --seed 7
     tools/parity/test_fire_parity.py --count 300 --seed 7 --dimension end
 """
 import random
-import re
 
 try:
-    from . import block_update_harness as h, pin
+    from . import block_update_harness as h
     from .test_fluid_parity import EXTENT, NETHER_LIFT, Pool
 except ImportError:
     import block_update_harness as h
-    import pin
     from test_fluid_parity import EXTENT, NETHER_LIFT, Pool
 
 DIMENSIONS = {'overworld': 'minecraft:overworld', 'nether': 'minecraft:the_nether', 'end': 'minecraft:the_end'}
 
-COLOURS = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan',
-           'purple', 'blue', 'brown', 'green', 'red', 'black']
 
 # Floors: what fire sits on. Netherrack and magma are infiniburn everywhere, bedrock only in the End
 # (`#minecraft:infiniburn_end`), and soul sand and soul soil take soul fire.
@@ -50,16 +46,6 @@ NEIGHBOURS = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0
 KINDS = ['flint', 'soul', 'lava', 'spread']
 
 
-def flammable_table(tree):
-    """`{name: (ignite, burn)}` from `FireBlock.bootStrap` in the pinned tree: `setFlammable` and the `forEach` groups."""
-    text = (tree / 'src/FireBlock').read_text(encoding='utf-8')
-    table = {}
-    for block, ignite, burn in re.findall(r'setFlammable\(Blocks\.(\w+), (\d+), (\d+)\)', text):
-        table['minecraft:' + block.lower()] = (int(ignite), int(burn))
-    for group, ignite, burn in re.findall(r'Blocks\.(\w+)\.forEach\(block -> fire\.setFlammable\(block, (\d+), (\d+)\)\)', text):
-        for colour in COLOURS:
-            table[f'minecraft:{colour}_{group.lower()}'] = (int(ignite), int(burn))
-    return table
 
 
 def lift(case, dimension):
@@ -82,23 +68,15 @@ def offset(pos, delta):
 class Burning:
     """The fire view of the pinned states: flammability by block name, and the fire states a player places."""
 
-    def __init__(self, facts, pool, table):
+    def __init__(self, facts, pool):
         self.facts = facts
         self.pool = pool
-        self.table = table
 
     def name(self, index):
         return self.facts.states[index][0]
 
-    def ignite(self, index):
-        """`FireBlock.getIgniteOdds(BlockState)`: 0 when waterlogged."""
-        if self.facts.states[index][4].get('properties', {}).get('waterlogged') == 'true':
-            return 0
-        return self.table.get(self.name(index), (0, 0))[0]
-
     def can_burn(self, index):
-        """`FireBlock.canBurn`, which `SoulFireBlock` overrides to true."""
-        return self.name(index) == 'minecraft:soul_fire' or self.ignite(index) > 0
+        return index in self.facts.fuel
 
     def sturdy_up(self, index):
         return self.name(index).removeprefix('minecraft:') in STURDY
@@ -160,10 +138,10 @@ def region_pos(rng, y=None):
     return [rng.randint(-EXTENT, EXTENT), rng.randint(0, 1) if y is None else y, rng.randint(-EXTENT, EXTENT)]
 
 
-def cases(facts, count, seed, only, dimension, tree):
+def cases(facts, count, seed, only, dimension):
     rng = random.Random(seed)
     pool = Pool(facts)
-    burning = Burning(facts, pool, flammable_table(tree))
+    burning = Burning(facts, pool)
     air = facts.defaults['minecraft:air']
     origin = [0, 0, 0]
     n = 0
@@ -227,8 +205,7 @@ def main():
                         help='overworld; the nether (infiniburn_nether); the End (infiniburn_end, bedrock too)')
     args = parser.parse_args()
     facts = h.load_facts()
-    tree = pin.tree(pin.target())
-    differing = h.execute('fire-parity', list(cases(facts, args.count, args.seed, args.only, args.dimension, tree)),
+    differing = h.execute('fire-parity', list(cases(facts, args.count, args.seed, args.only, args.dimension)),
                           args, facts, group=lambda case: case['group'], unit='fire scenarios')
     h.finish(differing)
 

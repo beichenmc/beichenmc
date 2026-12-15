@@ -436,11 +436,8 @@ fn entity_data(ctx: &mut CommandCtx, eid: i32) -> Result<Compound, String> {
     Ok(tag)
 }
 
-/// `Entity.load` on the existing entity keeps its brain: `MobAi` holds the goals
-/// and the optional brain (`crates/ai/src/mob.rs:12-21`), and the villager's
-/// memories (`JOB_SITE`, `HOME`, `MEETING_POINT` and their scan timers) are
-/// transient, never saved (`living.rs`, `MobVariant::Villager`). Saved fields
-/// keep coming from the loaded NBT.
+/// Keep the running goals and transient scan timers. Villager POI positions
+/// and their dimensions come from the merged Brain, including explicit removals.
 fn keep_brain_memory(old: beichen_player::entity::store::EntData, new: &mut beichen_player::entity::store::EntData) {
     use beichen_player::entity::living::MobVariant;
     use beichen_player::entity::store::EntData;
@@ -452,11 +449,6 @@ fn keep_brain_memory(old: beichen_player::entity::store::EntData, new: &mut beic
     new.last_climbable = old.last_climbable;
     if let (
         MobVariant::Villager {
-            job_site: o_job_site,
-            potential_job_site: o_potential,
-            home: o_home,
-            home_dimension: o_home_dimension,
-            meeting_point: o_meeting,
             next_job_site_scan: o_next_job,
             next_home_scan: o_next_home,
             next_meeting_scan: o_next_meeting,
@@ -465,11 +457,6 @@ fn keep_brain_memory(old: beichen_player::entity::store::EntData, new: &mut beic
             ..
         },
         MobVariant::Villager {
-            job_site,
-            potential_job_site,
-            home,
-            home_dimension,
-            meeting_point,
             next_job_site_scan,
             next_home_scan,
             next_meeting_scan,
@@ -479,11 +466,6 @@ fn keep_brain_memory(old: beichen_player::entity::store::EntData, new: &mut beic
         },
     ) = (old.variant, &mut new.variant)
     {
-        *job_site = o_job_site;
-        *potential_job_site = o_potential;
-        *home = o_home;
-        *home_dimension = o_home_dimension;
-        *meeting_point = o_meeting;
         *next_job_site_scan = o_next_job;
         *next_home_scan = o_next_home;
         *next_meeting_scan = o_next_meeting;
@@ -668,7 +650,7 @@ fn apply_passengers_nbt(
 /// `NbtPredicate.getEntityTagToCompare` (`NbtPredicate`) for a player: `Entity.saveWithoutId` and the player's
 /// `Player`/`ServerPlayer` keys, which are the keys the playerdata file holds (`Server::player_save_root`), plus `SelectedItem`
 /// when the selected stack is not empty (`NbtPredicate`).
-fn player_data(server: &dyn crate::host::CommandHost, eid: i32) -> Compound {
+pub(crate) fn player_data(server: &dyn crate::host::CommandHost, eid: i32) -> Compound {
     let mut tag = server.player_save_root(eid).unwrap_or_default();
     let Some(p) = server.players().players.get(&eid) else { return tag };
     let held = &p.inventory.slots[beichen_menu::Inventory::items_slot(p.inventory.selected as usize)];
@@ -681,12 +663,13 @@ fn player_data(server: &dyn crate::host::CommandHost, eid: i32) -> Compound {
 /// `BlockDataAccessor.getData` — the stored BE compound, as the live state reads it (a ticking furnace or stand is
 /// written over its stored compound; see `World::live_block_entity`).
 fn be_data(ctx: &mut CommandCtx, level: LevelId, pos: BlockPos) -> Result<Compound, String> {
-    ctx.server
-        .level(level)
-        .world
-        .live_block_entity(pos)
-        .map(|be| be.into_owned())
-        .ok_or_else(|| lang_msg(ERROR_NOT_A_BLOCK_ENTITY, &[]))
+    let mut tag = ctx.server.level(level).world.live_block_entity(pos)
+        .ok_or_else(|| lang_msg(ERROR_NOT_A_BLOCK_ENTITY, &[]))?.into_owned();
+    // The full 26.4 block-entity view includes even an empty component map.
+    if !tag.contains_key("components") {
+        tag.insert("components", Tag::Compound(Compound::new()));
+    }
+    Ok(tag)
 }
 
 /// `BlockDataAccessor.setData`: `loadWithComponents` + `setChanged`

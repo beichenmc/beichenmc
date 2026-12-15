@@ -377,26 +377,7 @@ impl PoiSection {
 /// layout (`.vanilla/worlds` oracle: `<root>/dimensions/minecraft/overworld/poi`
 /// for the overworld, `<level dir>/poi` for sub-dimensions).
 fn poi_dir(world_dir: &Path) -> PathBuf {
-    let candidates = [
-        world_dir.join("poi"),
-        world_dir.join("dimensions").join("minecraft").join("overworld").join("poi"),
-        world_dir.to_path_buf(),
-    ];
-    candidates
-        .iter()
-        .find(|d| {
-            d.is_dir()
-                && std::fs::read_dir(d)
-                    .map(|mut r| {
-                        r.any(|e| {
-                            e.map(|e| e.file_name().to_string_lossy().ends_with(".mca"))
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false)
-        })
-        .cloned()
-        .unwrap_or_else(|| world_dir.join("poi"))
+    mc_world::anvil::storage_subdir(world_dir, "minecraft:overworld", "poi")
 }
 
 /// Decode one chunk's POI sections from an open region file (`SectionStorage.tryRead`)
@@ -1895,6 +1876,46 @@ impl PoiManager {
         best.map(|(_, pos, ty)| (pos, ty))
     }
 
+    /// Nearest eligible position of a single POI type. Within a section, a
+    /// distance tie is resolved by the type's Java set, not by insertion order.
+    /// Only reconstruct the set on ties; a nearer record in a later section
+    /// supersedes both candidates.
+    pub fn find_closest_of_type(
+        &mut self,
+        name: &str,
+        filter: impl Fn(BlockPos) -> bool,
+        center: BlockPos,
+        radius: i32,
+    ) -> Option<BlockPos> {
+        let mut limit = i64::from(radius).pow(2);
+        let mut closest = None;
+        let mut tied = false;
+        let section = |p: BlockPos| sec_node(p.x >> 4, p.y >> 4, p.z >> 4);
+        self.for_each_in_square(|ty| ty.name == name, center, radius, Occupancy::Any, |pos, _| {
+            let d = dist_sqr(pos, center);
+            if d <= limit && filter(pos) {
+                if d < limit || closest.is_none() {
+                    closest = Some(pos);
+                    limit = d;
+                    tied = false;
+                } else if closest.is_some_and(|p| section(p) == section(pos)) {
+                    tied = true;
+                }
+            }
+            true
+        });
+        let first = closest?;
+        if !tied {
+            return Some(first);
+        }
+        let positions: Vec<_> = self.storage.get(&section(first))?.records()
+            .filter(|r| r.ty.name == name)
+            .map(|r| r.pos)
+            .collect();
+        mc_data::javahash::hash_set_order(&positions).into_iter()
+            .find(|&p| dist_sqr(p, center) == limit && filter(p))
+    }
+
     /// `PoiManager.getAllClosestFirstWithType` — sorted by distance.
     pub fn find_all_closest_first_with_type(
         &mut self,
@@ -2173,7 +2194,10 @@ impl PoiManager {
                 let mut rec = mc_nbt::Compound::new();
                 rec.put_int_array("pos", vec![r.pos.x, r.pos.y, r.pos.z]);
                 rec.put_str("type", r.ty.name);
-                rec.put_int("free_tickets", r.free_tickets);
+                // The POI codec defaults to zero and omits that value on save.
+                if r.free_tickets != 0 {
+                    rec.put_int("free_tickets", r.free_tickets);
+                }
                 records.push(mc_nbt::Tag::Compound(rec));
             }
             let mut sec_tag = mc_nbt::Compound::new();

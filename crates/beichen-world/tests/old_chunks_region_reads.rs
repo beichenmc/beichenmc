@@ -52,7 +52,12 @@ impl Drop for TempDir {
 /// local (0, 0) from `y` upward is its fingerprint (`BlendingData.calculateData` reads the blocks).
 fn old_chunk(pos: ChunkPos, min_section: i32, y: i32) -> Chunk {
     let mut chunk = Chunk::new(pos, RANGE);
-    chunk.blending = Some(BlendingPacked { min_section, max_section: min_section + 1, heights: None });
+    chunk.blending = Some(BlendingPacked {
+        min_section,
+        max_section: min_section + 1,
+        heights: None,
+        extra: mc_nbt::Compound::new(),
+    });
     let stone = Block::from_name("minecraft:stone").expect("stone").default_state();
     for yy in y..RANGE.min_y + RANGE.height as i32 {
         chunk.set_block(BlockPos::new(pos.x * 16, yy, pos.z * 16), stone);
@@ -108,6 +113,9 @@ fn region_bitmap_agrees_with_full_chunk_load() {
     current.remove("blending_data");
     let mut legacy = current.clone();
     legacy.put_int("DataVersion", 4790);
+    // A real 4790 record predates the lowercase 26.4 terrain key.
+    let status = legacy.remove("status").unwrap();
+    legacy.insert("Status", status);
     // Slot 2 (`at(2)`) stores the legacy record: its embedded coordinates
     // must be the slot's true position, or the full load rightly rejects
     // it as another chunk's record (`decode_stored_chunk` validation).

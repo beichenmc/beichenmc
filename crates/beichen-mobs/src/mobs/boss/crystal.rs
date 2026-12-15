@@ -64,12 +64,6 @@ pub fn spawn_crystal(
 /// `EndCrystal.tick` (`EndCrystal`).
 pub fn tick_crystal(server: &mut beichen_state::ServerState, eid: i32) {
     let level = server.entity_level(eid);
-    // `this.time++` (`EndCrystal`).
-    {
-        let Some(e) = server.entity_of_mut(eid) else { return };
-        let EntData::Crystal(crystal) = &mut e.data else { return };
-        crystal.age += 1;
-    }
     // `this.applyEffectsFromBlocks()` (`EndCrystal`): the only
     // inside-block effects a crystal can meet are `FIRE_IGNITE`/`LAVA_IGNITE`
     // + `hurt(inFire, 1.0)`/`lavaHurt` (`BaseFireBlock`,
@@ -86,6 +80,9 @@ pub fn tick_crystal(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     }
     let Some(e) = server.entity_of(eid) else { return };
+    if !matches!(e.data, EntData::Crystal(_)) {
+        return;
+    }
     // `BlockPos.containing(this.position())` — vanilla `position()` is the
     // feet.
     let pos = crate::entities::block_pos_of(e.feet_pos());

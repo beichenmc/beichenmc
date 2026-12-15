@@ -154,8 +154,8 @@ fn escape_vector(collider_width: f32, colliding_width: f32, y_rot: f32) -> Vec3 
     // epsilon are added in doubles: `(colliderWidth + collidingWidth + 1.0E-5F) / 2.0`.
     let distance = (f64::from(collider_width) + f64::from(colliding_width) + f64::from(1.0e-5_f32)) / 2.0;
     let rad = y_rot * 0.017_453_292_f32;
-    let dx_f = -mc_rules::mth::sin(f64::from(rad));
-    let dz_f = mc_rules::mth::cos(f64::from(rad));
+    let dx_f = -mc_rules::mth::sin_f32(rad);
+    let dz_f = mc_rules::mth::cos_f32(rad);
     // `scale` is the float `Math.max(|directionX|, |directionZ|)` (`Entity`);
     // the multiply and divide promote it to the `Vec3`'s doubles.
     let (dx, dz) = (f64::from(dx_f), f64::from(dz_f));
@@ -338,12 +338,15 @@ fn boat_location(
         target_z.floor() as i32,
     );
     let below = BlockPos::new(target_bp.x, target_bp.y - 1, target_bp.z);
-    // Vanilla `AbstractBoat.getDismountLocationForPassenger` checks `isWaterAt(target_bp)`:
-    // in 1-block shallow water `target_bp` is water while `below` is the solid lakebed, so
-    // checking only `below` placed the dismounting player on the lakebed underneath the boat.
-    let target_water = vehicle_shared::is_water(server.level(level).world.block_state(target_bp));
+    // Vanilla `AbstractBoat.getDismountLocationForPassenger` checks only
+    // `isWaterAt(below)` (the block under `target_bp`): in 1-block shallow
+    // water `target_bp` itself is water while `below` is the solid lakebed,
+    // and vanilla still exits there, at the lakebed floor (`target_bp`'s
+    // block floor height resolves through the block below it). The
+    // vehicle-move oracle's shallow-water boat case exits onto the lakebed
+    // at the escape target in exactly that configuration.
     let below_water = vehicle_shared::is_water(server.level(level).world.block_state(below));
-    if target_water || below_water {
+    if below_water {
         return None;
     }
     let mut targets: Vec<Vec3> = Vec::new();

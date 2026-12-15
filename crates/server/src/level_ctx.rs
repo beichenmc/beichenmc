@@ -465,6 +465,12 @@ impl Server {
                     "minecraft:crafter" => {
                         crate::gameplay::crafter::dispense_from(server, id, pos);
                     }
+                    "minecraft:bell" => {
+                        // `BellBlockEntity`'s scheduled ticks: a redstone
+                        // ring's one-tick-out heard-bell write cascades the
+                        // resonation end; a manual ring arms it directly.
+                        crate::gameplay::mobs::villagers::bell_scheduled_tick(&mut server.0, id, pos);
+                    }
                     _ => crate::gameplay::command_block::scheduled_tick(server, id, pos),
                 }
             }

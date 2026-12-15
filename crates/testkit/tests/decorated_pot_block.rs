@@ -218,9 +218,12 @@ fn silk_touch_keeps_the_pot_whole_when_it_breaks() {
 #[test]
 fn the_chunk_compound_keeps_the_sherds_the_stored_item_and_the_table() {
     let mut pot = DecoratedPot::empty();
-    pot.set_decorations(PotDecorations { sides: [Some(stack(ANGLER, 1)), None, Some(stack(ARCHER, 1)), None] });
+    pot.set_decorations(PotDecorations { sides: [Some(stack(ANGLER, 1)), None, Some(stack(ARCHER, 2)), None] });
     pot.set_item(stack("minecraft:emerald", 3));
-    let back = DecoratedPot::from_nbt(&pot.to_nbt());
+    let saved = pot.to_nbt();
+    let sherds = saved.get_compound("sherds").unwrap();
+    assert!(sherds.get_compound("back").unwrap().get("count").is_none());
+    let back = DecoratedPot::from_nbt(&saved);
     assert_eq!(
         back.decorations(),
         pot.decorations(),
@@ -243,6 +246,13 @@ fn the_pot_persists_its_state_into_the_chunk_compound() {
     set(&mut srv, POS, "minecraft:decorated_pot");
     {
         let w = world(&mut srv);
+        let mut stored = w.block_entity(POS).cloned().unwrap_or_default();
+        let mut components = mc_nbt::Compound::new();
+        components.put_str("minecraft:custom_name", "Heirloom");
+        stored.insert("components", mc_nbt::Tag::Compound(components));
+        stored.put_str("test:owner", "potter");
+        stored.put_str("LootTable", TABLE);
+        w.set_block_entity(POS, stored);
         w.decorated_pot_mut(POS).expect("the pot").set_decorations(PotDecorations {
             sides: [Some(stack(ANGLER, 1)), None, None, None],
         });
@@ -250,6 +260,9 @@ fn the_pot_persists_its_state_into_the_chunk_compound() {
     }
     let tag = srv.server.overworld().world.block_entity(POS).expect("the chunk compound");
     assert_eq!(tag.get_str("id"), Some("minecraft:decorated_pot"));
+    assert_eq!(tag.get_str("test:owner"), Some("potter"));
+    assert_eq!(tag.get_compound("components").unwrap().get_str("minecraft:custom_name"), Some("Heirloom"));
+    assert!(tag.get("LootTable").is_none());
     assert!(
         tag.get_compound("sherds").and_then(|s| s.get_compound("back")).is_some(),
         "the sherds are stored as the 26.3 PotDecorations.CODEC compound"

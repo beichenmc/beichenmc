@@ -363,6 +363,9 @@ pub struct Player {
     /// `receivedPositionThisTick` (`ServerGamePacketListenerImpl`): cleared by `ClientTickEnd`.
     pub received_position_this_tick: bool,
     pub known_move_packet_count: i32,
+    /// Vertical displacement to the support hit during this tick's travel.
+    /// Block contact sees it; packet-owned coordinates and fall distance do not.
+    pub step_contact_dy: f64,
     pub gamemode: i32,
     /// `ServerPlayerGameMode.previousGameModeForPlayer` (`ServerPlayerGameMode`): the mode the player had before the last
     /// change, `None` until the first change. Saved as `previousPlayerGameType` and sent on `Login`.

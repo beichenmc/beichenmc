@@ -111,6 +111,7 @@ pub fn ambient_sound(variant: &MobVariant) -> Option<&'static str> {
             beichen_player::anger_management::AngerLevel::by_anger(anger.highest_anger).ambient_sound()
         }
         V::Zombie { .. } | V::Husk { .. } => "minecraft:entity.zombie.ambient",
+        V::Frostbite { .. } => "minecraft:entity.frostbite.ambient",
         V::Drowned { .. } => "minecraft:entity.drowned.ambient",
         V::ZombieVillager { .. } => "minecraft:entity.zombie_villager.ambient",
         V::ZombifiedPiglin { .. } => "minecraft:entity.zombified_piglin.ambient",

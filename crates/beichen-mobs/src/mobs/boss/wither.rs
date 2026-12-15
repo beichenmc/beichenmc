@@ -126,8 +126,6 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     };
     let powered = health <= max_health / 2.0;
-    let difficulty = server.core().config.difficulty.clone();
-
     // --- `Mob.aiStep`'s `WitherBoss.aiStep` movement ---------------------
     // `Vec3 deltaMovement = this.getDeltaMovement().multiply(1.0, 0.6, 1.0)`
     // .
@@ -167,8 +165,13 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     if let Some(e) = server.entity_of_mut(eid) {
         e.vel = vel;
         e.y_rot = y_rot;
+        // The movement override precedes the effective-AI gate. NoAI
+        // freezes the spawn shield as well as healing and head attacks.
+        if matches!(&e.data, EntData::Mob(mob) if mob.no_ai) {
+            return;
+        }
     }
-
+ 
     // --- `customServerAiStep` ------------------------------
     if invul > 0 {
         let new_count = invul - 1;
@@ -210,6 +213,7 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     set_alternative_target(server, eid, 0, live_target.unwrap_or(0));
 
     // --- head targeting + shooting --------------------------
+    let difficulty = server.core().config.difficulty.clone();
     let mut next_heads = heads;
     let mut idle_heads = idle;
     let mut main_head_next = main_head;

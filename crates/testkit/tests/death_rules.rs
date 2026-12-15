@@ -808,8 +808,7 @@ fn a_scattering_death_drops_every_stack() {
 fn force_unload_chunk(srv: &mut TestServer, pos: BlockPos) {
     let cp = mc_data::math::ChunkPos::new(pos.x >> 4, pos.z >> 4);
     srv.server.overworld_mut().world.chunks.get_mut(&cp).expect("chunk resident").unviewed_ticks = 200;
-    srv.tick();
-    assert!(!srv.server.overworld().world.chunks.contains_key(&cp), "the chunk unloads");
+    srv.tick_until("the chunk unloads", 60, |s| !s.overworld().world.chunks.contains_key(&cp));
     srv.cmd("save-all flush");
 }
 

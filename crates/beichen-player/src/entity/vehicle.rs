@@ -283,6 +283,15 @@ pub struct MinecartData {
     pub flipped: bool,
     /// `AbstractMinecart.onRails` — plain field, set by the behavior tick.
     pub on_rails: bool,
+    /// Authoritative feet Y (`Entity.position().y`): the store keeps the
+    /// physics center in `Entity.pos`, and `center = feet + half` cannot
+    /// represent every feet value — the ULP doubles when the center crosses
+    /// the binade at 64.0, so `(63.96 + half) - half` is one ULP off
+    /// `63.96`. Vanilla stores the feet position itself, so the minecart
+    /// move paths keep it here and derive the center from it. `None` until
+    /// a minecart move (or probe placement) writes it; readers then fall
+    /// back to `center - half`.
+    pub feet_y: Option<f64>,
     /// `DATA_ID_CUSTOM_DISPLAY_BLOCK` (11) — unset unless data-driven.
     pub display_block: Option<u16>,
     /// `DATA_ID_DISPLAY_OFFSET` (12).
@@ -333,6 +342,7 @@ impl MinecartData {
             damage: 0.0,
             flipped: false,
             on_rails: false,
+            feet_y: None,
             display_block: None,
             display_offset: kind.default_display_offset(),
             items: if kind.container_size() > 0 {
@@ -542,5 +552,32 @@ impl Default for SpawnerMinecartData {
         Self {
             spawner: beichen_world::spawner::Spawner::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BoatData;
+
+    /// The 26.x poplar boats need no poplar-specific code: both resolve
+    /// through the generic entity_type registry path, the chest variant
+    /// is detected by name (27 slots, one passenger), and neither is a
+    /// raft (plain-boat ride height / two passengers for the open boat).
+    #[test]
+    fn poplar_boats_resolve_through_the_generic_path() {
+        let plain = BoatData::new("minecraft:poplar_boat").expect("poplar_boat BoatData");
+        assert!(!plain.is_chest());
+        assert!(!plain.is_raft());
+        assert_eq!(plain.max_passengers(), 2);
+        assert_eq!(plain.type_name(), "minecraft:poplar_boat");
+
+        let chest = BoatData::new("minecraft:poplar_chest_boat").expect("poplar_chest_boat BoatData");
+        assert!(chest.is_chest());
+        assert!(!chest.is_raft());
+        assert_eq!(chest.items.len(), 27);
+        assert_eq!(chest.max_passengers(), 1);
+        assert_eq!(chest.type_name(), "minecraft:poplar_chest_boat");
+
+        assert!(BoatData::new("minecraft:poplar_raft").is_none());
     }
 }

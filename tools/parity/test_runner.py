@@ -36,12 +36,12 @@ log, ident, sleep_s, exit_code = sys.argv[1], sys.argv[2], float(sys.argv[3]), i
 count = None
 if '--count' in sys.argv:
     count = int(sys.argv[sys.argv.index('--count') + 1])
-started = time.time()
+started = time.monotonic()
 with open(log, 'a') as fh:
     fh.write(f'start {ident} {started:.3f}\\n')
 time.sleep(sleep_s)
 with open(log, 'a') as fh:
-    fh.write(f'end {ident} {time.time():.3f}\\n')
+    fh.write(f'end {ident} {time.monotonic():.3f}\\n')
 if count is not None:
     sys.exit(1 if count >= 5 else 0)
 sys.exit(exit_code)
@@ -539,6 +539,24 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(save['argv'][save['argv'].index('--scratch') + 1].startswith(str(self.run_dir)))
         self.assertTrue(save['argv'][save['argv'].index('--slot') + 1].isdigit())
 
+    def test_invalid_lockstep_reference_is_not_a_reproducible_difference(self):
+        plan = runner.build_plan(run_dir=self.run_dir, kinds=('lockstep',),
+                                 lockstep_scenarios_arg=['smp_farm_piglin_barter'])
+        job, = plan['jobs']
+        artifact = Path(job['build_dir']) / 'smp_farm_piglin_barter.json'
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text(json.dumps({'status': 'error', 'error': 'invalid reference'}))
+        error = runner._result(job, 'fail', 2, 1)
+        self.assertEqual(error['status'], 'error')
+        self.assertNotIn('first_divergence', error)
+        artifact.write_text(json.dumps({'status': 'diverged', 'divergence': {
+            'tick': 650, 'field': 'barter', 'ours': 'Test failed', 'oracle': 'Test passed'}}))
+        diff = runner._result(job, 'fail', 1, 1)
+        self.assertEqual(diff['status'], 'fail')
+        self.assertEqual(diff['first_divergence']['tick'], 650)
+        # Reusing a directory after a boot error cannot revive an old diff.
+        self.assertNotIn('first_divergence', runner._result(job, 'fail', 2, 1))
+
     def test_rng_trace_plan_sets_both_env_vars_under_the_build_dir(self):
         plan = runner.build_plan(run_dir=self.run_dir, master_seed=1, kinds=('parity',),
                                  only=('block_update',), rng_trace=True)
@@ -578,9 +596,9 @@ class RunnerTest(unittest.TestCase):
 
     def test_unblocked_jobs_actually_run_in_parallel(self):
         jobs = [self.manifest(f'job{i}', sleep=0.6) for i in range(2)]
-        started = time.time()
+        started = time.monotonic()
         report = self.plan_and_run(jobs, cpu=8, ram=8192, parallel=2)
-        elapsed = time.time() - started
+        elapsed = time.monotonic() - started
         self.assertEqual(report['summary']['pass'], 2)
         self.assertLess(elapsed, 1.1, f'two 0.6s jobs ran sequentially ({elapsed:.2f}s)')
         spans = self.intervals()
@@ -648,6 +666,12 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('stub.py', buffer.getvalue())
         self.assertIn('bad', buffer.getvalue())
+
+    def test_unmatched_filter_cannot_publish_an_empty_green_run(self):
+        with self.assertRaisesRegex(SystemExit, 'no jobs matched'):
+            runner.main(['run', '--kind', 'parity', '--only', 'nonexistent_harness',
+                         '--run-dir', str(self.run_dir)])
+        self.assertFalse((self.run_dir / 'report.json').exists())
 
     def test_dry_run_plan_via_cli_writes_no_report(self):
         buffer = io.StringIO()

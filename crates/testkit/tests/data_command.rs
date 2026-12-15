@@ -30,6 +30,22 @@ fn boot() -> (TestServer, FakeClient) {
     (srv, c)
 }
 
+#[test]
+fn villager_home_edits_survive_an_unrelated_merge_and_can_be_removed() {
+    let (mut srv, _c) = boot();
+    srv.cmd("summon minecraft:villager 0 201 0 {NoAI:1b,Tags:[\"resident\"]}");
+    let target = "@e[tag=resident,limit=1]";
+    let path = "Brain.memories.\"minecraft:home\"";
+    let home = r#"{value:{pos:[I;8,69,-7],dimension:"minecraft:the_nether"}}"#;
+    srv.cmd(&format!("data modify entity {target} {path} set value {home}"));
+    srv.cmd(&format!("data merge entity {target} {{Silent:1b}}"));
+    let out = srv.cmd(&format!("data get entity {target} {path}.value.dimension"));
+    assert!(out.contains("minecraft:the_nether"), "{out}");
+    srv.cmd(&format!("data remove entity {target} {path}"));
+    let out = srv.cmd(&format!("execute if data entity {target} {path}"));
+    assert_eq!(out, "Test failed");
+}
+
 /// `data merge storage` + `data get storage <id>` (whole compound).
 #[test]
 fn storage_merge_and_get_round_trip() {

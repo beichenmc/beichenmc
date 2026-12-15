@@ -180,14 +180,26 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
 }
 
 /// `CountDownCooldownTicks` (CORE, `AllayAi`): decrement, and the memory is
-/// erased when it reaches zero.
+/// erased when it reaches zero. The liked-note-block memory expires with its
+/// cooldown (`AllayAi.TIME_TO_FORGET_NOTEBLOCK`): once the cooldown runs out
+/// the position is forgotten too, so a later note block play can like a
+/// different block (the deposit pass's own erase covers only the other
+/// disqualifiers, and it runs only while an item is carried).
 fn count_down_cooldowns(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some(MobVariant::Allay { liked_noteblock_cooldown, item_pickup_cooldown, .. }) =
-        variant_mut(server, eid)
+    let Some(MobVariant::Allay {
+        liked_noteblock,
+        liked_noteblock_cooldown,
+        item_pickup_cooldown,
+        ..
+    }) = variant_mut(server, eid)
     else {
         return;
     };
+    let was_on_cooldown = liked_noteblock_cooldown.is_some();
     *liked_noteblock_cooldown = tick_down(*liked_noteblock_cooldown);
+    if was_on_cooldown && liked_noteblock_cooldown.is_none() {
+        *liked_noteblock = None;
+    }
     *item_pickup_cooldown = tick_down(*item_pickup_cooldown);
 }
 

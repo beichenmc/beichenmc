@@ -6,7 +6,7 @@
 //! `beichen_world::border::WorldBorderState` replays them and prints the same lines in the same order, every double
 //! as the 16 hex digits of its IEEE bits. Doubles arrive as `0x…` hex strings, so both sides read the exact bits.
 
-use beichen_world::border::{BorderSettings, WorldBorderState};
+use beichen_world::border::{BorderSettings, WorldBorderState, CLAMP_EPSILON};
 use mc_data::math::BlockPos;
 
 fn dbl(v: &serde_json::Value) -> Result<f64, String> {
@@ -81,6 +81,22 @@ fn apply(b: &mut WorldBorderState, op: &serde_json::Value, out: &mut String) -> 
     Ok(())
 }
 
+/// The invalid-domain marker for a clamp query whose range is inverted
+/// (`min > max - CLAMP_EPSILON` on either axis): vanilla's `Math.clamp`
+/// throws there, so the oracle reports this line instead of a result and
+/// the case continues. Both ranges always print (X then Z, min then the
+/// pulled-in max) as IEEE-bit hex, matching `VanillaBorderOracle` exactly.
+fn clamp_invalid(b: &WorldBorderState) -> String {
+    let w = b.bounds();
+    format!(
+        "clamp-invalid {} {} {} {}",
+        bits(w.min_x),
+        bits(w.max_x - CLAMP_EPSILON),
+        bits(w.min_z),
+        bits(w.max_z - CLAMP_EPSILON)
+    )
+}
+
 fn flag(v: bool) -> String {
     if v { "1" } else { "0" }.to_string()
 }
@@ -93,18 +109,18 @@ fn query(b: &WorldBorderState, q: &serde_json::Value) -> Result<String, String> 
         "aabb" => flag(b.is_within_aabb(field(q, "x0")?, field(q, "z0")?, field(q, "x1")?, field(q, "z1")?)),
         "xz" => flag(b.is_within_xz(field(q, "x")?, field(q, "z")?)),
         "xzm" => flag(b.is_within_margin(field(q, "x")?, field(q, "z")?, field(q, "m")?)),
-        "clampb" => {
-            let p = b.clamp_to_bounds(int(q, "x")? as f64, int(q, "y")? as f64, int(q, "z")? as f64);
-            format!("{} {} {}", p.x, p.y, p.z)
-        }
-        "clampd" => {
-            let p = b.clamp_to_bounds(field(q, "x")?, field(q, "y")?, field(q, "z")?);
-            format!("{} {} {}", p.x, p.y, p.z)
-        }
-        "clampv" => {
-            let (x, z) = b.clamp_xz_to_bounds(field(q, "x")?, field(q, "z")?);
-            format!("{} {} {}", bits(x), bits(field(q, "y")?), bits(z))
-        }
+        "clampb" => match b.clamp_to_bounds_checked(int(q, "x")? as f64, int(q, "y")? as f64, int(q, "z")? as f64) {
+            Ok(p) => format!("{} {} {}", p.x, p.y, p.z),
+            Err(_) => clamp_invalid(b),
+        },
+        "clampd" => match b.clamp_to_bounds_checked(field(q, "x")?, field(q, "y")?, field(q, "z")?) {
+            Ok(p) => format!("{} {} {}", p.x, p.y, p.z),
+            Err(_) => clamp_invalid(b),
+        },
+        "clampv" => match b.clamp_xz_checked(field(q, "x")?, field(q, "z")?) {
+            Ok((x, z)) => format!("{} {} {}", bits(x), bits(field(q, "y")?), bits(z)),
+            Err(_) => clamp_invalid(b),
+        },
         "dist" => bits(b.distance_to(field(q, "x")?, field(q, "z")?)),
         "close" => {
             let (x, z, hw) = (field(q, "x")?, field(q, "z")?, field(q, "hw")?);

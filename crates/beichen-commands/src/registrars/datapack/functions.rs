@@ -29,6 +29,7 @@
 //! (`ExecuteCommand`); the quota comes from the
 //! `max_command_sequence_length` gamerule (`Commands`).
 
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -96,6 +97,7 @@ pub(crate) struct Chain {
     left: Cell<i64>,
     depth: Cell<u32>,
     pub(crate) stopped: Cell<bool>,
+    trace: RefCell<Option<FunctionTrace>>,
 }
 
 impl Chain {
@@ -133,7 +135,12 @@ impl ChainScope {
             }
             // `Math.max(1, gameRules.get(MAX_COMMAND_SEQUENCE_LENGTH))` (`Commands`).
             let limit = beichen_world::gamerules::get_int(&server.core().gamerules, "max_command_sequence_length").max(1);
-            let chain = Rc::new(Chain { left: Cell::new(limit), depth: Cell::new(0), stopped: Cell::new(false) });
+            let chain = Rc::new(Chain {
+                left: Cell::new(limit),
+                depth: Cell::new(0),
+                stopped: Cell::new(false),
+                trace: RefCell::new(None),
+            });
             *slot = Some(chain.clone());
             ChainScope { chain, owner: true }
         })
@@ -355,12 +362,14 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
     // Update the command parser's registry ids before parsing functions so
     // `/loot`, `/item modify`, and `execute if predicate` validate against the
     // newly reloaded registries.
-    dispatcher.set_parse_registries(crate::ParseRegistries::load(
-        &item_modifiers,
-        &predicates,
-        &loot_tables,
-    ));
-    let library = load_library_from_stack(&stack, dispatcher);
+    let mut parse = crate::ParseRegistries::load(&item_modifiers, &predicates, &loot_tables);
+    if !stack.is_empty() {
+        // A vanilla-only ID table cannot reject values from packs. Keep the
+        // static tables and let the active registry handlers resolve the rest.
+        parse.resources.retain(|&name, _| matches!(name,
+            "minecraft:attribute" | "minecraft:entity_type" | "minecraft:mob_effect"
+            | "minecraft:particle_type" | "minecraft:point_of_interest_type"));
+    }
     let dialogs: std::collections::HashMap<String, mc_nbt::Compound> =
         crate::enchantment_packs::collect_registry_json_from_stack(&stack, "dialog")
             .into_iter()
@@ -369,6 +378,9 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
                 _ => None,
             })
             .collect();
+    parse.dialogs.extend(dialogs.keys().cloned());
+    dispatcher.set_parse_registries(parse);
+    let library = load_library_from_stack(&stack, dispatcher);
 
     // P1-08: rebuild datapack advancement tree and remap loaded players by advancement id.
     let adv_tree = beichen_state::advancements::load_tree_from_stack(&stack);
@@ -458,6 +470,9 @@ impl Dispatcher {
         if chain.depth.get() >= MAX_DEPTH || !chain.charge() {
             return Ok(None);
         }
+        if let Some(trace) = chain.trace.borrow_mut().as_mut() {
+            trace.record(chain.depth.get(), "[F]", &f.id);
+        }
         chain.depth.set(chain.depth.get() + 1);
         let r = self.run_body(server, f, args, src, chain, out);
         chain.depth.set(chain.depth.get() - 1);
@@ -507,7 +522,9 @@ impl Dispatcher {
                     break;
                 }
                 let player = src.entity.filter(|e| server.players().players.contains_key(e));
-                let (_result, ret) = self.run_parsed(server, player, src, text, parsed, out);
+                chain.trace_command(text);
+                let (result, ret) = self.run_parsed(server, player, src, text, parsed, out);
+                chain.trace_result(ret.or(result));
                 if let Some(ret) = ret {
                     return Ok(Some(ret));
                 }
@@ -525,7 +542,10 @@ impl Dispatcher {
                 if !chain.charge() {
                     break;
                 }
-                if let Some(ret) = self.run_line(server, src, text, out).ret {
+                chain.trace_command(text);
+                let outcome = self.run_line(server, src, text, out);
+                chain.trace_result(outcome.ret.or(outcome.result));
+                if let Some(ret) = outcome.ret {
                     return Ok(Some(ret));
                 }
             }
@@ -643,9 +663,126 @@ const GAMEMASTERS: u8 = 2;
 
 pub fn register(d: &mut Dispatcher) {
     register_function(d);
+    register_debug(d);
     register_return(d);
     register_schedule(d);
     register_reload(d);
+}
+
+/// Trace the real command chain, including nested functions and early returns.
+/// Never hold the trace borrow across dispatch, which can reenter this chain.
+struct FunctionTrace {
+    file: BufWriter<std::fs::File>,
+    commands: i32,
+    failed: bool,
+}
+
+impl FunctionTrace {
+    fn record(&mut self, depth: u32, kind: &str, value: &impl std::fmt::Display) {
+        if !self.failed {
+            self.failed = writeln!(self.file, "{:width$}{kind} {value}", "", width = depth as usize * 2).is_err();
+        }
+    }
+}
+
+impl Chain {
+    fn trace_command(&self, text: &str) {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            trace.commands += 1;
+            trace.record(self.depth.get(), "[C]", &text);
+        }
+    }
+
+    fn trace_result(&self, result: Option<(bool, i32)>) {
+        if let Some(trace) = self.trace.borrow_mut().as_mut() {
+            let (ok, value) = result.unwrap_or((true, 1));
+            trace.record(self.depth.get(), if ok { "[R]" } else { "[E]" }, &value);
+        }
+    }
+}
+
+fn debug_file(ctx: &CommandCtx, prefix: &str) -> std::io::Result<(String, std::fs::File)> {
+    let world = &ctx.server.core().config.world_dir;
+    let dir = world.parent().unwrap_or(world).join("debug");
+    std::fs::create_dir_all(&dir)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let name = format!("{prefix}-{}.txt", now.as_nanos());
+    let file = std::fs::File::create_new(dir.join(&name))?;
+    Ok((name, file))
+}
+
+fn register_debug(d: &mut Dispatcher) {
+    const ADMIN: u8 = 3;
+    let root = d.literal("debug");
+    d.require(root, ADMIN);
+    let start = d.child(root, NodeKind::Literal("start".into()), ADMIN);
+    d.on(start, ADMIN, |ctx| {
+        if !ctx.server.services_mut().tick_profile.start_debug() {
+            return Err(lang_msg("commands.debug.alreadyRunning", &[]));
+        }
+        player_cmds::send_success(ctx, mc_protocol::text::Text::literal(lang_msg("commands.debug.started", &[])));
+        ctx.result = Some((true, 0));
+        Ok(())
+    });
+    let stop = d.child(root, NodeKind::Literal("stop".into()), ADMIN);
+    d.on(stop, ADMIN, |ctx| {
+        let (seconds, ticks, report) = ctx.server.services_mut().tick_profile.stop_debug()
+            .ok_or_else(|| lang_msg("commands.debug.notRunning", &[]))?;
+        let (_, mut file) = debug_file(ctx, "profile-results").map_err(|e| e.to_string())?;
+        file.write_all(report.as_bytes()).map_err(|e| e.to_string())?;
+        let tps = if seconds > 0.0 { ticks as f64 / seconds } else { 0.0 };
+        let reply = lang_msg("commands.debug.stopped", &[
+            &format!("{seconds:.2}"), &ticks.to_string(), &format!("{tps:.2}"),
+        ]);
+        player_cmds::send_success(ctx, mc_protocol::text::Text::literal(reply));
+        ctx.result = Some((true, tps as i32));
+        Ok(())
+    });
+    let function = d.child(root, NodeKind::Literal("function".into()), ADMIN);
+    d.restrict(function);
+    let name = d.child(function, NodeKind::Argument { name: "name".into(), arg: ArgumentKind::Function }, ADMIN);
+    d.ask_server(name);
+    d.on(name, ADMIN, debug_function);
+}
+
+fn debug_function(ctx: &mut CommandCtx) -> Result<(), String> {
+    let d = ctx.dispatcher.ok_or_else(|| crate::UNKNOWN_COMMAND.to_string())?;
+    if d.return_run.is_some_and(|rr| ctx.parsed.path.iter().any(|(i, _)| *i == rr)) {
+        return Err(lang_msg("commands.debug.function.noReturnRun", &[]));
+    }
+    let scope = ChainScope::enter(ctx.server);
+    if scope.chain.depth.get() > 0 || scope.chain.trace.borrow().is_some() {
+        return Err(lang_msg("commands.debug.function.noRecursion", &[]));
+    }
+    let name = parse_fn_name(&ctx.parsed.args[0])?;
+    let ids = resolve_fn_ids(ctx.server, &name)?;
+    if ids.is_empty() {
+        return Err(lang_msg("commands.function.scheduled.no_functions", &[&name.display()]));
+    }
+    let src = sender_of(ctx);
+    let failed = || lang_msg("commands.debug.function.traceFailed", &[]);
+    let (filename, file) = debug_file(ctx, "debug-trace").map_err(|_| failed())?;
+    scope.chain.trace.replace(Some(FunctionTrace { file: BufWriter::new(file), commands: 0, failed: false }));
+    let result = ids.iter().try_for_each(|id| {
+        let f = ctx.server.core().functions.get(id).ok_or_else(failed)?;
+        d.call_function(ctx.server, &f, None, &src, &scope.chain, &mut ctx.output)
+            .map(|_| ())
+            .map_err(|e| lang_msg("commands.function.instantiationFailure", &[&id.to_string(), &e]))
+    });
+    let mut trace = scope.chain.trace.take().ok_or_else(failed)?;
+    result?;
+    if trace.failed || trace.file.flush().is_err() {
+        return Err(failed());
+    }
+    let count = trace.commands.to_string();
+    let reply = if ids.len() == 1 {
+        lang_msg("commands.debug.function.success.single", &[&count, &ids[0].to_string(), &filename])
+    } else {
+        lang_msg("commands.debug.function.success.multiple", &[&count, &ids.len().to_string(), &filename])
+    };
+    player_cmds::send_success(ctx, mc_protocol::text::Text::literal(reply));
+    ctx.result = Some((true, trace.commands));
+    Ok(())
 }
 
 /// `/function` (`FunctionCommand`).
@@ -1041,7 +1178,7 @@ fn register_schedule(d: &mut Dispatcher) {
     let clear = d.child(root, NodeKind::Literal("clear".into()), GAMEMASTERS);
     let target = d.child(
         clear,
-        NodeKind::Argument { name: "function".into(), arg: ArgumentKind::Word },
+        NodeKind::Argument { name: "function".into(), arg: ArgumentKind::ScheduledEvent },
         GAMEMASTERS,
     );
     // `ScheduleCommand.SUGGEST_SCHEDULE` (`ScheduleCommand`): the queued event ids.

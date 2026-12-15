@@ -99,8 +99,9 @@ pub fn run_case(stage: &mut Stage, case: &Value) -> Result<String, String> {
                 srv.tp(name, f64_of(p, "x")?, f64_of(p, "y")?, f64_of(p, "z")?);
                 let sneak = flag(p, "sneak")?;
                 let pumpkin = flag(p, "pumpkin")?;
+                let eid = srv.eid(name);
+                srv.server.set_gamemode(eid, GAMEMODE_SURVIVAL);
                 let player = srv.player_mut(name);
-                player.gamemode = GAMEMODE_SURVIVAL;
                 player.dead = false;
                 player.health = 20.0;
                 player.y_rot = f64_of(p, "yaw")? as f32;
@@ -114,7 +115,10 @@ pub fn run_case(stage: &mut Stage, case: &Value) -> Result<String, String> {
                     srv.player_mut(name).inventory.slots.swap(5, slot);
                 }
             }
-            None => srv.player_mut(name).gamemode = GAMEMODE_SPECTATOR,
+            None => {
+                let eid = srv.eid(name);
+                srv.server.set_gamemode(eid, GAMEMODE_SPECTATOR);
+            }
         }
     }
     let enderman = srv.summon_eid("minecraft:enderman", ENDERMAN_AT.0, ENDERMAN_AT.1, ENDERMAN_AT.2, "{}");
@@ -136,7 +140,8 @@ pub fn run_case(stage: &mut Stage, case: &Value) -> Result<String, String> {
                 srv.player_mut(name).inventory.slots.swap(5, slot);
             }
             if p.get("creative_tick").and_then(Value::as_i64) == Some(t as i64) {
-                srv.player_mut(name).gamemode = GAMEMODE_CREATIVE;
+                let eid = srv.eid(name);
+                srv.server.set_gamemode(eid, GAMEMODE_CREATIVE);
             }
             if p.get("die_tick").and_then(Value::as_i64) == Some(t as i64) {
                 let player = srv.player_mut(name);

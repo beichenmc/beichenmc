@@ -110,6 +110,10 @@ pub enum Values {
     Templates,
     /// `datapack enable|disable <name>`: the pack names (`enabled` for the `after`/`before` positions).
     Datapacks { enabled: bool },
+    /// `/plugin load|reload|unload <name>`: for `load`, the artifact stems in the
+    /// plugins dir the admin op resolves; for `reload`/`unload`, the loaded WASM
+    /// plugin names.
+    PluginNames,
     /// `/tag <targets> remove <name>` (`TagCommand`): the tags the parsed targets carry.
     EntityTags,
     /// `/attribute … modifier remove|value get <id>` (`AttributeCommand`): the parsed target's
@@ -129,6 +133,8 @@ pub enum Values {
     /// `minecraft:item_slots` / `minecraft:slot_source` (`ItemSlotsArgument`/`SlotSourceArgument`): the slot
     /// range names.
     ItemSlots,
+    /// `minecraft:item_slot` (`SlotArgument`): the single-slot names (`SlotRanges` without the `*` groups).
+    ItemSlotNames,
     /// `minecraft:slot_source` (`SlotSourceArgument.listSuggestions`, `SlotSourceArgument`): the
     /// `SlotRanges` names (`SlotRanges.allNames`), then the `slot_source` registry ids.
     SlotSources,
@@ -165,7 +171,11 @@ impl Values {
             ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne => Values::Players,
             ArgumentKind::Gamemode => Values::Gamemode,
             ArgumentKind::Bool => Values::Fixed(&["false", "true"]),
-            ArgumentKind::NbtTag | ArgumentKind::NbtCompound => Values::Snbt,
+            // `NbtTagArgument` offers the SNBT grammar's expected characters; `CompoundTagArgument`
+            // (`nbt_compound_tag`) carries no provider. The text-component arguments
+            // (`minecraft:component` / `minecraft:style`) offer the same grammar's expected
+            // characters (`ComponentArgument` / `StyleArgument`).
+            ArgumentKind::NbtTag | ArgumentKind::Component | ArgumentKind::Style => Values::Snbt,
             // `ResourceArgument`/`ResourceKeyArgument`: elements only.
             ArgumentKind::Resource { registry } | ArgumentKind::ResourceKey { registry } => {
                 Values::Registry { registry, tags: false }
@@ -187,10 +197,16 @@ impl Values {
             ArgumentKind::ContextIntProvider => Values::Registry { registry: "minecraft:context_int_provider", tags: false },
             ArgumentKind::Dialog => Values::Dialogs,
             ArgumentKind::SwingAnimation => Values::SwingAnimation,
+            // `FeatureArgument` (`ResourceOrIdArgument` over `minecraft:worldgen/feature`): elements only.
+            ArgumentKind::Feature => Values::Registry { registry: "minecraft:worldgen/feature", tags: false },
+            ArgumentKind::TemplateMirror => Values::Fixed(&["none", "left_right", "front_back"]),
+            ArgumentKind::TemplateRotation => Values::Fixed(&["none", "clockwise_90", "180", "counterclockwise_90"]),
+            // `HexColorArgument.listSuggestions`: the two example widths, prefix-matched.
+            ArgumentKind::HexColor => Values::Fixed(&["F00", "FF0000"]),
             ArgumentKind::Time { .. } => Values::TimeUnits,
             ArgumentKind::Vec3 | ArgumentKind::BlockPos => Values::Coordinates { two_d: false },
             ArgumentKind::Vec2 | ArgumentKind::ColumnPos => Values::Coordinates { two_d: true },
-            ArgumentKind::ItemSlot => Values::ItemSlots,
+            ArgumentKind::ItemSlot => Values::ItemSlotNames,
             ArgumentKind::SlotSource => Values::SlotSources,
             // `BlockStateArgument` (`fillSuggestions(…, false, …)`) and `BlockPredicateArgument` (`…, true, true`).
             ArgumentKind::BlockState => Values::BlockIds { tags: false },
@@ -269,20 +285,26 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
     // Context-dependent providers read the parsed prefix (`/advancement … only <advancement> <criterion>`,
     // `/attribute <target> <attribute> modifier remove <id>`); a partial line parses as far as it can.
     let parsed = server.commands().parse_source(line, src);
-    // A line that does not parse and ends in two or more separators completes nothing: Brigadier's reader is left on the
-    // second separator, and the suggestions start at the root with no command name matching it (`clear  `, `tick step  `).
-    if !parsed.as_ref().is_some_and(|p| p.ok) && line.len() - line.trim_end().len() >= 2 {
-        return Some(CommandSuggestions { id, start: 0, length: 0, suggestions: Vec::new() });
-    }
     // `CommandContextBuilder.findSuggestionContext`: the suggestion parent is the node *before* the one
     // whose token holds the cursor, so a finished argument still completes through its own provider -
     // `time query minecraft:mo` lists `minecraft:moon` - while a finished literal, whose children are the
     // same typed text, yields the empty list (`advancement grant @s everything`).
     let (parent, start) = match parsed.as_ref().filter(|p| p.ok) {
-        Some(p) => suggestion_context(server.commands(), line, &p.path, src),
+        Some(p) => suggestion_context(server.commands(), line, &p.path),
         None => cursor_parent(server.commands(), line, src),
     };
     let remaining = &line[start..];
+    // A second separator usually stops the reader at an empty argument.
+    // Component predicates consume their own leading whitespace and can
+    // still suggest items, tags and the wildcard at the cursor.
+    if !parsed.as_ref().is_some_and(|p| p.ok)
+        && line.len() - line.trim_end().len() >= 2
+        && !server.commands().nodes[parent].children.iter().any(|&i| matches!(
+            server.commands().nodes[i].kind, NodeKind::Argument { arg: ArgumentKind::ItemPredicate, .. }
+        ))
+    {
+        return Some(CommandSuggestions { id, start: 0, length: 0, suggestions: Vec::new() });
+    }
 
     let viewer = src.entity.and_then(|eid| server.players().players.get(&eid));
     if let (Some(viewer), Some(parsed)) = (viewer, &parsed) {
@@ -292,6 +314,8 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
     }
 
     let mut out: Vec<String> = Vec::new();
+    // The texts a summonable-entity provider offered carry the entity-type tooltip (see the reply below).
+    let mut summonable_texts: std::collections::HashSet<String> = std::collections::HashSet::new();
     // `Suggestions.merge` (`CommandDispatcher.getCompletionSuggestions`): the first provider that answers
     // decides the reply's range, every provider's texts are concatenated.
     let mut first_start: Option<usize> = None;
@@ -309,6 +333,9 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
             NodeKind::Literal(name) => {
                 // `LiteralCommandNode.listSuggestions`: `literal.startsWith(remainingLowerCase)`; the builder then
                 // drops a text equal to what is typed (`SuggestionsBuilder.suggest`: `text.equals(remaining)`).
+                // (Experiment-gated rules such as `max_minecart_speed` need no filtering here: the
+                // registrar never builds their literal — see `EXPERIMENT_GATED_RULES` in
+                // `beichen_world::gamerules`, consulted by the `/gamerule` registrar.)
                 if crate::parser::starts_with_ignore_case_unicode(name, remaining) && name != remaining {
                     child_out.push(name.clone());
                 }
@@ -319,7 +346,20 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
                     .suggest
                     .clone()
                     .or_else(|| child.suggestion.as_ref().and_then(|s| Values::from_wire_id(&s.to_string())))
-                    .unwrap_or_else(|| Values::for_argument(arg));
+                    .unwrap_or_else(|| {
+                        // `GameProfileArgument` / `ObjectiveArgument` nodes vanilla declares with
+                        // `.suggests(SuggestionProviders.ASK_SERVER)` (`/op`, `/deop`, `/pardon`,
+                        // whitelist add/remove, scoreboard enable's objective): the server-side
+                        // `customSuggestion` answers nothing (the client resolves the names
+                        // itself), so the argument type's own list is not offered either.
+                        if matches!(arg, ArgumentKind::GameProfile | ArgumentKind::Objective)
+                            && child.suggestion.as_ref().is_some_and(|s| s.to_string() == "minecraft:ask_server")
+                        {
+                            Values::None
+                        } else {
+                            Values::for_argument(arg)
+                        }
+                    });
                 // `/time … query <timeline>`: `minecraft:resource` over the `timeline` registry is served by
                 // `TimeCommand.suggestTimelines` (`TimeCommand`), which narrows the registry to
                 // the clock the command reads.
@@ -329,7 +369,12 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
                     }
                     other => other,
                 };
-                collect(server, values, remaining, start, parsed.as_ref(), src, &mut child_out)
+                let summonable = matches!(values, Values::SummonableEntities);
+                let offset = collect(server, values, remaining, start, &line[..start], parsed.as_ref(), src, &mut child_out);
+                if summonable {
+                    summonable_texts.extend(child_out.iter().cloned());
+                }
+                offset
             }
         };
         if child_out.is_empty() {
@@ -341,7 +386,7 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
         for text in child_out {
             // `SuggestionsBuilder.suggestAt` never offers a text equal to the whole remaining input:
             // completing `everything`/`minecraft:<id>` to itself is nothing to tab out.
-            if text != remaining {
+            if text != &line[child_start..] {
                 push_unique(&mut out, text);
             }
         }
@@ -360,7 +405,17 @@ fn suggest_source_dyn(server: &dyn CommandHost, command: &str, id: i32, src: &co
         id,
         start: start_u16,
         length: length_u16,
-        suggestions: out.into_iter().map(|text| CommandSuggestionEntry { tooltip: selector_tooltip(&text), text }).collect(),
+        suggestions: out
+            .into_iter()
+            .map(|text| {
+                let tooltip = selector_tooltip(&text).or_else(|| {
+                    summonable_texts
+                        .contains(&text)
+                        .then(|| Text::translatable(format!("entity.{}", text.replace(':', "."))))
+                });
+                CommandSuggestionEntry { tooltip, text }
+            })
+            .collect(),
     })
 }
 
@@ -382,8 +437,42 @@ pub fn utf16_suggestion_span(line: &str, start_byte: usize, slash_utf16: i32) ->
 /// `EntitySelectorParser`): each selector text names its own translation key. The selector texts
 /// only come from that provider, so the tooltip follows the text.
 fn selector_tooltip(text: &str) -> Option<Text> {
-    SELECTOR_TOOLTIPS.iter().find(|(sel, _)| *sel == text).map(|(_, key)| Text::translatable(*key))
+    if let Some((_, key)) = SELECTOR_TOOLTIPS.iter().find(|(sel, _)| *sel == text) {
+        return Some(Text::translatable(*key));
+    }
+    // The selector options' tooltips (`EntitySelectorParser.fillSuggestions`): the English text the
+    // option's translation key renders to.
+    SELECTOR_OPTION_TOOLTIPS
+        .iter()
+        .find(|(opt, _)| *opt == text)
+        .map(|(_, tip)| Text::literal(*tip))
 }
+
+/// The selector options and the tooltips vanilla attaches to them
+/// (`EntitySelectorParser.fillSelectorOptionSuggestions` / `EntitySelectorOptions`, en_us text).
+const SELECTOR_OPTION_TOOLTIPS: [(&str, &str); 21] = [
+    ("advancements=", "Players with advancements"),
+    ("distance=", "Distance to entity"),
+    ("dx=", "Entities between x and x + dx"),
+    ("dy=", "Entities between y and y + dy"),
+    ("dz=", "Entities between z and z + dz"),
+    ("gamemode=", "Players with game mode"),
+    ("level=", "Experience level"),
+    ("limit=", "Maximum number of entities to return"),
+    ("name=", "Entity name"),
+    ("nbt=", "Entities with NBT"),
+    ("predicate=", "Custom predicate"),
+    ("scores=", "Entities with scores"),
+    ("sort=", "Sort the entities"),
+    ("tag=", "Entities with tag"),
+    ("team=", "Entities on team"),
+    ("type=", "Entities of type"),
+    ("x=", "x position"),
+    ("x_rotation=", "Entity's x rotation"),
+    ("y=", "y position"),
+    ("y_rotation=", "Entity's y rotation"),
+    ("z=", "z position"),
+];
 
 /// The six entity selectors and the translation key of each one's tooltip, in the order vanilla suggests them
 /// (`EntitySelectorParser.fillSelectorSuggestions`, `EntitySelectorParser`).
@@ -415,67 +504,56 @@ fn token_span(line: &str) -> (usize, usize) {
     }
 }
 
-/// The node the cursor completes from and the byte offset where its value starts
-/// (`CommandContextBuilder.findSuggestionContext`): walk the *complete* tokens (literals by name, arguments
-/// by their token width), following redirect targets (`/tp` -> `teleport`), and stop at the first token
-/// whose node cannot be resolved — the cursor then sits on that node's boundary.
-/// Horizon's `Context.suggestion_context` (horizon-command): for a fully parsed line, walk the parsed
-/// nodes; the suggestion parent is the node *before* the one whose consumed range holds the cursor, and
-/// `start` is that range's start. Past the end of the input the parent is the last parsed node and the
-/// partial text is empty (`cursor` > last range end). Node ranges come from each child's real extent
-/// (`Dispatcher::child_extent`), so a multi-token argument holds the cursor inside its own range and its
-/// provider completes it.
-fn suggestion_context(cmds: &command::Dispatcher, line: &str, path: &[(usize, String)], src: &command::ParseSource) -> (usize, usize) {
-    if path.is_empty() {
-        return (0, 0);
-    }
-    let cursor = line.len();
-    // Byte offset of each token's start.
-    let mut token_offsets: Vec<usize> = Vec::new();
-    let mut in_token = false;
-    for (i, ch) in line.char_indices() {
-        let ws = ch.is_whitespace();
-        if !ws && !in_token {
-            token_offsets.push(i);
+/// A successful parse consumes the line. Complete the last node through
+/// its parent, without parsing the prefix a second time. Ordinary captures
+/// join their tokens with single spaces; a greedy tail can be only spaces.
+fn suggestion_context(cmds: &command::Dispatcher, line: &str, path: &[(usize, String)]) -> (usize, usize) {
+    let Some(((last, text), prefix)) = path.split_last() else { return (0, 0) };
+    let parent = prefix.last().map_or(0, |&(n, _)| follow_redirects(cmds, n));
+    let start = match &cmds.nodes[*last].kind {
+        NodeKind::Literal(name) => line.len() - name.len(),
+        NodeKind::Argument { .. } if text.trim().is_empty() => line.len() - text.len(),
+        NodeKind::Argument { .. } => {
+            let count = text.split_whitespace().count();
+            let first = line.split_whitespace().nth_back(count - 1).expect("parsed argument");
+            crate::parser::offset_in(line, first)
         }
-        in_token = !ws;
-    }
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let mut prev: usize = 0;
-    let mut last = (0usize, 0usize, 0usize); // (node, start, end)
-    let mut k = 0usize; // token index
-    for &(n, _) in path {
-        let e = cmds.child_extent(line, n, &tokens[k..], src).unwrap_or(1);
-        let s = token_offsets.get(k).copied().unwrap_or(line.len());
-        let end_token = k + e;
-        let e_bytes = if end_token >= token_offsets.len() {
-            line.len()
-        } else {
-            let next_start = token_offsets[end_token];
-            line[..next_start].trim_end().len()
-        };
-        if s <= cursor && cursor <= e_bytes {
-            return (follow_redirects(cmds, prev), s);
-        }
-        last = (n, s, e_bytes);
-        prev = n;
-        k = end_token;
-    }
-    (follow_redirects(cmds, last.0), last.2 + 1)
+    };
+    (parent, start)
 }
 
 fn cursor_parent(cmds: &command::Dispatcher, line: &str, src: &command::ParseSource) -> (usize, usize) {
     // The typed text is the part after the last separator; the complete tokens before it are walked.
+    // Brigadier's separator is a single space: a tab is ordinary text inside the token being
+    // typed (`time\tset …` never leaves the root literal), and a second space is itself the
+    // empty text the next argument reads (`… add word  x` reads the criteria at the second
+    // space, so the typed text from there is ` x`, which no criterion prefixes). Splitting on
+    // any whitespace run would collapse both into the following token.
     let partial_start = line.rfind(' ').map_or(0, |i| i + 1);
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    let complete = if line.is_empty() || line.ends_with(' ') { tokens.len() } else { tokens.len().saturating_sub(1) };
-    // Each token's byte offset in `line`.
+    let tokens: Vec<&str> = line.split(' ').collect();
+    // The last token is the partial text being typed — empty when the line ends in a
+    // separator — never a complete token: counting it would let a grammar that reads
+    // the empty text (a word, a greedy string) swallow the trailing separator and
+    // descend one node too far, so `pregen world `, `… only <advancement> ` and
+    // `pregen start world ` complete their *next* argument through its parent, not
+    // through the node past it. A run of trailing separators is the same boundary at
+    // its first separator: the empty tokens between them are not argument texts
+    // either (Brigadier consumes one separator before the next node; the caller
+    // answers nothing for two or more, the item-predicate parser excepted, which
+    // skips its own leading whitespace and still offers at the cursor). An empty
+    // token followed by typed text (`… add word  x`) is a complete token and stays.
+    let mut complete = tokens.len().saturating_sub(1);
+    if line.ends_with(' ') {
+        while complete > 0 && tokens[complete - 1].is_empty() {
+            complete -= 1;
+        }
+    }
+    // Each token's byte offset in `line` (an empty token between two spaces starts at the second).
     let mut offsets = Vec::with_capacity(tokens.len());
     let mut from = 0usize;
     for tok in &tokens {
-        let at = from + line[from..].find(tok).unwrap_or(0);
-        offsets.push(at);
-        from = at + tok.len();
+        offsets.push(from);
+        from += tok.len() + 1;
     }
 
     let mut node = 0usize;
@@ -540,6 +618,7 @@ fn collect(
     values: Values,
     remaining: &str,
     start: usize,
+    head: &str,
     parsed: Option<&Parsed>,
     src: &command::ParseSource,
     out: &mut Vec<String>,
@@ -547,12 +626,32 @@ fn collect(
     match values {
         Values::None | Values::Literals => {}
         Values::Players => {
-            // A complete selector (`@s`, no `[` yet) leaves the parser on `suggestOpenOptions`, which offers the
-            // bracket at the reader's cursor, past the selector (`EntitySelectorParser`).
-            // The bracket is the whole reply: the selector itself is not offered back at its own text.
-            if src.selectors && SELECTOR_TOOLTIPS.iter().any(|(sel, _)| *sel == remaining) {
+            // A complete selector (`@s` with no `[` yet) leaves the parser on `suggestOpenOptions`, which offers the
+            // bracket just past the selector (`EntitySelectorParser`): the bracket is the whole reply, at the
+            // offset after the two selector characters, whatever follows — a separator and the next argument
+            // when the parse stopped at this selector, trailing junk, or the line's end.
+            if src.selectors
+                && remaining.len() >= 2
+                && remaining.starts_with('@')
+                && "aepnrs".contains(remaining[1..].chars().next().unwrap_or(' '))
+                && remaining.chars().nth(2).is_none_or(|c| c != '[')
+            {
                 out.push("[".to_string());
-                return start + remaining.len();
+                return start + 2;
+            }
+            // `EntitySelectorParser.fillSuggestions` over the typed selector: an opened `[` completes
+            // its options, an unknown type character (`@x`, `@E`) offers all six selector prefixes.
+            if src.selectors && remaining.contains('[') {
+                return selector_options_suggestions(server, remaining, start, out);
+            }
+            if src.selectors
+                && remaining.starts_with('@')
+                && remaining.len() >= 2
+                && !"aepnrs".contains(remaining[1..].chars().next().unwrap_or(' '))
+            {
+                for (sel, _) in SELECTOR_TOOLTIPS {
+                    push_unique(out, sel.to_string());
+                }
             }
             // `EntitySelectorParser.fillSelectorSuggestions` under `allowSelectors` (`EntityArgument.listSuggestions`
             // passes `COMMANDS_ENTITY_SELECTORS`, `EntityArgument`), then the online names
@@ -584,7 +683,8 @@ fn collect(
             }
         }
         Values::Registry { registry, tags } => {
-            if tags {
+            // Empty input offers both tags and elements; a bare prefix matches only elements.
+            if tags && (remaining.is_empty() || remaining.starts_with('#')) {
                 for tag in registry_tags(registry) {
                     let text = format!("#{tag}");
                     if matches_prefix(remaining, &text) {
@@ -703,15 +803,20 @@ fn collect(
             }
         }
         Values::TimeUnits => {
+            // A second separator before the token (`time set  1`): the argument reads the empty
+            // text at that separator, and `readFloat` on it fails, so nothing is offered.
+            if head.ends_with("  ") {
+                return start;
+            }
             // `TimeArgument.listSuggestions`: the units are suggested at the offset *after* the
-            // number, so the wire carries `d`/`s`/`t`/`` with `start = number end`, not `100d`.
+            // number, so the reply's range is the number's end, not the token start (`100d` is never
+            // suggested whole). The empty unit text equals the remaining text at that offset, so the
+            // builder drops it: only `d`/`s`/`t` survive. `UNITS` is a `HashMap` in vanilla; the order
+            // the oracle sends is `d`, `s`, `t`.
             let Some(digits) = time_number_len(remaining) else {
                 return start;
             };
-            // `TimeArgument.listSuggestions` suggests the units at `builder.createOffset(start + cursor)` —
-            // the offset AFTER the number — so the reply's range is the number's end, not the token start.
-            // `UNITS` is a `HashMap` in vanilla; the order the oracle sends is `d`, `s`, `t`, ``.
-            for unit in ["d", "s", "t", ""] {
+            for unit in ["d", "s", "t"] {
                 push_unique(out, unit.to_string());
             }
             return start + digits;
@@ -738,24 +843,39 @@ fn collect(
             }
         }
         Values::Coordinates { two_d } => {
-            let local = remaining.starts_with('^');
-            let (cx, cy, cz) = if local { ("^", "^", "^") } else { ("~", "~", "~") };
-            if two_d {
-                if remaining.is_empty() {
-                    push_if(out, remaining, cx);
-                    push_if(out, remaining, &format!("{cx} {cz}"));
-                } else if !remaining.contains(' ') {
-                    push_if(out, remaining, &format!("{remaining} {cz}"));
+            // `SharedSuggestionProvider.suggestCoordinates`: continuations are built only over a
+            // coordinate the reader can read so far — a bare `~`/`^` or a number (optionally `~`/`^`-
+            // prefixed), one per component already typed. A word that is not a coordinate (`extra`,
+            // `@s`, `~-`) offers nothing; a trailing separator leaves the typed coordinates standing.
+            fn coord_ok(part: &str) -> bool {
+                if part == "~" || part == "^" {
+                    return true;
                 }
-            } else if remaining.is_empty() {
-                push_if(out, remaining, cx);
-                push_if(out, remaining, &format!("{cx} {cy}"));
-                push_if(out, remaining, &format!("{cx} {cy} {cz}"));
-            } else if !remaining.contains(' ') {
-                push_if(out, remaining, &format!("{remaining} {cy}"));
-                push_if(out, remaining, &format!("{remaining} {cy} {cz}"));
-            } else if remaining.matches(' ').count() == 1 {
-                push_if(out, remaining, &format!("{remaining} {cz}"));
+                let rest = part.strip_prefix('~').or_else(|| part.strip_prefix('^')).unwrap_or(part);
+                rest.parse::<f64>().is_ok()
+            }
+            let rem = remaining.trim_end();
+            let parts: Vec<&str> = rem.split_whitespace().collect();
+            let local = rem.starts_with('^');
+            let (cx, cy, cz) = if local { ("^", "^", "^") } else { ("~", "~", "~") };
+            if parts.iter().all(|p| coord_ok(p)) {
+                if two_d {
+                    if parts.is_empty() {
+                        push_if(out, remaining, cx);
+                        push_if(out, remaining, &format!("{cx} {cz}"));
+                    } else if parts.len() == 1 {
+                        push_if(out, remaining, &format!("{rem} {cz}"));
+                    }
+                } else if parts.is_empty() {
+                    push_if(out, remaining, cx);
+                    push_if(out, remaining, &format!("{cx} {cy}"));
+                    push_if(out, remaining, &format!("{cx} {cy} {cz}"));
+                } else if parts.len() == 1 {
+                    push_if(out, remaining, &format!("{rem} {cy}"));
+                    push_if(out, remaining, &format!("{rem} {cy} {cz}"));
+                } else if parts.len() == 2 {
+                    push_if(out, remaining, &format!("{rem} {cz}"));
+                }
             }
         }
         Values::Bossbars => {
@@ -811,8 +931,23 @@ fn collect(
             }
         }
         Values::Templates => {
-            // `StructureTemplateManager.listTemplates` — the level's template directory; a server without
-            // one (ours, and the vanilla oracle with no datapack templates) suggests nothing.
+            // `StructureTemplateManager.listTemplates` (`PlaceCommand.SUGGEST_TEMPLATES`): every
+            // template id the level's manager knows — the embedded assets, plus the pack `.nbt`
+            // templates of each level's registry set.
+            for level in &server.worlds().levels {
+                for id in mc_worldgen::structure::assets::structure_nbt_ids() {
+                    if matches_prefix(remaining, id) {
+                        push_unique(out, id.to_string());
+                    }
+                }
+                if let Some(set) = level.worldgen_data.set() {
+                    for id in set.template_ids() {
+                        if matches_prefix(remaining, &id) {
+                            push_unique(out, id);
+                        }
+                    }
+                }
+            }
         }
         Values::Datapacks { enabled } => {
             let world_dir = &server.core().config.world_dir;
@@ -827,6 +962,45 @@ fn collect(
                     push_unique(out, name);
                 }
             }
+            // The builtin `vanilla` pack is no directory in the world: it is always available and
+            // enabled by default (`ServerPacksSource`), so the enabled positions offer it too.
+            if enabled && matches_prefix(remaining, "vanilla") {
+                push_unique(out, "vanilla".to_string());
+            }
+        }
+        Values::PluginNames => {
+            // `/plugin load <name>` resolves an artifact stem in the plugins dir
+            // (`admin_load`: `<stem>.cwasm`|`<stem>.wasm` there); `/plugin
+            // reload|unload <name>` resolve through the loaded set
+            // (`admin_reload`/`admin_unload`: the host's canonical loaded name).
+            if src.op < 4 {
+                return start;
+            }
+            if head.split_whitespace().next_back() == Some("load") {
+                let dir = server.core().config.plugins_dir.as_deref().unwrap_or(std::path::Path::new("plugins"));
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !matches!(path.extension().and_then(|s| s.to_str()), Some("wasm" | "cwasm")) {
+                            continue;
+                        }
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+                        if matches_prefix(remaining, stem) && !stem.starts_with('.') && !stem.contains("..")
+                            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                            && path.is_file() && !out.iter().any(|name| name.eq_ignore_ascii_case(stem))
+                        {
+                            out.push(stem.to_owned());
+                        }
+                    }
+                }
+            } else if let Some(game) = server.services().game.as_deref() {
+                // This list includes manifests that do not declare a version.
+                for (name, _) in game.profiler_plugin_files() {
+                    if !name.starts_with("native:") && matches_prefix(remaining, &name) {
+                        push_unique(out, name);
+                    }
+                }
+            }
         }
         Values::EntityTags => {
             let _ = parsed;
@@ -837,16 +1011,22 @@ fn collect(
             // `AttributeCommand.getAttributeModifiers`: the target's modifier ids.
         }
         Values::AdvancementCriteria => {
-            // `AdvancementCommands`: the parsed advancement's criterion names, the keys of its `criteria`.
-            // `only <advancement> <criterion>` parses the advancement as the second captured argument (after the targets).
-            let Some(p) = parsed else { return start };
-            let Some(adv) = p.args.get(1) else { return start };
-            let id = if adv.contains(':') { adv.clone() } else { format!("minecraft:{adv}") };
-            let Some((_, json)) = mc_advancements::ADVANCEMENTS.iter().find(|(name, _)| *name == id) else {
-                return start;
+            // `AdvancementCommands`: the parsed advancement's criterion names, read from the live
+            // (datapack-overlaid) advancement tree, so datapack advancements and criteria complete too.
+            // `only <advancement> <criterion>` parses the advancement as the second captured argument
+            // (after the targets); a trailing separator leaves the whole line unparsed, so the typed
+            // head's last token (the advancement id, right before the criterion slot) is the fallback.
+            let adv = match parsed.and_then(|p| p.args.get(1)) {
+                Some(adv) => adv.clone(),
+                None => match head.split_whitespace().last() {
+                    Some(token) => token.to_string(),
+                    None => return start,
+                },
             };
-            let Ok(advancement) = serde_json::from_str::<serde_json::Value>(json) else { return start };
-            for name in advancement["criteria"].as_object().into_iter().flat_map(|criteria| criteria.keys()) {
+            let id = if adv.contains(':') { adv } else { format!("minecraft:{adv}") };
+            let tree = beichen_state::advancements::tree();
+            let Some(idx) = tree.index_of(&id) else { return start };
+            for (name, _) in &tree.node(idx).triggers {
                 if matches_prefix(remaining, name) {
                     push_unique(out, name.clone());
                 }
@@ -869,6 +1049,15 @@ fn collect(
                 push_if(out, remaining, v);
             }
         }
+        Values::ItemSlotNames => {
+            // `SlotArgument.listSuggestions`: the single-slot names (`SlotRanges.allNames` without the
+            // `*` group entries).
+            for name in slot_range_names() {
+                if !name.ends_with('*') && matches_prefix(remaining, &name) {
+                    push_unique(out, name);
+                }
+            }
+        }
         Values::ItemSlots => {
             // `SlotSourceArgument`'s provider lists the slots of the *parsed* target (`ItemCommands`); the
             // slot tree depends on the target's container, so nothing is offered before one is parsed
@@ -887,6 +1076,9 @@ fn collect(
             }
         }
         Values::BlockIds { tags } => {
+            if remaining.contains('[') {
+                return block_state_suggestions(remaining, start, out);
+            }
             // `BlockStateParser.parse` reads a complete id (`minecraft:` implied) or `#` tag before any state suggestion,
             // so a complete token offers no id: a tag gets the `[` of `suggestOpenVaguePropertiesOrNbt`, and any other
             // complete id gets the state suggestions, which this provider does not model (nothing).
@@ -903,7 +1095,7 @@ fn collect(
                     return start + remaining.len();
                 }
             }
-            if tags {
+            if tags && (remaining.is_empty() || remaining.starts_with('#')) {
                 for t in block_tags {
                     let text = format!("#{t}");
                     if matches_prefix(remaining, &text) {
@@ -918,17 +1110,21 @@ fn collect(
             }
         }
         Values::Heightmap => {
-            for v in ["world_surface", "world_surface_wg", "motion_blocking", "motion_blocking_no_leaves", "ocean_floor", "ocean_floor_wg"] {
+            // `HeightmapTypeArgument.listSuggestions`: the four column kinds (the `_wg` worldgen
+            // variants parse but are not suggested).
+            for v in ["world_surface", "motion_blocking", "motion_blocking_no_leaves", "ocean_floor"] {
                 if matches_prefix(remaining, v) {
                     push_unique(out, v.to_string());
                 }
             }
         }
         Values::Operation => {
-            for v in [
-                "=", "<", ">", "<=", ">=", "+=", "-=", "*=", "/=", "%=", "><", "<>", "swap",
-            ] {
-                if v.starts_with(remaining) {
+            // `OperationArgument.listSuggestions`: the nine scoreboard operations (the `execute`
+            // comparisons `<=`/`>=`/`<>` and `swap` are other commands' literals, not this argument).
+            // `SharedSuggestionProvider.suggest` filters with `matchesSubStr`, so a typed `=`
+            // also completes `/=` (the part after the `/`).
+            for v in ["=", "+=", "-=", "*=", "/=", "%=", "<", ">", "><"] {
+                if matches_prefix(remaining, v) {
                     push_unique(out, v.to_string());
                 }
             }
@@ -1003,6 +1199,370 @@ fn collect(
     start
 }
 
+/// The offset in `remaining` of the `]` that closes the selector opened at `bracket` (outside
+/// quotes and nested `{…}`/`[…]` blocks), when one is typed.
+fn selector_close_bracket(remaining: &str, bracket: usize) -> Option<usize> {
+    let (mut depth, mut quote, mut esc) = (0i32, None::<char>, false);
+    for (i, c) in remaining[bracket + 1..].char_indices() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            ']' if depth == 0 => return Some(bracket + 1 + i),
+            '}' | ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `EntitySelectorParser.fillSuggestions` inside an opened selector (`EntitySelectorParser`): the
+/// option names at a fresh position (the applicable ones for the selector kind, minus the
+/// non-repeatable options already used), the value lists of `type=`/`gamemode=`/`sort=`/`team=`/
+/// `predicate=`/`scores={`/`advancements={` at their values, and `,`/`]` after a finished pair.
+/// The reply's range starts at the segment (or value) being completed.
+fn selector_options_suggestions(server: &dyn CommandHost, remaining: &str, start: usize, out: &mut Vec<String>) -> usize {
+    let bracket = remaining.find('[').unwrap();
+    let kind_ok = remaining.as_bytes().get(1).is_some_and(|b| b"aepnrs".contains(b));
+    if !kind_ok {
+        return start;
+    }
+    let opts = &remaining[bracket + 1..];
+    let (mut depth, mut quote, mut esc, mut seg_start) = (0i32, None::<char>, false, 0usize);
+    for (i, c) in opts.char_indices() {
+        if let Some(q) = quote {
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            ',' if depth == 0 => seg_start = i + 1,
+            _ => {}
+        }
+    }
+    let seg_raw = &opts[seg_start..];
+    let seg = seg_raw.trim_start_matches(' ');
+    let seg_abs = start + bracket + 1 + seg_start + (seg_raw.len() - seg.len());
+    let used: Vec<String> = opts[..seg_start]
+        .split(',')
+        .map(|s| s.trim().split('=').next().unwrap_or("").trim().to_string())
+        .collect();
+    // `EntitySelectorParser.fillSuggestions` first reads the selector with its own parser: a
+    // selector it consumes whole offers nothing; one it stops on *after a finished option value*
+    // (junk where `,`/`]` belonged, or the cursor right after a complete value) offers the open
+    // options `,`/`]` at the stop offset; a closed selector it rejected inside a value offers
+    // nothing. A partial value falls through to the value lists below.
+    let close = selector_close_bracket(remaining, bracket);
+    match crate::registrars::entity::selectors::EntitySelector::parse_at(remaining) {
+        Ok(_) => return start,
+        Err((message, fault)) => {
+            if let Some(eq) = seg.find('=') {
+                let key = seg[..eq].trim();
+                let known = SELECTOR_OPTION_TOOLTIPS.iter().any(|(o, _)| o.trim_end_matches('=') == key);
+                let val_lead = seg[eq + 1..].len() - seg[eq + 1..].trim_start_matches(' ').len();
+                let val_at = (seg_abs - start) + eq + 1 + val_lead;
+                if known && fault >= val_at && close.is_none_or(|c| fault <= c) {
+                    let token = remaining[val_at..fault.min(remaining.len())].trim_end();
+                    let quoted = token.starts_with('"') || token.starts_with('\'');
+                    let quote_closed = quoted
+                        && token.len() >= 2
+                        && token.ends_with(token.chars().next().unwrap_or('"'));
+                    if quoted && !quote_closed {
+                        return start;
+                    }
+                    if message == "Expected end of options" {
+                        // The parser stopped where `,`/`]` belonged (a value it could not read
+                        // a character of, e.g. the uppercase of `predicate=Bad`): the open
+                        // options are offered at the stop offset.
+                        push_unique(out, ",".to_string());
+                        push_unique(out, "]".to_string());
+                        return start + fault;
+                    }
+                    let complete = if matches!(key, "nbt" | "scores" | "advancements") {
+                        token.ends_with('}')
+                    } else {
+                        !token.is_empty() && token != "!"
+                    };
+                    if complete {
+                        push_unique(out, ",".to_string());
+                        push_unique(out, "]".to_string());
+                        return start + fault;
+                    }
+                    if key == "nbt" {
+                        // The SNBT value stopped mid-compound (`nbt={]`): no open options.
+                        return start;
+                    }
+                }
+            }
+            if close.is_some() {
+                return start;
+            }
+        }
+    }
+    if let Some(eq) = seg.find('=') {
+        let key = seg[..eq].trim();
+        let val = &seg[eq + 1..];
+        let val_abs = seg_abs + eq + 1;
+        match key {
+            "type" => {
+                if let Some(tag) = val.strip_prefix('#') {
+                    let _ = tag;
+                    for t in registry_tags("minecraft:entity_type") {
+                        let text = format!("#{t}");
+                        if matches_prefix(val, &text) {
+                            push_unique(out, text);
+                        }
+                    }
+                } else {
+                    for e in registry_entries("minecraft:entity_type").unwrap_or_default() {
+                        if matches_prefix(val, e) {
+                            push_unique(out, e.to_string());
+                        }
+                    }
+                }
+                return val_abs;
+            }
+            "gamemode" => {
+                for m in ["survival", "creative", "adventure", "spectator"] {
+                    if matches_prefix(val, m) {
+                        push_unique(out, m.to_string());
+                    }
+                }
+                return val_abs;
+            }
+            "sort" => {
+                for m in ["nearest", "furthest", "random", "arbitrary"] {
+                    if matches_prefix(val, m) {
+                        push_unique(out, m.to_string());
+                    }
+                }
+                return val_abs;
+            }
+            "team" => {
+                for t in server.players().scoreboard.team_names() {
+                    if matches_prefix(val, &t) {
+                        push_unique(out, t);
+                    }
+                }
+                return val_abs;
+            }
+            "predicate" => {
+                for id in registry_entries("minecraft:predicate").unwrap_or_default() {
+                    if matches_prefix(val, id) {
+                        push_unique(out, id.to_string());
+                    }
+                }
+                return val_abs;
+            }
+            "scores" => {
+                if let Some(inner) = val.strip_prefix('{') {
+                    let last = inner.rsplit(',').next().unwrap_or(inner);
+                    let seg2 = last.trim_start_matches(' ');
+                    for o in server.players().scoreboard.objectives() {
+                        if matches_prefix(seg2, &o.name) {
+                            push_unique(out, o.name.clone());
+                        }
+                    }
+                    return val_abs + 1 + (inner.len() - last.len()) + (last.len() - seg2.len());
+                }
+                return val_abs;
+            }
+            "advancements" => {
+                if let Some(inner) = val.strip_prefix('{') {
+                    if !inner.contains('=') {
+                        let last = inner.rsplit(',').next().unwrap_or(inner);
+                        let seg2 = last.trim_start_matches(' ');
+                        for id in registry_entries("minecraft:advancement").unwrap_or_default() {
+                            if matches_prefix(seg2, id) {
+                                push_unique(out, id.to_string());
+                            }
+                        }
+                        return val_abs + 1 + (inner.len() - last.len()) + (last.len() - seg2.len());
+                    }
+                }
+                return val_abs;
+            }
+            _ => {
+                if !val.is_empty() {
+                    push_unique(out, ",".to_string());
+                    push_unique(out, "]".to_string());
+                }
+                return seg_abs + seg.len();
+            }
+        }
+    }
+    let self_selector = remaining.as_bytes()[1] == b's';
+    for (opt, _) in SELECTOR_OPTION_TOOLTIPS {
+        let key = opt.trim_end_matches('=');
+        if self_selector && matches!(key, "limit" | "sort") {
+            continue;
+        }
+        if used.iter().any(|u| u == key) && !matches!(key, "tag" | "predicate" | "nbt" | "name" | "team" | "type" | "gamemode") {
+            continue;
+        }
+        if matches_prefix(seg, opt) {
+            push_unique(out, opt.to_string());
+        }
+    }
+    seg_abs
+}
+
+/// Merge one block's property values into the `(name, values)` table `block_state_suggestions` reads.
+fn add_block_prop(props: &mut Vec<(&'static str, Vec<&'static str>)>, name: &'static str, values: Vec<&'static str>) {
+    if let Some((_, existing)) = props.iter_mut().find(|(n, _)| *n == name) {
+        for v in values {
+            if !existing.contains(&v) {
+                existing.push(v);
+            }
+        }
+    } else {
+        props.push((name, values));
+    }
+}
+
+/// `BlockStateParser.fillSuggestions` inside an opened block's `[…]`: the closing `]` and the
+/// property names at a fresh position, the property's values at its value, and the NBT `{` after a
+/// closed `]`. The reply's range starts at the segment (or value) being completed.
+fn block_state_suggestions(remaining: &str, start: usize, out: &mut Vec<String>) -> usize {
+    let bracket = remaining.find('[').unwrap();
+    let is_tag = remaining[..bracket].starts_with('#');
+    let id_part = remaining[..bracket].strip_prefix('#').unwrap_or(&remaining[..bracket]);
+    let full = if id_part.contains(':') {
+        id_part.to_string()
+    } else {
+        format!("minecraft:{id_part}")
+    };
+    let block = mc_data::block::Block::from_name(&full);
+    // The property names (and, for a tag, the union of its members' names and values: a `#tag`
+    // block's `[…]` is vague — its properties are every member's).
+    let mut props: Vec<(&'static str, Vec<&'static str>)> = Vec::new();
+    let block_values = |b: mc_data::block::Block, prop: &str| -> Vec<&'static str> {
+        let mut values: Vec<&'static str> = Vec::new();
+        for state_id in b.states() {
+            if let Some(v) = mc_data::block::BlockState(state_id).property(prop) {
+                if !values.contains(&v) {
+                    values.push(v);
+                }
+            }
+        }
+        values
+    };
+    if is_tag {
+        if let Some(members) = mc_data::tags::get("minecraft:block", id_part) {
+            for &mid in members {
+                let member = mc_data::block::Block(mid as u16);
+                for &(name, _) in member.default_state().properties().as_slice() {
+                    let values = block_values(member, name);
+                    add_block_prop(&mut props, name, values);
+                }
+            }
+        }
+    } else {
+        let Some(block) = block else { return start };
+        for &(name, _) in block.default_state().properties().as_slice() {
+            let values = block_values(block, name);
+            add_block_prop(&mut props, name, values);
+        }
+    }
+    // A closed `[…]`: every property must parse (a known name, no repeats, a possible value).
+    // The first bad value re-offers that property's values at the value; a block entity then
+    // opens its NBT `{`, anything else complete offers nothing. A tag's closed block offers nothing.
+    if let Some(close_rel) = remaining[bracket + 1..].find(']') {
+        let close = bracket + 1 + close_rel;
+        if is_tag {
+            return start;
+        }
+        let Some(block) = block else { return start };
+        let after = &remaining[close + 1..];
+        if after.trim_start_matches(' ').starts_with('{') {
+            return start;
+        }
+        let inner = &remaining[bracket + 1..close];
+        if inner.trim().is_empty() {
+            if block.record().has_block_entity && after.trim().is_empty() {
+                out.push("{".to_string());
+                return start + remaining.len();
+            }
+            return start;
+        }
+        let mut seg_off = bracket + 1;
+        let mut seen: Vec<&str> = Vec::new();
+        for seg_raw in inner.split(',') {
+            let Some(eq) = seg_raw.find('=') else { return start };
+            let name = seg_raw[..eq].trim();
+            let val_full = &seg_raw[eq + 1..];
+            let val = val_full.trim();
+            if name.is_empty() || seen.contains(&name) {
+                return start;
+            }
+            seen.push(name);
+            let Some((_, values)) = props.iter().find(|(n, _)| *n == name) else { return start };
+            if !values.contains(&val) {
+                let val_lead = val_full.len() - val_full.trim_start_matches(' ').len();
+                for v in values {
+                    push_unique(out, v.to_string());
+                }
+                return start + seg_off + eq + 1 + val_lead;
+            }
+            seg_off += seg_raw.len() + 1;
+        }
+        if block.record().has_block_entity && after.trim().is_empty() {
+            out.push("{".to_string());
+            return start + remaining.len();
+        }
+        return start;
+    }
+    let rest = &remaining[bracket + 1..];
+    let seg_start = rest.rfind(',').map_or(0, |i| i + 1);
+    let seg_raw = &rest[seg_start..];
+    let seg = seg_raw.trim_start_matches(' ');
+    let seg_abs = start + bracket + 1 + seg_start + (seg_raw.len() - seg.len());
+    if let Some(eq) = seg.find('=') {
+        let prop = seg[..eq].trim();
+        let val = &seg[eq + 1..];
+        let Some((_, values)) = props.iter().find(|(n, _)| *n == prop) else { return start };
+        // A value already read whole offers the open options instead of the values again.
+        if values.contains(&val) {
+            push_unique(out, ",".to_string());
+            push_unique(out, "]".to_string());
+            return start + remaining.len();
+        }
+        for v in values {
+            if matches_prefix(val, v) {
+                push_unique(out, v.to_string());
+            }
+        }
+        return seg_abs + eq + 1;
+    }
+    if seg.is_empty() {
+        push_unique(out, "]".to_string());
+    }
+    for (name, _) in &props {
+        let text = format!("{name}=");
+        if matches_prefix(seg, &text) {
+            push_unique(out, text);
+        }
+    }
+    seg_abs
+}
+
 /// The clock a `/time … query <timeline>` suggestion reads (`TimeCommand.suggestTimelines`'
 /// `clockGetter.getClock`, TimeCommand): `time of <clock> …` names it, any other form reads the
 /// source's default clock (`TimeCommand.getDefaultClock`, TimeCommand). `head` is the command
@@ -1051,16 +1611,24 @@ static CRITERIA_NAMES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::n
 });
 
 /// Vanilla `SharedSuggestionProvider.matchesSubStr` — the (lowercased) prefix matches when it prefixes the
-/// value or any `.`/`_`/`/`-separated part of it
-/// (`SharedSuggestionProvider, 271-280`), with the `namespace:path` split the registry providers
-/// compare separately.
+/// value, the whole path after the namespace colon (`wither_skull` completes
+/// `minecraft:wither_skull`), or any `.`/`_`/`/`-separated part of it (`villager` completes
+/// `minecraft:zombie_villager`) (`SharedSuggestionProvider, 271-280`).
 fn matches_prefix(partial: &str, value: &str) -> bool {
+    if partial.is_empty() {
+        return true;
+    }
     let p = partial.to_ascii_lowercase();
     let v = value.to_ascii_lowercase();
     if v.starts_with(&p) {
         return true;
     }
-    v.split(&['.', '_', '/', ':'][..]).any(|part| part.starts_with(&p))
+    // The suffix after any separator boundary (`:`, `.`, `_`, `/`) may start with the input as a
+    // whole: `yellow_wool_stairs` completes `minecraft:dye_yellow_wool_stairs`, and
+    // `inventory.5` completes `mob.inventory.5`.
+    v.char_indices().any(|(i, c)| {
+        matches!(c, '.' | '_' | '/' | ':') && v[i + c.len_utf8()..].starts_with(&p)
+    })
 }
 
 fn push_if(out: &mut Vec<String>, partial: &str, text: &str) {
@@ -1085,18 +1653,129 @@ fn item_suggestions(remaining: &str, start: usize, predicate: bool, out: &mut Ve
         out.push("[".to_string());
         return start + remaining.len();
     }
+    // A complete wildcard or tag predicate (`*`, `#minecraft:planks`, `#planks`) is followed
+    // by the component bracket at the cursor, like a complete id.
+    let complete_tag = predicate
+        && remaining.strip_prefix('#').is_some_and(|tag| {
+            let full = if tag.contains(':') { tag.to_string() } else { format!("minecraft:{tag}") };
+            registry_tags("minecraft:item").iter().any(|t| *t == full.as_str())
+        });
+    if complete_tag || (predicate && remaining == "*") {
+        out.push("[".to_string());
+        return start + remaining.len();
+    }
+    if let Some(bracket) = remaining.find('[') {
+        // Inside the component bracket (`ItemParser.suggestStartComponents` for an item stack,
+        // the component predicate's list for an item predicate): a fresh component position
+        // offers the negation `!` and the component names (with their `=` for a stack, bare —
+        // plus the closing `]` at an empty position and the `count` component — for a predicate).
+        // The stack parser's own verdict decides the rest: a complete list offers nothing, an
+        // unknown or repeated component name offers `!` at the name, a malformed value nothing.
+        // Component types with no persistent codec never reach the bracket grammar, so they are
+        // not named (`additional_trade_cost`, `creative_slot_lock`, `map_post_processing`).
+        const CODECLESS: [&str; 3] = [
+            "minecraft:additional_trade_cost",
+            "minecraft:creative_slot_lock",
+            "minecraft:map_post_processing",
+        ];
+        let rest = &remaining[bracket + 1..];
+        let seg_start = rest.rfind(',').map_or(0, |i| i + 1);
+        let seg_raw = &rest[seg_start..];
+        let seg = seg_raw.trim_start_matches(' ');
+        let seg_abs = start + bracket + 1 + seg_start + (seg_raw.len() - seg.len());
+        if !predicate {
+            match crate::item_cmds::item_stack_extent(remaining) {
+                Ok(_) => return start,
+                Err((key, args, at)) => {
+                    if seg.contains('=') {
+                        if matches!(key, "arguments.item.component.unknown" | "arguments.item.component.repeated") {
+                            push_unique(out, "!".to_string());
+                            return start + at;
+                        }
+                        if key == "parsing.expected" && args.len() == 1 && args[0] == "]" && at == remaining.len() {
+                            // A component value read whole at the line's end (`[damage=5`): the
+                            // open options are offered (`ItemParser.suggestStartComponents`).
+                            push_unique(out, ",".to_string());
+                            push_unique(out, "]".to_string());
+                            return start + at;
+                        }
+                        return start;
+                    }
+                    // No `=`: a name the `]` terminated (`[damage]`) or a negated unknown
+                    // (`[!nope]`) offers nothing; an unknown bare name (`[ x`) still offers `!`.
+                    if key == "parsing.expected" && args.len() == 1 && args[0] == "="
+                        && remaining.get(at..).is_some_and(|r| r.starts_with(']'))
+                    {
+                        return start;
+                    }
+                    if matches!(key, "arguments.item.component.unknown" | "arguments.item.component.repeated")
+                        && seg.starts_with('!')
+                    {
+                        return start;
+                    }
+                }
+            }
+            push_unique(out, "!".to_string());
+            for id in registry_entries("minecraft:data_component_type").unwrap_or_default() {
+                if CODECLESS.contains(&id) {
+                    continue;
+                }
+                let text = format!("{id}=");
+                if matches_prefix(seg, &text) {
+                    push_unique(out, text);
+                }
+            }
+            return seg_abs;
+        }
+        // A closed predicate (`stone[count~1]`) is read whole: nothing is offered inside it.
+        // An open one offers at a fresh component position only — empty, or a partial
+        // component name (`ComponentPredicateParser`); a value position (`=`, `~`, `|`, `(`)
+        // or a name no component matches (`stone[ x`) offers nothing.
+        if selector_close_bracket(remaining, bracket).is_some()
+            || seg.contains('=')
+            || seg.contains('~')
+            || seg.contains('|')
+            || seg.contains('(')
+        {
+            return start;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for id in registry_entries("minecraft:data_component_type").unwrap_or_default() {
+            if CODECLESS.contains(&id) {
+                continue;
+            }
+            if matches_prefix(seg, id) {
+                names.push(id.to_string());
+            }
+        }
+        if matches_prefix(seg, "minecraft:count") {
+            names.push("minecraft:count".to_string());
+        }
+        if seg.is_empty() || !names.is_empty() {
+            push_unique(out, "!".to_string());
+        }
+        if seg.is_empty() {
+            push_unique(out, "]".to_string());
+        }
+        for name in names {
+            push_unique(out, name);
+        }
+        return seg_abs;
+    }
     if predicate {
+        if let Some(rest) = remaining.strip_prefix('#') {
+            // The `#` is read, then the tag ids are offered bare after it
+            // (`ComponentPredicateParser`): the reply range starts past the `#`.
+            for tag in registry_tags("minecraft:item") {
+                if matches_prefix(rest, tag) {
+                    push_unique(out, tag.to_string());
+                }
+            }
+            return start + 1;
+        }
         for marker in ["#", "*"] {
             if matches_prefix(remaining, marker) {
                 push_unique(out, marker.to_string());
-            }
-        }
-        if remaining.starts_with('#') {
-            for tag in registry_tags("minecraft:item") {
-                let text = format!("#{tag}");
-                if matches_prefix(remaining, &text) {
-                    push_unique(out, text);
-                }
             }
         }
     }
@@ -1110,49 +1789,14 @@ fn item_suggestions(remaining: &str, start: usize, predicate: bool, out: &mut Ve
 
 /// Every entry name of a registry, in registry order: the synchronized registries first
 /// (`RegistryDataLoader.SYNCHRONIZED_REGISTRIES`, the order the client stores them in), then the static
-/// tables.
+/// tables. Shared with the parser's parse-time registry lookups.
 fn registry_entries(registry: &str) -> Option<Vec<&'static str>> {
-    // The vanilla ids of the datapack registries `mc_data` carries no table for (`loot_table`, `predicate`, `recipe`,
-    // `dialog`, `worldgen/feature`, `worldgen/template_pool`): `datapack_ids` holds one id per line.
-    if let Some(ids) = mc_data::datapack_ids::vanilla(registry) {
-        return Some(ids);
-    }
-
-    // The worldgen registries are datapack registries the worldgen crate embeds, not registry tables:
-    // `minecraft:worldgen/structure` is `LocateCommand`'s argument (`Registries.STRUCTURE`) and neither the
-    // synchronized blob nor `registries.json` carries it.
-    if registry == "minecraft:worldgen/structure" {
-        return Some(mc_worldgen::structure::assets::ids(mc_worldgen::structure::assets::STRUCTURE));
-    }
-    // `AdvancementCommands`' argument (`Registries.ADVANCEMENT`): the vanilla advancement files, not a `mc_data` table.
-    if registry == "minecraft:advancement" {
-        return Some(mc_advancements::ADVANCEMENTS.iter().map(|(id, _)| *id).collect());
-    }
-    // `ResourceOrIdArgument.ContextFloatProviderArgument` / `ContextIntProviderArgument` (`ResourceOrIdArgument`):
-    // the embedded provider entries, `ElementSuggestionType.ELEMENTS`.
-    if registry == "minecraft:context_float_provider" || registry == "minecraft:context_int_provider" {
-        return Some(mc_loot::context_provider_ids(registry == "minecraft:context_float_provider"));
-    }
-    if let Some(r) = mc_data::synced::ALL.iter().find(|r| r.name == registry) {
-        return Some(r.entries.to_vec());
-    }
-    use mc_data::registry::ALL;
-    let tables: &[mc_data::registry::RegistryTable] = &ALL;
-    let t = tables
-        .binary_search_by(|r| r.name.cmp(registry))
-        .ok()
-        .map(|i| &tables[i])?;
-    Some(t.entries_by_id.to_vec())
+    crate::parser::registry_ids(registry)
 }
 
 /// The tag ids of a registry (`Registry.listTagIds`), fully qualified.
 fn registry_tags(registry: &str) -> Vec<&'static str> {
-    if registry == "minecraft:worldgen/structure" {
-        return mc_worldgen::structure::assets::STRUCTURE_TAGS.iter().map(|(name, _)| *name).collect();
-    }
-    mc_data::tags::registry(registry)
-        .map(|tags| tags.iter().map(|(name, _)| *name).collect())
-        .unwrap_or_default()
+    crate::parser::registry_tag_ids(registry)
 }
 
 /// `SlotRanges.allNames()` (`SlotRanges`): the single slots, each `prefix` range with its `prefix*`
@@ -1232,6 +1876,82 @@ mod tests {
     }
 
     #[test]
+    fn item_predicate_complete_wildcard_and_tag_offer_the_bracket() {
+        // `*` and a resolvable `#tag` (qualified or bare) are complete predicates:
+        // the component bracket is offered at the cursor, past the token.
+        for remaining in ["*", "#minecraft:planks", "#planks"] {
+            let mut out = Vec::new();
+            let at = item_suggestions(remaining, 10, true, &mut out);
+            assert_eq!(out, ["["], "{remaining}");
+            assert_eq!(at, 10 + remaining.len(), "{remaining}");
+        }
+    }
+
+    #[test]
+    fn item_predicate_hash_offers_bare_tag_ids_after_the_hash() {
+        // `ComponentPredicateParser` reads the `#`, then offers the tag ids bare:
+        // the reply range starts past the `#`, never with `#` in the text.
+        let mut out = Vec::new();
+        let at = item_suggestions("#", 10, true, &mut out);
+        assert_eq!(at, 11);
+        assert!(out.contains(&"minecraft:planks".to_string()), "{}", out.len());
+        assert!(out.iter().all(|t| !t.starts_with('#')), "{out:?}");
+    }
+
+    #[test]
+    fn item_predicate_closed_or_value_position_offers_nothing() {
+        // A closed predicate is read whole; an open value position (`~`, `=`, `|`) is not a
+        // fresh component position, so no `!` is offered inside either.
+        for remaining in [
+            "stone[count~1]",
+            "stone[!damage]",
+            "stone[nope~1]",
+            "stone[damage|]",
+            "stone[|damage]",
+            "stone[count=1,]",
+            "stone[count~1",
+        ] {
+            let mut out = Vec::new();
+            item_suggestions(remaining, 0, true, &mut out);
+            assert!(out.is_empty(), "{remaining}: {out:?}");
+        }
+        // A fresh empty position still offers `!`, `]` and the component names.
+        let mut out = Vec::new();
+        item_suggestions("stone[", 0, true, &mut out);
+        assert!(out.contains(&"!".to_string()), "{out:?}");
+        assert!(out.contains(&"]".to_string()), "{out:?}");
+        assert!(out.contains(&"minecraft:damage".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn item_stack_open_value_offers_comma_and_close() {
+        // `[damage=5` at the line's end: the value is read whole and the open options are
+        // offered; a `]`-terminated name without `=` and a negated unknown offer nothing,
+        // while an unknown `name=value` still offers `!` at the name.
+        let mut out = Vec::new();
+        let text = "minecraft:stone[damage=5";
+        let at = item_suggestions(text, 0, false, &mut out);
+        assert_eq!(out, [",", "]"]);
+        assert_eq!(at, text.len());
+        for remaining in ["minecraft:stone[damage]", "minecraft:stone[!nope]"] {
+            let mut out = Vec::new();
+            item_suggestions(remaining, 0, false, &mut out);
+            assert!(out.is_empty(), "{remaining}: {out:?}");
+        }
+        let mut out = Vec::new();
+        item_suggestions("minecraft:stone[nope=1]", 0, false, &mut out);
+        assert_eq!(out, ["!"]);
+    }
+
+    #[test]
+    fn repeated_component_suggests_at_the_reader_not_the_error_cursor() {
+        let mut out = Vec::new();
+        let at = item_suggestions("minecraft:stone[damage=5,damage=6]", "give @s ".len(), false, &mut out);
+        assert_eq!(at, 39);
+        assert_eq!(out, ["!"]);
+    }
+
+    #[test]
     fn time_units_need_a_readable_number() {
         // `TimeArgument.listSuggestions` reads a float and only then suggests the units, at the offset after
         // the number (`TimeArgument`).
@@ -1305,6 +2025,17 @@ mod walk_tests {
         assert!(args.contains(&"gamemode".to_string()), "{args:?}");
     }
 
+    #[test]
+    fn whitespace_only_greedy_reason_starts_after_one_separator() {
+        let d = Dispatcher::new();
+        let line = "kick @s  ";
+        let parsed = d.parse_as(line, 4).expect("greedy reason");
+        let (parent, start) = suggestion_context(&d, line, &parsed.path);
+        assert_eq!(&line[start..], " ");
+        assert!(child_args(&d, parent).iter().any(|name| name == "reason"));
+        assert!(!d.parse_as("kick @s\u{2003}", 4).is_some_and(|p| p.ok));
+    }
+
     /// The plugin host's shape: a literal root with a greedy `args` fallback *before* the manifest's literal
     /// subcommands (`plugins/mod.rs` `register_plugin_command` + `register_sub_tree`). The greedy sibling must
     /// not swallow `spec`, so `/uhc_probe spec ` completes its literal children.
@@ -1335,6 +2066,87 @@ mod walk_tests {
             .collect();
         kids.sort();
         assert_eq!(kids, vec!["add".to_string(), "list".to_string(), "remove".to_string()]);
+    }
+
+    /// A second separator starts the next argument's empty text: in `… add word  x` the criteria
+    /// argument reads at the second space (31) and the typed text from there is ` x`, so no
+    /// criterion is offered for the `x` token past it.
+    #[test]
+    fn second_separator_starts_the_empty_argument() {
+        let d = Dispatcher::new();
+        let line = "scoreboard objectives add word  x";
+        let (parent, start) = cursor_parent(&d, line, &command::ParseSource::level(u8::MAX));
+        assert_eq!(&line[start..], " x");
+        assert!(child_args(&d, parent).contains(&"criteria".to_string()), "{:?}", child_args(&d, parent));
+    }
+
+    /// A single trailing separator starts the next node: after a literal its argument
+    /// children answer (`pregen world ` offers the world names through the `world`
+    /// literal), and after a finished argument the *following* argument answers
+    /// (`pregen start world ` offers `shape`, `… only <advancement> ` offers the
+    /// greedy `criterion`). The empty token after the separator is the partial text,
+    /// not a complete argument value.
+    #[test]
+    fn trailing_separator_starts_the_next_node() {
+        let d = Dispatcher::new();
+        for (line, next) in [
+            ("pregen world ", "world"),
+            ("pregen shape ", "shape"),
+            ("pregen start world ", "shape"),
+            ("advancement grant @s only minecraft:adventure/adventuring_time ", "criterion"),
+            ("kick @s ", "reason"),
+            ("kill ", "targets"),
+            ("tp ", "targets"),
+        ] {
+            let (parent, start) = cursor_parent(&d, line, &command::ParseSource::level(u8::MAX));
+            assert_eq!(start, line.len(), "{line:?}");
+            assert_eq!(&line[start..], "", "{line:?}");
+            let args = child_args(&d, parent);
+            assert!(args.iter().any(|a| a == next), "{line:?} should offer {next:?} through its parent, got {args:?}");
+        }
+    }
+
+    /// A run of trailing separators stops at the same first boundary: no empty token
+    /// of the run is consumed as an argument text, so the parent is still the node
+    /// whose children the single-separator form offers and the partial text is empty
+    /// at the cursor. (The caller answers nothing for two or more trailing
+    /// separators — except the item predicate, whose parser skips leading
+    /// whitespace, so `clear @s  ` still offers its `item` argument at the cursor.)
+    #[test]
+    fn trailing_separator_runs_stop_at_the_first_boundary() {
+        let d = Dispatcher::new();
+        for (line, next) in [
+            ("pregen world  ", "world"),
+            ("pregen world   ", "world"),
+            ("pregen start world  ", "shape"),
+            ("pregen start world    ", "shape"),
+            ("advancement grant @s only minecraft:adventure/adventuring_time  ", "criterion"),
+            ("clear @s  ", "item"),
+            ("clear @s   ", "item"),
+        ] {
+            let (parent, start) = cursor_parent(&d, line, &command::ParseSource::level(u8::MAX));
+            assert_eq!(start, line.len(), "{line:?}");
+            assert_eq!(&line[start..], "", "{line:?}");
+            let args = child_args(&d, parent);
+            assert!(args.iter().any(|a| a == next), "{line:?} should offer {next:?} through its parent, got {args:?}");
+        }
+        // The greedy tail is the one successful parse that ends in a separator run:
+        // its text is everything past the one consumed separator, for any run length.
+        for (line, tail) in [("kick @s  ", " "), ("kick @s   ", "  "), ("kick @s    ", "   ")] {
+            let parsed = d.parse_as(line, 4).expect("greedy reason");
+            let (parent, start) = suggestion_context(&d, line, &parsed.path);
+            assert_eq!(&line[start..], tail, "{line:?}");
+            assert!(child_args(&d, parent).iter().any(|name| name == "reason"), "{line:?}");
+        }
+    }
+
+    /// A tab is no separator: `time\tset 1` stays inside the root token being typed, so the
+    /// completion parent is the root and nothing is offered past the typed text.
+    #[test]
+    fn tab_is_no_separator_at_the_root() {
+        let d = Dispatcher::new();
+        let (parent, start) = cursor_parent(&d, "time\tset 1", &command::ParseSource::level(u8::MAX));
+        assert_eq!((parent, start), (0, 0));
     }
 
     /// `/kill ` completes the argument at the cursor, not a literal chain.

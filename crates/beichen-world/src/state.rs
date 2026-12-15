@@ -124,6 +124,8 @@ pub struct LevelDat {
     pub seed_hash: i64,
     /// `WorldGenSettings.seed` raw value.
     pub seed: i64,
+    /// Monotonic simulation age saved as `Data.Time`, independent of sky clocks.
+    pub game_time: i64,
     /// `WorldClocks.OVERWORLD`'s `total_ticks` (the day clock), stored in
     /// `world_clocks.dat` (see `saved_data`).
     pub time_of_day: i64,
@@ -158,6 +160,7 @@ impl Default for LevelDat {
             spawn_pitch: 0.0,
             seed_hash: 0,
             seed: 0,
+            game_time: 0,
             time_of_day: 6000,
             end_clock_ticks: 0,
             overworld_run: Default::default(),
@@ -2042,6 +2045,27 @@ impl World {
         if self.tickets.generation() != prev_gen {
             self.invalidate_ticking_chunks();
         }
+        // A `/forceload`ed chunk holds a FORCED simulation ticket at its own
+        // chunk (level 31), so it is never ring support: a neighbour's
+        // `request_missing_ring` (or a POI probe) can mark it halo while a
+        // multi-chunk `/forceload add` is still loading its rectangle, and
+        // the blocking load then short-circuits on residency without ever
+        // claiming it — the chunk stays installed but unpromoted forever.
+        // Re-claim any forced chunk still marked halo, exactly as a view
+        // request would (`request_visible_with_priority`): unmarking a
+        // decorated chunk re-checks its promotion readiness, and a Full
+        // halo chunk enters `promoted_pending` for `finish_promotions`.
+        if !self.halo.is_empty() && !self.force_loaded.is_empty() {
+            let claimed: Vec<ChunkPos> = self
+                .force_loaded
+                .iter()
+                .copied()
+                .filter(|cp| self.halo.contains(cp))
+                .collect();
+            for pos in claimed {
+                self.request_visible_with_priority(pos, crate::chunkio::LoadPriority::High);
+            }
+        }
         // Proactive thaw barrier (EM3): ensure every chunk within Chebyshev
         // `sd + 2` of any player, or covered by any residency/simulation ticket,
         // is hot in `self.chunks` before `&self` physics/mob/random-tick readers run.
@@ -3202,6 +3226,11 @@ impl World {
                 // behind `entity_quarantine`, so no store can overwrite
                 // the stored entity entry either.
                 if self.terrain_quarantine.contains_key(&pos) {
+                    if let Some(e) = &error {
+                        tracing::warn!(
+                            "entity chunk load {pos:?} suppressed for a terrain-quarantined chunk, stored entities stay on disk untouched: {e}"
+                        );
+                    }
                     self.entity_read_attempts.remove(&pos);
                     self.entity_quarantine.insert(pos);
                     self.entity_chunks.insert(pos, EntityChunkState::Loaded(Vec::new()));
@@ -4584,7 +4613,14 @@ impl World {
                 settled = false;
                 self.view_loads.remove(&n);
                 if !self.loading.contains(&n) {
-                    self.mark_halo(n);
+                    // A chunk holding a FORCED ticket ticks at its own chunk,
+                    // so loading it as this chunk's ring must not mark it
+                    // ring support — it would install unpromoted and stay
+                    // halo behind the residency short-circuit of the
+                    // `/forceload add` that owns it.
+                    if !self.force_loaded.contains(&n) {
+                        self.mark_halo(n);
+                    }
                     if self.pregen_targets.contains(&pos) {
                         self.pregen_targets.insert(n);
                     }
@@ -4797,19 +4833,26 @@ impl World {
     /// height (vanilla `isOutsideBuildHeight` returns air).
     #[inline]
     pub fn block_state(&self, pos: BlockPos) -> BlockState {
+        self.loaded_block_state(pos).unwrap_or(BlockState::AIR)
+    }
+
+    /// `None` means the column isn't resident, not that a remembered block
+    /// was removed. Never load a chunk to answer an AI validation query.
+    #[inline]
+    pub fn loaded_block_state(&self, pos: BlockPos) -> Option<BlockState> {
         if !self.range.contains_y(pos.y) {
-            return BlockState::AIR;
+            return Some(BlockState::AIR);
         }
         let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
         if let Some(lc) = self.chunks.get(&cp) {
-            return lc.chunk.get_block(pos);
+            return Some(lc.chunk.get_block(pos));
         }
         if !self.cold_chunks.is_empty()
             && let Some(cold) = self.cold_chunks.get(cp)
         {
-            return cold.read_block(pos);
+            return Some(cold.read_block(pos));
         }
-        BlockState::AIR
+        None
     }
 
     /// Write a block and synchronize its block entity without running the
@@ -6926,8 +6969,8 @@ impl World {
                 for key in $keys {
                     $tag.remove(key);
                 }
-                for (key, value) in $live.iter() {
-                    $tag.insert(key, value.clone());
+                for (key, value) in $live {
+                    $tag.insert(key, value);
                 }
             }};
         }
@@ -7462,16 +7505,31 @@ fn read_level_dat(dir: &Path) -> LevelDat {
         dat.seed_hash = obfuscate_seed(seed);
     }
     let path = dir.join("level.dat");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return dat;
+    // A missing `level.dat` is a fresh world; an existing one that cannot
+    // be read or decoded is lost metadata (seed fallbacks, spawn, pack
+    // config) and must be loud — the matching save keeps it aside rather
+    // than overwriting it (see `write_level_dat`).
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return dat,
+        Err(e) => {
+            tracing::error!("level.dat {} unreadable, falling back to defaults: {e}", path.display());
+            return dat;
+        }
     };
-    let Ok(raw) = decompress_gzip(&bytes) else {
-        return dat;
+    let raw = match decompress_gzip(&bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("level.dat {} undecodable, falling back to defaults: {e}", path.display());
+            return dat;
+        }
     };
     let Ok((_n, mut root)) = mc_nbt::read_named(&raw) else {
+        tracing::error!("level.dat {} is not valid NBT, falling back to defaults", path.display());
         return dat;
     };
     let Some(data) = root.get_compound_mut("Data") else {
+        tracing::error!("level.dat {} has no `Data` compound, falling back to defaults", path.display());
         return dat;
     };
     // The level-key fixers (4766 `DayTimeToClockFix`, 4771 `LevelDatDifficultyFix`) run on the
@@ -7495,6 +7553,7 @@ fn read_level_dat(dir: &Path) -> LevelDat {
     // this `level.dat` (`saved_data::clocks_from_level_dat`).
     let clocks = crate::saved_data::read_world_clocks(dir)
         .unwrap_or_else(|| crate::saved_data::clocks_from_level_dat(data));
+    dat.game_time = data.get_long("Time").unwrap_or_default();
     dat.time_of_day = clocks.overworld.total_ticks;
     dat.overworld_run = clocks.overworld.run;
     dat.end_clock_ticks = clocks.the_end.total_ticks;
@@ -7605,26 +7664,46 @@ fn put_current_version_tags(data: &mut mc_nbt::Compound) {
 /// every foreign key; only the keys `read_level_dat` consumes are refreshed.
 fn write_level_dat(dir: &Path, dat: &LevelDat) {
     let path = dir.join("level.dat");
-    let (name, mut root) = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| decompress_gzip(&bytes).ok())
-        .and_then(|raw| mc_nbt::read_named(&raw).ok())
-        .unwrap_or_else(|| {
-            let mut wgs = mc_nbt::Compound::default();
-            wgs.put_long("seed", dat.seed);
-            wgs.put_byte("generate_features", 1);
-            let mut data = mc_nbt::Compound::default();
-            data.put_int("version", 19133);
-            data.insert("WorldGenSettings", mc_nbt::Tag::Compound(wgs));
-            let mut root = mc_nbt::Compound::default();
-            root.insert("Data", mc_nbt::Tag::Compound(data));
-            (String::new(), root)
-        });
+    let fresh_root = || {
+        let mut wgs = mc_nbt::Compound::default();
+        wgs.put_long("seed", dat.seed);
+        wgs.put_byte("generate_features", 1);
+        let mut data = mc_nbt::Compound::default();
+        data.put_int("version", 19133);
+        data.insert("WorldGenSettings", mc_nbt::Tag::Compound(wgs));
+        let mut root = mc_nbt::Compound::default();
+        root.insert("Data", mc_nbt::Tag::Compound(data));
+        (String::new(), root)
+    };
+    let (name, mut root) = match std::fs::read(&path) {
+        Ok(bytes) => match decompress_gzip(&bytes).ok().and_then(|raw| mc_nbt::read_named(&raw).ok()) {
+            Some(parsed) => parsed,
+            None => {
+                // The read-modify-write must never silently overwrite a
+                // file it could not decode: every foreign key in it
+                // (pack config, spawn, datapack state) would vanish.
+                // Keep the original bytes beside it — the `level.dat`
+                // twin of `PlayerDataStorage.backup` — then write fresh.
+                tracing::error!(
+                    "level.dat {} is unreadable; keeping the original aside before writing a fresh one",
+                    path.display()
+                );
+                crate::playerdata::quarantine_copy(&path);
+                fresh_root()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh_root(),
+        Err(e) => {
+            tracing::error!("level.dat {} unreadable ({e}); writing a fresh one", path.display());
+            fresh_root()
+        }
+    };
     if root.get_compound("Data").is_none() {
+        tracing::warn!("level.dat {} has no `Data` compound; an empty one is created on save", path.display());
         root.insert("Data", mc_nbt::Tag::Compound(mc_nbt::Compound::default()));
     }
     if let Some(data) = root.get_compound_mut("Data") {
-        data.insert("Time", mc_nbt::Tag::Long(dat.time_of_day));
+        data.insert("Time", mc_nbt::Tag::Long(dat.game_time));
         put_current_version_tags(data);
         // `tag.putBoolean("initialized", this.initialized)` (`PrimaryLevelData`).
         data.put_byte("initialized", dat.initialized as i8);
@@ -7731,10 +7810,14 @@ fn write_level_dat(dir: &Path, dat: &LevelDat) {
         }
     }
     let mut raw_out = Vec::new();
-    let _ = mc_nbt::write_named(&name, &root, &mut raw_out);
+    if let Err(e) = mc_nbt::write_named(&name, &root, &mut raw_out) {
+        tracing::error!("level.dat {} encode failed, save skipped: {e}", path.display());
+        return;
+    }
     use std::io::Write;
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    if enc.write_all(&raw_out).is_err() {
+    if let Err(e) = enc.write_all(&raw_out) {
+        tracing::error!("level.dat {} compress failed, save skipped: {e}", path.display());
         return;
     }
     if let Ok(gz) = enc.finish() {
@@ -10177,6 +10260,7 @@ mod structure_reference_tests {
             pos: at,
             delay: 5,
             priority: 0,
+            extra: None,
         });
         let mut ready = Vec::new();
         w.install_resident(pos, chunk, true, None, None, &mut ready);
@@ -10736,6 +10820,53 @@ mod level_dat_spawn {
         let dat = read_level_dat(&dir);
         assert_eq!(dat.time_of_day, 12_000, "DayTimeToClockFix (4766)");
         assert!(dat.hardcore, "LevelDatDifficultyFix (4771) normalized difficulty_settings");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A foreign (datapack/future) key in `Data` rides a load-save round
+    /// trip untouched, while the modeled keys are refreshed.
+    #[test]
+    fn save_preserves_foreign_level_dat_keys() {
+        let dir = temp_dir("foreignkeys");
+        let mut data = mc_nbt::Compound::default();
+        data.put_long("Time", 6000);
+        data.put_str("dp_future_setting", "keep");
+        data.put_int_array("dp_future_numbers", vec![1, 2, 3]);
+        write_raw(&dir, data);
+        let mut dat = read_level_dat(&dir);
+        assert_eq!(dat.game_time, 6000);
+        dat.game_time += 1000;
+        dat.time_of_day = 25000;
+        write_level_dat(&dir, &dat);
+        let raw = decompress_gzip(&std::fs::read(dir.join("level.dat")).unwrap()).unwrap();
+        let (_, root) = mc_nbt::read_named(&raw).unwrap();
+        let data = root.get_compound("Data").unwrap();
+        assert_eq!(data.get_str("dp_future_setting"), Some("keep"));
+        assert_eq!(data.get_int_array("dp_future_numbers"), Some(&[1, 2, 3][..]));
+        assert_eq!(data.get_long("Time"), Some(7000), "the modeled key takes the live value");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An undecodable `level.dat` is never silently overwritten: the save
+    /// keeps the original bytes aside (`level_corrupted_<stamp>.dat`)
+    /// before writing a fresh file.
+    #[test]
+    fn save_keeps_an_undecodable_level_dat_aside() {
+        let dir = temp_dir("corrupt");
+        std::fs::write(dir.join("level.dat"), b"not gzip at all").unwrap();
+        let dat = read_level_dat(&dir);
+        write_level_dat(&dir, &dat);
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("level_corrupted_") && n.ends_with(".dat"))
+            .collect();
+        assert_eq!(kept.len(), 1, "the corrupt original is kept aside: {kept:?}");
+        assert_eq!(std::fs::read(dir.join(&kept[0])).unwrap(), b"not gzip at all");
+        // And the file now on disk is a valid, readable level.dat.
+        let back = read_level_dat(&dir);
+        assert_eq!(back.seed, dat.seed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11484,6 +11615,7 @@ mod security_tests {
                 pos: BlockPos::new(pos.x * 16 + 3, 70, 3),
                 delay: 4,
                 priority: 0,
+                extra: None,
             });
             chunk.set_block(BlockPos::new(pos.x * 16 + 3, 70, 3), stone);
             host.world.mark_halo(pos);
@@ -11557,6 +11689,29 @@ mod security_tests {
         assert!(host.world.promoted_pending.is_empty());
         assert_eq!(host.world.take_installed_ticks().len(), 2);
         assert_eq!(host.world.furnaces.len(), 18);
+    }
+
+    #[test]
+    fn forced_chunk_installed_as_ring_support_is_claimed_by_ticket_refresh() {
+        use mc_world::chunk::HeightRange;
+        let mut host = crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld").unwrap();
+        let pos = ChunkPos::new(199, 117);
+        host.world.mark_halo(pos);
+        let mut ready = Vec::new();
+        host.world.install_resident(pos, Chunk::new(pos, HeightRange::OVERWORLD), true, None, None, &mut ready);
+        assert!(!ready[0].promoted, "ring install does not promote");
+        host.world.entity_chunks.insert(pos, EntityChunkState::Loaded(Vec::new()));
+        assert!(!host.world.is_ticking(pos));
+        // The FORCED ticket lands after the ring install (the multi-chunk
+        // `/forceload add` race): ticket refresh must claim the chunk.
+        host.world.force_loaded.insert(pos);
+        host.world.refresh_tickets(std::iter::empty(), 4);
+        assert!(!host.world.is_halo(pos), "forced chunk must not stay ring support");
+        assert!(host.world.is_entity_ticking(pos));
+        assert_eq!(host.world.chunk(pos).unwrap().status, ChunkStatus::Promoting);
+        let promoted = World::promote_ready(&mut host, IoBudget::unlimited(4));
+        assert_eq!(promoted.iter().map(|rc| rc.pos).collect::<Vec<_>>(), vec![pos]);
+        assert!(host.world.is_ticking(pos) && host.world.entities_loaded(pos));
     }
 
     #[test]
@@ -11856,6 +12011,7 @@ mod security_tests {
                             pos: BlockPos::new(14, 72, 8),
                             delay: 3,
                             priority: 0,
+                            extra: None,
                         });
                     } else if cp == ChunkPos::new(1, 0) {
                         c.set_block(BlockPos::new(16, 70, 10), stone);

@@ -347,7 +347,7 @@ public final class VanillaEnchantOracle {
     /** `EnchantmentMenu.getEnchantmentList` (private): the offers of one button, seeded by the menu's enchantment seed. */
     @SuppressWarnings("unchecked")
     static List<EnchantmentInstance> offers(EnchantmentMenu menu, RegistryAccess access, ItemStack item, int slot, int cost) throws Exception {
-        Method m = EnchantmentMenu.class.getDeclaredMethod("getEnchantmentList", RegistryAccess.class, ItemStack.class, int.class, int.class);
+        Method m = EnchantmentMenu.class.getDeclaredMethod("getEnchantmentList", net.minecraft.core.HolderGetter.Provider.class, ItemStack.class, int.class, int.class);
         m.setAccessible(true);
         return (List<EnchantmentInstance>) m.invoke(menu, access, item, slot, cost);
     }

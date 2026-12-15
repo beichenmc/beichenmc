@@ -323,7 +323,7 @@ impl Holders {
 fn sub_predicate(id: &str, tag: &Tag) -> Result<Sub, String> {
     let compound = |tag: &Tag| match tag {
         Tag::Compound(c) => Ok(c.clone()),
-        other => Err(format!("expected a compound, got {}", mc_nbt::snbt::to_snbt(other))),
+        other => Err(format!("Not a map: {}", mc_nbt::snbt::to_snbt(other))),
     };
     Ok(match id {
         "minecraft:damage" => {
@@ -399,9 +399,9 @@ fn sub_predicate(id: &str, tag: &Tag) -> Result<Sub, String> {
 }
 
 /// An optional `MinMaxBounds.Ints` field of a predicate compound (`ANY` when absent).
-fn field_bounds(id: &str, c: &Compound, key: &str) -> Result<Bounds<i32>, String> {
+fn field_bounds(_id: &str, c: &Compound, key: &str) -> Result<Bounds<i32>, String> {
     match c.get(key) {
-        Some(tag) => bounds(id, tag),
+        Some(tag) => bounds(tag),
         None => Ok(Bounds { min: None, max: None }),
     }
 }
@@ -474,7 +474,7 @@ impl<P> Collection<P> {
 }
 
 /// Decode a `CollectionPredicate` object; `element` decodes one element predicate from its NBT value.
-fn collection<P>(id: &str, tag: &Tag, element: impl Fn(&Tag) -> Result<P, String>) -> Result<Collection<P>, String> {
+fn collection<P>(_id: &str, tag: &Tag, element: impl Fn(&Tag) -> Result<P, String>) -> Result<Collection<P>, String> {
     let c = compound_of(tag)?;
     let contains = match c.get("contains") {
         None => Vec::new(),
@@ -489,20 +489,20 @@ fn collection<P>(id: &str, tag: &Tag, element: impl Fn(&Tag) -> Result<P, String
             .map(|entry| -> Result<(P, Bounds<i32>), String> {
                 let e = compound_of(entry)?;
                 let test = element(e.get("test").ok_or_else(|| "a count entry needs a test".to_string())?)?;
-                let count = bounds(id, e.get("count").ok_or_else(|| "a count entry needs a count".to_string())?)?;
+                let count = bounds(e.get("count").ok_or_else(|| "a count entry needs a count".to_string())?)?;
                 Ok((test, count))
             })
             .collect::<Result<Vec<(P, Bounds<i32>)>, String>>()?,
         Some(other) => return Err(format!("expected a list, got {}", mc_nbt::snbt::to_snbt(other))),
     };
-    let size = c.get("size").map(|t| bounds(id, t)).transpose()?;
+    let size = c.get("size").map(|t| bounds(t)).transpose()?;
     Ok(Collection { contains, counts, size })
 }
 
 fn compound_of(tag: &Tag) -> Result<&Compound, String> {
     match tag {
         Tag::Compound(c) => Ok(c),
-        other => Err(format!("expected a compound, got {}", mc_nbt::snbt::to_snbt(other))),
+        other => Err(format!("Not a map: {}", mc_nbt::snbt::to_snbt(other))),
     }
 }
 
@@ -704,7 +704,7 @@ pub fn parse_at(src: &str) -> Result<ItemPredicate, (String, usize)> {
         Err(message) => return Err((message, p.pos)),
     };
     if p.pos != src.len() {
-        return Err((lang_msg("argument.item.id.invalid", &[src]), p.pos));
+        return Err((lang_msg("command.expected.separator", &[]), p.pos));
     }
     Ok(ItemPredicate { conditions })
 }
@@ -714,6 +714,7 @@ fn predicate(p: &mut Parser) -> Result<Vec<Vec<Literal>>, String> {
     let ty = p.type_()?;
     let mut conditions = vec![vec![Literal { negated: false, test: ty }]];
     if p.eat('[') {
+        p.skip_spaces();
         if p.peek() != Some(']') {
             conditions.extend(p.conditions()?);
         }
@@ -724,7 +725,10 @@ fn predicate(p: &mut Parser) -> Result<Vec<Vec<Literal>>, String> {
 
 /// The number of whitespace-split tokens one item predicate spans, starting at `tokens[0]`:
 /// the first token, plus the following ones while its `[`…`]` is still open. The dispatcher
-/// joins them back with single spaces (as the other SNBT-bearing arguments do).
+/// joins them back with single spaces (as the other SNBT-bearing arguments do). A lone `#`
+/// is incomplete the same way an open bracket is: the grammar skips the whitespace before
+/// the tag identifier (`# x` reads the tag `minecraft:x`), so the next token is the same
+/// argument.
 pub(crate) fn token_extent(tokens: &[&str]) -> usize {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -748,7 +752,7 @@ pub(crate) fn token_extent(tokens: &[&str]) -> usize {
                 _ => {}
             }
         }
-        if depth <= 0 && quote.is_none() {
+        if depth <= 0 && quote.is_none() && !(*token == "#" && i + 1 < tokens.len()) {
             return i + 1;
         }
     }
@@ -766,7 +770,14 @@ impl Parser<'_> {
         self.src[self.pos..].chars().next()
     }
 
+    fn skip_spaces(&mut self) {
+        let rest = &self.src[self.pos..];
+        self.pos += rest.len() - rest.trim_start_matches(' ').len();
+    }
+
+    /// `StringReaderTerms.character`: whitespace comes before the terminal, never after it.
     fn eat(&mut self, c: char) -> bool {
+        self.skip_spaces();
         if self.peek() == Some(c) {
             self.pos += c.len_utf8();
             true
@@ -779,7 +790,7 @@ impl Parser<'_> {
         if self.eat(c) {
             Ok(())
         } else {
-            Err(format!("Expected '{c}' at position {} in item predicate", self.pos))
+            Err(format!("Expected literal {c}"))
         }
     }
 
@@ -833,7 +844,8 @@ impl Parser<'_> {
         if self.eat('=') {
             if id == COUNT_ID {
                 let tag = self.snbt()?;
-                return Ok(Test::Count(bounds(&id, &tag)?));
+                self.value_terminator()?;
+                return Ok(Test::Count(count_bounds(&id, &tag, false)?));
             }
             if let Err(message) = ensure_component(&id) {
                 // The component is checked before its operator is read, so the cursor stays at the id's end.
@@ -841,19 +853,22 @@ impl Parser<'_> {
                 return Err(message);
             }
             let tag = self.snbt()?;
+            self.value_terminator()?;
             let value = tag_to_component(&id, &tag).map_err(|why| lang_msg("arguments.item.component.malformed", &[&id, &why]))?;
             return Ok(Test::Equals(id, value));
         }
         if self.eat('~') {
             if id == COUNT_ID {
                 let tag = self.snbt()?;
-                return Ok(Test::Count(bounds(&id, &tag)?));
+                self.value_terminator()?;
+                return Ok(Test::Count(count_bounds(&id, &tag, true)?));
             }
             // Unknown names report the component error: the first alternative's lookup stores it
             // first (`ComponentPredicateParser.test`). A component that is not a predicate reports
             // the predicate error.
             if SUPPORTED_PREDICATE_IDS.contains(&id.as_str()) {
                 let tag = self.snbt()?;
+                self.value_terminator()?;
                 let sub = sub_predicate(&id, &tag).map_err(|why| lang_msg("arguments.item.predicate.malformed", &[&id, &why]))?;
                 return Ok(Test::Sub { id, sub });
             }
@@ -876,6 +891,7 @@ impl Parser<'_> {
 
     /// `IdentifierParseRule`: `namespace:path`, the namespace defaulting to `minecraft`.
     fn identifier(&mut self) -> Result<String, String> {
+        self.skip_spaces();
         let rest = &self.src[self.pos..];
         let len = rest
             .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | ':' | '/' | '.' | '-')))
@@ -895,44 +911,33 @@ impl Parser<'_> {
         Ok(format!("{ns}:{path}"))
     }
 
-    /// One SNBT value (`TagParseRule`), ending at the first `,` / `|` / `]` outside brackets.
+    /// One SNBT value (`TagParseRule`). The SNBT grammar itself stops at the end of the value;
+    /// the predicate grammar's `|`/`,`/`]` terminals read what follows it.
     fn snbt(&mut self) -> Result<Tag, String> {
-        let rest = &self.src[self.pos..];
-        let len = snbt_extent(rest);
-        if len == 0 {
-            return Err(format!("Expected a value at position {} in item predicate", self.pos));
-        }
-        self.pos += len;
-        mc_nbt::snbt::parse(&rest[..len]).map_err(|e| e.to_string())
-    }
-}
-
-/// The byte length of the SNBT value at the start of `s`.
-fn snbt_extent(s: &str) -> usize {
-    let mut depth = 0i32;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (i, c) in s.char_indices() {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
+        self.skip_spaces();
+        let start = self.pos;
+        match mc_nbt::snbt::parse_prefix(&self.src[start..]) {
+            Ok((tag, used)) => {
+                self.pos = start + used;
+                Ok(tag)
             }
-            continue;
-        }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '{' | '[' => depth += 1,
-            ']' if depth == 0 => return i,
-            ']' | '}' => depth -= 1,
-            ',' | '|' if depth == 0 => return i,
-            _ => {}
+            Err(e) => {
+                self.pos = start + e.pos;
+                Err(e.message)
+            }
         }
     }
-    s.len()
+
+    /// After a component or predicate value the next token of the alternatives grammar is `|`.
+    /// When it is another character, that terminal's failure is the first error stored at the
+    /// furthest cursor (ahead of the enclosing `,` and `]` terminals).
+    fn value_terminator(&mut self) -> Result<(), String> {
+        self.skip_spaces();
+        if self.peek().is_some_and(|c| !matches!(c, '|' | ',' | ']')) {
+            return Err("Expected literal |".to_string());
+        }
+        Ok(())
+    }
 }
 
 /// A component name must be a registered data component (`ComponentLookupRule`).
@@ -944,25 +949,97 @@ fn ensure_component(id: &str) -> Result<(), String> {
     }
 }
 
-/// `MinMaxBounds.Ints.CODEC`: an exact integer, or `{min?, max?}`.
-fn bounds(id: &str, tag: &Tag) -> Result<Bounds<i32>, String> {
-    let malformed = |why: &str| lang_msg("arguments.item.component.malformed", &[id, why]);
-    let int = |t: &Tag| -> Result<i32, String> {
-        t.as_f64().map(|v| v as i32).ok_or_else(|| malformed(&format!("expected a number, got {}", mc_nbt::snbt::to_snbt(t))))
+/// The `count` pseudo component/predicate's integer codec. A scalar in the `=` form decodes as
+/// the exact integer; in the `~` form the codec's map alternative is tried first, so a scalar
+/// that is not a number carries both either-branch failures.
+fn count_bounds(id: &str, tag: &Tag, predicate: bool) -> Result<Bounds<i32>, String> {
+    let malformed = |why: &str| {
+        if predicate {
+            lang_msg("arguments.item.predicate.malformed", &[id, why])
+        } else {
+            lang_msg("arguments.item.component.malformed", &[id, why])
+        }
+    };
+    let as_int = |t: &Tag| t.as_f64().map(|v| v as i32);
+    let out = match tag {
+        Tag::Compound(c) => {
+            let mut min = None;
+            let mut max = None;
+            if let Some(t) = c.get("min") {
+                let Some(v) = as_int(t) else {
+                    let why = if predicate {
+                        "Failed to parse either. First: Not a number; Second: Not a number"
+                    } else {
+                        "Not a number"
+                    };
+                    return Err(malformed(why));
+                };
+                min = Some(v);
+            }
+            if let Some(t) = c.get("max") {
+                let Some(v) = as_int(t) else {
+                    let why = if predicate {
+                        "Failed to parse either. First: Not a number; Second: Not a number"
+                    } else {
+                        "Not a number"
+                    };
+                    return Err(malformed(why));
+                };
+                max = Some(v);
+            }
+            Bounds { min, max }
+        }
+        other => {
+            let Some(v) = as_int(other) else {
+                let why = if predicate {
+                    format!(
+                        "Failed to parse either. First: Not a map: {}; Second: Not a number",
+                        mc_nbt::snbt::to_snbt(other)
+                    )
+                } else {
+                    "Not a number".to_string()
+                };
+                return Err(malformed(&why));
+            };
+            Bounds { min: Some(v), max: Some(v) }
+        }
+    };
+    if let (Some(min), Some(max)) = (out.min, out.max) {
+        if min > max {
+            return Err(malformed(&format!("min {min} is greater than max {max}")));
+        }
+    }
+    Ok(out)
+}
+
+/// `MinMaxBounds.Ints.CODEC`: an exact integer, or `{min?, max?}`. The failure is the
+/// codec's raw DFU error (the `count~` scalar form's either, as in [`count_bounds`]):
+/// every caller reaches it inside a `~` predicate, whose handler wraps it with
+/// `arguments.item.predicate.malformed`.
+fn bounds(tag: &Tag) -> Result<Bounds<i32>, String> {
+    let field = |t: &Tag| -> Result<i32, String> {
+        t.as_f64()
+            .map(|v| v as i32)
+            .ok_or_else(|| "Failed to parse either. First: Not a number; Second: Not a number".to_string())
     };
     let bounds = match tag {
         Tag::Compound(c) => Bounds {
-            min: c.get("min").map(int).transpose()?,
-            max: c.get("max").map(int).transpose()?,
+            min: c.get("min").map(field).transpose()?,
+            max: c.get("max").map(field).transpose()?,
         },
         other => {
-            let v = int(other)?;
+            let v = other.as_f64().map(|v| v as i32).ok_or_else(|| {
+                format!(
+                    "Failed to parse either. First: Not a map: {}; Second: Not a number",
+                    mc_nbt::snbt::to_snbt(other)
+                )
+            })?;
             Bounds { min: Some(v), max: Some(v) }
         }
     };
     if let (Some(min), Some(max)) = (bounds.min, bounds.max) {
         if min > max {
-            return Err(malformed(&format!("min {min} is greater than max {max}")));
+            return Err(format!("min {min} is greater than max {max}"));
         }
     }
     Ok(bounds)
@@ -980,6 +1057,9 @@ mod tests {
     fn the_token_extent_follows_the_open_brackets() {
         assert_eq!(token_extent(&["minecraft:stone", "run", "say"]), 1);
         assert_eq!(token_extent(&["minecraft:stone[a=1]", "run"]), 1);
+        assert_eq!(token_extent(&["#", "x"]), 2);
+        assert_eq!(token_extent(&["#"]), 1);
+        assert_eq!(token_extent(&["#minecraft:logs", "run"]), 1);
         assert_eq!(token_extent(&["minecraft:stone[custom_name=\"a", "b\"]", "run"]), 2);
         assert_eq!(token_extent(&["*[x={a:[1,", "2]}]", "5"]), 2);
     }
@@ -1015,6 +1095,54 @@ mod tests {
         ] {
             assert!(parse(src).is_err(), "{src} should not parse");
         }
+    }
+
+    #[test]
+    fn vanilla_error_text_and_cursor_for_the_malformed_predicate_forms() {
+        let err = |src: &str| parse_at(src).unwrap_err();
+        assert_eq!(
+            err("stone[damage~5]"),
+            (lang_msg("arguments.item.predicate.malformed", &["minecraft:damage", "Not a map: 5"]), 14)
+        );
+        assert_eq!(
+            err("stone[count~a]"),
+            (
+                lang_msg(
+                    "arguments.item.predicate.malformed",
+                    &["minecraft:count", "Failed to parse either. First: Not a map: \"a\"; Second: Not a number"]
+                ),
+                13
+            )
+        );
+        assert_eq!(
+            err("stone[count=a]"),
+            (lang_msg("arguments.item.component.malformed", &["minecraft:count", "Not a number"]), 13)
+        );
+        assert_eq!(err("stone[count~]"), ("Expected a valid unquoted string".to_string(), 12));
+        assert_eq!(
+            err("stone[fireworks~{flight_duration:\"x\"}]"),
+            (
+                lang_msg(
+                    "arguments.item.predicate.malformed",
+                    &["minecraft:fireworks", "Failed to parse either. First: Not a map: \"x\"; Second: Not a number"]
+                ),
+                37
+            )
+        );
+        assert_eq!(err("stone[damage=1 count=2]"), ("Expected literal |".to_string(), 15));
+        assert_eq!(err("stone[damage=1)]"), ("Expected literal |".to_string(), 14));
+        assert_eq!(
+            err("stone[ x"),
+            (lang_msg("arguments.item.component.unknown", &["minecraft:x"]), 8)
+        );
+        assert_eq!(
+            err("# x"),
+            (lang_msg("arguments.item.tag.unknown", &["minecraft:x"]), 3)
+        );
+        assert_eq!(err("stone[ ]x"), (lang_msg("command.expected.separator", &[]), 8));
+        assert_eq!(err("*x"), (lang_msg("command.expected.separator", &[]), 1));
+        assert!(parse("stone[ damage = 5 , count = 1 ]").is_ok());
+        assert!(parse("# minecraft:logs").is_ok());
     }
 
     #[test]

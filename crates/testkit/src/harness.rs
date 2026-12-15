@@ -31,6 +31,21 @@ fn source_world() -> PathBuf {
         .join("run/worlds/oracle-copy")
 }
 
+/// The oracle world a boot stages from: `$BEICHEN_TEST_WORLD` when set
+/// (explicit fixture for worktrees, which have no gitignored `run/`), else
+/// this checkout's `run/worlds/oracle-copy`. There is no implicit fallback:
+/// a suite booted on the default world needs that populated fixture and
+/// [`copy_world`] fails its boot when it is missing. Suites that only need
+/// an empty world request one explicitly (`with_profile_empty_world`).
+fn resolve_source_world() -> PathBuf {
+    if let Ok(dir) = std::env::var("BEICHEN_TEST_WORLD")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    source_world()
+}
+
 /// Base seed every in-process server boots with (`Config.rng_seed`) — one
 /// place for testkit determinism: mob-AI jitter, loot rolls, damage
 /// variance, the per-level `random`s and the Meetups round RNG all derive
@@ -1517,7 +1532,7 @@ impl TestServer {
 
 /// Copy the default test world (`oracle-copy`) into a fresh temp dir.
 fn stage_world() -> anyhow::Result<TempWorld> {
-    copy_world(&source_world())
+    copy_world(&resolve_source_world())
 }
 
 /// Public helper for reboot/persistence suites that own a [`TempWorld`] across

@@ -424,6 +424,74 @@ pub(super) fn throwable_hit_entity(server: &mut beichen_state::ServerState, eid:
                 e.removed = true;
             }
         }
+        ThrowableKind::IceBall => {
+            // `IceBall.onHitEntity` (26.4 public specs): damage scales
+            // with travel speed — `ceil(1.3 * |velocity|)` (blocks per
+            // tick) — plus knockback, through a `thrown` source whose
+            // causing entity is the thrower.
+            let ty = damage::damage_type("minecraft:thrown")
+                .or_else(|| damage::damage_type("minecraft:generic"))
+                .unwrap();
+            let speed = server
+                .entity_of(eid)
+                .map(|e| (e.vel.x * e.vel.x + e.vel.y * e.vel.y + e.vel.z * e.vel.z).sqrt())
+                .unwrap_or(0.0);
+            let amount = (speed * 1.3).ceil() as f32;
+            let causing = owner.map(|o| mc_rules::enchant::EntityQuery {
+                entity_type_name: Some(if server.players().players.contains_key(&o) {
+                    "minecraft:player"
+                } else {
+                    server.entity_of(o).map(|e| e.kind.type_name()).unwrap_or("minecraft:player")
+                }),
+                is_player: causing_is_player,
+                ..Default::default()
+            });
+            hurt_projectile_victim(
+                server,
+                victim,
+                &DamageSource {
+                    ty,
+                    causing,
+                    direct: None,
+                    source_position: None,
+                    direct_position: Some((pos.x, pos.y, pos.z)),
+                    is_direct: Some(true),
+                    weapon_components: None,
+                    direct_has_weapon: false,
+                    direct_is_piercing_arrow: false,
+                    direct_projectile_velocity: None,
+                    causing_is_living_non_player: false,
+                    causing_is_player,
+                    direct_eid: None,
+                    direct_type_name: None,
+                    location: None,
+                },
+                amount,
+                owner,
+            );
+            if let Some(shooter) = owner
+                && server.listens(beichen_state::hooks::EventKind::ProjectileHit)
+            {
+                let mut g = server.take_game_slot();
+                if let Some(g) = g.as_mut() {
+                    g.on_projectile_hit(server.as_host_ops_mut(), shooter, victim);
+                }
+                let _ = server.swap_game_slot(g);
+            }
+            broadcast_entity_event(server, eid, mc_data::entity_event::DEATH);
+            broadcast_sound(
+                server,
+                level,
+                "minecraft:entity.ice_ball.break",
+                location,
+                SoundSource::Neutral,
+                0.5,
+                0.5,
+            );
+            if let Some(e) = server.entity_of_mut(eid) {
+                e.removed = true;
+            }
+        }
         ThrowableKind::Egg => {
             let ty = damage::damage_type("minecraft:thrown")
                 .or_else(|| damage::damage_type("minecraft:generic"))
@@ -636,6 +704,23 @@ pub(super) fn throwable_hit_block(server: &mut beichen_state::ServerState, eid: 
     match kind {
         ThrowableKind::Snowball => {
             broadcast_entity_event(server, eid, mc_data::entity_event::DEATH); // poof
+            if let Some(e) = server.entity_of_mut(eid) {
+                e.removed = true;
+            }
+        }
+        ThrowableKind::IceBall => {
+            // `IceBall.onHit` (26.4): breaks on block impact with the
+            // particle event and break sound, then discards.
+            broadcast_entity_event(server, eid, mc_data::entity_event::DEATH);
+            broadcast_sound(
+                server,
+                level,
+                "minecraft:entity.ice_ball.break",
+                hit.location,
+                SoundSource::Neutral,
+                0.5,
+                0.5,
+            );
             if let Some(e) = server.entity_of_mut(eid) {
                 e.removed = true;
             }
@@ -978,9 +1063,19 @@ fn pearl_portal_particles(server: &mut beichen_state::ServerState, eid: i32) {
 
 /// `ThrownEnderpearl.onHit`'s teleport half for the pearl `eid` landing at `dest` (also the testkit seam).
 pub fn pearl_teleport(server: &mut beichen_state::ServerState, eid: i32, dest: Vec3) {
-    let owner = server
-        .entity_of(eid)
-        .and_then(|e| e.owner.or_else(|| resolve_owner_uuid(server, e.owner_uuid.as_deref().copied())));
+    // `ThrownEnderpearl.onHit` reads `getOwner()`, a live lookup by the
+    // pearl's owner UUID: a pearl frozen in an unloaded chunk while its
+    // owner relogged still teleports the rejoined player. The stored EID
+    // owner names the pre-relog session (EIDs are never reused), so prefer
+    // a live UUID owner whenever the EID owner is no longer online.
+    let owner = server.entity_of(eid).and_then(|e| {
+        let by_eid = e.owner.filter(|o| {
+            server.players().players.contains_key(o) || server.entity_of(*o).is_some()
+        });
+        by_eid
+            .or_else(|| resolve_owner_uuid(server, e.owner_uuid.as_deref().copied()))
+            .or(e.owner)
+    });
     if let Some(e) = server.entity_of_mut(eid) {
         e.removed = true;
     }

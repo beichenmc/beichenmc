@@ -1793,8 +1793,8 @@ fn config_registry_bodies(
         ));
     }
     // UpdateTags rides on the same task completion in vanilla.
-    let tags = mc_data::tags::ALL
-        .iter()
+    let tags = mc_data::tags::pack_registries()
+        .filter(|r| !r.tags.is_empty() || tag_overlay.is_some_and(|ov| ov.registry_tags(r.name).is_some()))
         .map(|r| {
             // The biome registry's tag ids shift with the overlay
             // (pack biomes interleave), so send the merged tags.

@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use super::connect::offset;
 use super::dir;
-use super::{at, is_water_fluid, prop, schedule_tick, set, sturdy, waterlogged_retick, BlockTagSet, PlaceContext};
+use super::{at, can_support_center, is_water_fluid, prop, schedule_tick, set, sturdy, waterlogged_retick, BlockTagSet, PlaceContext};
 use crate::access::LevelAccess;
 use mc_data::block::{Block, BlockState};
 use mc_data::math::{BlockPos, Vec3};
@@ -178,24 +178,28 @@ pub fn rot16_place(me: BlockState, yaw: f64, clicked_face: u8) -> BlockState {
     me
 }
 
-/// Hang-or-sit (lantern/bell): ceiling-hang when the block above is sturdy
-/// down, else sit when below is sturdy up.
+/// Hang-or-sit (lantern/bell): ceiling-hang when the block above can
+/// support the centre column down, else sit when the block below can
+/// support the centre column up (`LanternBlock.canSurvive`'s
+/// `Block.canSupportCenter`, the same test the survival route applies;
+/// a wall top or a hanging sign holds a lantern by its centre, not by a
+/// full sturdy face).
 pub fn hang_sit_place(server: &impl LevelAccess, mut me: BlockState, pos: BlockPos) -> Option<BlockState> {
     let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
     let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
     if me.property("hanging").is_some() {
-        if sturdy(server, above, dir::DOWN) {
+        if can_support_center(server, above, dir::DOWN) {
             return Some(set(me, "hanging", "true"));
         }
-        if sturdy(server, below, dir::UP) {
+        if can_support_center(server, below, dir::UP) {
             return Some(set(me, "hanging", "false"));
         }
         return None;
     }
     if me.property("attachment").is_some() {
-        if sturdy(server, below, dir::UP) {
+        if can_support_center(server, below, dir::UP) {
             me = set(me, "attachment", "floor");
-        } else if sturdy(server, above, dir::DOWN) {
+        } else if can_support_center(server, above, dir::DOWN) {
             me = set(me, "attachment", "ceiling");
         } else {
             return None;
@@ -1197,8 +1201,10 @@ fn step_from(server: &mut impl LevelAccess, from: BlockPos) -> BlockPos {
 }
 
 /// `MushroomBlock.canSurvive` (`MushroomBlock`):
-/// `overrides_mushroom_light_requirement` below, else raw brightness < 13
-/// and `mayPlaceOn` = `BlockState.isSolidRender`.
+/// `overrides_mushroom_light_requirement` below, else block light < 13
+/// and a sturdy upper face (including top slabs). Sky light does not gate
+/// survival: the oracle places (and keeps, through a below-neighbour
+/// shape update) mushrooms at sky 15 / block 0.
 pub fn mushroom_survives(server: &impl crate::access::ShapeContext, pos: BlockPos) -> bool {
     let below = BlockPos::new(pos.x, pos.y - 1, pos.z);
     let below_state = at(server, below);
@@ -1208,7 +1214,24 @@ pub fn mushroom_survives(server: &impl crate::access::ShapeContext, pos: BlockPo
     ) {
         return true;
     }
-    raw_brightness(server, pos, 0) < 13 && below_state.physics().solid_render
+    server.block_light_at(pos) < 13 && sturdy(server, below, dir::UP)
+}
+
+/// `MossyCarpetBlock.getStateForPlacement` (`MossyCarpetBlock`): a base
+/// carpet (`bottom=true`) drapes a `low` side against every horizontal
+/// neighbour whose face toward the carpet is sturdy; other sides stay
+/// `none`.
+pub fn mossy_carpet_place(server: &impl crate::access::ShapeContext, me: BlockState, pos: BlockPos) -> BlockState {
+    let mut state = me;
+    for d in [dir::NORTH, dir::SOUTH, dir::EAST, dir::WEST] {
+        let side = if sturdy(server, offset(pos, d), dir::opposite(d)) {
+            "low"
+        } else {
+            "none"
+        };
+        state = set(state, dir::name(d), side);
+    }
+    state
 }
 
 /// `VegetationBlock.updateShape` (`VegetationBlock`) with
@@ -3278,13 +3301,11 @@ fn vine_can_support_at_face(server: &impl crate::access::ShapeContext, pos: Bloc
     above.block().name() == "minecraft:vine" && prop(above, dir::name(direction)) == Some("true")
 }
 
-/// `VineBlock.updateShape` (`VineBlock`). A DOWN update goes to
-/// `MultifaceBlock.updateShape` (`MultifaceBlock`), which keeps the
-/// state while it has a face (a vine has no DOWN face); any other side recomputes
-/// the faces, and a vine left without a face is air.
+/// A vine has no DOWN face, so a change below cannot detach it. Other
+/// directions recompute support and remove the vine if no face remains.
 pub fn vine_shape(server: &impl crate::access::ShapeContext, pos: BlockPos, state: BlockState, dir_to_neighbor: u8) -> BlockState {
     if dir_to_neighbor == dir::DOWN {
-        return if vine_has_faces(state) { state } else { BlockState::AIR };
+        return state;
     }
     let updated = vine_updated_state(server, pos, state);
     if vine_has_faces(updated) {
@@ -3317,21 +3338,7 @@ fn vine_updated_state(server: &impl crate::access::ShapeContext, pos: BlockPos, 
     state
 }
 
-/// `VineBlock.isAcceptableNeighbour` (`VineBlock`) → `MultifaceBlock.canAttachTo` (`MultifaceBlock`):
-/// the neighbour must be full on the face pointing back at the vine, in its block-support shape or its collision shape.
-/// A block that overrides only `getBlockSupportShape` (the chorus flower, `ChorusFlowerBlock`) keeps the default
-/// full collision shape, so its top face holds a vine.
-fn vine_attaches(server: &impl crate::access::ShapeContext, neighbour: BlockPos, towards: u8) -> bool {
-    let st = at(server, neighbour);
-    if crate::blocks::piston::is_moving(st) {
-        // The moving piston's support/collision shapes are its block
-        // entity's: face support through `sturdy`, `isCollisionShapeFullBlock`
-        // through `shape_full_block` on the entity boxes.
-        return sturdy(server, neighbour, dir::opposite(towards))
-            || crate::blocks::shape_full_block(&crate::blocks::support_shape(server, neighbour, st));
-    }
-    st.is_face_sturdy(dir::opposite(towards)) || st.physics().is_collision_shape_full_block
-}
+use crate::multiface::can_attach_to as vine_attaches;
 
 /// `VineBlock.countFaces > 0` over `PROPERTY_BY_DIRECTION` (`VineBlock`).
 fn vine_has_faces(state: BlockState) -> bool {
@@ -4576,6 +4583,21 @@ pub fn frosted_ice_neighbor_changed(server: &mut impl LevelAccess, pos: BlockPos
     }
 }
 
+/// `BrittleIceBlock.stepOn` (`BrittleIceBlock`): the pure gates in
+/// `step_on::try_step_on_pure` already kept out careful, non-living
+/// and `#does_not_break_brittle_ice` steppers. A cracking step ages
+/// the cell one `AGE` step (the shared `AGE_3` ladder, flag 2); at
+/// max age the ice melts through the same `IceBlock.melt` path
+/// frosted ice uses ([`ice_melt`]).
+pub fn brittle_ice_step_on(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) {
+    let age = prop(state, "age").and_then(|a| a.parse::<i32>().ok()).unwrap_or(0);
+    if age < FROSTED_ICE_MAX_AGE {
+        server.set_block(pos, set(state, "age", &(age + 1).to_string()), 2);
+    } else {
+        ice_melt(server, pos, state);
+    }
+}
+
 /// `HoneycombItem.WAXABLES` (`HoneycombItem`): the 15
 /// `WeatheringCopperCollection`s (`WeatheringCopper`) with
 /// `zipUnwaxedWaxed` (`WeatheringCopperCollection`) pairing
@@ -5377,6 +5399,112 @@ mod copper_stage_table_tests {
         assert_eq!(
             weathering_first_name("minecraft:oxidized_cut_copper_stairs"),
             Some("minecraft:cut_copper_stairs")
+        );
+    }
+}
+
+#[cfg(test)]
+mod smp_ice_and_wax_tests {
+    use super::*;
+    use mc_data::math::ChunkPos;
+    use mc_world::Chunk;
+    use mc_world::chunk::HeightRange;
+
+    fn offline_with(blocks: &[(BlockPos, BlockState)]) -> crate::offline::OfflineLevel {
+        let mut level =
+            crate::offline::OfflineLevel::new(HeightRange::OVERWORLD, "minecraft:overworld")
+                .expect("offline level");
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0), HeightRange::OVERWORLD);
+        for &(pos, state) in blocks {
+            chunk.set_block(pos, state);
+        }
+        level.world.insert_offline_chunk(chunk);
+        level
+    }
+
+    fn named(name: &str) -> BlockState {
+        Block::from_name(name).expect(name).default_state()
+    }
+
+    /// `BrittleIceBlock.stepOn`: each cracking step ages the cell one
+    /// `AGE` step (flag 2 writes only); at max age the next step melts
+    /// it through the ice-melt path (water in the overworld).
+    #[test]
+    fn brittle_ice_ages_per_step_and_melts_at_max_age() {
+        let pos = BlockPos::new(0, 201, 0);
+        let mut level = offline_with(&[(pos, named("minecraft:brittle_ice"))]);
+        for expected_age in ["1", "2", "3"] {
+            let state = level.get_block(pos);
+            brittle_ice_step_on(&mut level, pos, state);
+            assert_eq!(
+                prop(level.get_block(pos), "age"),
+                Some(expected_age),
+                "step ages brittle ice to {expected_age}"
+            );
+        }
+        let state = level.get_block(pos);
+        brittle_ice_step_on(&mut level, pos, state);
+        assert_eq!(
+            level.get_block(pos).block().name(),
+            "minecraft:water",
+            "at max age the next step melts the cell to water"
+        );
+    }
+
+    /// The waxed copper grates are survival blocks, not technical
+    /// ones: honeycomb waxes through the `WAXABLES` pair and a waxed
+    /// grate never weathers — it has no stage and its physics row is
+    /// not randomly ticking, unlike every unwaxed grate.
+    #[test]
+    fn waxed_copper_grates_hold_against_weathering() {
+        for (unwaxed, waxed) in WAXABLES.iter().filter(|(u, _)| u.ends_with("copper_grate")) {
+            assert_eq!(
+                wax_off_name(waxed),
+                Some(*unwaxed),
+                "{waxed} waxes from {unwaxed}"
+            );
+            assert_eq!(
+                weathering_stage_of(waxed),
+                None,
+                "{waxed} has no weathering stage"
+            );
+            assert!(
+                !named(waxed).physics().randomly_ticking,
+                "{waxed} never random-ticks"
+            );
+            assert_eq!(
+                named(unwaxed).physics().randomly_ticking,
+                *unwaxed != "minecraft:oxidized_copper_grate",
+                "only unfinished grates can oxidize: {unwaxed}"
+            );
+        }
+    }
+
+    /// Blue ice is a plain data-row block: the slipperiest friction
+    /// in the game, fully light-damping, and never melting on a
+    /// random tick (unlike `ice`, its `AGE`-less sibling).
+    #[test]
+    fn blue_ice_physics_row_is_slippery_opaque_and_still() {
+        let blue = named("minecraft:blue_ice");
+        assert!((blue.physics().friction - 0.989).abs() < 1e-6, "blue ice friction 0.989");
+        assert_eq!(blue.physics().light_dampening, 15, "blue ice damps all light");
+        assert!(!blue.physics().randomly_ticking, "blue ice never random-ticks");
+        assert_eq!(blue.physics().push_reaction, mc_data::block::PushReaction::PushPull);
+    }
+
+    /// `IceCrystalBlock` rides the cluster kind: `facing = up` with a
+    /// sturdy stone below survives; the same crystal over air pops.
+    #[test]
+    fn ice_crystal_survives_on_sturdy_support_only() {
+        let pos = BlockPos::new(0, 201, 0);
+        let below = BlockPos::new(0, 200, 0);
+        let crystal = set(named("minecraft:ice_crystal"), "facing", "up");
+        let supported = offline_with(&[(pos, crystal), (below, named("minecraft:stone"))]);
+        assert!(cluster_survives(&supported, pos, crystal), "stone below holds the crystal");
+        let unsupported = offline_with(&[(pos, crystal)]);
+        assert!(
+            !cluster_survives(&unsupported, pos, crystal),
+            "air below drops the crystal"
         );
     }
 }

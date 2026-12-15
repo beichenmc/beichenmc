@@ -1,6 +1,6 @@
-//! The `ClientboundCommands` tree the server sends, against vanilla 26.3's command report
-//! (`.vanilla/generated/reports/commands.json`, the data generator's `CommandsReport`). The report has
-//! no suggestion ids at all (zero `suggestions` keys), so suggestions are not compared.
+//! The `ClientboundCommands` tree the server sends, against vanilla 26.4's command report
+//! (`.vanilla/generated/reports/commands.json`, the data generator's `CommandsReport`).
+//! Completions are checked separately by the command parsing oracle.
 //!
 //! `FakeClient` decodes the packet; both sides are normalised to the report's shape: `type`,
 //! `executable`, `parser`, `properties`, `redirect` (the target's path of names from
@@ -8,13 +8,18 @@
 //! are dropped from the vanilla side. Every difference is listed; the test fails on any that is new or
 //! resolved against `fixtures/command_tree_open_diffs.txt`.
 //!
-//! Open divergences at op 4 (36 lines, by cause; each has a reason it is not closed yet):
+//! Open divergences at op 4 (by cause):
 //! - server-native extras (16: `/chat`, `/autoteamchat`, `/tps`,
 //!   `/debugpoi`, the `/vanish`, `/sv`, `/v`, `/supervanish` family, the `/invsee`, `/invgive`, `/invclear`,
 //!   `/endersee`, `/endergive`, `/enderclear` family, `/raid`, `/warden_spawn_tracker`): deliberate server
 //!   features, kept in the baseline by decision.
 //! - the `execute run` and `return run` root redirects are compared (`root_redirects`), so none is open.
-//! - feature commands not implemented (6): `debug`, `jfr`, `perf`, `publish`, `test`, `unpublish`.
+//! - feature commands not implemented (5): `jfr`, `perf`, `publish`, `test`, `unpublish`.
+//! - experiment-gated subtrees the generated report carries but a default-features server never
+//!   builds are projected out of the report (`default_feature_projection`), not baselined below:
+//!   `max_minecart_speed` (both spellings) exists only under the `minecart_improvements`
+//!   experiment, which `DEFAULT_FLAGS = VANILLA_SET` does not enable, so neither a dedicated
+//!   vanilla server nor this server's registrar builds its `/gamerule` literal.
 //!
 //! The visible tree at op levels 0-3 is ratcheted too (`fixtures/command_tree_permission_diffs.txt`, one
 //! `L{level} {path} vanilla-only|server-only` per line): the same server-native extras show at their own levels,
@@ -193,12 +198,76 @@ fn node_json(tree: &up::Commands, paths: &[Option<Vec<String>>], idx: usize) -> 
     Value::Object(m)
 }
 
-/// The vanilla report with the server-only `permissions` removed, at every level.
-fn strip_permissions(v: &mut Value) {
-    if let Value::Object(m) = v {
-        m.remove("permissions");
-        for child in m.values_mut() {
-            strip_permissions(child);
+/// Project 26.4's argument codecs onto the packet fields used by `node_json`.
+/// Loot contexts and centering rules are not encoded in ClientboundCommands.
+fn wire_projection(v: &mut Value) {
+    let m = v.as_object_mut().expect("command node");
+    m.remove("permissions");
+    m.remove("custom_suggestion");
+    if let Some(Value::Object(mut props)) = m.remove("argument") {
+        let ty = props.remove("type").expect("argument codec");
+        let parser = match ty.as_str().unwrap() {
+            "minecraft:word" | "minecraft:quoted_string" | "minecraft:greedy_string" => {
+                let kind = match ty.as_str().unwrap() {
+                    "minecraft:word" => "word",
+                    "minecraft:quoted_string" => "phrase",
+                    _ => "greedy",
+                };
+                props.insert("type".into(), Value::from(kind));
+                "brigadier:string"
+            }
+            "minecraft:integer" => "brigadier:integer",
+            "minecraft:float" => "brigadier:float",
+            "minecraft:double" => "brigadier:double",
+            "minecraft:long" => "brigadier:long",
+            "minecraft:bool" => "brigadier:bool",
+            "minecraft:entity" => {
+                let players = props.remove("players_only").unwrap().as_bool().unwrap();
+                let single = props.remove("single_result").unwrap().as_bool().unwrap();
+                props.insert("type".into(), Value::from(if players { "players" } else { "entities" }));
+                props.insert("amount".into(), Value::from(if single { "single" } else { "multiple" }));
+                "minecraft:entity"
+            }
+            "minecraft:score_holder" => {
+                let multiple = props.remove("multiple").unwrap().as_bool().unwrap();
+                props.insert("amount".into(), Value::from(if multiple { "multiple" } else { "single" }));
+                "minecraft:score_holder"
+            }
+            "minecraft:time" => {
+                props.entry("min").or_insert(Value::from(i32::MIN));
+                "minecraft:time"
+            }
+            other => other,
+        };
+        props.remove("context");
+        props.remove("auto_center");
+        m.insert("parser".into(), Value::from(parser));
+        if !props.is_empty() {
+            m.insert("properties".into(), Value::Object(props));
+        }
+    }
+    if let Some(Value::Object(children)) = m.get_mut("children") {
+        for child in children.values_mut() {
+            wire_projection(child);
+        }
+    }
+}
+
+/// Project the generated report onto a default-features dedicated server's tree. The report
+/// (`CommandsReport`) is generated with every experiment enabled, so it carries subtrees a
+/// default world (`DEFAULT_FLAGS = VANILLA_SET`, `FeatureFlags`) never builds — today the
+/// `minecart_improvements`-gated `max_minecart_speed` rule, whose `/gamerule` literal only
+/// `GameRuleCommand.buildRuleArguments` builds for a world enabling that flag (a dedicated
+/// oracle server likewise excludes it). Drop those `/gamerule` subtrees, in both spellings,
+/// by the same `beichen_world::gamerules::EXPERIMENT_GATED_RULES` the registrar consults, so
+/// registration and projection cannot drift. Only vanilla-side nodes the default feature set
+/// cannot produce are removed: a server that wrongly registered a gated rule still diffs as
+/// server-only, so nothing here masks a divergence into the open-diffs baseline.
+fn default_feature_projection(v: &mut Value) {
+    if let Some(children) = v.pointer_mut("/children/gamerule/children").and_then(Value::as_object_mut) {
+        for rule in beichen_world::gamerules::EXPERIMENT_GATED_RULES {
+            children.remove(*rule);
+            children.remove(&format!("minecraft:{rule}"));
         }
     }
 }
@@ -248,12 +317,12 @@ fn diff(path: &str, want: &Value, got: &Value, out: &mut Vec<String>) {
 }
 
 /// The open differences, one per line, as [`diff`] prints them. Every entry is a real divergence from
-/// vanilla 26.3 that is not yet ported; the test fails on a new one and on a resolved one (so the file
+/// vanilla that is not yet ported; the test fails on a new one and on a resolved one (so the file
 /// shrinks with every fix). Regenerate after a fix by copying the printed differences into the file.
 const OPEN_DIFFS: &str = include_str!("fixtures/command_tree_open_diffs.txt");
 
 #[test]
-fn the_command_tree_matches_vanilla_26_3_report() {
+fn the_command_tree_matches_vanilla_report() {
     // No plugins: their commands (`/tps`, `/chat`, `/vanish`, the `//` WorldEdit family) are not vanilla.
     let mut srv = TestServer::with_profile_no_plugins("vanilla").expect("boot vanilla");
     srv.setup_platform();
@@ -270,8 +339,9 @@ fn the_command_tree_matches_vanilla_26_3_report() {
 
     let mut vanilla: Value = serde_json::from_str(&std::fs::read_to_string(report_path()).expect("read commands.json"))
         .expect("parse commands.json");
-    strip_permissions(&mut vanilla);
+    wire_projection(&mut vanilla);
     root_redirects(&mut vanilla);
+    default_feature_projection(&mut vanilla);
 
     let mut out = Vec::new();
     diff("", &vanilla, &server, &mut out);
@@ -283,7 +353,7 @@ fn the_command_tree_matches_vanilla_26_3_report() {
     let resolved: Vec<&&str> = open.iter().filter(|l| now.binary_search(l).is_err()).collect();
     assert!(
         new.is_empty() && resolved.is_empty(),
-        "vanilla 26.3 command tree: {} new difference(s), {} resolved (update fixtures/command_tree_open_diffs.txt):\nNEW:\n{}\nRESOLVED:\n{}",
+        "vanilla command tree: {} new difference(s), {} resolved (update fixtures/command_tree_open_diffs.txt):\nNEW:\n{}\nRESOLVED:\n{}",
         new.len(),
         resolved.len(),
         new.iter().map(|s| s.to_string()).collect::<Vec<_>>().join("\n"),
@@ -339,8 +409,11 @@ fn the_visible_tree_matches_the_report_permissions_at_each_op_level() {
     srv.cmd("op CmdTree");
     c.sync(&mut srv, 4);
     let eid = srv.eid("CmdTree");
-    let report: Value = serde_json::from_str(&std::fs::read_to_string(report_path()).expect("read commands.json"))
+    let mut report: Value = serde_json::from_str(&std::fs::read_to_string(report_path()).expect("read commands.json"))
         .expect("parse commands.json");
+    // Same default-features projection as the op-4 tree: the report's experiment-gated
+    // `/gamerule` literals are not visible on a default server at any op level either.
+    default_feature_projection(&mut report);
 
     let mut out: Vec<String> = Vec::new();
     for level in 0u8..=3 {

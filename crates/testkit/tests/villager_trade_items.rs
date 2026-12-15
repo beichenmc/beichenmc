@@ -98,7 +98,7 @@ fn pair(first: &str, second: &str) -> (TestServer, FakeClient, i32, i32) {
     srv.cmd("gamerule random_tick_speed 0");
     for (x, profession) in [(4, first), (8, second)] {
         let out = srv.cmd(&format!(
-            "summon minecraft:villager {x} 201 0 {{VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
+            "summon minecraft:villager {x} 201 0 {{CanPickUpLoot:1b,VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
         ));
         assert!(out.contains("Summoned"), "summon failed: {out}");
     }

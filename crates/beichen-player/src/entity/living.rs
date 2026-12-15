@@ -333,9 +333,13 @@ pub enum MobVariant {
     Husk { baby: bool },
     /// `Drowned` — no synched data beyond `Zombie`'s.
     Drowned { baby: bool },
-    /// `ZombieVillager` — `DATA_CONVERTING_ID` (19),
-    /// `DATA_VILLAGER_DATA` (20) and `DATA_VILLAGER_DATA_FINALIZED` (21) on
-    /// top of `Zombie`'s 16-18, plus the plain conversion fields
+    /// `Frostbite` (26.4) — no synched data beyond `Zombie`'s
+    /// (baby flag at 16; the 26.4 changelog describes it as a zombie
+    /// variant that throws ice balls).
+    Frostbite { baby: bool },
+    /// `ZombieVillager` — `DATA_CONVERTING_ID` (20),
+    /// `DATA_VILLAGER_DATA` (21) and `DATA_VILLAGER_DATA_FINALIZED` (22) on
+    /// top of `Zombie`'s 16-19, plus the plain conversion fields
     /// (`ZombieVillager`): `villagerConversionTime` (`-1` when not
     /// converting), the `conversionStarter` player, the gossips/offers/xp
     /// carried into the cured villager, and the `VillagerData` triple.
@@ -356,7 +360,7 @@ pub enum MobVariant {
         kind: String,
         profession: String,
         level: i32,
-        /// `DATA_VILLAGER_DATA_FINALIZED` (21) — `getVillagerDataFinalized`
+        /// `DATA_VILLAGER_DATA_FINALIZED` (22) — `getVillagerDataFinalized`
         /// (`ZombieVillager`). NBT `VillagerDataFinalized`, which
         /// `readAdditionalSaveData` also derives from a present `VillagerData`
         /// a villager→zombie conversion copies it from the
@@ -655,8 +659,8 @@ pub enum MobVariant {
     /// `Squid:...` — `DATA_DARK` is not synched (`isDark` is a plain
     /// field ...); the port keeps it for the glow-squid dark roll.
     Squid { dark: bool, motion: SquidMotion },
-    /// `GlowSquid` — inherits Squid's state; no own ids.
-    GlowSquid { dark: bool, motion: SquidMotion },
+    /// `GlowSquid` — metadata id 18 carries the remaining dark ticks.
+    GlowSquid { dark_ticks: i32, motion: SquidMotion },
     /// `Dolphin:...` — `DATA_GOT_FISH` (18) + the plain `moistness` field.
     Dolphin { moistness: i32, got_fish: bool },
     /// `AbstractFish`/`Bucketable`: `FromBucket` save flag per fish
@@ -880,6 +884,11 @@ pub enum MobVariant {
         strength: i32,
         llama_variant: i32,
         items: Vec<ItemStack>,
+        /// `TraderLlama.despawnDelay` — ticks until the llama
+        /// discards itself; counted down while untamed and
+        /// unleashed, and held (never counted) while tame or
+        /// leashed. `0` (the fresh-spawn default) never counts.
+        despawn_delay: i32,
     },
     /// `Camel` — `DASH` (19, BOOL) and
     /// `LAST_POSE_CHANGE_TICK` (20, LONG) on top of the horse ids;
@@ -934,12 +943,19 @@ pub enum MobVariant {
         last_restock: i64,
         /// `RestocksToday` (at most two per day).
         restocks_today: i32,
-        /// The `JOB_SITE` brain memory (`MemoryModuleType.JOB_SITE`) —
-        /// claimed by `AcquirePoi`, dropped by `Villager.releasePoi`
-        /// (`Villager`) and NOT part of the villager's saved
-        /// data (vanilla brain memories are transient; `AcquirePoi` claims a
-        /// fresh site after load).
+        /// Local `JOB_SITE` claimed by `AcquirePoi`, dropped by `Villager.releasePoi`.
+        /// Persisted as the `JOB_SITE` Brain memory (`GlobalPos` codec:
+        /// `{value: {pos, dimension}}`); `mob_to_nbt` rewrites it from
+        /// this mirror (and removes it when released), so acquired and
+        /// released claims round-trip without a level list in the codec.
         job_site: Option<(i32, i32, i32)>,
+        /// The dimension resource key of the `JOB_SITE` memory's
+        /// `GlobalPos`, verbatim as persisted (`minecraft:the_nether`
+        /// etc.). Stamped from the claiming level's `dimension_name`
+        /// by `acquire` paths in `villagers.rs`; never derived from a
+        /// numeric level id, so custom dimensions and non-canonical
+        /// level orders round-trip exactly.
+        job_site_dimension: String,
         /// `AcquirePoi`'s `nextScheduledStart` — game time of the next
         /// job-site scan (`AcquirePoi` reschedules `20 + r(20)`
         /// ticks apart). Transient like `job_site`.
@@ -954,15 +970,20 @@ pub enum MobVariant {
         last_restock_check_day: i64,
         /// The `HOME` brain memory — the claimed bed's head position
         /// (`VillagerGoalPackages` `AcquirePoi` on `PoiTypes.HOME`
-        /// with the `validateBedPoi` filter). Transient like
-        /// `job_site`; released by `Villager.releasePoi`
-        /// (`Villager`).
+        /// with the `validateBedPoi` filter). Persisted as the `HOME`
+        /// Brain memory like `job_site`; released by
+        /// `Villager.releasePoi` (`Villager`).
         home: Option<(i32, i32, i32)>,
-        /// The dimension key of the `HOME` memory's `GlobalPos` (`SleepInBed`).
-        home_dimension: u8,
+        /// The dimension resource key of the `HOME` memory's
+        /// `GlobalPos`, verbatim as persisted (`SleepInBed` compares
+        /// it against the current level's `dimension_name`).
+        home_dimension: String,
         /// The `MEETING_POINT` brain memory — the claimed bell
-        /// (`VillagerGoalPackages`). Transient.
+        /// (`VillagerGoalPackages`). Persisted like `home`.
         meeting_point: Option<(i32, i32, i32)>,
+        /// The dimension resource key of the `MEETING_POINT`
+        /// memory's `GlobalPos`, verbatim as persisted.
+        meeting_point_dimension: String,
         /// `AcquirePoi`'s `nextScheduledStart` for the HOME scan.
         next_home_scan: i64,
         /// `AcquirePoi`'s `nextScheduledStart` for the MEETING scan.
@@ -994,9 +1015,14 @@ pub enum MobVariant {
         /// (`AssignProfessionFromJobSite`) moves it into
         /// `JOB_SITE` only when the villager stands within 2.0 blocks of the
         /// site — or unconditionally for a structure spawn
-        /// (`assignProfessionWhenSpawned`). A brain memory, so it is never
-        /// saved: the ticket dies with the villager, exactly as in vanilla.
+        /// (`assignProfessionWhenSpawned`). A Brain memory, so it is
+        /// persisted like `job_site` (`POTENTIAL_JOB_SITE` GlobalPos);
+        /// `AssignProfessionFromJobSite` moves both position and
+        /// dimension into `JOB_SITE`.
         potential_job_site: Option<(i32, i32, i32)>,
+        /// The dimension resource key of the `POTENTIAL_JOB_SITE`
+        /// memory's `GlobalPos`, verbatim as persisted.
+        potential_job_site_dimension: String,
     },
     /// `WanderingTrader` — `AbstractVillager`
     /// (`DATA_UNHAPPY_COUNTER` 18, no villager data), `Offers` +
@@ -1321,8 +1347,13 @@ pub enum MobVariant {
     /// 18/19 under the `Animal` ids).
     /// `AbstractNautilus.DASH` (synched BOOLEAN, index 20) and the plain
     /// `dashCooldown` (`AbstractNautilus`, not saved).
-    Nautilus { tame: bool, owner: Option<Uuid>, dash: NautilusDash },
-    ZombieNautilus { variant: Option<String>, dash: NautilusDash },
+    /// `attack_target_cooldown` is the `ATTACK_TARGET_COOLDOWN` Brain
+    /// memory (`NautilusAi.initMemories` samples 2400..3600; the CORE
+    /// `CountDownCooldownTicks` counts it down each brain tick and
+    /// erases it at zero): mirrored to/from that Brain memory in the
+    /// save arms below, `None` = absent.
+    Nautilus { tame: bool, owner: Option<Uuid>, dash: NautilusDash, attack_target_cooldown: Option<i32> },
+    ZombieNautilus { variant: Option<String>, dash: NautilusDash, attack_target_cooldown: Option<i32> },
 }
 
 /// `Squid`'s server-side body state (`Squid`): the tentacle cycle, the
@@ -1393,7 +1424,10 @@ pub struct RaiderState {
     /// The `RaidId` this raider belongs to (vanilla keeps a `Raid` reference;
     /// the port stores the saved-data id, resolved by the raid module).
     pub raid_id: Option<i32>,
-    /// `Raider.ticksOutsideRaid` (`Raider`).
+    /// `Raider.ticksOutsideRaid` (`Raider`) — runtime only: vanilla
+    /// 26.4's `Raider.addAdditionalSaveData`/`readAdditionalSaveData`
+    /// never persist it (only `Wave`, `CanJoinRaid`, `RaidId`), so it
+    /// resets to 0 on load.
     pub ticks_outside_raid: i32,
     /// `Raider.IS_CELEBRATING` (`Raider`) — metadata 16.
     pub celebrating: bool,
@@ -1431,6 +1465,7 @@ impl MobVariant {
             MobVariant::Zombie { baby, .. }
             | MobVariant::Husk { baby }
             | MobVariant::Drowned { baby }
+            | MobVariant::Frostbite { baby }
             | MobVariant::ZombieVillager { baby, .. }
             | MobVariant::ZombifiedPiglin { baby, .. }
             // `Piglin.BABY_DIMENSIONS` = `scalable(0.49F, 0.98F)`
@@ -1574,6 +1609,20 @@ pub fn fox_add_trusted(trusted: &mut [Option<Uuid>; 2], uuid: Uuid) {
 /// One mob (`Mob` = `LivingEntity` + AI + type variant).
 pub struct MobData {
     pub living: LivingState,
+    /// Retain unmodeled memories, including dimension-qualified POIs. Empty
+    /// vanilla brains are reconstructed on save, with no allocation per mob.
+    saved_brain: Option<Box<mc_nbt::Compound>>,
+    /// Attribute definitions outside this build's registry stay on disk,
+    /// never in the runtime attribute or synchronization maps.
+    unknown_attributes: Option<Box<Vec<mc_nbt::Tag>>>,
+    /// Loaded `attributes` ids in file order (known defs by canonical
+    /// registry name, unknown/datapack ids as written), so a load -> save
+    /// round-trip keeps the saved per-entity order instead of this type's
+    /// supplier order. `None` for mobs never loaded from disk.
+    saved_attribute_order: Option<Box<Vec<String>>>,
+    /// Uninterpreted mob state, kept only on entities that carry it.
+    saved_extras: Option<Box<mc_nbt::Compound>>,
+    saved_impulse_grace: i32,
     pub ai: mc_ai::MobAi,
     /// `LivingEntity.combatTracker` (`LivingEntity`) — lazily built on
     /// the first recorded hit.
@@ -1698,6 +1747,7 @@ impl MobData {
             MobVariant::Zombie { .. } => "minecraft:zombie",
             MobVariant::Husk { .. } => "minecraft:husk",
             MobVariant::Drowned { .. } => "minecraft:drowned",
+            MobVariant::Frostbite { .. } => "minecraft:frostbite",
             MobVariant::ZombieVillager { .. } => "minecraft:zombie_villager",
             MobVariant::ZombifiedPiglin { .. } => "minecraft:zombified_piglin",
             MobVariant::Skeleton => "minecraft:skeleton",
@@ -1797,6 +1847,7 @@ impl MobData {
             MobVariant::Zombie { .. }
                 | MobVariant::Husk { .. }
                 | MobVariant::Drowned { .. }
+                | MobVariant::Frostbite { .. }
                 | MobVariant::ZombieVillager { .. }
                 | MobVariant::ZombifiedPiglin { .. }
                 | MobVariant::Skeleton
@@ -1907,6 +1958,7 @@ impl MobData {
             // Adult zombie family (`EntityType.Builder.sized(0.6F, 1.95F)`):
             MobVariant::Husk { .. }
             | MobVariant::Drowned { .. }
+            | MobVariant::Frostbite { .. }
             | MobVariant::ZombieVillager { .. }
             | MobVariant::ZombifiedPiglin { .. } => (0.6, 1.95),
             // Skeleton family: 0.6 x 1.99; 0.7 x 2.4 for the wither skeleton.
@@ -2219,6 +2271,20 @@ impl MobData {
                 attrs.ensure(&attr::STEP_HEIGHT).set_base_value(1.0);
                 MobVariant::Drowned { baby: false }
             }
+            // Frostbite — Zombie.createAttributes() with MAX_HEALTH
+            // 24 and MOVEMENT_SPEED 0.21 (26.4 changelog: a zombie
+            // variant; public specs list 24 HP / 0.21 speed).
+            "frostbite" => {
+                attrs.ensure(&attr::FOLLOW_RANGE).set_base_value(35.0);
+                attrs
+                    .ensure(&attr::MOVEMENT_SPEED)
+                    .set_base_value(0.20999999344348907);
+                attrs.ensure(&attr::ATTACK_DAMAGE).set_base_value(3.0);
+                attrs.ensure(&attr::ARMOR).set_base_value(2.0);
+                attrs.ensure(&attr::SPAWN_REINFORCEMENTS_CHANCE);
+                attrs.ensure(&attr::MAX_HEALTH).set_base_value(24.0);
+                MobVariant::Frostbite { baby: false }
+            }
             // ZombieVillager — inherits Zombie.createAttributes()
             // unchanged (Zombie).
             "zombie_villager" => {
@@ -2328,14 +2394,25 @@ impl MobData {
                 attrs
                     .ensure(&attr::MOVEMENT_SPEED)
                     .set_base_value(0.20000000298023224);
-                MobVariant::Cow { variant: None, sound_variant: None }
+                // The holders start at their `defineSynchedData` defaults
+                // (temperate/classic); a spawn pick or a saved tag replaces them.
+                MobVariant::Cow {
+                    variant: Some("minecraft:temperate".to_string()),
+                    sound_variant: Some("minecraft:classic".to_string()),
+                }
             }
             // Pig.
             "pig" => {
                 attrs.ensure(&attr::TEMPT_RANGE);
                 attrs.ensure(&attr::MAX_HEALTH).set_base_value(10.0);
                 attrs.ensure(&attr::MOVEMENT_SPEED).set_base_value(0.25);
-                MobVariant::Pig { boost_time: 0, boost_total: 0, boosting: false, variant: None, sound_variant: None }
+                MobVariant::Pig {
+                    boost_time: 0,
+                    boost_total: 0,
+                    boosting: false,
+                    variant: Some("minecraft:temperate".to_string()),
+                    sound_variant: Some("minecraft:classic".to_string()),
+                }
             }
             // `Spider.createAttributes` (`Spider`) over
             // `Monster.createMonsterAttributes` (`Monster`,
@@ -2448,8 +2525,8 @@ impl MobData {
                 attrs.ensure(&attr::MAX_HEALTH).set_base_value(4.0);
                 attrs.ensure(&attr::MOVEMENT_SPEED).set_base_value(0.25);
                 MobVariant::Chicken {
-                    variant: None,
-                    sound_variant: None,
+                    variant: Some("minecraft:temperate".to_string()),
+                    sound_variant: Some("minecraft:classic".to_string()),
                     egg_time: 6000,
                     jockey: false,
                 }
@@ -2681,7 +2758,7 @@ impl MobData {
             }
             "glow_squid" => {
                 attrs.ensure(&attr::MAX_HEALTH).set_base_value(10.0);
-                MobVariant::GlowSquid { dark: false, motion: SquidMotion::new() }
+                MobVariant::GlowSquid { dark_ticks: 0, motion: SquidMotion::new() }
             }
             // Dolphin:createAttributes.
             "dolphin" => {
@@ -2969,6 +3046,7 @@ impl MobData {
                         strength: 3,
                         llama_variant: 0,
                         items: Vec::new(),
+                        despawn_delay: 0,
                     }
                 } else {
                     MobVariant::Llama {
@@ -3138,14 +3216,16 @@ impl MobData {
                     restocks_today: 0,
                     // Re-acquired by `AcquirePoi` on the first tick.
                     job_site: None,
+                    job_site_dimension: "minecraft:overworld".to_string(),
                     next_job_site_scan: 0,
                     last_work_check: 0,
                     last_restock_check_day: 0,
                     // `AcquirePoi` HOME/MEETING scans re-run on the first
                     // tick (transient like the job-site memory).
                     home: None,
-                    home_dimension: 0,
+                    home_dimension: "minecraft:overworld".to_string(),
                     meeting_point: None,
+                    meeting_point_dimension: "minecraft:overworld".to_string(),
                     next_home_scan: 0,
                     next_meeting_scan: 0,
                     gossips: GossipContainer::new(),
@@ -3162,6 +3242,7 @@ impl MobData {
                     // `MemoryModuleType.POTENTIAL_JOB_SITE` starts absent
                     // (`VillagerGoalPackages` acquires it later).
                     potential_job_site: None,
+                    potential_job_site_dimension: "minecraft:overworld".to_string(),
                 }
             }
             // `WanderingTrader` — `Mob.createMobAttributes` + 0.5 movement
@@ -3451,7 +3532,7 @@ impl MobData {
                 attrs
                     .ensure(&attr::KNOCKBACK_RESISTANCE)
                     .set_base_value(0.30000001192092896);
-                MobVariant::Nautilus { tame: false, owner: None, dash: NautilusDash::default() }
+                MobVariant::Nautilus { tame: false, owner: None, dash: NautilusDash::default(), attack_target_cooldown: None }
             }
             // `ZombieNautilus.createAttributes` (`ZombieNautilus`).
             "zombie_nautilus" => {
@@ -3464,7 +3545,7 @@ impl MobData {
                 attrs
                     .ensure(&attr::KNOCKBACK_RESISTANCE)
                     .set_base_value(0.30000001192092896);
-                MobVariant::ZombieNautilus { variant: None, dash: NautilusDash::default() }
+                MobVariant::ZombieNautilus { variant: None, dash: NautilusDash::default(), attack_target_cooldown: None }
             }
             _ => return None,
         };
@@ -3593,6 +3674,11 @@ impl MobData {
             age: 0,
             forced_age: 0,
             age_locked: false,
+            saved_brain: None,
+            unknown_attributes: None,
+            saved_attribute_order: None,
+            saved_extras: None,
+            saved_impulse_grace: 0,
             forced_age_timer: 0,
             age_lock_particle_timer: 0,
             in_love: 0,
@@ -3603,6 +3689,16 @@ impl MobData {
             combat: None,
             last_climbable: None,
         })
+    }
+
+    /// Both forms of `/summon` read a compound before any spawn finalization.
+    /// A missing pickup bit is not the natural-spawn constructor default.
+    pub fn load_pickup_flag(&mut self, saved: Option<bool>) {
+        self.can_pick_up_loot = match self.variant {
+            MobVariant::Pillager { .. } => true,
+            MobVariant::Piglin { .. } | MobVariant::PiglinBrute { .. } => saved.unwrap_or(true),
+            _ => saved.unwrap_or(false),
+        };
     }
 
     /// `Mob.removeWhenFarAway` (Mob) — true unless overridden.
@@ -3809,8 +3905,10 @@ impl MobData {
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(conversion >= 0)));
                 out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
             }
-            // Husk/Drowned share Zombie's synched data (16-19).
-            MobVariant::Husk { baby } | MobVariant::Drowned { baby } => {
+            // Husk/Drowned/Frostbite share Zombie's synched data (16-19).
+            MobVariant::Husk { baby }
+            | MobVariant::Drowned { baby }
+            | MobVariant::Frostbite { baby } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
                 out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
@@ -4043,8 +4141,14 @@ impl MobData {
             MobVariant::Cat {
                 ref variant, ref sound_variant, tame, owner, collar, sitting, lying, relaxed, sitting_pose, ..
             } => {
-                let holder = |reg: &str, name: &str| {
-                    mc_data::synced::entry_id(reg, name).unwrap_or(0) as i32
+                // Checked lookup in the synced registry: an unknown name
+                // falls back to the family's default entry, never to id 0
+                // (which is `all_black`/`classic`-adjacent but not the
+                // default for every registry).
+                let holder = |reg: &str, name: &str, default: &str| {
+                    mc_data::synced::entry_id(reg, name)
+                        .or_else(|| mc_data::synced::entry_id(reg, default))
+                        .unwrap_or(0) as i32
                 };
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(is_baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Boolean(age_locked)));
@@ -4067,6 +4171,7 @@ impl MobData {
                             // `VariantUtils.getDefaultOrAny` registers and a
                             // wild spawn re-picks (`finalizeSpawn`).
                             variant.as_deref().unwrap_or("minecraft:black"),
+                            "minecraft:black",
                         ),
                     },
                 ));
@@ -4077,10 +4182,17 @@ impl MobData {
                     24,
                     EntityDataValue::VariantHolder {
                         kind: 22, // CAT_SOUND_VARIANT
-                        holder: holder("minecraft:cat_sound_variant", "minecraft:classic"),
+                        // The spawn-picked sound variant
+                        // (`Cat.finalizeSpawn` →
+                        // `pickRandomSoundVariant`), defaulting to
+                        // `classic` when unset.
+                        holder: holder(
+                            "minecraft:cat_sound_variant",
+                            sound_variant.as_deref().unwrap_or("minecraft:classic"),
+                            "minecraft:classic",
+                        ),
                     },
                 ));
-                let _ = sound_variant;
             }
             // Ocelot — `DATA_TRUSTING` 18.
             MobVariant::Ocelot { trusting, sitting } => {
@@ -4202,10 +4314,10 @@ impl MobData {
             }
             // GlowSquid — `DATA_DARK_TICKS_REMAINING`
             // (18, INT; 0 = not dark).
-            MobVariant::GlowSquid { dark, .. } => {
+            MobVariant::GlowSquid { dark_ticks, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(is_baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Boolean(age_locked)));
-                out.push(EntityDataItem::new(18, EntityDataValue::Int(if dark { 1 } else { 0 })));
+                out.push(EntityDataItem::new(18, EntityDataValue::Int(dark_ticks)));
             }
             // Dolphin — got fish(18), moistness(19).
             MobVariant::Dolphin { moistness, got_fish } => {
@@ -4618,7 +4730,7 @@ impl MobData {
             // (`AbstractNautilus`): AgeableMob
             // 16/17, `TamableAnimal.DATA_FLAGS_ID` (18) + the
             // owner reference (19), then `DASH` (20, BOOLEAN).
-            MobVariant::Nautilus { tame, owner, dash } => {
+            MobVariant::Nautilus { tame, owner, dash, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(is_baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Boolean(age_locked)));
                 out.push(EntityDataItem::new(
@@ -4632,7 +4744,7 @@ impl MobData {
             // ids (16-19 + `DASH` at 20), then
             // `DATA_VARIANT_ID` (21) as a
             // `ZOMBIE_NAUTILUS_VARIANT` holder.
-            MobVariant::ZombieNautilus { ref variant, dash } => {
+            MobVariant::ZombieNautilus { ref variant, dash, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(is_baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Boolean(age_locked)));
                 out.push(EntityDataItem::new(
@@ -4736,22 +4848,29 @@ fn push_variant_pair(
     variant_default: &str,
     sound_default: &str,
 ) {
-    let holder = |reg: &str, name: &str| mc_data::synced::entry_id(reg, name).unwrap_or(0) as i32;
+    // Checked lookup in the synced registry (`entry_id`): the stored
+    // spawn-picked variant wins; an unset or unknown name falls back to
+    // the family's default entry — never blindly to id 0, which is not
+    // the default in every registry (e.g. pig/wolf sound variants).
+    let holder = |reg: &str, name: &str, default: &str| {
+        mc_data::synced::entry_id(reg, name)
+            .or_else(|| mc_data::synced::entry_id(reg, default))
+            .unwrap_or(0) as i32
+    };
     out.push(EntityDataItem::new(
         variant_at,
         EntityDataValue::VariantHolder {
             kind: variant_kind,
-            holder: holder(variant_reg, variant.as_deref().unwrap_or(variant_default)),
+            holder: holder(variant_reg, variant.as_deref().unwrap_or(variant_default), variant_default),
         },
     ));
     out.push(EntityDataItem::new(
         sound_at,
         EntityDataValue::VariantHolder {
             kind: sound_kind,
-            holder: holder(sound_reg, sound_default),
+            holder: holder(sound_reg, sound_variant.as_deref().unwrap_or(sound_default), sound_default),
         },
     ));
-    let _ = sound_variant;
 }
 
 /// `MobEffect`'s default particle factory (`MobEffect`):
@@ -4772,6 +4891,53 @@ pub fn effect_particle_color(inst: &MobEffectInstance) -> i32 {
 // (Mob) and one arm per ported type.
 // ---------------------------------------------------------------------------
 
+/// Top-level keys the common entity writer, `mob_to_nbt`, a variant arm, or
+/// a legacy load transform already owns. A loaded key outside this set (and
+/// outside the explicit variant exceptions in `mob_from_nbt`) is
+/// uninterpreted state: it rides along in `saved_extras` verbatim instead of
+/// being dropped on save. Keeping owned keys out of the extras is what stops
+/// a later clear of a runtime field from resurrecting its loaded value.
+const MOB_SAVE_OWNED_KEYS: &[&str] = &[
+    "AbsorptionAmount", "Age", "AgeLocked", "Air", "AngerTime", "ArmorItems", "ArmorItem",
+    "ActiveEffects", "AttachFace", "AttackTick", "Attributes", "BatFlags", "Brain", "Bred",
+    "CanBreakDoors", "CanJoinRaid", "CanPickUpLoot", "CannotBeHunted", "CannotEnterHiveTicks",
+    "CannotHunt", "ChestedHorse", "CollarColor", "Color", "ConversionPlayer", "ConversionTime",
+    "CropsGrownSincePollination", "Crouching", "CustomName", "CustomNameVisible",
+    "DarkTicksRemaining", "DeathLootTable", "DeathLootTableSeed", "DeathTime", "DespawnDelay",
+    "DrownedConversionTime", "DuplicationCooldown", "EatingHaystack", "EggLayTime",
+    "ExplosionPower", "ExplosionRadius", "FallFlying", "Fire", "FoodLevel", "ForcedAge",
+    "FreezingTime", "FromBucket", "FrostbiteConversionTime", "Fuse", "Glowing", "Gossips",
+    "GotFish", "HandItems", "HandDropChances", "ArmorDropChances", "HasLeftHorn", "HasNectar",
+    "HasRightHorn", "HasStung", "Health", "HiddenGene", "HurtTime", "InLove", "InWaterTime",
+    "Inventory", "Invul", "Invulnerable", "IsBaby", "IsChickenJockey", "IsImmuneToZombification",
+    "IsScreamingGoat", "Items", "Johnny", "LastGossipDecay", "LastPoseTick", "LastRestock",
+    "LeftHanded", "Lifetime", "LoveCause", "MainGene", "Moistness", "MoreCarrotTicks", "Motion",
+    "NoAI", "NoGravity", "Offers", "OnGround", "Owner", "Passengers", "PatrolLeader",
+    "Patrolling", "Peek", "PersistenceRequired", "PlayerCreated", "PortalCooldown", "Pos",
+    "PuffState", "Pumpkin", "RabbitType", "RaidId", "RestocksToday", "RoarTick", "Rotation",
+    "Saddle", "SaddleItem", "Sheared", "Silent", "Sitting", "Size", "SkeletonTrap",
+    "SkeletonTrapTime", "Sleeping", "SpellTicks", "Strength", "StrayConversionTime", "StunTick",
+    "Tags", "Tame", "Temper", "TicksFrozen", "TicksOutsideRaid", "TicksSincePollination",
+    "TimeInOverworld", "Trusted", "Trusting", "Type", "UUID", "UnhappyCounter", "Variant",
+    "VillagerData", "VillagerDataFinalized", "Wave", "Xp", "acceleration_power", "active_effects",
+    "anchor_pos", "anger", "anger_end_time", "angry_at", "attributes", "body_armor_item",
+    "body_armor_drop_chance", "carriedBlockState", "current_impulse_context_reset_grace_time",
+    "drop_chances", "equipment", "fall_distance", "flower_pos", "from_bucket", "fuse",
+    "has_egg", "hive_pos", "id", "ignited", "invulnerable_time", "item_based_steering",
+    "last_hurt_by_mob", "ticks_since_last_hurt_by_mob", "leash", "life_ticks", "listener",
+    "next_weather_age", "patrol_target", "pickup_timer", "powered", "scute_time", "size",
+    "sound_variant", "state", "stew_effects", "still_timeout", "variant", "wasOnGround",
+    "weather_state", "DecorItem",
+];
+
+/// Record one loaded attribute id (first occurrence wins) for ordered saves.
+fn record_attribute_order(order: &mut Option<Box<Vec<String>>>, id: &str) {
+    let order = order.get_or_insert_with(Default::default);
+    if !order.iter().any(|existing| existing == id) {
+        order.push(id.to_string());
+    }
+}
+
 /// `EntityType.create(...)` + `load(...)` for the ported mob types: the
 /// `LivingEntity`/`Mob`/type half of the NBT, on top of `MobData::new`'s
 /// `createAttributes` defaults. `None` = an id this build has no model for.
@@ -4782,12 +4948,71 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
     let mut slime_size: Option<(i32, i32)> = None;
     // --- LivingEntity.readAdditionalSaveData (LivingEntity)
     mob.living.absorption = num(tag, "AbsorptionAmount").unwrap_or(0.0) as f32;
+    mob.saved_impulse_grace = tag.get_int("current_impulse_context_reset_grace_time").unwrap_or(0);
+    // Do not cache the whole source tag: a later clear of a runtime field
+    // (equipment, name, effects, etc.) must not resurrect its old value.
+    for (key, value) in tag.iter() {
+        let keep = match key {
+            "Inventory" => matches!(mob.variant, MobVariant::Piglin { .. } | MobVariant::Pillager { .. })
+                && tag.get_list(key).is_some_and(|items| !items.is_empty()),
+            // Zombie-family conversion trackers + door breaking: Zombie's
+            // own arm rewrites the keys it models (extras land first, the
+            // arm wins); the sibling variants modelled here only carry
+            // `IsBaby`, so their copies ride along verbatim instead of
+            // vanishing on save.
+            "FreezingTime" | "FrostbiteConversionTime" | "InWaterTime"
+            | "DrownedConversionTime" | "CanBreakDoors" => matches!(mob.variant,
+                MobVariant::Zombie { .. } | MobVariant::Husk { .. } | MobVariant::Drowned { .. }
+                | MobVariant::Frostbite { .. } | MobVariant::ZombieVillager { .. }
+                | MobVariant::ZombifiedPiglin { .. }),
+            "Sitting" => matches!(mob.variant, MobVariant::Nautilus { .. }),
+            _ => key.contains(':') || !MOB_SAVE_OWNED_KEYS.contains(&key),
+        };
+        if keep {
+            mob.saved_extras.get_or_insert_with(Default::default).insert(key, value.clone());
+        }
+    }
+    if let MobVariant::Pig { boost_time, boost_total, boosting, .. }
+        | MobVariant::Strider { boost_time, boost_total, boosting, .. } = &mut mob.variant
+        && let Some(steering) = tag.get_compound("item_based_steering")
+    {
+        *boost_time = steering.get_int("boost_time").unwrap_or(0);
+        *boost_total = steering.get_int("boost_time_total").unwrap_or(0);
+        *boosting = bool_of(steering, "boosting").unwrap_or(false);
+    }
+    mob.saved_brain = tag.get_compound("Brain")
+        .filter(|b| b.len() != 1 || !b.get_compound("memories").is_some_and(|m| m.is_empty()))
+        .map(|b| Box::new(b.clone()));
+    // The nautilus family's `ATTACK_TARGET_COOLDOWN` Brain memory
+    // (`NautilusAi`): restored into the variant field the save arm
+    // rewrites (every other memory rides in `saved_brain` untouched).
+    let nautilus_attack_cooldown = mob
+        .saved_brain
+        .as_deref()
+        .and_then(|b| b.get_compound("memories"))
+        .and_then(|m| m.get_compound("minecraft:attack_target_cooldown"))
+        .and_then(|record| num(record, "value"))
+        .map(|v| v as i32);
     if let Some(list) = tag.get_list("attributes") {
         for entry in list.iter() {
-            let Some(c) = entry.as_compound() else { continue };
-            let Some(id) = c.get_str("id") else { continue };
-            let Some(def) = attr_by_save_name(id) else { continue };
+            // Malformed entries (no compound / no id) are opaque data:
+            // keep them verbatim at the tail instead of dropping them.
+            let Some(c) = entry.as_compound() else {
+                mob.unknown_attributes.get_or_insert_with(Default::default).push(entry.clone());
+                continue;
+            };
+            let Some(id) = c.get_str("id") else {
+                mob.unknown_attributes.get_or_insert_with(Default::default).push(entry.clone());
+                continue;
+            };
+            let Some(def) = attr_by_save_name(id) else {
+                record_attribute_order(&mut mob.saved_attribute_order, id);
+                mob.unknown_attributes.get_or_insert_with(Default::default).push(entry.clone());
+                continue;
+            };
+            record_attribute_order(&mut mob.saved_attribute_order, def.name);
             let inst = mob.living.attributes.ensure(def);
+            inst.materialize();
             if let Some(base) = num(c, "base") {
                 inst.set_base_value(base);
             }
@@ -4816,12 +5041,12 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         }
     } else if let Some(list) = tag.get_list("Attributes") {
         // Pre-1.20.5 `Attributes` (structure templates, old saves / datapacks).
-        load_legacy_attributes(&mut mob.living.attributes, list);
+        load_legacy_attributes(&mut mob.living.attributes, list, &mut mob.saved_attribute_order);
     }
     mob.living.effects.clear();
     if let Some(list) = tag.get_list("active_effects") {
         for entry in list.iter() {
-            if let Some(inst) = effect_from_nbt(entry) {
+            if let Some(inst) = mc_rules::effects::parse_instance(entry) {
                 mob.living.effects.insert(inst.effect, inst);
             }
         }
@@ -4865,12 +5090,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         }
     }
     // --- Mob.readAdditionalSaveData (Mob)
-    // `/summon` merges the given NBT over the entity's constructor state (vanilla
-    // saves always carry `CanPickUpLoot`), so an absent key keeps the default
-    // (a villager's `setCanPickUpLoot(true)`, `Villager`).
-    if let Some(pick) = bool_of(tag, "CanPickUpLoot") {
-        mob.can_pick_up_loot = pick;
-    }
+    mob.load_pickup_flag(bool_of(tag, "CanPickUpLoot"));
     mob.persistence_required = bool_of(tag, "PersistenceRequired").unwrap_or(false);
     if let Some(chances) = tag.get_compound("drop_chances") {
         for (key, value) in chances.iter() {
@@ -4937,18 +5157,23 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *sheared = bool_of(tag, "Sheared").unwrap_or(false);
             *color = num(tag, "Color").unwrap_or(0.0) as u8;
         }
-        // Cow / Pig (`VariantUtils.readVariant`).
+        // Cow / Pig (`VariantUtils.readVariant`): an absent key keeps the
+        // `defineSynchedData` default holder `MobData::new` installed.
         MobVariant::Cow { variant, sound_variant } => {
-            *variant = tag.get_str(VARIANT_TAG).map(|s| qualify_variant(s, "minecraft:cow_variant"));
-            *sound_variant = tag
-                .get_str(SOUND_VARIANT_TAG)
-                .map(|s| qualify_variant(s, "minecraft:cow_sound_variant"));
+            if let Some(s) = tag.get_str(VARIANT_TAG) {
+                *variant = Some(qualify_variant(s, "minecraft:cow_variant"));
+            }
+            if let Some(s) = tag.get_str(SOUND_VARIANT_TAG) {
+                *sound_variant = Some(qualify_variant(s, "minecraft:cow_sound_variant"));
+            }
         }
         MobVariant::Pig { variant, sound_variant, .. } => {
-            *variant = tag.get_str(VARIANT_TAG).map(|s| qualify_variant(s, "minecraft:pig_variant"));
-            *sound_variant = tag
-                .get_str(SOUND_VARIANT_TAG)
-                .map(|s| qualify_variant(s, "minecraft:pig_sound_variant"));
+            if let Some(s) = tag.get_str(VARIANT_TAG) {
+                *variant = Some(qualify_variant(s, "minecraft:pig_variant"));
+            }
+            if let Some(s) = tag.get_str(SOUND_VARIANT_TAG) {
+                *sound_variant = Some(qualify_variant(s, "minecraft:pig_sound_variant"));
+            }
         }
         // Zombie's other subclasses share its save format
         // (`Zombie.addAdditionalSaveData`, Zombie); only the
@@ -4956,8 +5181,12 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         // timers live on the `Zombie` arm only.
         MobVariant::Husk { baby }
         | MobVariant::Drowned { baby }
-        | MobVariant::ZombifiedPiglin { baby, .. } => {
+        | MobVariant::Frostbite { baby } => {
             *baby = bool_of(tag, "IsBaby").unwrap_or(false);
+        }
+        MobVariant::ZombifiedPiglin { baby, anger_end_time, .. } => {
+            *baby = bool_of(tag, "IsBaby").unwrap_or(false);
+            *anger_end_time = tag.get_long("anger_end_time").or_else(|| tag.get_int("AngerTime").map(i64::from)).unwrap_or(-1);
         }
         // `ZombieVillager.readAdditionalSaveData`
         // (`ZombieVillager`): Zombie's keys plus `VillagerData`,
@@ -5108,12 +5337,13 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         MobVariant::Chicken { variant, sound_variant, egg_time, jockey } => {
             *jockey = bool_of(tag, "IsChickenJockey").unwrap_or(false);
             *egg_time = num(tag, "EggLayTime").unwrap_or(6000.0) as i32;
-            *variant = tag
-                .get_str(VARIANT_TAG)
-                .map(|s| qualify_variant(s, "minecraft:chicken_variant"));
-            *sound_variant = tag
-                .get_str(SOUND_VARIANT_TAG)
-                .map(|s| qualify_variant(s, "minecraft:chicken_sound_variant"));
+            // Absent keys keep the default holders (see the Cow arm).
+            if let Some(s) = tag.get_str(VARIANT_TAG) {
+                *variant = Some(qualify_variant(s, "minecraft:chicken_variant"));
+            }
+            if let Some(s) = tag.get_str(SOUND_VARIANT_TAG) {
+                *sound_variant = Some(qualify_variant(s, "minecraft:chicken_sound_variant"));
+            }
         }
         // Rabbit — `RabbitType` (int) + `MoreCarrotTicks`.
         MobVariant::Rabbit { variant, more_carrot_ticks } => {
@@ -5231,8 +5461,10 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *hidden_gene = tag.get_str("HiddenGene").and_then(panda_gene).unwrap_or(0);
             *unhappy_counter = num(tag, "UnhappyCounter").unwrap_or(0.0) as i32;
         }
-        // Squid adds no save data.
-        MobVariant::Squid { .. } | MobVariant::GlowSquid { .. } => {}
+        MobVariant::Squid { .. } => {}
+        MobVariant::GlowSquid { dark_ticks, .. } => {
+            *dark_ticks = tag.get_int("DarkTicksRemaining").unwrap_or(0);
+        }
         // Dolphin — `GotFish`, `Moistness`.
         MobVariant::Dolphin { moistness, got_fish } => {
             *got_fish = bool_of(tag, "GotFish").unwrap_or(false);
@@ -5303,13 +5535,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *johnny = bool_of(tag, "Johnny").unwrap_or(false);
             read_raider_save(tag, raider);
         }
-        // `Pillager.readAdditionalSaveData` (`Pillager`): the
-        // 5-slot inventory is not modelled, but the pickup flag is part of
-        // the load path.
-        MobVariant::Pillager { raider, .. } => {
-            mob.can_pick_up_loot = true;
-            read_raider_save(tag, raider);
-        }
+        MobVariant::Pillager { raider, .. } => read_raider_save(tag, raider),
         // `SpellcasterIllager.readAdditionalSaveData`.
         MobVariant::Evoker { spell_casting_tick_count, current_spell, raider }
         | MobVariant::Illusioner { spell_casting_tick_count, current_spell, raider } => {
@@ -5364,9 +5590,73 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             restocks_today,
             gossips,
             last_gossip_decay,
+            last_slept,
+            last_woken,
             inventory,
+            home,
+            home_dimension,
+            meeting_point,
+            meeting_point_dimension,
+            job_site,
+            job_site_dimension,
+            potential_job_site,
+            potential_job_site_dimension,
             ..
         } => {
+            if let Some(memories) = mob.saved_brain.as_ref().and_then(|b| b.get_compound("memories")) {
+                let time = |key| memories.get_compound(key).and_then(|v| v.get_long("value")).unwrap_or(0);
+                *last_slept = time("minecraft:last_slept");
+                *last_woken = time("minecraft:last_woken");
+                // The POI-claim mirrors (`home`/`job_site`/…) persist as
+                // Brain memories (`GlobalPos` codec:
+                // `{value: {pos, dimension}}`). Restore them here,
+                // exactly like `last_slept` above: leaving them `None`
+                // made `AcquirePoi` re-take the ticket of a
+                // bed/job site the villager already held per its loaded
+                // Brain, consuming the POI a second time (the ticket
+                // count the POI file picks up on the next save is the
+                // symptom, not a codec loss). The dimension is kept
+                // verbatim as its resource key — never mapped through
+                // a numeric level id — so custom dimensions and any
+                // profile level order round-trip exactly; a missing
+                // dimension keeps the overworld default installed by
+                // `MobData::new`.
+                let global_pos = |key: &str| -> Option<((i32, i32, i32), Option<String>)> {
+                    let value = memories.get_compound(key)?.get_compound("value")?;
+                    let pos = value.get_int_array("pos")?;
+                    if pos.len() < 3 {
+                        return None;
+                    }
+                    Some((
+                        (pos[0], pos[1], pos[2]),
+                        value.get_str("dimension").map(str::to_owned),
+                    ))
+                };
+                if let Some((pos, dimension)) = global_pos("minecraft:home") {
+                    *home = Some(pos);
+                    if let Some(dimension) = dimension {
+                        *home_dimension = dimension;
+                    }
+                }
+                if let Some((pos, dimension)) = global_pos("minecraft:meeting_point") {
+                    *meeting_point = Some(pos);
+                    if let Some(dimension) = dimension {
+                        *meeting_point_dimension = dimension;
+                    }
+                }
+                if let Some((pos, dimension)) = global_pos("minecraft:job_site") {
+                    *job_site = Some(pos);
+                    if let Some(dimension) = dimension {
+                        *job_site_dimension = dimension;
+                    }
+                }
+                if let Some((pos, dimension)) = global_pos("minecraft:potential_job_site") {
+                    *potential_job_site = Some(pos);
+                    if let Some(dimension) = dimension {
+                        *potential_job_site_dimension = dimension;
+                    }
+                }
+            }
             if let Some(data) = tag.get_compound("VillagerData") {
                 if let Some(t) = data.get_str("type") {
                     *kind = qualify_variant(t, "minecraft:villager_type");
@@ -5476,17 +5766,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             // (`AbstractChestedHorse`): the
             // `ChestedHorse` bool gates the `Items` list.
             *chested = bool_of(tag, "ChestedHorse").unwrap_or(false);
-            items.clear();
-            if *chested {
-                if let Some(list) = tag.get_list("Items") {
-                    for entry in list.iter() {
-                        let Some(c) = entry.as_compound() else { continue };
-                        if let Some(stack) = beichen_world::items_nbt::stack_from_nbt(c) {
-                            items.push(stack);
-                        }
-                    }
-                }
-            }
+            read_mount_storage(tag, *chested, 15, items);
         }
         MobVariant::SkeletonHorse {
             tame,
@@ -5524,8 +5804,27 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             llama_variant,
             items,
             ..
+        } => {
+            *owner = crate::entity::nbt::read_uuid(tag.get("Owner"));
+            *tame = bool_of(tag, "Tame").unwrap_or(false);
+            *temper = num(tag, "Temper").unwrap_or(0.0) as i32;
+            *eating = bool_of(tag, "EatingHaystack").unwrap_or(false);
+            *bred = bool_of(tag, "Bred").unwrap_or(false);
+            *chested = bool_of(tag, "ChestedHorse").unwrap_or(false);
+            *strength = num(tag, "Strength").unwrap_or(1.0).clamp(1.0, 5.0) as i32;
+            // Vanilla saves an integer. Recover coats from older Beichen saves
+            // that used names, and write them back in the numeric format.
+            *llama_variant = match tag.get_str("Variant") {
+                Some("minecraft:white") | Some("white") => 1,
+                Some("minecraft:brown") | Some("brown") => 2,
+                Some("minecraft:grey") | Some("grey") => 3,
+                _ => tag.get_int("Variant").filter(|v| (0..=3).contains(v)).unwrap_or(0),
+            };
+            read_mount_storage(tag, *chested, *strength as usize * 3, items);
         }
-        | MobVariant::TraderLlama {
+        // `TraderLlama.readAdditionalSaveData` (`TraderLlama`)
+        // — `Llama`'s keys plus `DespawnDelay`.
+        MobVariant::TraderLlama {
             tame,
             owner,
             temper,
@@ -5535,6 +5834,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             strength,
             llama_variant,
             items,
+            despawn_delay,
             ..
         } => {
             *owner = crate::entity::nbt::read_uuid(tag.get("Owner"));
@@ -5543,26 +5843,17 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *eating = bool_of(tag, "EatingHaystack").unwrap_or(false);
             *bred = bool_of(tag, "Bred").unwrap_or(false);
             *chested = bool_of(tag, "ChestedHorse").unwrap_or(false);
-            *strength = num(tag, "Strength").unwrap_or(0.0).max(1.0) as i32;
+            *strength = num(tag, "Strength").unwrap_or(1.0).clamp(1.0, 5.0) as i32;
+            // Vanilla saves an integer. Recover coats from older Beichen saves
+            // that used names, and write them back in the numeric format.
             *llama_variant = match tag.get_str("Variant") {
-                // `Llama.Variant` registry order (`Llama`).
-                Some("minecraft:creamy") | Some("creamy") => 0,
                 Some("minecraft:white") | Some("white") => 1,
                 Some("minecraft:brown") | Some("brown") => 2,
                 Some("minecraft:grey") | Some("grey") => 3,
-                _ => 0,
+                _ => tag.get_int("Variant").filter(|v| (0..=3).contains(v)).unwrap_or(0),
             };
-            items.clear();
-            if *chested {
-                if let Some(list) = tag.get_list("Items") {
-                    for entry in list.iter() {
-                        let Some(c) = entry.as_compound() else { continue };
-                        if let Some(stack) = beichen_world::items_nbt::stack_from_nbt(c) {
-                            items.push(stack);
-                        }
-                    }
-                }
-            }
+            read_mount_storage(tag, *chested, *strength as usize * 3, items);
+            *despawn_delay = tag.get_int("DespawnDelay").unwrap_or(0);
         }
         // `Camel.readAdditionalSaveData` (`Camel`) —
         // the horse keys plus `LastPoseTick` and the dash flag.
@@ -5698,17 +5989,22 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         }
         // `AbstractSkeleton`/`Giant` save nothing beyond the common set.
         MobVariant::Parched | MobVariant::Giant => {}
-        // `AbstractNautilus`/`Nautilus` add no save data of their own.
-        MobVariant::Nautilus { tame, owner, .. } => {
+        // `AbstractNautilus`/`Nautilus` add no save data of their own
+        // beyond the common Brain pack (which carries the
+        // `ATTACK_TARGET_COOLDOWN` memory restored below).
+        MobVariant::Nautilus { tame, owner, attack_target_cooldown, .. } => {
             *owner = crate::entity::nbt::read_uuid(tag.get("Owner"));
             *tame = owner.is_some();
+            *attack_target_cooldown = nautilus_attack_cooldown;
         }
         // `ZombieNautilus.readAdditionalSaveData`
-        // (`ZombieNautilus`) — the `Variant` holder.
-        MobVariant::ZombieNautilus { variant, .. } => {
+        // (`ZombieNautilus`) — the `Variant` holder (plus the shared
+        // `ATTACK_TARGET_COOLDOWN` Brain memory).
+        MobVariant::ZombieNautilus { variant, attack_target_cooldown, .. } => {
             *variant = tag
                 .get_str(VARIANT_TAG)
                 .map(|s| qualify_variant(s, "minecraft:zombie_nautilus_variant"));
+            *attack_target_cooldown = nautilus_attack_cooldown;
         }
     }
     // `SkeletonHorse.readAdditionalSaveData`: `SkeletonTrap` (default false) and `SkeletonTrapTime` (default 0).
@@ -5751,13 +6047,47 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
     tag.put_short("HurtTime", l.hurt_time as i16);
     tag.put_short("DeathTime", l.death_time as i16);
     tag.put_float("AbsorptionAmount", l.absorption);
+    tag.put_int("current_impulse_context_reset_grace_time", mob.saved_impulse_grace);
+    if matches!(mob.variant, MobVariant::Piglin { .. } | MobVariant::Pillager { .. }) {
+        tag.put_list("Inventory", List::new());
+    }
+    if let Some(extra) = &mob.saved_extras {
+        for (key, value) in extra.iter() {
+            tag.insert(key, value.clone());
+        }
+    }
+    if let MobVariant::Pig { boost_time, boost_total, boosting, .. }
+        | MobVariant::Strider { boost_time, boost_total, boosting, .. } = &mob.variant
+    {
+        let mut steering = Compound::new();
+        steering.put_int("boost_time", *boost_time);
+        steering.put_int("boost_time_total", *boost_total);
+        steering.put_bool("boosting", *boosting);
+        tag.put_compound("item_based_steering", steering);
+    }
+    let brain = mob.saved_brain.as_deref().cloned().unwrap_or_else(|| {
+        let mut brain = Compound::new();
+        brain.put_compound("memories", Compound::new());
+        brain
+    });
+    tag.put_compound("Brain", brain);
     // `LivingEntity.addAdditionalSaveData` (`LivingEntity`): written only while a `lastHurtByMob` is set.
     if let Some(uuid) = l.last_hurt_by_mob_uuid {
         tag.insert("last_hurt_by_mob", crate::entity::nbt::uuid_tag(uuid));
         tag.put_int("ticks_since_last_hurt_by_mob", l.last_hurt_by_mob_ticks);
     }
-    let mut attrs = Vec::with_capacity(l.attributes.instances().len());
-    for inst in l.attributes.instances() {
+    // AttributeMap.pack() writes live instances, not the type's supplier.
+    // Persisting template entries turns defaults into permanent overrides
+    // when Vanilla or a datapack changes the type's base values.
+    //
+    // Loaded entries keep the order they had in the save file (vanilla's
+    // map order is per-entity; re-emitting in this type's supplier order
+    // reorders every loaded mob). Entries first materialized at runtime
+    // follow in map order. The movement-speed instance is saved even
+    // without an override after the first living tick. A transient-only touch
+    // (equipment/effect modifiers) at the supplier base is recomputed on
+    // load, and packing it would invent an entry vanilla never wrote.
+    let pack_attribute = |inst: &attr::AttributeInstance| -> Tag {
         let mut c = Compound::new();
         c.put_str("id", inst.def.name);
         c.put_double("base", inst.base_value());
@@ -5774,7 +6104,51 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         if !mods.is_empty() {
             c.put_list("modifiers", List::from_vec(mods));
         }
-        attrs.push(Tag::Compound(c));
+        Tag::Compound(c)
+    };
+    let mut attrs: Vec<Tag> = Vec::new();
+    let mut emitted_unknown: Vec<usize> = Vec::new();
+    if let Some(order) = mob.saved_attribute_order.as_deref() {
+        for id in order {
+            if let Some(inst) = l.attributes.instances().iter().find(|i| i.def.name == id.as_str()) {
+                attrs.push(pack_attribute(inst));
+            } else if let Some(extra) = mob.unknown_attributes.as_deref() {
+                let found = extra.iter().enumerate().find(|(idx, entry)| {
+                    !emitted_unknown.contains(idx)
+                        && entry.as_compound().and_then(|c| c.get_str("id")) == Some(id.as_str())
+                });
+                if let Some((idx, entry)) = found {
+                    emitted_unknown.push(idx);
+                    attrs.push(entry.clone());
+                }
+            }
+        }
+    }
+    for inst in l.attributes.instances().iter() {
+        if mob
+            .saved_attribute_order
+            .as_deref()
+            .is_some_and(|order| order.iter().any(|id| id.as_str() == inst.def.name))
+        {
+            continue;
+        }
+        if !inst.is_materialized() {
+            continue;
+        }
+        if inst.def.index != attr::MOVEMENT_SPEED.index
+            && inst.base_value() == inst.supplier_base()
+            && inst.permanent_modifiers().next().is_none()
+        {
+            continue;
+        }
+        attrs.push(pack_attribute(inst));
+    }
+    if let Some(extra) = mob.unknown_attributes.as_deref() {
+        for (idx, entry) in extra.iter().enumerate() {
+            if !emitted_unknown.contains(&idx) {
+                attrs.push(entry.clone());
+            }
+        }
     }
     tag.put_list("attributes", List::from_vec(attrs));
     if !l.effects.is_empty() {
@@ -5804,7 +6178,13 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         tag.insert("equipment", Tag::Compound(equip));
     }
     // --- Mob.addAdditionalSaveData (Mob)
-    tag.put_bool("CanPickUpLoot", mob.can_pick_up_loot);
+    // Allay pickup eligibility follows the current filter item, not the
+    // persisted generic mob flag. This must also reflect a live hand swap.
+    let can_pick_up = match mob.variant {
+        MobVariant::Allay { .. } => !l.equipment[SLOT_MAINHAND].is_empty(),
+        _ => mob.can_pick_up_loot,
+    };
+    tag.put_bool("CanPickUpLoot", can_pick_up);
     tag.put_bool("PersistenceRequired", mob.persistence_required);
     if l.drop_chances.iter().any(|c| *c != DROP_CHANCE_DEFAULT) {
         let mut chances = Compound::new();
@@ -5829,13 +6209,24 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
     if mob.death_loot_table_seed != 0 {
         tag.put_long("DeathLootTableSeed", mob.death_loot_table_seed);
     }
-    // --- AgeableMob / Animal
-    tag.put_int("Age", mob.age);
-    tag.put_int("ForcedAge", mob.forced_age);
-    if mob.age_locked {
-        tag.put_bool("AgeLocked", true);
+    // Growth and breeding are distinct save contracts. Parrots never
+    // grow, while ageable water creatures and villagers do not use love.
+    let ageable = mob.is_ageable();
+    let saves_growth = ageable && !matches!(mob.variant, MobVariant::Parrot { .. });
+    if saves_growth || mob.age != 0 || matches!(mob.variant, MobVariant::Tadpole { .. }) {
+        tag.put_int("Age", mob.age);
     }
-    tag.put_int("InLove", mob.in_love);
+    if saves_growth || mob.forced_age != 0 || mob.age_locked {
+        tag.put_int("ForcedAge", mob.forced_age);
+        tag.put_bool("AgeLocked", mob.age_locked);
+    }
+    let animal = ageable && !matches!(mob.variant,
+        MobVariant::Villager { .. } | MobVariant::WanderingTrader { .. }
+        | MobVariant::Squid { .. } | MobVariant::GlowSquid { .. } | MobVariant::Dolphin { .. }
+    );
+    if animal || mob.in_love != 0 {
+        tag.put_int("InLove", mob.in_love);
+    }
     if let Some(cause) = mob.love_cause {
         tag.put_int_array("LoveCause", uuid_to_int_array(cause));
     }
@@ -5868,23 +6259,43 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             tag.put_bool("Sheared", *sheared);
             tag.put_byte("Color", *color as i8);
         }
+        // An uninitialized holder persists as its `defineSynchedData`
+        // default (temperate/classic), never as an absent key.
         MobVariant::Cow { variant, sound_variant } => {
-            write_variant(tag, VARIANT_TAG, variant);
-            write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            if variant.is_some() {
+                write_variant(tag, VARIANT_TAG, variant);
+            } else {
+                tag.put_str(VARIANT_TAG, "minecraft:temperate");
+            }
+            if sound_variant.is_some() {
+                write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            } else {
+                tag.put_str(SOUND_VARIANT_TAG, "minecraft:classic");
+            }
         }
         MobVariant::Pig { variant, sound_variant, .. } => {
-            write_variant(tag, VARIANT_TAG, variant);
-            write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            if variant.is_some() {
+                write_variant(tag, VARIANT_TAG, variant);
+            } else {
+                tag.put_str(VARIANT_TAG, "minecraft:temperate");
+            }
+            if sound_variant.is_some() {
+                write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            } else {
+                tag.put_str(SOUND_VARIANT_TAG, "minecraft:classic");
+            }
         }
         // Zombie — the other zombie-family types share
         // Zombie's save keys; only `IsBaby` is modelled (`CanBreakDoors`
         // persists only on the `Zombie` arm).
         MobVariant::Husk { baby }
         | MobVariant::Drowned { baby }
-        | MobVariant::ZombifiedPiglin { baby, .. } => {
+        | MobVariant::Frostbite { baby } => {
             tag.put_bool("IsBaby", *baby);
-            tag.put_int("InWaterTime", -1);
-            tag.put_int("DrownedConversionTime", -1);
+        }
+        MobVariant::ZombifiedPiglin { baby, anger_end_time, .. } => {
+            tag.put_bool("IsBaby", *baby);
+            tag.put_long("anger_end_time", *anger_end_time);
         }
         // `ZombieVillager.addAdditionalSaveData`
         // (`ZombieVillager`).
@@ -5901,8 +6312,6 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             finalized,
         } => {
             tag.put_bool("IsBaby", *baby);
-            tag.put_int("InWaterTime", -1);
-            tag.put_int("DrownedConversionTime", -1);
             let mut data = mc_nbt::Compound::new();
             data.put_str("type", kind);
             data.put_str("profession", profession);
@@ -6020,8 +6429,16 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         MobVariant::Chicken { variant, sound_variant, egg_time, jockey } => {
             tag.put_bool("IsChickenJockey", *jockey);
             tag.put_int("EggLayTime", *egg_time);
-            write_variant(tag, VARIANT_TAG, variant);
-            write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            if variant.is_some() {
+                write_variant(tag, VARIANT_TAG, variant);
+            } else {
+                tag.put_str(VARIANT_TAG, "minecraft:temperate");
+            }
+            if sound_variant.is_some() {
+                write_variant(tag, SOUND_VARIANT_TAG, sound_variant);
+            } else {
+                tag.put_str(SOUND_VARIANT_TAG, "minecraft:classic");
+            }
         }
         // Rabbit.
         MobVariant::Rabbit { variant, more_carrot_ticks } => {
@@ -6143,8 +6560,8 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             );
             tag.put_int("UnhappyCounter", *unhappy_counter);
         }
-        // Squid adds no save data.
-        MobVariant::Squid { .. } | MobVariant::GlowSquid { .. } => {}
+        MobVariant::Squid { .. } => {}
+        MobVariant::GlowSquid { dark_ticks, .. } => tag.put_int("DarkTicksRemaining", *dark_ticks),
         // Dolphin:addAdditionalSaveData.
         MobVariant::Dolphin { moistness, got_fish } => {
             tag.put_bool("GotFish", *got_fish);
@@ -6258,7 +6675,17 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             restocks_today,
             gossips,
             last_gossip_decay,
+            last_slept,
+            last_woken,
             inventory,
+            home,
+            home_dimension,
+            meeting_point,
+            meeting_point_dimension,
+            job_site,
+            job_site_dimension,
+            potential_job_site,
+            potential_job_site_dimension,
             ..
         } => {
             let mut data = mc_nbt::Compound::new();
@@ -6268,6 +6695,62 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             tag.put_compound("VillagerData", data);
             tag.put_bool("VillagerDataFinalized", *finalized);
             tag.put_byte("FoodLevel", *food_level as i8);
+            {
+                // `Brain.pack` (`Mob.addAdditionalSaveData`): the
+                // runtime mirrors are the persisted form of the
+                // sleep-clock and POI-claim memories. Rewriting them
+                // here (instead of only on load) makes claims acquired
+                // or released in play round-trip: a held POI writes
+                // `{pos, dimension}` verbatim, a released one removes
+                // its memory. Every other memory — unknown or
+                // unmodelled keys carried in `saved_brain`, and any
+                // sibling keys (e.g. `ttl`) on a rewritten record —
+                // is left untouched.
+                let brain = tag.get_compound_mut("Brain").unwrap();
+                if brain.get_compound("memories").is_none() {
+                    brain.put_compound("memories", Compound::new());
+                }
+                let memories = brain.get_compound_mut("memories").unwrap();
+                for (key, time) in [("minecraft:last_slept", *last_slept), ("minecraft:last_woken", *last_woken)] {
+                    if time != 0 {
+                        if let Some(record) = memories.get_compound_mut(key) {
+                            record.put_long("value", time);
+                        } else {
+                            let mut record = Compound::new();
+                            record.put_long("value", time);
+                            memories.put_compound(key, record);
+                        }
+                    }
+                }
+                for (key, pos, dimension) in [
+                    ("minecraft:home", *home, home_dimension.as_str()),
+                    ("minecraft:meeting_point", *meeting_point, meeting_point_dimension.as_str()),
+                    ("minecraft:job_site", *job_site, job_site_dimension.as_str()),
+                    (
+                        "minecraft:potential_job_site",
+                        *potential_job_site,
+                        potential_job_site_dimension.as_str(),
+                    ),
+                ] {
+                    match pos {
+                        Some((x, y, z)) => {
+                            let mut value = Compound::new();
+                            value.put_int_array("pos", vec![x, y, z]);
+                            value.put_str("dimension", dimension);
+                            if let Some(record) = memories.get_compound_mut(key) {
+                                record.put_compound("value", value);
+                            } else {
+                                let mut record = Compound::new();
+                                record.put_compound("value", value);
+                                memories.put_compound(key, record);
+                            }
+                        }
+                        None => {
+                            memories.remove(key);
+                        }
+                    }
+                }
+            }
             tag.put_int("Xp", *xp);
             tag.put_long("LastRestock", *last_restock);
             // `Villager.addAdditionalSaveData` (`Villager`): the keys are
@@ -6357,21 +6840,9 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             // (`AbstractChestedHorse`): the
             // `ChestedHorse` bool plus the `Items` list of
             // `ItemStackWithSlot` compounds (slot = index).
+            tag.put_bool("ChestedHorse", *chested);
             if *chested {
-                tag.put_bool("ChestedHorse", true);
-                let list = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.is_empty())
-                    .map(|(i, s)| {
-                        let mut c = beichen_world::items_nbt::stack_to_nbt(s);
-                        c.put_int("Slot", i as i32);
-                        Tag::Compound(c)
-                    })
-                    .collect::<Vec<_>>();
-                if !list.is_empty() {
-                    tag.put_list("Items", List::from_vec(list));
-                }
+                tag.put_list("Items", beichen_world::items_nbt::items_to_be(items));
             }
         }
         MobVariant::SkeletonHorse {
@@ -6409,8 +6880,25 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             llama_variant,
             items,
             ..
+        } => {
+            if let Some(u) = owner {
+                tag.insert("Owner", crate::entity::nbt::uuid_tag(*u));
+            }
+            tag.put_bool("Tame", *tame);
+            tag.put_int("Temper", *temper);
+            tag.put_bool("EatingHaystack", *eating);
+            tag.put_bool("Bred", *bred);
+            tag.put_bool("ChestedHorse", *chested);
+            if *chested {
+                tag.put_list("Items", beichen_world::items_nbt::items_to_be(items));
+            }
+            // `Llama.addAdditionalSaveData` (`Llama`).
+            tag.put_int("Strength", *strength);
+            tag.put_int("Variant", *llama_variant);
         }
-        | MobVariant::TraderLlama {
+        // `TraderLlama.addAdditionalSaveData` (`TraderLlama`)
+        // — `Llama`'s keys plus `DespawnDelay`.
+        MobVariant::TraderLlama {
             tame,
             owner,
             temper,
@@ -6420,6 +6908,7 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             strength,
             llama_variant,
             items,
+            despawn_delay,
             ..
         } => {
             if let Some(u) = owner {
@@ -6429,33 +6918,14 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
             tag.put_int("Temper", *temper);
             tag.put_bool("EatingHaystack", *eating);
             tag.put_bool("Bred", *bred);
+            tag.put_bool("ChestedHorse", *chested);
             if *chested {
-                tag.put_bool("ChestedHorse", true);
-                let list = items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| !s.is_empty())
-                    .map(|(i, s)| {
-                        let mut c = beichen_world::items_nbt::stack_to_nbt(s);
-                        c.put_int("Slot", i as i32);
-                        Tag::Compound(c)
-                    })
-                    .collect::<Vec<_>>();
-                if !list.is_empty() {
-                    tag.put_list("Items", List::from_vec(list));
-                }
+                tag.put_list("Items", beichen_world::items_nbt::items_to_be(items));
             }
             // `Llama.addAdditionalSaveData` (`Llama`).
             tag.put_int("Strength", *strength);
-            tag.put_str(
-                "Variant",
-                match *llama_variant {
-                    1 => "minecraft:white",
-                    2 => "minecraft:brown",
-                    3 => "minecraft:grey",
-                    _ => "minecraft:creamy",
-                },
-            );
+            tag.put_int("Variant", *llama_variant);
+            tag.put_int("DespawnDelay", *despawn_delay);
         }
         MobVariant::Camel {
             tame,
@@ -6591,17 +7061,20 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         }
         // `AbstractSkeleton`/`Giant` write nothing beyond the common set.
         MobVariant::Parched | MobVariant::Giant => {}
-        // `AbstractNautilus`/`Nautilus` add no save data of their own.
-        MobVariant::Nautilus { tame, owner, .. } => {
+        // `AbstractNautilus`/`Nautilus` add no save data of their own
+        // beyond the common Brain pack mirror below.
+        MobVariant::Nautilus { tame, owner, attack_target_cooldown, .. } => {
             if let Some(u) = owner {
                 tag.insert("Owner", crate::entity::nbt::uuid_tag(*u));
             }
             let _ = tame;
+            write_attack_target_cooldown(tag, *attack_target_cooldown);
         }
         // `ZombieNautilus.addAdditionalSaveData`
         // (`ZombieNautilus`).
-        MobVariant::ZombieNautilus { variant, .. } => {
+        MobVariant::ZombieNautilus { variant, attack_target_cooldown, .. } => {
             write_variant(tag, VARIANT_TAG, variant);
+            write_attack_target_cooldown(tag, *attack_target_cooldown);
         }
     }
     // `SkeletonHorse.addAdditionalSaveData` (`SkeletonHorse`): `SkeletonTrap`, `SkeletonTrapTime`.
@@ -6615,6 +7088,21 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         if let Some(t) = crate::entity::leash::leash_to_nbt(data, None) {
             tag.insert("leash", t);
         }
+    }
+}
+
+/// Mount cargo is indexed by Slot, not the position in the sparse Items list.
+fn read_mount_storage(tag: &mc_nbt::Compound, chested: bool, capacity: usize, items: &mut Vec<ItemStack>) {
+    items.clear();
+    if !chested { return; }
+    let Some(list) = tag.get_list("Items") else { return };
+    for entry in list.iter() {
+        let Some((slot, stack)) = beichen_world::items_nbt::stack_from_be(entry) else { continue };
+        if slot >= capacity { continue; }
+        if slot >= items.len() {
+            items.resize_with(slot + 1, empty_stack);
+        }
+        items[slot] = stack;
     }
 }
 
@@ -6679,9 +7167,7 @@ fn write_offers(tag: &mut mc_nbt::Compound, offers: &MerchantOffers) {
         let write_cost = |out: &mut mc_nbt::Compound, key: &str, cost: &mc_protocol::item::ItemCost| {
             let mut c = mc_nbt::Compound::new();
             c.put_str("id", cost.item.name());
-            if cost.count != 1 {
-                c.put_int("count", cost.count);
-            }
+            c.put_int("count", cost.count);
             if !cost.components.entries.is_empty() {
                 let comps = beichen_world::item_components::patch_to_nbt(&cost.components.as_patch());
                 if !comps.is_empty() {
@@ -6816,6 +7302,10 @@ fn villager_registry_id(registry: &str, name: &str) -> i32 {
 /// `Raider.readAdditionalSaveData` (`Raider`) +
 /// `PatrollingMonster.readAdditionalSaveData` (`PatrollingMonster`).
 /// `RaidId` cannot be resolved without the level (documented omission).
+/// `TicksOutsideRaid` is NOT read: vanilla 26.4's `Raider` save codec
+/// covers only `Wave`/`CanJoinRaid`/`RaidId` (the counter is transient
+/// raid runtime state and resets on load); a stray saved value is
+/// dropped with the owned-key handling in `mob_from_nbt`.
 fn read_raider_save(tag: &mc_nbt::Compound, raider: &mut RaiderState) {
     raider.wave = num(tag, "Wave").unwrap_or(0.0) as i32;
     raider.can_join_raid = bool_of(tag, "CanJoinRaid").unwrap_or(false);
@@ -6823,7 +7313,34 @@ fn read_raider_save(tag: &mc_nbt::Compound, raider: &mut RaiderState) {
     raider.patrol_leader = bool_of(tag, "PatrolLeader").unwrap_or(false);
     raider.patrolling = bool_of(tag, "Patrolling").unwrap_or(false);
     raider.raid_id = num(tag, "RaidId").map(|v| v as i32);
-    raider.ticks_outside_raid = num(tag, "TicksOutsideRaid").unwrap_or(0.0) as i32;
+}
+
+/// The nautilus family's `ATTACK_TARGET_COOLDOWN` Brain memory
+/// (`NautilusAi`): the runtime mirror is the persisted form. A held
+/// cooldown rewrites the record's `value` (sibling keys such as `ttl`
+/// kept), an expired one (`None`, erased by the CORE
+/// `CountDownCooldownTicks`) removes its record. Every other memory
+/// in the Brain written by the common pack is left untouched.
+fn write_attack_target_cooldown(tag: &mut mc_nbt::Compound, cooldown: Option<i32>) {
+    let brain = tag.get_compound_mut("Brain").unwrap();
+    if brain.get_compound("memories").is_none() {
+        brain.put_compound("memories", mc_nbt::Compound::new());
+    }
+    let memories = brain.get_compound_mut("memories").unwrap();
+    match cooldown {
+        Some(value) => {
+            if let Some(record) = memories.get_compound_mut("minecraft:attack_target_cooldown") {
+                record.put_int("value", value);
+            } else {
+                let mut record = mc_nbt::Compound::new();
+                record.put_int("value", value);
+                memories.put_compound("minecraft:attack_target_cooldown", record);
+            }
+        }
+        None => {
+            memories.remove("minecraft:attack_target_cooldown");
+        }
+    }
 }
 
 /// `Raider.addAdditionalSaveData` (`Raider`) +
@@ -6840,7 +7357,8 @@ fn write_raider_save(tag: &mut mc_nbt::Compound, raider: &RaiderState) {
     if let Some(id) = raider.raid_id {
         tag.put_int("RaidId", id);
     }
-    tag.put_int("TicksOutsideRaid", raider.ticks_outside_raid);
+    // No `TicksOutsideRaid`: not part of vanilla 26.4's `Raider` save
+    // codec (see `read_raider_save`).
 }
 
 /// `BlockPos.CODEC`'s int-array form (`[x, y, z]`). Vanilla writes a
@@ -6998,17 +7516,25 @@ fn attr_by_save_name(id: &str) -> Option<&'static attr::AttributeDef> {
         return Some(def);
     }
     let path = id.strip_prefix("minecraft:").unwrap_or(id);
-    let (_, bare) = path.rsplit_once('.')?;
-    attr::by_name(bare)
+    let (group, bare) = path.rsplit_once('.')?;
+    match group {
+        "generic" | "horse" | "zombie" | "player" => attr::by_name(bare),
+        _ => None,
+    }
 }
 
 /// Pre-1.20.5 `Attributes`: `[{Name, Base, Modifiers: [{Name, Amount,
 /// Operation: 0|1|2, UUID}]}]`.
-fn load_legacy_attributes(attributes: &mut AttributeMap, list: &mc_nbt::List) {
+fn load_legacy_attributes(
+    attributes: &mut AttributeMap,
+    list: &mc_nbt::List,
+    order: &mut Option<Box<Vec<String>>>,
+) {
     for entry in list.iter() {
         let Some(c) = entry.as_compound() else { continue };
         let Some(name) = c.get_str("Name").or_else(|| c.get_str("id")) else { continue };
         let Some(def) = attr_by_save_name(name) else { continue };
+        record_attribute_order(order, def.name);
         let inst = attributes.ensure(def);
         if let Some(base) = num(c, "Base") {
             inst.set_base_value(base);
@@ -7126,61 +7652,37 @@ fn apply_slime_size(mob: &mut MobData, size: i32, raw: i32) {
     }
 }
 
-/// `MobEffectInstance.CODEC` decode (`{id, duration, amplifier, ambient,
-/// visible, show_icon, hidden_effect}`).
-pub(crate) fn effect_from_nbt(tag: &mc_nbt::Tag) -> Option<MobEffectInstance> {
-    let c = tag.as_compound()?;
-    let id = c.get_str("id")?;
-    let full = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
-    let effect = mc_rules::effects::MobEffect::from_name(&full)?.id;
-    let mut inst = MobEffectInstance {
-        effect,
-        duration: num(c, "duration").unwrap_or(0.0) as i32,
-        amplifier: num(c, "amplifier").unwrap_or(0.0) as i32,
-        ambient: bool_of(c, "ambient").unwrap_or(false),
-        visible: bool_of(c, "visible").unwrap_or(true),
-        show_icon: bool_of(c, "show_icon").unwrap_or(true),
-        hidden: Vec::new(),
-    };
-    // `hidden_effect` is a nested chain; our model keeps it as a Vec.
-    if let Some(hidden) = c.get_compound("hidden_effect") {
-        let mut chain = Vec::new();
-        let mut cur = hidden.clone();
-        loop {
-            if let Some(next) = effect_from_nbt(&mc_nbt::Tag::Compound(cur.clone())) {
-                chain.push(Box::new(next));
-            }
-            match cur.get_compound("hidden_effect") {
-                Some(h) => cur = h.clone(),
-                None => break,
-            }
-        }
-        inst.hidden = chain;
-    }
-    Some(inst)
-}
-
-/// `MobEffectInstance.CODEC` encode.
+/// The outer instance carries the id. Hidden effects are details of that
+/// same effect, with defaults omitted and the visibility flag named by the codec.
 pub(crate) fn effect_to_nbt(inst: &MobEffectInstance) -> mc_nbt::Tag {
     use mc_nbt::{Compound, Tag};
-    fn write(inst: &MobEffectInstance) -> Compound {
+    fn details(inst: &MobEffectInstance) -> Compound {
         let mut c = Compound::new();
-        if let Some(def) = mc_rules::effects::MobEffect::from_id(inst.effect) {
-            c.put_str("id", def.name);
-        } else {
-            c.put_str("id", format!("minecraft:unknown_{}", inst.effect));
+        if inst.duration != 0 {
+            c.put_int("duration", inst.duration);
         }
-        c.put_int("duration", inst.duration);
-        c.put_int("amplifier", inst.amplifier);
-        c.put_bool("ambient", inst.ambient);
-        c.put_bool("visible", inst.visible);
+        if inst.amplifier != 0 {
+            c.put_byte("amplifier", inst.amplifier as i8);
+        }
+        if inst.ambient {
+            c.put_bool("ambient", true);
+        }
+        if !inst.visible {
+            c.put_bool("show_particles", false);
+        }
         c.put_bool("show_icon", inst.show_icon);
         if let Some(hidden) = inst.hidden.first() {
-            c.insert("hidden_effect", Tag::Compound(write(hidden)));
+            c.insert("hidden_effect", Tag::Compound(details(hidden)));
         }
         c
     }
-    Tag::Compound(write(inst))
+    let mut tag = details(inst);
+    if let Some(def) = mc_rules::effects::MobEffect::from_id(inst.effect) {
+        tag.put_str("id", def.name);
+    } else {
+        tag.put_str("id", format!("minecraft:unknown_{}", inst.effect));
+    }
+    Tag::Compound(tag)
 }
 
 /// Numeric read (`getIntOr`-style tolerance for shorter tags).
@@ -7341,6 +7843,7 @@ mod nether_tests {
                 MobVariant::Zombie { baby, .. }
                 | MobVariant::Husk { baby }
                 | MobVariant::Drowned { baby }
+                | MobVariant::Frostbite { baby }
                 | MobVariant::ZombieVillager { baby, .. }
                 | MobVariant::ZombifiedPiglin { baby, .. }
                 | MobVariant::Piglin { baby, .. }
@@ -7353,6 +7856,7 @@ mod nether_tests {
             "minecraft:zombie",
             "minecraft:husk",
             "minecraft:drowned",
+            "minecraft:frostbite",
             "minecraft:zombie_villager",
             "minecraft:zombified_piglin",
             "minecraft:piglin",
@@ -7390,6 +7894,267 @@ mod nether_tests {
             let mut mob = MobData::new(name).unwrap_or_else(|| panic!("{name}"));
             make_baby(&mut mob);
             assert_eq!(mob.dims(), want, "{name} BABY_DIMENSIONS");
+        }
+    }
+
+    #[test]
+    fn non_villager_retains_unmodeled_brain_memories_and_impulse_grace() {
+        let input = mc_nbt::snbt::parse_compound(
+            r#"{Brain:{memories:{"minecraft:attack_target_cooldown":{value:2119},"pack:path":{value:[I;2,3],ttl:400L}}},current_impulse_context_reset_grace_time:7}"#,
+        ).unwrap();
+        let mob = mob_from_nbt("minecraft:cod", &input).unwrap();
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        assert_eq!(output.get("Brain"), input.get("Brain"));
+        assert_eq!(output.get_int("current_impulse_context_reset_grace_time"), Some(7));
+    }
+
+    /// The nautilus family's `ATTACK_TARGET_COOLDOWN` is a modelled
+    /// Brain memory: load restores it into the variant field, a held
+    /// cooldown rewrites the record's `value` keeping sibling keys,
+    /// an expired one (`None` after the CORE countdown) removes the
+    /// record, and unknown memories ride through untouched.
+    #[test]
+    fn nautilus_attack_target_cooldown_mirrors_brain_memory() {
+        let input = mc_nbt::snbt::parse_compound(
+            r#"{Brain:{memories:{"minecraft:attack_target_cooldown":{value:2493,ttl:999L},"pack:path":{value:[I;2,3],ttl:400L}}}}"#,
+        ).unwrap();
+        let mut mob = mob_from_nbt("minecraft:nautilus", &input).unwrap();
+        let cooldown = |m: &MobData| match &m.variant {
+            MobVariant::Nautilus { attack_target_cooldown, .. } => *attack_target_cooldown,
+            _ => panic!("nautilus"),
+        };
+        assert_eq!(cooldown(&mob), Some(2493), "load restores the Brain memory");
+        if let MobVariant::Nautilus { attack_target_cooldown, .. } = &mut mob.variant {
+            *attack_target_cooldown = Some(1493);
+        }
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        let memories = output
+            .get_compound("Brain")
+            .and_then(|b| b.get_compound("memories"))
+            .expect("Brain memories saved");
+        let record = memories
+            .get_compound("minecraft:attack_target_cooldown")
+            .expect("held cooldown saved");
+        assert_eq!(record.get_int("value"), Some(1493));
+        assert_eq!(record.get_long("ttl"), Some(999), "sibling record keys kept");
+        assert_eq!(
+            memories.get("pack:path"),
+            input
+                .get_compound("Brain")
+                .and_then(|b| b.get_compound("memories"))
+                .and_then(|m| m.get("pack:path")),
+            "unknown memories untouched"
+        );
+        // Expiry (the countdown erasing the memory at zero) removes it.
+        if let MobVariant::Nautilus { attack_target_cooldown, .. } = &mut mob.variant {
+            *attack_target_cooldown = None;
+        }
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        let memories = output
+            .get_compound("Brain")
+            .and_then(|b| b.get_compound("memories"))
+            .expect("Brain memories saved");
+        assert!(memories.get_compound("minecraft:attack_target_cooldown").is_none());
+        assert!(memories.get_compound("pack:path").is_some(), "unknown memory kept");
+    }
+
+    /// Vanilla 26.4's `Raider` save codec (`Wave`, `CanJoinRaid`,
+    /// `RaidId`) never writes `TicksOutsideRaid`: a witch must not
+    /// gain the key on save, and a stray saved value resets on load.
+    #[test]
+    fn witch_save_omits_ticks_outside_raid() {
+        let input = mc_nbt::snbt::parse_compound(r#"{TicksOutsideRaid:7}"#).unwrap();
+        let mut mob = mob_from_nbt("minecraft:witch", &input).unwrap();
+        let ticks = |m: &MobData| match &m.variant {
+            MobVariant::Witch { raider, .. } => raider.ticks_outside_raid,
+            _ => panic!("witch"),
+        };
+        assert_eq!(ticks(&mob), 0, "not persisted: resets on load");
+        if let MobVariant::Witch { raider, .. } = &mut mob.variant {
+            raider.ticks_outside_raid = 5;
+        }
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        assert!(output.get("TicksOutsideRaid").is_none(), "never written on save");
+    }
+
+    /// POI-claim mirrors persist as Brain `GlobalPos` memories: a
+    /// claim acquired or released in play (pos/dimension mutated
+    /// after load) must be what the next save writes, with the
+    /// dimension verbatim (custom dimensions included), sibling
+    /// record keys (`ttl`) kept, and unknown memories untouched.
+    #[test]
+    fn villager_poi_memories_round_trip_with_dimensions() {
+        // A released claim has no dimension in the save.
+        type Claim<'a> = Option<((i32, i32, i32), &'a str)>;
+        fn mirrors(mob: &MobData) -> [Claim<'_>; 4] {
+            let MobVariant::Villager {
+                home,
+                home_dimension,
+                meeting_point,
+                meeting_point_dimension,
+                job_site,
+                job_site_dimension,
+                potential_job_site,
+                potential_job_site_dimension,
+                ..
+            } = &mob.variant
+            else {
+                panic!("villager")
+            };
+            [
+                home.map(|pos| (pos, home_dimension.as_str())),
+                meeting_point.map(|pos| (pos, meeting_point_dimension.as_str())),
+                job_site.map(|pos| (pos, job_site_dimension.as_str())),
+                potential_job_site.map(|pos| (pos, potential_job_site_dimension.as_str())),
+            ]
+        }
+        let input = mc_nbt::snbt::parse_compound(
+            r#"{Brain:{memories:{
+                "minecraft:home":{value:{pos:[I;1,64,2],dimension:"minecraft:the_nether"},ttl:123L},
+                "minecraft:meeting_point":{value:{pos:[I;3,64,4],dimension:"minecraft:custom_dim"}},
+                "minecraft:job_site":{value:{pos:[I;5,64,6],dimension:"minecraft:the_end"}},
+                "minecraft:potential_job_site":{value:{pos:[I;7,64,8],dimension:"minecraft:overworld"}},
+                "pack:path":{value:[I;2,3],ttl:400L},
+                "minecraft:attack_target_cooldown":{value:2119}
+            }}}"#,
+        )
+        .unwrap();
+        let mut mob = mob_from_nbt("minecraft:villager", &input).unwrap();
+        assert_eq!(
+            mirrors(&mob),
+            [
+                Some(((1, 64, 2), "minecraft:the_nether")),
+                Some(((3, 64, 4), "minecraft:custom_dim")),
+                Some(((5, 64, 6), "minecraft:the_end")),
+                Some(((7, 64, 8), "minecraft:overworld")),
+            ],
+            "load restores every POI mirror with its verbatim dimension"
+        );
+        // In play: a new bed is claimed in a custom dimension and the
+        // job site is released.
+        if let MobVariant::Villager { home, home_dimension, job_site, .. } = &mut mob.variant {
+            *home = Some((10, 70, -3));
+            *home_dimension = "minecraft:custom_dim".to_string();
+            *job_site = None;
+        }
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        let memories = output
+            .get_compound("Brain")
+            .and_then(|b| b.get_compound("memories"))
+            .expect("Brain memories saved");
+        let home_value = memories
+            .get_compound("minecraft:home")
+            .and_then(|r| r.get_compound("value"))
+            .expect("home memory rewritten");
+        assert_eq!(home_value.get_int_array("pos"), Some([10, 70, -3].as_slice()));
+        assert_eq!(home_value.get_str("dimension"), Some("minecraft:custom_dim"));
+        assert_eq!(
+            memories.get_compound("minecraft:home").and_then(|r| r.get_long("ttl")),
+            Some(123),
+            "sibling keys on a rewritten record are preserved"
+        );
+        assert!(
+            memories.get_compound("minecraft:job_site").is_none(),
+            "a released job site removes its Brain memory"
+        );
+        let meeting_value = memories
+            .get_compound("minecraft:meeting_point")
+            .and_then(|r| r.get_compound("value"))
+            .expect("meeting memory kept");
+        assert_eq!(meeting_value.get_int_array("pos"), Some([3, 64, 4].as_slice()));
+        assert_eq!(meeting_value.get_str("dimension"), Some("minecraft:custom_dim"));
+        let potential_value = memories
+            .get_compound("minecraft:potential_job_site")
+            .and_then(|r| r.get_compound("value"))
+            .expect("potential memory kept");
+        assert_eq!(potential_value.get_int_array("pos"), Some([7, 64, 8].as_slice()));
+        assert_eq!(potential_value.get_str("dimension"), Some("minecraft:overworld"));
+        // Unknown / unmodelled memories ride through untouched.
+        assert_eq!(
+            memories.get("pack:path"),
+            input
+                .get_compound("Brain")
+                .and_then(|b| b.get_compound("memories"))
+                .and_then(|m| m.get("pack:path"))
+        );
+        assert_eq!(
+            memories
+                .get_compound("minecraft:attack_target_cooldown")
+                .and_then(|r| r.get_int("value")),
+            Some(2119)
+        );
+        // And the saved tag loads back to exactly the mutated mirrors.
+        assert_eq!(
+            mirrors(&round_trip(&mob)),
+            [
+                Some(((10, 70, -3), "minecraft:custom_dim")),
+                Some(((3, 64, 4), "minecraft:custom_dim")),
+                None,
+                Some(((7, 64, 8), "minecraft:overworld")),
+            ]
+        );
+    }
+
+    /// A villager that never carried a saved Brain still writes its
+    /// in-play POI claims on save (and writes nothing for the claims
+    /// it does not hold).
+    #[test]
+    fn villager_acquired_pois_save_without_a_saved_brain() {
+        let mut mob = MobData::new("minecraft:villager").unwrap();
+        if let MobVariant::Villager {
+            job_site,
+            job_site_dimension,
+            potential_job_site,
+            potential_job_site_dimension,
+            ..
+        } = &mut mob.variant
+        {
+            *job_site = Some((-2, 65, 9));
+            *job_site_dimension = "minecraft:the_nether".to_string();
+            *potential_job_site = Some((4, 65, -1));
+            *potential_job_site_dimension = "minecraft:custom_dim".to_string();
+        }
+        let mut output = mc_nbt::Compound::new();
+        mob_to_nbt(&mob, &mut output);
+        let memories = output
+            .get_compound("Brain")
+            .and_then(|b| b.get_compound("memories"))
+            .expect("Brain memories saved");
+        let job_value = memories
+            .get_compound("minecraft:job_site")
+            .and_then(|r| r.get_compound("value"))
+            .expect("acquired job site saved");
+        assert_eq!(job_value.get_int_array("pos"), Some([-2, 65, 9].as_slice()));
+        assert_eq!(job_value.get_str("dimension"), Some("minecraft:the_nether"));
+        let potential_value = memories
+            .get_compound("minecraft:potential_job_site")
+            .and_then(|r| r.get_compound("value"))
+            .expect("potential job site saved");
+        assert_eq!(potential_value.get_int_array("pos"), Some([4, 65, -1].as_slice()));
+        assert_eq!(potential_value.get_str("dimension"), Some("minecraft:custom_dim"));
+        assert!(memories.get_compound("minecraft:home").is_none());
+        assert!(memories.get_compound("minecraft:meeting_point").is_none());
+        match round_trip(&mob).variant {
+            MobVariant::Villager {
+                job_site,
+                job_site_dimension,
+                potential_job_site,
+                potential_job_site_dimension,
+                home,
+                ..
+            } => {
+                assert_eq!(job_site, Some((-2, 65, 9)));
+                assert_eq!(job_site_dimension, "minecraft:the_nether");
+                assert_eq!(potential_job_site, Some((4, 65, -1)));
+                assert_eq!(potential_job_site_dimension, "minecraft:custom_dim");
+                assert_eq!(home, None);
+            }
+            _ => panic!("villager"),
         }
     }
 
@@ -7437,6 +8202,83 @@ mod nether_tests {
             *still_timeout = 9;
         }
         assert!(matches!(round_trip(&happy).variant, MobVariant::HappyGhast { still_timeout: 9, .. }));
+    }
+
+    #[test]
+    fn save_growth_and_love_only_on_their_own_families() {
+        for (kind, growth, love) in [
+            ("minecraft:zombie", false, false),
+            ("minecraft:parrot", false, true),
+            ("minecraft:villager", true, false),
+            ("minecraft:glow_squid", true, false),
+            ("minecraft:cow", true, true),
+        ] {
+            let mob = MobData::new(kind).unwrap();
+            let mut out = mc_nbt::Compound::new();
+            mob_to_nbt(&mob, &mut out);
+            for key in ["Age", "ForcedAge", "AgeLocked"] {
+                assert_eq!(out.get(key).is_some(), growth, "{kind} {key}");
+            }
+            assert_eq!(out.get("InLove").is_some(), love, "{kind} InLove");
+        }
+    }
+
+    #[test]
+    fn zombie_villager_retains_door_and_conversion_data_without_inventing_timers() {
+        let mut input = mc_nbt::Compound::new();
+        input.put_bool("CanBreakDoors", true);
+        input.put_int("InWaterTime", 72);
+        let mut saved = mc_nbt::Compound::new();
+        mob_to_nbt(&mob_from_nbt("minecraft:zombie_villager", &input).unwrap(), &mut saved);
+        assert_eq!(saved.get("CanBreakDoors"), input.get("CanBreakDoors"));
+        assert_eq!(saved.get_int("InWaterTime"), Some(72));
+        assert!(saved.get("DrownedConversionTime").is_none());
+    }
+
+    #[test]
+    fn unmodeled_inventory_and_custom_data_survive_a_live_mob_save() {
+        use mc_nbt::{Compound, List, Tag};
+        for id in ["minecraft:piglin", "minecraft:pillager"] {
+            let mut item = Compound::new();
+            item.put_str("id", "minecraft:gold_ingot");
+            item.put_int("count", 7);
+            let mut tag = Compound::new();
+            tag.put_list("Inventory", List::from_vec(vec![Tag::Compound(item)]));
+            tag.put_long("custom:counter", i64::MAX);
+            let mut saved = Compound::new();
+            mob_to_nbt(&mob_from_nbt(id, &tag).unwrap(), &mut saved);
+            assert_eq!(saved.get("Inventory"), tag.get("Inventory"));
+            assert_eq!(saved.get_long("custom:counter"), Some(i64::MAX));
+        }
+    }
+
+    #[test]
+    fn sparse_mount_cargo_retains_slots_even_when_records_are_reversed() {
+        use mc_nbt::{Compound, List, Tag};
+        for (kind, last) in [("donkey", 14), ("mule", 14), ("llama", 5), ("trader_llama", 5)] {
+            let mut tag = Compound::new();
+            tag.put_bool("ChestedHorse", true);
+            tag.put_int("Strength", 2);
+            let stack = |slot: i8, id: &str| {
+                let mut c = Compound::new();
+                c.put_byte("Slot", slot);
+                c.put_str("id", id);
+                c.put_int("count", 4);
+                Tag::Compound(c)
+            };
+            tag.put_list("Items", List::from_vec(vec![
+                stack(last, "minecraft:emerald"), stack(1, "minecraft:diamond"),
+            ]));
+            let mob = mob_from_nbt(kind, &tag).unwrap();
+            let mut out = Compound::new();
+            mob_to_nbt(&round_trip(&mob), &mut out);
+            let mut it = out.get_list("Items").unwrap().iter().filter_map(beichen_world::items_nbt::stack_from_be);
+            let (slot, first) = it.next().unwrap();
+            assert_eq!((slot, first.item.name(), first.count), (1, "minecraft:diamond", 4));
+            let (slot, second) = it.next().unwrap();
+            assert_eq!((slot, second.item.name(), second.count), (last as usize, "minecraft:emerald", 4));
+            assert!(it.next().is_none());
+        }
     }
 
     #[test]
@@ -7568,6 +8410,87 @@ mod metadata_layout_tests {
             checked > 80,
             "expected to audit 80+ mob types, checked {checked}"
         );
+    }
+
+    /// The `(kind, holder)` a mob emits at metadata `index`, panicking
+    /// unless that slot is a `VariantHolder`.
+    fn holder_at(mob: &MobData, index: u8) -> (u8, i32) {
+        let mut out = MetaOut::collecting();
+        mob.metadata(&mut out);
+        let item = out
+            .into_items()
+            .into_iter()
+            .find(|it| it.index == index)
+            .unwrap_or_else(|| panic!("no metadata at index {index}"));
+        match item.value {
+            V::VariantHolder { kind, holder } => (kind, holder),
+            other => panic!("index {index} is not a VariantHolder: {other:?}"),
+        }
+    }
+
+    fn set_sound_variant(mob: &mut MobData, name: &str) {
+        match &mut mob.variant {
+            MobVariant::Cow { sound_variant, .. }
+            | MobVariant::Pig { sound_variant, .. }
+            | MobVariant::Chicken { sound_variant, .. }
+            | MobVariant::Wolf { sound_variant, .. }
+            | MobVariant::Cat { sound_variant, .. } => *sound_variant = Some(name.to_string()),
+            _ => panic!("not a sound-variant family"),
+        }
+    }
+
+    /// A non-default spawn-picked sound variant reaches the client in
+    /// its metadata holder, at the checked synced-registry id — not as
+    /// the family's `classic` default the spawn used to be flattened to.
+    #[test]
+    fn non_default_sound_variants_reach_the_client_metadata() {
+        // (kind, sound index, sound kind, registry, non-default entry,
+        // checked registry id, classic id)
+        let cases: [(&str, u8, u8, &str, &str, i32, i32); 5] = [
+            ("minecraft:cow", 19, 24, "minecraft:cow_sound_variant", "minecraft:moody", 1, 0),
+            ("minecraft:pig", 20, 29, "minecraft:pig_sound_variant", "minecraft:mini", 2, 1),
+            ("minecraft:chicken", 19, 31, "minecraft:chicken_sound_variant", "minecraft:picky", 1, 0),
+            ("minecraft:wolf", 24, 26, "minecraft:wolf_sound_variant", "minecraft:sad", 6, 2),
+            ("minecraft:cat", 24, 22, "minecraft:cat_sound_variant", "minecraft:royal", 1, 0),
+        ];
+        for (kind, index, want_kind, reg, entry, want_holder, classic_holder) in cases {
+            assert_eq!(
+                mc_data::synced::entry_id(reg, entry).map(i32::from),
+                Some(want_holder),
+                "{kind}: checked registry id of {entry}"
+            );
+            assert_eq!(
+                mc_data::synced::entry_id(reg, "minecraft:classic").map(i32::from),
+                Some(classic_holder),
+                "{kind}: checked registry id of the classic default"
+            );
+            assert_ne!(want_holder, classic_holder, "{kind}: case must be non-default");
+
+            // Fresh mob (default/unset holder) emits the classic id.
+            let fresh = MobData::new(kind).expect("summonable type");
+            assert_eq!(holder_at(&fresh, index), (want_kind, classic_holder), "{kind} default sound holder");
+
+            // Spawn-picked non-default reaches the client verbatim.
+            let mut mob = fresh;
+            set_sound_variant(&mut mob, entry);
+            assert_eq!(holder_at(&mob, index), (want_kind, want_holder), "{kind} {entry} sound holder");
+        }
+    }
+
+    /// An unknown sound-variant name (corrupt/unregistered holder) falls
+    /// back to the family's `classic` default id — not id 0, which is
+    /// `big`/`angry` for pig/wolf.
+    #[test]
+    fn unknown_sound_variant_falls_back_to_the_classic_default() {
+        for (kind, index, want_kind, classic_holder) in [
+            ("minecraft:pig", 20, 29, 1),
+            ("minecraft:wolf", 24, 26, 2),
+            ("minecraft:cat", 24, 22, 0),
+        ] {
+            let mut mob = MobData::new(kind).expect("summonable type");
+            set_sound_variant(&mut mob, "minecraft:no_such_sound_variant");
+            assert_eq!(holder_at(&mob, index), (want_kind, classic_holder), "{kind} unknown sound holder");
+        }
     }
 }
 
@@ -7712,6 +8635,102 @@ mod mob_attribute_save_tests {
     use super::*;
     use mc_rules::attributes::{self as attr, AttributeModifier, ModifierOp};
 
+    #[test]
+    fn save_preserves_explicit_and_unknown_attributes_without_freezing_type_defaults() {
+        use mc_nbt::{Compound, List, Tag};
+        let mut explicit = Compound::new();
+        explicit.put_str("id", "minecraft:attack_damage");
+        explicit.put_double("base", 3.0);
+        let mut extra = Compound::new();
+        extra.put_str("id", "example:custom.movement_speed");
+        extra.put_double("base", 41.0);
+        extra.put_int("schema", 7);
+        let mut tag = Compound::new();
+        tag.put_list("attributes", List::from_vec(vec![Tag::Compound(explicit.clone()), Tag::Compound(extra.clone())]));
+        for _ in 0..2 {
+            let mob = mob_from_nbt("minecraft:zombie", &tag).unwrap();
+            assert!(mob.living.attributes.value_now("movement_speed") < 1.0);
+            let mut out = Compound::new();
+            mob_to_nbt(&mob, &mut out);
+            let attrs = out.get_list("attributes").unwrap();
+            let has = |c: &Compound| attrs.iter().any(|entry| entry.as_compound() == Some(c));
+            assert!(has(&explicit) && has(&extra));
+            assert!(!attrs.iter().any(|t| t.as_compound().and_then(|c| c.get_str("id")) == Some("minecraft:follow_range")));
+            tag = out;
+        }
+    }
+
+    /// Loaded attributes keep their file order (vanilla's per-entity map
+    /// order), unknown entries stay interleaved at their loaded position,
+    /// and zombie-family time fields a sibling variant does not model
+    /// (`Husk` carries only `IsBaby` here) survive the round-trip.
+    #[test]
+    fn loaded_attribute_order_unknown_interleaving_and_time_fields_survive() {
+        use mc_nbt::{Compound, List, Tag};
+        let mut movement = Compound::new();
+        movement.put_str("id", "minecraft:movement_speed");
+        movement.put_double("base", 0.23);
+        let mut extra = Compound::new();
+        extra.put_str("id", "example:custom");
+        extra.put_double("base", 41.0);
+        let mut follow = Compound::new();
+        follow.put_str("id", "minecraft:follow_range");
+        follow.put_double("base", 35.0);
+        let mut tag = Compound::new();
+        tag.put_list(
+            "attributes",
+            List::from_vec(vec![
+                Tag::Compound(movement),
+                Tag::Compound(extra),
+                Tag::Compound(follow),
+            ]),
+        );
+        tag.put_int("FreezingTime", -1);
+        tag.put_int("InWaterTime", 42);
+        tag.put_int("pack:future_time", 7);
+        let mob = mob_from_nbt("minecraft:husk", &tag).unwrap();
+        let mut out = Compound::new();
+        mob_to_nbt(&mob, &mut out);
+        let attrs = out.get_list("attributes").unwrap();
+        let ids: Vec<Option<&str>> = attrs
+            .iter()
+            .map(|entry| entry.as_compound().and_then(|c| c.get_str("id")))
+            .collect();
+        assert_eq!(
+            ids,
+            [Some("minecraft:movement_speed"), Some("example:custom"), Some("minecraft:follow_range")]
+        );
+        assert_eq!(out.get_int("FreezingTime"), Some(-1));
+        assert_eq!(out.get_int("InWaterTime"), Some(42));
+        assert_eq!(out.get_int("pack:future_time"), Some(7));
+    }
+
+    /// A transient-only touch of a non-supplier attribute (a held weapon's
+    /// attack-speed modifier on a zombified piglin) must not invent a saved
+    /// entry at the registry default with no permanent modifiers.
+    #[test]
+    fn transient_only_attack_speed_is_not_invented_on_save() {
+        let mut zombie = MobData::new("minecraft:zombified_piglin").unwrap();
+        zombie
+            .living
+            .attributes
+            .ensure(&attr::ATTACK_SPEED)
+            .add_transient_modifier(AttributeModifier {
+                id: "minecraft:base_attack_speed".into(),
+                amount: -2.4,
+                operation: ModifierOp::AddValue,
+            });
+        let mut tag = mc_nbt::Compound::new();
+        mob_to_nbt(&zombie, &mut tag);
+        let attrs = tag.get_list("attributes").unwrap();
+        assert!(
+            !attrs
+                .iter()
+                .any(|t| t.as_compound().and_then(|c| c.get_str("id")) == Some("minecraft:attack_speed")),
+            "attack_speed must not be packed from a transient touch alone"
+        );
+    }
+
     /// `LivingEntity.addAdditionalSaveData` writes `AttributeInstance.Packed`, which holds only the permanent modifiers:
     /// the effect layer's Speed/Weakness modifiers are rebuilt from the effect, so a save must not carry them.
     #[test]
@@ -7795,9 +8814,117 @@ mod mob_attribute_save_tests {
 }
 
 #[cfg(test)]
+mod farm_variant_nbt_tests {
+    use super::*;
+    use mc_nbt::Compound;
+
+    fn pair(mob: &MobData) -> (Option<String>, Option<String>) {
+        match &mob.variant {
+            MobVariant::Cow { variant, sound_variant }
+            | MobVariant::Pig { variant, sound_variant, .. }
+            | MobVariant::Chicken { variant, sound_variant, .. } => (variant.clone(), sound_variant.clone()),
+            _ => panic!("not a farm animal"),
+        }
+    }
+
+    const DEFAULTS: (Option<&str>, Option<&str>) = (Some("minecraft:temperate"), Some("minecraft:classic"));
+    const KINDS: [&str; 3] = ["minecraft:cow", "minecraft:pig", "minecraft:chicken"];
+
+    /// A freshly created farm animal carries the `defineSynchedData` default
+    /// holders, and its save writes both keys (the summoned-cow round-trip).
+    #[test]
+    fn fresh_farm_animals_persist_the_default_holders() {
+        for kind in KINDS {
+            let mob = MobData::new(kind).expect("farm animal decodes");
+            assert_eq!(pair(&mob), (DEFAULTS.0.map(str::to_string), DEFAULTS.1.map(str::to_string)), "{kind}");
+            let mut tag = Compound::new();
+            mob_to_nbt(&mob, &mut tag);
+            assert_eq!(tag.get_str(VARIANT_TAG), DEFAULTS.0, "{kind} variant");
+            assert_eq!(tag.get_str(SOUND_VARIANT_TAG), DEFAULTS.1, "{kind} sound_variant");
+        }
+    }
+
+    /// A tag without the variant keys (a pre-fix save, or summon NBT) loads
+    /// the defaults instead of erasing them to `None`.
+    #[test]
+    fn a_tag_without_variant_keys_loads_the_defaults() {
+        for kind in KINDS {
+            let mob = mob_from_nbt(kind, &Compound::new()).expect("farm animal decodes");
+            assert_eq!(pair(&mob), (DEFAULTS.0.map(str::to_string), DEFAULTS.1.map(str::to_string)), "{kind}");
+        }
+    }
+
+    /// Explicitly selected and runtime-spawned choices survive save + load.
+    #[test]
+    fn explicit_choices_survive_save_and_load() {
+        let cases: [(&str, &str, &str); 3] = [
+            ("minecraft:cow", "minecraft:warm", "minecraft:moody"),
+            ("minecraft:pig", "minecraft:cold", "minecraft:mini"),
+            ("minecraft:chicken", "minecraft:cold", "minecraft:picky"),
+        ];
+        for (kind, variant, sound_variant) in cases {
+            let mut mob = MobData::new(kind).expect("farm animal decodes");
+            match &mut mob.variant {
+                MobVariant::Cow { variant: v, sound_variant: s }
+                | MobVariant::Pig { variant: v, sound_variant: s, .. }
+                | MobVariant::Chicken { variant: v, sound_variant: s, .. } => {
+                    *v = Some(variant.to_string());
+                    *s = Some(sound_variant.to_string());
+                }
+                _ => panic!("not a farm animal"),
+            }
+            let mut tag = Compound::new();
+            mob_to_nbt(&mob, &mut tag);
+            assert_eq!(tag.get_str(VARIANT_TAG), Some(variant), "{kind} variant");
+            assert_eq!(tag.get_str(SOUND_VARIANT_TAG), Some(sound_variant), "{kind} sound_variant");
+            let back = mob_from_nbt(kind, &tag).expect("farm animal decodes");
+            assert_eq!(pair(&back), (Some(variant.to_string()), Some(sound_variant.to_string())), "{kind}");
+        }
+    }
+
+    /// A holder left uninitialized (`None`, e.g. a literal-constructed mob)
+    /// still persists as the default instead of vanishing from the save.
+    #[test]
+    fn an_uninitialized_holder_persists_the_default() {
+        for kind in KINDS {
+            let mut mob = MobData::new(kind).expect("farm animal decodes");
+            match &mut mob.variant {
+                MobVariant::Cow { variant: v, sound_variant: s }
+                | MobVariant::Pig { variant: v, sound_variant: s, .. }
+                | MobVariant::Chicken { variant: v, sound_variant: s, .. } => {
+                    *v = None;
+                    *s = None;
+                }
+                _ => panic!("not a farm animal"),
+            }
+            let mut tag = Compound::new();
+            mob_to_nbt(&mob, &mut tag);
+            assert_eq!(tag.get_str(VARIANT_TAG), DEFAULTS.0, "{kind} variant");
+            assert_eq!(tag.get_str(SOUND_VARIANT_TAG), DEFAULTS.1, "{kind} sound_variant");
+        }
+    }
+}
+
+#[cfg(test)]
 mod legacy_mob_nbt_tests {
     use super::*;
     use mc_nbt::{Compound, List, Tag};
+
+    #[test]
+    fn llama_coats_round_trip_as_vanilla_integers() {
+        for kind in ["minecraft:llama", "minecraft:trader_llama"] {
+            for (id, name) in ["creamy", "white", "brown", "grey"].into_iter().enumerate() {
+                for value in [Tag::Int(id as i32), Tag::String(format!("minecraft:{name}"))] {
+                    let mut tag = Compound::new();
+                    tag.insert("Variant", value);
+                    let mob = mob_from_nbt(kind, &tag).unwrap();
+                    let mut saved = Compound::new();
+                    mob_to_nbt(&mob, &mut saved);
+                    assert_eq!(saved.get_int("Variant"), Some(id as i32));
+                }
+            }
+        }
+    }
 
     fn old_item(id: &str, count: i8) -> Tag {
         let mut c = Compound::new();
@@ -7928,6 +9055,19 @@ mod legacy_mob_nbt_tests {
         let z = mob_from_nbt("minecraft:zombie", &modern).expect("zombie decodes");
         assert_eq!(z.living.drop_chances[0], 0.25);
         assert_eq!(z.living.drop_chances[1], DROP_CHANCE_DEFAULT, "legacy lists ignored next to drop_chances");
+    }
+
+    #[test]
+    fn unsigned_amplifier_and_hidden_effects_survive_reload() {
+        let saved = mc_nbt::snbt::parse(
+            r#"{id:"minecraft:speed",duration:20,amplifier:-1b,show_particles:0b,show_icon:0b,hidden_effect:{duration:80,show_icon:1b}}"#,
+        ).unwrap();
+        let effect = mc_rules::effects::parse_instance(&saved).unwrap();
+        assert_eq!(effect.amplifier, 255);
+        assert!(!effect.visible && !effect.show_icon);
+        assert_eq!(effect.hidden[0].effect, effect.effect);
+        assert_eq!(effect.hidden[0].duration, 80);
+        assert_eq!(effect_to_nbt(&effect), saved);
     }
 
     /// `ActiveEffects`: the numeric (`Id` = registry id + 1) and the lowercase string shapes.

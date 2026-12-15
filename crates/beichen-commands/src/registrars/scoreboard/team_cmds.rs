@@ -454,6 +454,7 @@ fn set_suffix(ctx: &mut CommandCtx) -> Result<(), String> {
     let plain = suffix.to_plain();
     if let Some(t) = ctx.server.players_mut().scoreboard.team_mut(&team) {
         t.suffix = plain;
+        t.suffix_text = Some(suffix.clone());
     }
     board::team_changed(ctx.server.players_mut(), &team);
     feedback(ctx, tr("commands.team.option.suffix.success", vec![suffix]), false);

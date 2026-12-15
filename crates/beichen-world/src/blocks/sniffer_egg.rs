@@ -14,10 +14,9 @@
 //! `block.sniffer_egg.hatch`, `destroyBlock(pos, false)` and a baby sniffer
 //! at the cell centre.
 //!
-//! `BLOCK_PLACE` (`onPlace`) is emitted by the placement path
-//! (`BlockItem.place`, `BlockItem`), not here — vanilla's
-//! `onPlace` fires it for every write, which the host's `set_block` hook does
-//! not model for command/nested writes; documented divergence.
+//! `BLOCK_PLACE` (`onPlace`) fires here on every write, on top of the
+//! placement path's own event (`BlockItem.place`, `BlockItem`) — see
+//! `on_place`.
 
 use super::{prop, schedule_tick, set};
 use crate::access::LevelAccess;
@@ -70,6 +69,15 @@ fn next_delay(server: &mut impl LevelAccess, hatch: i32) -> i32 {
 
 /// `SnifferEggBlock.onPlace`.
 pub fn on_place(server: &mut impl LevelAccess, pos: BlockPos, state: mc_data::block::BlockState) {
+    // Vanilla `SnifferEggBlock.onPlace` fires `BLOCK_PLACE` on every
+    // write, on top of the placement path's own event — the place oracle
+    // shows the egg emitting the event twice. Every write reaches this
+    // hook (`on_state_replaced`), command writes included.
+    server.game_event_at(
+        crate::game_event::GameEvent::BLOCK_PLACE,
+        pos,
+        crate::game_event::GameEventCtx::of_state(Some(state)),
+    );
     let boosted = hatch_boost(server, pos);
     if boosted {
         // `level.levelEvent(3009, pos, 0)` — the crack particles.

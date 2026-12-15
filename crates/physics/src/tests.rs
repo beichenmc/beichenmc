@@ -1026,6 +1026,48 @@ fn honey_under_the_entity_does_not_slide() {
 }
 
 #[test]
+fn water_touched_along_the_move_resets_fall_and_sticks() {
+    // The walker grazes the water cell (0,60,0): its box (x 0.95..1.55) crosses the fluid box
+    // (top 60 + 8/9) while falling beside it, so `checkInsideBlocks`' water test sets
+    // `wasTouchingWater` on the tick and the banked fall clears with it (`Entity.move`).
+    let getter = test_getter(&[(0, 60, 0, "minecraft:water", &[("level", "0")])]);
+    let mut st = walker(Vec3::new(1.25, 60.5, 0.5), Vec3::new(0.0, -0.2, 0.0), 2.0);
+    crate::entity_move(&mut st, Vec3::new(0.0, -0.2, 0.0), &getter, &[]);
+    assert_eq!(st.fall_distance, 0.0, "the water touch clears the fall distance the tick banked");
+    assert!(st.in_water, "the touch is recorded as wasTouchingWater");
+    // The touch sticks until a fluid refresh (outside this move cut): a later move away from the
+    // water still reads in-water and clears a banked fall instead of accumulating.
+    st.fall_distance = 1.5;
+    crate::entity_move(&mut st, Vec3::new(1.0, 0.1, 0.0), &getter, &[]);
+    assert_eq!(st.fall_distance, 0.0, "the persisted touch keeps clearing the fall");
+}
+
+#[test]
+fn water_voxel_touched_above_the_surface_does_not_reset_fall() {
+    // Feet at 60.95 stay above the fluid top (60 + 8/9 ≈ 60.889) even though the box crosses the
+    // water voxel: `collidedWithFluid` inflates the fluid box by the entity half-size, and the
+    // swept centre never reaches it, so no touch and the fall accumulates.
+    let getter = test_getter(&[(0, 60, 0, "minecraft:water", &[("level", "0")])]);
+    let mut st = walker(Vec3::new(1.25, 61.05, 0.5), Vec3::new(0.0, -0.1, 0.0), 2.0);
+    crate::entity_move(&mut st, Vec3::new(0.0, -0.1, 0.0), &getter, &[]);
+    assert!(!st.in_water, "crossing the voxel above the surface is not a touch");
+    assert!((st.fall_distance - 2.1).abs() < 1e-6, "the fall accumulates, got {}", st.fall_distance);
+}
+
+#[test]
+fn face_pushback_survives_when_colliding_shape_is_last_in_scan_order() {
+    // The f32-derived half-width puts the box face 1.19e-8 past the stone at x=2, so the X sweep
+    // resolves to that push-back. Vanilla's `betweenClosed` scan (x fastest) visits the x=3 stone
+    // (z=-1) before the colliding x=2 stone (z=0), leaving it last: `Shapes.collide` keeps the
+    // push-back instead of zeroing it at the next shape.
+    let getter = test_getter(&[(2, 62, 0, "minecraft:stone", &[]), (3, 62, -1, "minecraft:stone", &[])]);
+    let mut st = walker(Vec3::new(1.7, 62.0, 0.1), Vec3::ZERO, 0.0);
+    st.half.x = 0.30000001192092896;
+    crate::entity_move(&mut st, Vec3::new(1.5, 0.0, 0.5), &getter, &[]);
+    assert!(st.pos.x < 1.7 && st.pos.x > 1.6999999, "the 1.19e-8 push-back survives, got {}", st.pos.x);
+}
+
+#[test]
 fn a_fall_clip_that_starts_inside_water_hits_the_fluid() {
     // `Entity.move`'s FALLDAMAGE_RESETTING clip (Entity) starts at feet y 61.85, 0.04 below the water surface
     // (level 0 source, 8/9 high). `VoxelShape.clip` probes `from + 0.001 * diff` and reports an inside hit there

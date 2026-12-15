@@ -15,6 +15,7 @@ fn pending_ticks_round_trip_through_chunk_nbt() {
         pos: BlockPos::new(x, y, z),
         delay: 1,
         priority: 0,
+        extra: None,
     };
     chunk.block_ticks = vec![block(-28, 77, 47), block(-27, 80, 46)];
     chunk.fluid_ticks = vec![SavedTick {
@@ -22,6 +23,7 @@ fn pending_ticks_round_trip_through_chunk_nbt() {
         pos: BlockPos::new(-20, 70, 40),
         delay: 5,
         priority: 0,
+        extra: None,
     }];
 
     let tag = chunk_to_nbt(&chunk);

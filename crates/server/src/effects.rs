@@ -266,7 +266,8 @@ impl crate::server::Server {
             for hook in hooks.drain(..) {
                 match hook {
                     PostEntityHook::CreakingTeardown { .. }
-                    | PostEntityHook::PendingHangingMove { .. } => {
+                    | PostEntityHook::PendingHangingMove { .. }
+                    | PostEntityHook::BellGlow { .. } => {
                         deferred.push(hook);
                     }
                     PostEntityHook::FarmlandTrample {
@@ -364,6 +365,10 @@ impl crate::server::Server {
                                 living: true,
                                 player: false,
                                 warden,
+                                entity_type_name: self
+                                    .entity_of(eid)
+                                    .map(|e| e.kind.type_name())
+                                    .unwrap_or("minecraft:player"),
                                 delta,
                                 position: pos,
                                 entity: eid,

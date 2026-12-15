@@ -100,6 +100,8 @@ mod happy_ghast_still;
 mod hoglin_breed;
 #[path = "../husk_camel_rider_26_3.rs"]
 mod husk_camel_rider_26_3;
+#[path = "../husk_drowning_conversion.rs"]
+mod husk_drowning_conversion;
 #[path = "../knowledge_book.rs"]
 mod knowledge_book;
 #[path = "../llama_ranged.rs"]

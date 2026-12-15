@@ -45,13 +45,19 @@ fn play_sound(server: &beichen_state::ServerState, level: LevelId, pos: BlockPos
 }
 
 /// `Level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z)` (`Level`):
-/// the column's `WORLD_SURFACE` `getFirstAvailable` + 1, or `getMinY()` when
-/// the chunk is not resident.
+/// `ChunkAccess.getHeight` is `getFirstAvailable - 1` and `Level.getHeight`
+/// adds the 1 back, so the beam-walk top is exactly the column's
+/// `WORLD_SURFACE` first-available Y (26.4 bytecode), or `getMinY()` when
+/// the chunk is not resident. The former `+ 1` here made the walk check one
+/// cell above the surface and delay the beam commit by a tick whenever the
+/// column height hit the 10-cells-per-tick boundary, flipping whether the
+/// `gameTime % 80` level scan saw an open beam at exact assertions
+/// (`Levels` 0→1→0→1 across roundtrips).
 fn beam_top(server: &impl LevelAccess, pos: BlockPos) -> i32 {
     server
         .world()
         .chunk(ChunkPos::new(pos.x >> 4, pos.z >> 4))
-        .map(|c| c.chunk.surface_first_available((pos.x & 15) as usize, (pos.z & 15) as usize) + 1)
+        .map(|c| c.chunk.surface_first_available((pos.x & 15) as usize, (pos.z & 15) as usize))
         .unwrap_or(server.min_y())
 }
 

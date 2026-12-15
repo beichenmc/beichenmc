@@ -6,8 +6,6 @@ pub use beichen_state::scoreboard::{
     ScoreTeam, Scoreboard, TEAM_COLOR_NAMES, collision_name, read, team_color_id, visibility_name,
 };
 
-use beichen_world::stats::StatCategory;
-
 use crate::server::Server;
 
 pub fn set_display_slot(server: &mut Server, slot: usize, objective: Option<&str>) {
@@ -58,16 +56,6 @@ pub fn for_each_criteria(
 
 pub fn has_criteria(server: &Server, criteria: Criteria) -> bool {
     beichen_state::scoreboard::has_criteria(&server.players, criteria)
-}
-
-pub fn set_stat_criteria(
-    server: &mut Server,
-    holder: &str,
-    category: StatCategory,
-    entry: &str,
-    value: i32,
-) {
-    beichen_state::scoreboard::set_stat_criteria(&mut server.players, holder, category, entry, value);
 }
 
 pub fn team_added(server: &mut Server, name: &str) {

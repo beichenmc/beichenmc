@@ -989,6 +989,7 @@ pub fn adopt_hot_players(
             received_move_packet_count: 0,
             received_position_this_tick: false,
             known_move_packet_count: 0,
+            step_contact_dy: 0.0,
             gamemode: ps.gamemode,
             previous_gamemode: ps.previous_gamemode,
             requested_view_distance: i32::from(ps.client_info.view_distance),

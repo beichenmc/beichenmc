@@ -146,9 +146,7 @@ fn an_invisible_mob_carries_the_flag_on_its_base_metadata() {
     // `EffectCommands.giveEffect` takes `EntityArgument.entities()`, so a
     // selector reaches a mob through the same path as a player name.
     let out = srv.cmd("effect give @e[tag=inv,limit=1] minecraft:invisibility 300 0");
-    // `commands.effect.give.success.single` = "Applied effect %s to %s": the
-    // old "Gave" wording was ours, vanilla says "Applied effect".
-    assert_eq!(out, "Applied effect Invisibility to Zombie", "effect applied");
+    assert_eq!(out, "Applied 1 effect(s) to Zombie", "effect applied");
     // The metadata packet reaches the viewer a few ticks after the effect (the client-view ferry): wait on the flag itself.
     c.until(&mut srv, "the zombie's invisible flag", 400, |c| {
         last_flags(c, eid).is_some_and(|f| f as u8 & shared_flags::INVISIBLE != 0)

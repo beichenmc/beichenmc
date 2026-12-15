@@ -305,8 +305,9 @@ mod sound_source_tests {
 /// fences and shelves keep their block; the falling block pops as an item.
 #[cfg(test)]
 mod falling_landing_replacement_tests {
-    use super::falling_block_can_replace;
+    use super::{falling_block_can_replace, powder_water_entry_cell};
     use mc_data::block::state_from_name_and_props;
+    use mc_data::math::{BlockPos, Vec3};
 
     fn state(name: &str, props: &[(&str, &str)]) -> mc_data::block::BlockState {
         state_from_name_and_props(name, props).unwrap_or_else(|| panic!("{name}{props:?}"))
@@ -330,6 +331,55 @@ mod falling_landing_replacement_tests {
         assert!(falling_block_can_replace(state("minecraft:water", &[("level", "0")])));
         assert!(falling_block_can_replace(state("minecraft:lava", &[("level", "0")])));
         assert!(falling_block_can_replace(state("minecraft:air", &[])));
+    }
+
+    /// A concrete powder hardens in the first water cell its feet enter,
+    /// never at the column bottom: the swept check returns the surface
+    /// cell even when one tick's fall carries the feet deep past it, and
+    /// even when a high-velocity fall crosses a one-cell water layer
+    /// entirely within one move (post-move feet cell already below it).
+    #[test]
+    fn powder_water_entry_returns_the_first_water_cell_entered() {
+        let feet = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        // Deep column: water at y <= 206 under x=0,z=0.
+        let deep = |p: BlockPos| p.x == 0 && p.z == 0 && p.y <= 206;
+        // Slow entry into the surface cell.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 207.4, 0.5), feet(0.5, 206.8, 0.5), deep),
+            Some(BlockPos::new(0, 206, 0))
+        );
+        // High velocity: feet end two cells below the surface in one move.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 207.5, 0.5), feet(0.5, 205.6, 0.5), deep),
+            Some(BlockPos::new(0, 206, 0))
+        );
+        // One-cell water layer crossed entirely within the move.
+        let layer = |p: BlockPos| p.x == 0 && p.z == 0 && p.y == 206;
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 208.2, 0.5), feet(0.5, 205.4, 0.5), layer),
+            Some(BlockPos::new(0, 206, 0))
+        );
+        // Spawned inside the water: the cell it started in.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 204.3, 0.5), feet(0.5, 203.9, 0.5), deep),
+            Some(BlockPos::new(0, 204, 0))
+        );
+        // Still in dry air above the surface: no entry.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 208.5, 0.5), feet(0.5, 207.2, 0.5), deep),
+            None
+        );
+        // Rising into a water cell from below.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 205.5, 0.5), feet(0.5, 206.4, 0.5), layer),
+            Some(BlockPos::new(0, 206, 0))
+        );
+        // Absurd (teleport-scale) spans degrade to the post-move cell
+        // only — the scan is bounded regardless of displacement.
+        assert_eq!(
+            powder_water_entry_cell(feet(0.5, 300.5, 0.5), feet(0.5, 207.5, 0.5), deep),
+            None
+        );
     }
 }
 

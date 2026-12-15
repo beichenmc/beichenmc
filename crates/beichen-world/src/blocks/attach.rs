@@ -19,26 +19,11 @@ pub fn torch_survives(server: &impl crate::access::ShapeContext, pos: BlockPos) 
     support_center_down(server, BlockPos::new(pos.x, pos.y - 1, pos.z))
 }
 
-/// Wall torch `canSurvive(level, pos, facing)` (WallTorchBlock):
-/// support block sturdy toward `facing`.
+/// Unlike a standing torch, a wall torch needs a full supporting face.
+/// Center support alone incorrectly keeps redstone torches on partial faces.
 pub fn wall_torch_survives(server: &impl crate::access::ShapeContext, pos: BlockPos, facing: u8) -> bool {
     let sup = offset(pos, dir::opposite(facing));
     sturdy(server, sup, facing)
-}
-/// Torch placement: plain torch needs top support; wall-torch variant needs
-/// the horizontal support (survival is enforced by the caller via
-/// `can_survive`, mirroring `BlockItem.canPlace`).
-pub fn torch_place(me: BlockState, clicked_face: u8) -> Option<BlockState> {
-    if dir::is_horizontal(clicked_face) {
-        // A standing torch cannot attach to a wall face; only its
-        // `StandingAndWallBlockItem` companion (`wall_torch`) may
-        // (`WallTorchBlock.getStateForPlacement`).
-        if !me.block().name().contains("wall_torch") {
-            return None;
-        }
-        return Some(set(me, "facing", dir::name(clicked_face)));
-    }
-    Some(me)
 }
 
 /// Wall-torch placement: nearest-horizontal looking dir with support

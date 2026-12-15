@@ -288,24 +288,16 @@ impl World {
         self.brushables.iter_mut().find(|(p, _)| *p == pos).map(|(_, b)| b)
     }
 
-    /// Write the live BE state into the chunk compound: `id` and the position,
-    /// then the `saveAdditional` output (`BlockEntity.saveWithoutMetadata`
-    /// rewrites the whole compound, so no stale key survives).
+    /// Save only the live archaeology fields over the original compound. An
+    /// autosave queued before replacement must not touch the new block.
     pub fn persist_brushable(&mut self, pos: BlockPos) {
-        let Some(be) = self.brushable(pos).cloned() else { return };
-        let id = self
-            .block_entity(pos)
-            .and_then(|t| t.get_str("id").map(|s| s.to_string()))
-            .unwrap_or_else(|| "minecraft:brushable_block".to_string());
-        let mut tag = Compound::new();
-        tag.insert("id", Tag::String(id));
-        tag.insert("x", Tag::Int(pos.x));
-        tag.insert("y", Tag::Int(pos.y));
-        tag.insert("z", Tag::Int(pos.z));
-        for (k, v) in be.to_nbt().iter() {
-            tag.insert(k, v.clone());
+        let state = self.block_state(pos);
+        if !is_brushable(state.block().name()) {
+            return;
         }
-        self.set_block_entity(pos, tag);
+        if let Some(std::borrow::Cow::Owned(tag)) = self.live_block_entity_for_state(pos, state) {
+            self.set_block_entity(pos, tag);
+        }
     }
 
     /// Scan a freshly loaded chunk for brushable BEs.

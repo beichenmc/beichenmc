@@ -315,6 +315,7 @@ pub fn on_hurt_reinforcements(server: &mut beichen_state::ServerState, eid: i32,
         if !matches!(
             type_name.as_str(),
             "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:zombie_villager"
+            | "minecraft:frostbite"
         ) {
             return;
         }
@@ -631,13 +632,13 @@ pub const DROWNING_CONVERSION_TICKS: i32 = 300;
 /// (`Drowned`, `ZombieVillager`,
 /// `ZombifiedPiglin`).
 pub fn converts_in_water(name: &str) -> bool {
-    matches!(name, "minecraft:zombie" | "minecraft:husk")
+    matches!(name, "minecraft:zombie" | "minecraft:husk" | "minecraft:frostbite")
 }
 
 /// `Zombie.convertsToWhenDrowning` (`Zombie`) and
 /// `Husk.convertsToWhenDrowning` (`Husk`).
 fn converts_to(name: &str) -> &'static str {
-    if name == "minecraft:husk" {
+    if name == "minecraft:husk" || name == "minecraft:frostbite" {
         "minecraft:zombie"
     } else {
         "minecraft:drowned"
@@ -661,7 +662,7 @@ fn conversion_sound(name: &str) -> i32 {
 /// leaves the water the affliction counter resets to `-1` and the converting
 /// flag clears (26.2 reset only `inWaterTime`, and only on the zombie arm).
 pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let (name, eye_in_water, alive, no_ai) = {
+    let (name, eye_in_water, alive, no_ai, in_powder_snow) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
         let name = mob.type_name();
@@ -686,12 +687,24 @@ pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
             &PhysicsWorld { world },
             Some(mc_physics::FluidKind::Water),
         );
-        (name, eye_in_water, !mob.living.is_dead_or_dying(), mob.no_ai)
+        (
+            name,
+            eye_in_water,
+            !mob.living.is_dead_or_dying(),
+            mob.no_ai,
+            e.is_in_powder_snow,
+        )
     };
     if !alive || no_ai {
         return;
     }
     let converting = is_under_water_converting(server, eid);
+    if !eye_in_water && in_powder_snow && matches!(name, "minecraft:zombie" | "minecraft:husk") {
+        // Submerged in powder snow: the frostbite freezing tracker
+        // owns the shared affliction/conversion counters this tick;
+        // resetting them here would starve the conversion.
+        return;
+    }
     if !eye_in_water {
         // `else { this.afflictionTime = -1; this.setConverting(false); }`
         // (`ConversionTracker`).
@@ -788,6 +801,19 @@ fn finish_drowning_conversion(server: &mut beichen_state::ServerState, eid: i32,
     if !silent
         && let Some(pos) = pos
     {
+        if name == "minecraft:frostbite" {
+            // The frostbite-to-zombie conversion sound (26.4), by name.
+            crate::entities::broadcast_sound(
+                server,
+                level,
+                "minecraft:entity.frostbite.converted_to_zombie",
+                pos,
+                beichen_state::misc_state::SoundSource::Hostile,
+                1.6,
+                1.0,
+            );
+            return;
+        }
         let block = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
         server.broadcast_level_event_at(level, sound, block, 0);
     }

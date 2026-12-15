@@ -20,13 +20,81 @@
 //! (`ringingTicks`/`ticks`/`clickDirection`, `BellBlockEntity`) is
 //! client-facing (`levelEvent`/`blockEvent` 1 drives the shake); the server
 //! effects above are what players hear and the villagers remember.
+//!
+//! The resonation timeline runs on scheduled bell ticks (host-returned —
+//! the glow and the villagers' `HEARD_BELL_TIME` write need the entity
+//! store): the heard-bell write fires one tick after the ring (the block
+//! entity's first tick) and the raider glow
+//! [`RESONATION_DELAY_TICKS`] ticks after it. Scheduled ticks deduplicate
+//! on `(pos, block)`, so a redstone ring arms only the +1 tick and the
+//! host cascades the resonation end from its firing (see
+//! [`STAGE_HEARD_PENDING`]); the pending-tick guard keeps repeated rings
+//! from stacking resonations.
 
-use mc_data::block::BlockState;
+use mc_data::block::{Block, BlockState};
 use mc_data::math::BlockPos;
 
 use crate::access::{LevelAccess, ShapeContext};
 use crate::game_event::{GameEvent, GameEventCtx};
 use crate::blocks::{dir, prop, set, sturdy};
+use crate::state::World;
+
+/// Ticks from a ring to its resonation end — 5 ticks of shaking, then 40
+/// ticks of resonating before `makeRaidersGlow` (`BellBlockEntity`).
+pub const RESONATION_DELAY_TICKS: i32 = 45;
+
+/// Ticks from a ring to the villagers' `HEARD_BELL_TIME` write — the block
+/// entity's first tick after the hit (`BellBlockEntity`).
+pub const HEARD_BELL_DELAY_TICKS: i32 = 1;
+
+/// `TickPriority.NORMAL`.
+const NORMAL_PRIORITY: i32 = 0;
+
+/// No bell tick is armed, or its stage was never stamped.
+pub const STAGE_IDLE: i32 = 0;
+/// The pending bell tick is the one-tick-out heard-bell write; its firing
+/// writes the villagers' memory and cascades the resonation end.
+pub const STAGE_HEARD_PENDING: i32 = 1;
+/// The pending bell tick is the resonation end (raider glow).
+pub const STAGE_RESONATING: i32 = 2;
+/// The resonation end fired in the scheduled-tick phase and the raider
+/// glow is queued post-entity (`PostEntityHook::BellGlow`): scheduled
+/// ticks run before `ENTITIES`, but vanilla applies the glow from the
+/// bell block entity, which ticks after entities — applying it in the
+/// scheduled phase would decrement the fresh 60-tick effect on its
+/// application tick (present for 59 post-tick boundaries, not 60).
+/// The host drain clears this back to [`STAGE_IDLE`] as it glows.
+pub const STAGE_GLOW_PENDING: i32 = 3;
+
+/// Block-entity key carrying the bell stage. Scheduled ticks deduplicate
+/// on `(pos, block)`, so one ring can hold only one pending tick: the
+/// stage on the bell's own block entity is what tells the host which
+/// half of the timeline the firing tick represents.
+const STAGE_KEY: &str = "beichen_bell_stage";
+
+/// The bell stage stored at `pos` ([`STAGE_IDLE`] when never stamped).
+pub fn bell_stage_in(world: &World, pos: BlockPos) -> i32 {
+    world
+        .block_entity(pos)
+        .and_then(|be| be.get_int(STAGE_KEY))
+        .unwrap_or(STAGE_IDLE)
+}
+
+/// Stamp the bell stage at `pos` on its block-entity compound, creating
+/// the skeleton compound (id/x/y/z) when the bell has none yet. Mirrors
+/// the crafter's `triggered` slot write (`set_crafter_triggered`).
+pub fn set_bell_stage_in(world: &mut World, pos: BlockPos, block: Block, stage: i32) {
+    let mut be = world.block_entity(pos).cloned().unwrap_or_else(|| {
+        let mut tag = mc_nbt::Compound::new();
+        tag.put_str("id", block.block_entity_type().unwrap_or("minecraft:bell"));
+        tag.put_int("x", pos.x);
+        tag.put_int("y", pos.y);
+        tag.put_int("z", pos.z);
+        tag
+    });
+    be.put_int(STAGE_KEY, stage);
+    world.set_block_entity(pos, be);
+}
 
 /// `BellBlock`'s horizontal `facing` (`HorizontalDirectionalBlock.FACING`).
 pub fn facing(state: BlockState) -> &'static str {
@@ -98,12 +166,29 @@ pub fn placement_state(
     if sturdy_at(a) && sturdy_at(b) {
         return Some(set(st, "attachment", "double_wall"));
     }
-    let wall = if sturdy_at(a) { a } else if sturdy_at(b) { b } else { return None };
-    Some(set(
-        set(st, "attachment", "single_wall"),
-        "facing",
-        crate::blocks::dir::name(crate::blocks::dir::opposite(wall)),
-    ))
+    if sturdy_at(a) || sturdy_at(b) {
+        let wall = if sturdy_at(a) { a } else { b };
+        // FACING points INTO the supporting wall (`canSurvive`'s support sits
+        // at `relative(pos, FACING)`), not away from it: the oracle places a
+        // single-wall bell facing its bedrock neighbour, `facing=north`.
+        return Some(set(
+            set(st, "attachment", "single_wall"),
+            "facing",
+            crate::blocks::dir::name(wall),
+        ));
+    }
+    // No sturdy wall on the clicked axis: the bell tries its ceiling
+    // attachment, then the floor (the oracle hangs this bell from the
+    // glazed terracotta above the cell east of the clicked stairs).
+    let ceiling = set(st, "attachment", "ceiling");
+    if can_survive(server, ceiling, pos) {
+        return Some(ceiling);
+    }
+    let floor = set(st, "attachment", "floor");
+    if can_survive(server, floor, pos) {
+        return Some(floor);
+    }
+    None
 }
 
 /// `BellBlock.updateShape` (`BellBlock`): the attachment drops to air when its connected side loses support
@@ -169,8 +254,28 @@ pub fn neighbor_changed(server: &mut impl LevelAccess, pos: BlockPos, state: Blo
     }
     if ring {
         attempt_to_ring(server, pos, state);
+        schedule_resonance(server, pos, state);
     }
     server.set_block(pos, next, 3);
+}
+
+/// Arm the delayed half of a redstone ring on a scheduled bell tick.
+/// `LevelTicks` deduplicates on `(pos, block)`, so the heard-bell write
+/// (+1) and the resonation end (+45) cannot both be pending: arm only
+/// the +1 tick, stamped [`STAGE_HEARD_PENDING`] on the bell's block
+/// entity, and the host's +1 firing writes the villagers' memory and
+/// cascades the resonation end the remaining
+/// [`RESONATION_DELAY_TICKS`] − [`HEARD_BELL_DELAY_TICKS`] ticks, keeping
+/// the single +45 deadline. A tick already pending (a resonation in
+/// flight) keeps its stage and deadline — repeated rings do not stack
+/// resonations.
+fn schedule_resonance(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) {
+    let block = state.block();
+    if server.has_scheduled_block_tick(pos, block) {
+        return;
+    }
+    set_bell_stage_in(server.world_mut(), pos, block, STAGE_HEARD_PENDING);
+    server.schedule_block_tick(pos, block, HEARD_BELL_DELAY_TICKS, NORMAL_PRIORITY);
 }
 
 /// `BellBlock.attemptToRing` with a null direction (`BellBlock`): the direction is `FACING`;

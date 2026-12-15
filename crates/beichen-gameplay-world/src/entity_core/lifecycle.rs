@@ -261,6 +261,7 @@ pub fn spawn_entity(
             | beichen_player::entity::store::EntityKind::SpectralArrow
             | beichen_player::entity::store::EntityKind::Trident
             | beichen_player::entity::store::EntityKind::Snowball
+            | beichen_player::entity::store::EntityKind::IceBall
             | beichen_player::entity::store::EntityKind::Egg
             | beichen_player::entity::store::EntityKind::EnderPearl
             | beichen_player::entity::store::EntityKind::ThrownPotion

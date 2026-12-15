@@ -30,6 +30,7 @@ except ImportError:
     import draw_trace_harness
 
 ROOT = pin.ROOT
+DATA_DIR = Path(os.environ.get('BEICHEN_DATA_DIR') or (ROOT / 'vanilla-data'))
 JAVA_ROOT = ROOT / 'tools' / 'parity' / 'java'
 CACHE = Path(os.environ.get('PARITY_CACHE') or (ROOT / '.local' / 'parity'))
 
@@ -147,7 +148,8 @@ def _fixtures_build(id, force=False):
     id = id or pin.target()
     root = resources(id)
     stamp = root / 'release.txt'
-    if not force and stamp.is_file() and stamp.read_text().strip() == id and all(
+    fingerprint = f'{id} {hashlib.sha256((JAVA_ROOT / "dev/beichen/parity/ParityData.java").read_bytes()).hexdigest()}'
+    if not force and stamp.is_file() and stamp.read_text().strip() == fingerprint and all(
             (root / name).is_file() for name in FIXTURE_FILES):
         return root
     root.mkdir(parents=True, exist_ok=True)
@@ -165,7 +167,7 @@ def _fixtures_build(id, force=False):
                 str(classes(id)) + os.pathsep + pin.classpath(id),
                 'dev.beichen.parity.ParityFacts', 'export', str(root / 'facts.json')],
                root, 'facts')
-    stamp.write_text(id, encoding='utf-8')
+    stamp.write_text(fingerprint, encoding='utf-8')
     return root
 
 
@@ -258,9 +260,13 @@ def java_run(id, main_class, arguments, log_dir, name, jvm=(), timeout=3600, env
 
 def build_probe():
     """Build (incremental) and return the `parity-probe` binary."""
+    # The unified runner already built the exact binary for this invocation.
+    # Standalone runs and later reproductions must still ask Cargo for freshness.
+    if warmed := os.environ.get('PARITY_RUNNER_PROBE'):
+        return Path(warmed).resolve(strict=True)
     cargo('build', '-q', '-p', 'parity-probe', env={'BEICHEN_CARGO_SLOTS': os.environ.get('BEICHEN_CARGO_SLOTS', '1')})
     metadata = json.loads(cargo('metadata', '--no-deps', '--format-version', '1').stdout)
-    binary = Path(metadata['target_directory']) / 'debug' / 'parity-probe'
+    binary = Path(metadata['target_directory']) / 'debug' / ('parity-probe.exe' if os.name == 'nt' else 'parity-probe')
     if not binary.is_file():
         raise SystemExit(f'no probe binary at {binary}')
     return binary

@@ -595,6 +595,8 @@ impl Ord for ContainerHead {
 /// `LevelChunkTicks<T>` — priority queue + `ticksPerPosition` dedup set
 /// (UNIQUE_TICK_HASH = (pos, type)).
 struct ChunkTicks<K> {
+    // Sparse: ordinary chunks never allocate an extension map or widen heap entries.
+    extra: Option<Box<FxHashMap<(BlockPos, K), std::sync::Arc<mc_nbt::Compound>>>>,
     // NB: manual Default impl below (K: Default not required — an empty queue needs no K).
     queue: BinaryHeap<Sched<K>>,
     /// (pos, key) pairs currently queued (vanilla removes on poll).
@@ -603,7 +605,7 @@ struct ChunkTicks<K> {
 
 impl<K> Default for ChunkTicks<K> {
     fn default() -> Self {
-        Self { queue: BinaryHeap::new(), scheduled: FxHashSet::default() }
+        Self { queue: BinaryHeap::new(), scheduled: FxHashSet::default(), extra: None }
     }
 }
 
@@ -704,6 +706,10 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
     }
 
     fn schedule(&mut self, tick: Sched<K>, loaded: bool) {
+        self.schedule_with_extra(tick, loaded, None);
+    }
+
+    fn schedule_with_extra(&mut self, tick: Sched<K>, loaded: bool, extra: Option<&std::sync::Arc<mc_nbt::Compound>>) {
         let cp = ChunkPos::new(tick.pos.x >> 4, tick.pos.z >> 4);
         let container = match self.containers.get_mut(&cp) {
             Some(c) => c,
@@ -716,6 +722,9 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             }
         };
         if container.scheduled.insert((tick.pos, tick.key)) {
+            if let Some(extra) = extra {
+                container.extra.get_or_insert_with(Default::default).insert((tick.pos, tick.key), extra.clone());
+            }
             container.queue.push(tick);
             // `chunkScheduleUpdater`: refresh the container's scheduling key
             // when the new tick became the head.
@@ -733,8 +742,11 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
     fn unpack(&mut self, now: i64, pending: &[SavedTick], key: impl Fn(&str) -> Option<K>) {
         let base = -(pending.len() as i64);
         for (i, t) in pending.iter().enumerate() {
-            let Some(key) = key(&t.name) else { continue };
-            self.schedule(
+            let Some(key) = key(&t.name) else {
+                tracing::warn!(name = %t.name, pos = ?t.pos, "discarded unregistered scheduled tick");
+                continue;
+            };
+            self.schedule_with_extra(
                 Sched {
                     pos: t.pos,
                     key,
@@ -743,6 +755,7 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
                     sub: base + i as i64,
                 },
                 true,
+                t.extra.as_ref(),
             );
         }
     }
@@ -955,6 +968,14 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             // once had a huge backlog may now have just one due tick. Limit
             // the bulk reset to roughly one control group per drained key.
             let drained = self.to_run.len() - run_start;
+            if let Some(extra) = &mut container.extra {
+                for tick in self.to_run.range(run_start..) {
+                    extra.remove(&(tick.pos, tick.key));
+                }
+                if extra.is_empty() {
+                    container.extra = None;
+                }
+            }
             if container.queue.is_empty() && container.scheduled.capacity() <= drained * 16 {
                 container.scheduled.clear();
             } else {
@@ -1046,6 +1067,7 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             for t in ordered {
                 let Some(name) = name(t.key) else { continue };
                 let delay = (t.trigger - now) as i32;
+                let extra = c.extra.as_ref().and_then(|m| m.get(&(t.pos, t.key))).cloned();
                 match out.get_mut(n) {
                     Some(e) => {
                         if e.name != name {
@@ -1055,8 +1077,9 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
                         e.pos = t.pos;
                         e.delay = delay;
                         e.priority = t.priority;
+                        e.extra = extra;
                     }
-                    None => out.push(SavedTick { name: name.to_string(), pos: t.pos, delay, priority: t.priority }),
+                    None => out.push(SavedTick { name: name.to_string(), pos: t.pos, delay, priority: t.priority, extra }),
                 }
                 n += 1;
             }
@@ -1121,6 +1144,12 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             let kept: Vec<Sched<K>> = container.queue.drain().filter(|t| !inside(&t.pos)).collect();
             container.queue = BinaryHeap::from(kept);
             container.scheduled.retain(|(p, _)| !inside(p));
+            if let Some(extra) = &mut container.extra {
+                extra.retain(|(p, _), _| !inside(p));
+                if extra.is_empty() {
+                    container.extra = None;
+                }
+            }
             match container.queue.peek() {
                 Some(head) => {
                     let trigger = head.trigger;
@@ -1247,8 +1276,7 @@ impl WorldTicks {
         self.game_time
     }
 
-    /// Parity drivers start each case at its recorded game time, as
-    /// `VanillaBlockUpdateOracle.build` sets `w.time`; the server never calls this.
+    /// Seed the simulation clock before unpacking relative scheduled delays.
     pub fn set_game_time(&mut self, time: i64) {
         self.game_time = time;
     }
@@ -1517,9 +1545,9 @@ pub fn tick_level_scheduled_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPo
         crate::tick_profile::Guard::new(crate::tick_profile::Phase::Scheduled);
     let server = &mut server;
     // `tickTime`: gameTime++ first — this tick's triggers see the new time.
-    let prev = server.world_ticks().game_time;
-    server.world_ticks_mut().game_time = prev.wrapping_add(1);
-    let now = server.world_ticks().game_time;
+    let now = server.world_ticks().game_time.wrapping_add(1);
+    server.world_ticks_mut().game_time = now;
+    server.world_mut().level_dat.game_time = now;
 
     let blocks_due_or_parked = {
         let wt = server.world_ticks_mut();
@@ -1666,9 +1694,9 @@ pub fn tick_scheduled_unfiltered(server: &mut impl LevelAccess) -> Vec<BlockPos>
 #[inline(never)]
 pub fn tick_scheduled_unfiltered_dyn(mut server: &mut dyn LevelAccess) -> Vec<BlockPos> {
     let server = &mut server;
-    let prev = server.world_ticks().game_time;
-    server.world_ticks_mut().game_time = prev.wrapping_add(1);
-    let now = server.world_ticks().game_time;
+    let now = server.world_ticks().game_time.wrapping_add(1);
+    server.world_ticks_mut().game_time = now;
+    server.world_mut().level_dat.game_time = now;
 
     let mut host_ticks: Vec<BlockPos> = Vec::new();
     server.world_ticks_mut().blocks.wake_all_parked();
@@ -1710,9 +1738,11 @@ fn drain_block_ticks(
         // (`DispenserBlock:…`) and `CrafterBlock.tick` → `dispenseFrom` (`CrafterBlock`)
         // need the server's entities, the recipe table and item spawns when there is a command, an item
         // or a matching recipe. With `inline_empty_hosts` the empty ones run here, in drain order;
-        // everything else goes to the host.
+        // everything else goes to the host. The bell's resonation/heard-bell ticks likewise need the
+        // entity store, so they return to the host on the live drain (the offline drain has no
+        // entities to glow or notify, so its bell tick is the empty case).
         if crate::command_block::is_command_block_name(block.name())
-            || matches!(block.name(), "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter")
+            || matches!(block.name(), "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter" | "minecraft:bell")
         {
             if server.get_block(pos).block() == block {
                 let state = server.get_block(pos);
@@ -1721,6 +1751,8 @@ fn drain_block_ticks(
                         crate::command_block::tick_without_command(server, pos)
                     } else if block.name() == "minecraft:crafter" {
                         crate::blocks::redstone::crafter_tick_empty(server, pos)
+                    } else if block.name() == "minecraft:bell" {
+                        true
                     } else {
                         crate::blocks::redstone::dispenser_tick_empty(server, pos, state)
                     };
@@ -2668,6 +2700,36 @@ mod container_unload_tests {
         );
     }
 
+    #[test]
+    fn pending_tick_extensions_survive_delay_changes_but_not_rescheduling() {
+        let stone = Block::from_name("minecraft:stone").unwrap();
+        let mut ticks = WorldTicks::with_seed(7, 9);
+        let cp = ChunkPos::new(0, 0);
+        let pos = BlockPos::new(3, 64, 3);
+        let mut tag = mc_nbt::Compound::new();
+        tag.put_str("custom", "original");
+        let tick = SavedTick {
+            name: stone.name().to_owned(), pos, delay: 40, priority: 0,
+            extra: Some(std::sync::Arc::new(tag)),
+        };
+        ticks.install_saved_ticks(std::slice::from_ref(&tick), &[]);
+        ticks.set_game_time(10);
+        let (mut saved, mut fluids) = ticks.saved_ticks_of(cp);
+        assert_eq!(saved[0].delay, 30);
+        assert_eq!(saved[0].extra, tick.extra);
+        ticks.blocks.clear_area(pos, pos);
+        ticks.schedule_block(pos, stone, 1, 0, true);
+        ticks.saved_ticks_into(cp, &mut saved, &mut fluids);
+        assert_eq!(saved[0].extra, None);
+        ticks.blocks.clear_area(pos, pos);
+        ticks.install_saved_ticks(&[tick], &[]);
+        ticks.blocks.collect(50, 1, |_| true);
+        ticks.schedule_block(pos, stone, 100, 0, true);
+        let (saved, _) = ticks.saved_ticks_of(cp);
+        assert_eq!(saved[0].delay, 100);
+        assert_eq!(saved[0].extra, None);
+    }
+
     /// A tick cancelled before the save (a `/fill` clearing its area) is not in the saved list: the save reads the
     /// queue as it stands, not a copy taken when the tick was scheduled.
     #[test]
@@ -3297,12 +3359,14 @@ mod pending_tick_key_tests {
                 pos,
                 delay: 40,
                 priority: 0,
+                extra: None,
             });
             chunk.fluid_ticks.push(SavedTick {
                 name: water.name().expect("water name").to_string(),
                 pos,
                 delay: 40,
                 priority: 0,
+                extra: None,
             });
             positions.push(pos);
         }

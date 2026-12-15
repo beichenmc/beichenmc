@@ -267,6 +267,22 @@ pub const BREEZE_WIND_CHARGE_CALCULATOR: ExplosionDamageCalculator = ExplosionDa
 /// at the caller level).
 pub const TNT_CALCULATOR: ExplosionDamageCalculator = DEFAULT_DAMAGE_CALCULATOR;
 
+/// `MinecartTNT` while primed (`fuse >= 0`): the entity-based calculator
+/// whose block hook zeroes explosion resistance on rails — and on the
+/// blocks with rails above them — and refuses to blow those cells up, so a
+/// primed cart's blast passes over its own trackbed while ordinary blocks
+/// in the same blast still break. An unprimed cart keeps
+/// [`TNT_CALCULATOR`]; the caller picks by the cart's fuse state.
+pub const TNT_MINECART_CALCULATOR: ExplosionDamageCalculator = ExplosionDamageCalculator {
+    explodes_blocks: true,
+    damages_entities: true,
+    knockback_multiplier: None,
+    immune_block_tag: None,
+    position_resistance: None,
+    block_hook: BlockHook::PrimedMinecartTnt,
+    simple: false,
+};
+
 impl ExplosionDamageCalculator {
     /// `getBlockExplosionResistance` (`ExplosionDamageCalculator`, `SimpleExplosionDamageCalculator`):
     /// `None` for an empty cell or one the calculator leaves out, else the resistance the ray subtracts. `above` reads the
@@ -1009,7 +1025,7 @@ mod tests {
             (4.0, DEFAULT_DAMAGE_CALCULATOR, 42i64),
             (6.0, DEFAULT_DAMAGE_CALCULATOR, 99i64),
             (10.0, DEFAULT_DAMAGE_CALCULATOR, 7i64), // exercises overflow beyond 24^3 window
-            (4.0, ExplosionDamageCalculator { block_hook: BlockHook::PrimedMinecartTnt, ..DEFAULT_DAMAGE_CALCULATOR }, 123i64),
+            (4.0, TNT_MINECART_CALCULATOR, 123i64),
             (1.2, WIND_CHARGE_CALCULATOR, 55i64),
         ] {
             let center = Vec3::new(0.5, 63.5, 0.5);

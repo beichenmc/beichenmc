@@ -100,7 +100,7 @@ public final class VanillaSplashOracle {
 
         @Override
         public void setHealth(final float health) {
-            this.hp = Mth.clamp(health, 0.0F, this.getMaxHealth());
+            this.hp = Math.clamp(health, 0.0F, this.getMaxHealth());
         }
 
         @Override
@@ -243,6 +243,23 @@ public final class VanillaSplashOracle {
             VanillaCombatOracle.setAny(e, "blockPosition", BlockPos.ZERO);
             VanillaCombatOracle.setAny(e, "chunkPosition", net.minecraft.world.level.ChunkPos.ZERO);
             VanillaCombatOracle.setAny(e, "levelCallback", net.minecraft.world.level.entity.EntityInLevelCallback.NULL);
+            // The allocated player also lacks the Entity constructor's remaining defaults the splash paths read:
+            // `isSilent` reads `entityData` (the synced values Entity/Player define) and `isInWater` reads
+            // `fluidInteraction`, both null without the constructor (VanillaMobCombatOracle's player spawn).
+            VanillaCombatOracle.setAny(e, "fluidInteraction", new net.minecraft.world.entity.EntityFluidInteraction());
+            VanillaCombatOracle.setAny(e, "deltaMovement", Vec3.ZERO);
+            VanillaEnchantOracle.set(Entity.class, e, "eyeHeight", type.getDimensions().eyeHeight());
+            net.minecraft.network.syncher.SynchedEntityData.Builder builder = new net.minecraft.network.syncher.SynchedEntityData.Builder(e);
+            VanillaMobCombatOracle.define(builder, "DATA_SHARED_FLAGS_ID", (byte) 0);
+            VanillaMobCombatOracle.define(builder, "DATA_AIR_SUPPLY_ID", VanillaMobCombatOracle.findMethod(Entity.class, "getMaxAirSupply").invoke(e));
+            VanillaMobCombatOracle.define(builder, "DATA_CUSTOM_NAME_VISIBLE", false);
+            VanillaMobCombatOracle.define(builder, "DATA_CUSTOM_NAME", java.util.Optional.empty());
+            VanillaMobCombatOracle.define(builder, "DATA_SILENT", false);
+            VanillaMobCombatOracle.define(builder, "DATA_NO_GRAVITY", false);
+            VanillaMobCombatOracle.define(builder, "DATA_POSE", net.minecraft.world.entity.Pose.STANDING);
+            VanillaMobCombatOracle.define(builder, "DATA_TICKS_FROZEN", 0);
+            VanillaMobCombatOracle.findMethod(net.minecraft.world.entity.player.Player.class, "defineSynchedData", net.minecraft.network.syncher.SynchedEntityData.Builder.class).invoke(e, builder);
+            VanillaEnchantOracle.set(Entity.class, e, "entityData", builder.build());
         }
         e.setPos(feet.x, feet.y, feet.z);
         return e;

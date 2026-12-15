@@ -56,7 +56,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use beichen_combat::health;
 use beichen_gameplay_world::entity_core::{
     BASE_TICKS_REQUIRED_TO_FREEZE, above_bubble_column_y, entity_can_freeze,
-    entity_sound_source_of, freezing_step, inside_bubble_column_y, item_no_physics_push_with,
+    entity_sound_source_of, inside_bubble_column_y, item_no_physics_push_with,
     orb_follow_eye_height,
 };
 use beichen_player::Player;
@@ -1471,7 +1471,7 @@ static ENTITY_TYPE_FLAGS: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::
             } else {
                 flags |= ETF_ALLOWED_IN_PEACEFUL;
             }
-            if !mc_data::tags::contains("minecraft:entity_type", "freeze_immune_entity_types", pid as u16) {
+            if !mc_data::tags::contains("minecraft:entity_type", "immune_to_freezing", pid as u16) {
                 flags |= ETF_CAN_FREEZE;
             }
             flags
@@ -1635,9 +1635,24 @@ fn needs_server_post_travel_variant(variant: &MobVariant) -> bool {
 /// (as opposed to no `pre_tick` or a pure-local `pre_tick`).
 #[inline]
 fn needs_stage0_pre_tick(e: &NonPlayerEntity, mob: &MobData, universal_anger: bool) -> bool {
-    let _ = e;
     match mob.variant {
         MobVariant::Creeper { swell, fuse, ignited, .. } => swell != 0 || fuse != 0 || ignited,
+        // Continue through the first dry tick so the tracker can cancel.
+        MobVariant::Skeleton => e.is_in_powder_snow || mob.converting || mob.affliction_time >= 0,
+        // `TraderLlama`'s despawn countdown (`horse::trader_llama_despawn_tick`)
+        // discards through `remove_entity`, which the pure-local parallel
+        // `pre_tick` cannot do — it must run on the server-mutating Stage 0
+        // path (`core::tick::pre_tick` → `horse::pre_tick`, as on the serial
+        // path). Gated on the two countdowns that function actually
+        // advances: an untamed `despawn_delay > 0` (a tamed llama or a
+        // natural/summoned `despawn_delay == 0` never counts down, exactly
+        // as vanilla) or a live `stand_counter`. A leashed llama never
+        // reaches this predicate — `is_serial_residual_mob` claims it
+        // first and the serial `pre_tick` holds its countdown while any
+        // resolved leash holder (trader, player, or knot) is attached.
+        MobVariant::TraderLlama { tame, despawn_delay, stand_counter, .. } => {
+            (!tame && despawn_delay > 0) || stand_counter > 0
+        }
         MobVariant::Wolf { .. }
         | MobVariant::ZombifiedPiglin { .. }
         | MobVariant::Enderman { .. }
@@ -2099,7 +2114,12 @@ pub fn tick_level_entities_parallel(
             crate::mobs::core::summon::update_control_flags(server, eid);
         }
         pre_tick(server, eid);
-        snapshots.pre_tick_ran.insert(eid);
+        // `pre_tick` can discard the entity itself (the trader llama's
+        // despawn delay reaching 0) — never leave a stale eid behind in
+        // `pre_tick_ran` for Pass 1 to match against a later occupant.
+        if server.entity_of(eid).is_some_and(|e| !e.removed) {
+            snapshots.pre_tick_ran.insert(eid);
+        }
     }
 
     // Populate sparse Stage 0 immutable snapshots (0 work when empty!).
@@ -2634,7 +2654,11 @@ fn tick_mob_parallel(
                 mob.ai.goals.set_flag(mc_ai::Flag::Target, true);
             }
         }
-        // 5. Pure-local `pre_tick` (equine `standCounter` countdown)
+        // 5. Pure-local `pre_tick` (equine `standCounter` countdown).
+        // `TraderLlama` is deliberately absent: `needs_stage0_pre_tick`
+        // routes every llama with a live stand/despawn countdown through
+        // Stage 0 `horse::pre_tick` (which owns both countdowns and the
+        // discard), so a pure-local repeat here would double-count.
         if let EntData::Mob(mob) = &mut e.data {
             match &mut mob.variant {
                 MobVariant::Horse { stand_counter, standing, .. }
@@ -2642,8 +2666,7 @@ fn tick_mob_parallel(
                 | MobVariant::Mule { stand_counter, standing, .. }
                 | MobVariant::SkeletonHorse { stand_counter, standing, .. }
                 | MobVariant::ZombieHorse { stand_counter, standing, .. }
-                | MobVariant::Llama { stand_counter, standing, .. }
-                | MobVariant::TraderLlama { stand_counter, standing, .. } => {
+                | MobVariant::Llama { stand_counter, standing, .. } => {
                     if *stand_counter > 0 {
                         *stand_counter -= 1;
                         if *stand_counter <= 0 {
@@ -3791,6 +3814,11 @@ fn entity_base_tick_parallel_inner(
         e.fall_distance = 0.0;
     }
     e.first_tick = false;
+    // `Entity.baseTick` clears `isInPowderSnow` ahead of the inside-block
+    // scan; the powder section below sets it again for this tick. The
+    // freezing section must not clear it: `travel_and_post_parallel` and
+    // the serial `post_travel` trackers read this tick's value later.
+    e.is_in_powder_snow = false;
 
     let moved_far = applied.x * applied.x + applied.y * applied.y + applied.z * applied.z
         > 0.9999900000002526 * 0.9999900000002526;
@@ -4171,14 +4199,16 @@ fn entity_base_tick_parallel_inner(
         }
     }
 
-    // Living freezing tick (skip registry/tag check completely when ticks_frozen == 0 && !in_powder_snow,
-    // where `freezing_step` is unconditionally `(0, false)`).
-    if is_living && (e.is_in_powder_snow || e.ticks_frozen > 0) {
-        let can_freeze = entity_can_freeze_fast(e);
-        let (ticks, hurt) = freezing_step(e.ticks_frozen, e.is_in_powder_snow, can_freeze, e.tick_count());
+    let freezing = match &e.data {
+        EntData::Mob(m) => m.living.effects.get(&mc_rules::effects::FREEZING),
+        _ => None,
+    };
+    if is_living && (e.is_in_powder_snow || e.ticks_frozen > 0 || freezing.is_some()) {
+        let (ticks, hurt) = beichen_state::entity_util::mob_freezing_step(
+            e.ticks_frozen, e.is_in_powder_snow, entity_can_freeze_fast(e), e.tick_count(), freezing,
+        );
         let changed = e.ticks_frozen != ticks;
         e.ticks_frozen = ticks;
-        e.is_in_powder_snow = false;
         if changed {
             e.push_meta(mc_protocol::metadata::EntityDataItem::new(
                 7,
@@ -5916,9 +5946,7 @@ fn travel_and_post_parallel(
     if let EntData::Mob(mob) = &mut e.data {
         mob.horizontal_collision = r.flags.horizontal;
     }
-    if !in_water && r.applied.y < 0.0 {
-        e.fall_distance -= (r.applied.y as f32) as f64;
-    }
+    e.fall_distance = mc_rules::fall::accumulate_fall_distance(e.fall_distance, r.applied.y, in_water);
     let mut landing: Option<(f64, BlockState, BlockPos)> = None;
     if r.on_ground {
         let fell = e.fall_distance;
@@ -6038,7 +6066,6 @@ fn travel_and_post_parallel(
     let mut spider_meta_climbing: Option<bool> = None;
     let new_pos = e.pos;
     let tc = e.tick_count();
-    let is_in_powder_snow = e.is_in_powder_snow;
     if let EntData::Mob(mob) = &mut e.data {
         if is_water_sensitive_variant(&mob.variant) {
             let (w, h) = mob.dims();
@@ -6071,15 +6098,6 @@ fn travel_and_post_parallel(
                 if *c != climbing {
                     *c = climbing;
                     spider_meta_climbing = Some(climbing);
-                }
-            }
-            MobVariant::Skeleton => {
-                if is_in_powder_snow || mob.converting {
-                    need_server_post = true;
-                } else {
-                    mob.affliction_time = -1;
-                    mob.converting = false;
-                    mob.conversion_time = -1;
                 }
             }
             MobVariant::Zombie { .. } | MobVariant::Husk { .. } => {
@@ -6182,6 +6200,7 @@ fn travel_and_post_parallel(
                         e.vel = Vec3::new(0.0, yd * f64::from(0.98_f32), 0.0);
                         motion.x_body_rot += (-90.0_f32 - motion.x_body_rot) * 0.02_f32;
                     }
+                    crate::mobs::water::tick_glow(e);
                 } else {
                     need_server_post = true;
                 }
@@ -6811,9 +6830,12 @@ fn tick_falling_block_parallel(
             fall_distance,
             ..
         } => {
-            if e.vel.y < 0.0 {
-                *fall_distance -= e.vel.y;
-            }
+            // Bank this tick's actual movement, not the post-step velocity
+            // (drag-scaled each tick, restituted to zero on landing, which
+            // would drop the clipped final descent) — the same accumulation
+            // `tick_falling_block` uses on the sequential path.
+            *fall_distance =
+                mc_rules::fall::accumulate_fall_distance(*fall_distance, r.applied.y, false);
             (*state, *drop_item)
         }
         _ => return,

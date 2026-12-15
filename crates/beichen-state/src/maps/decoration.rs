@@ -196,6 +196,9 @@ mod tests {
     #[test]
     fn names_resolve_and_banners_map_by_dye() {
         assert_eq!(by_name("minecraft:jungle_temple"), Some(&JUNGLE_TEMPLE));
+        // Registry names, not asset names: the mansion type is `minecraft:mansion`.
+        assert_eq!(by_name("minecraft:mansion"), Some(&WOODLAND_MANSION));
+        assert_eq!(by_name("minecraft:woodland_mansion"), None);
         assert_eq!(by_name("minecraft:nope"), None);
         assert_eq!(banner("light_blue"), &LIGHT_BLUE_BANNER);
         assert_eq!(banner("chartreuse"), &WHITE_BANNER, "unknown dye reads as white");

@@ -273,6 +273,18 @@ fn try_to_spawn_llama_for(server: &mut beichen_state::ServerState, level: LevelI
     else {
         return;
     };
+    // `traderLlama.setDespawnDelay(48000)` (`WanderingTraderSpawner`).
+    if let Some(e) = server.entity_of_mut(llama) {
+        if let EntData::Mob(mob) = &mut e.data {
+            if let beichen_player::entity::living::MobVariant::TraderLlama {
+                despawn_delay,
+                ..
+            } = &mut mob.variant
+            {
+                *despawn_delay = SPAWNED_DESPAWN_DELAY;
+            }
+        }
+    }
     // `llama.setLeashedTo(trader, true)`.
     beichen_gameplay_world::leash::tie_to(
         server,

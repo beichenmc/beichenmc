@@ -450,6 +450,7 @@ pub trait CommandHost: HostOps {
         pos: BlockPos,
         player_id: Option<i32>,
     ) -> bool;
+    fn unpack_vehicle_loot_table(&mut self, eid: i32);
     fn unpack_pot_loot_table(&mut self, level: LevelId, pos: BlockPos);
     fn block_entity_changed(&mut self, level: LevelId, pos: BlockPos);
     fn command_block_set_auto(&mut self, level: LevelId, pos: BlockPos, auto: bool);

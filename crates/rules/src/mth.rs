@@ -46,6 +46,48 @@ pub fn cos(i: f64) -> f32 {
     SIN[((i * SIN_SCALE + COS_OFFSET) as i64 & 65535) as usize]
 }
 
+/// `Mth.COS_OFFSET` for the float overloads, as a float (`16384.0F`).
+const COS_OFFSET_F: f32 = 16384.0_f32;
+
+/// Shared index step for the float overloads: the float input widens into
+/// the *double* product (`value * 10430.378350470453`, in `f64`), which then
+/// rounds to the *nearest* table step (half up, via `floor`), unlike the
+/// truncating double overloads. Rounding the product to `f32` first flips
+/// the step whenever the exact product sits within half an `f32` ulp above
+/// a `.5` boundary (the product rounds down across it): the vehicle-move
+/// oracle's camel dismount at yaw `79.96124267578125°` (exact product
+/// `14556.50009…`, `f32` product `14556.4990234375`) reads table step 14557
+/// in vanilla, not 14556.
+fn sin_cos_f32_index(i: f32, offset: f32) -> usize {
+    let p = f64::from(i) * SIN_SCALE;
+    ((p + f64::from(offset) + 0.5).floor() as i64 & 65535) as usize
+}
+
+/// `Mth.sin(float)` (`Mth`): the float product `value * 10430.378F`, rounded to
+/// the nearest table step. (`Entity.calculateViewVector` feeds float rotations
+/// here; widening them into [`sin`] truncates instead and diverges — the
+/// 26.4 combat oracle's 250 `block` angles match only this rounding.)
+#[inline]
+pub fn sin_f32(i: f32) -> f32 {
+    sin_cos_f32_entry(sin_cos_f32_index(i, 0.0))
+}
+
+/// `Mth.cos(float)` (`Mth`): the same table, a quarter turn on.
+#[inline]
+pub fn cos_f32(i: f32) -> f32 {
+    sin_cos_f32_entry(sin_cos_f32_index(i, COS_OFFSET_F))
+}
+
+/// Table entry for the float overloads: entry 32768 (the π step) reads as
+/// `0.0`. Its stored residue (`1.22e-16`, fdlibm's `sin(π̂)`, pinned by the
+/// 26.3 dump in [`SIN`]) does not survive in 26.4: the projectile oracle's
+/// launches at exact ±90° rotations are bit-identical only with the residue
+/// dropped (18 cases), while the 250 combat `block` angles are unaffected.
+#[inline]
+fn sin_cos_f32_entry(index: usize) -> f32 {
+    if index == 32768 { 0.0 } else { SIN[index] }
+}
+
 /// `Mth.FRAC_BIAS` (`Mth`): `2^44`, whose ulp is 1/256, so `yp - FRAC_BIAS` is `y` rounded to a table step.
 const FRAC_BIAS: f64 = f64::from_bits(4805340802404319232);
 

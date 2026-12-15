@@ -326,3 +326,55 @@ fn move_to_target_sink_repaths_after_a_far_teleport_of_the_target() {
         "the target moved more than 2 blocks, so the path was recomputed (and the far target is out of reach)"
     );
 }
+
+/// `MoveToTargetSink.reachedTarget` (`MoveToTargetSink`): reached is the
+/// target block centre within `closeEnoughDist` of the body
+/// (`closerToCenterThan`), not Manhattan block distance. A body in the
+/// neighbouring cell (Manhattan 1, centre distance squared 1.25 at
+/// close 1) has NOT reached the target: the sink must start the walk
+/// into the target cell and keep the walk target, instead of erasing
+/// it on the spot (the adjacent-cell strand that stopped
+/// `HarvestFarmland` reaping a ripe crop one cell east).
+#[test]
+fn move_to_target_sink_walks_into_the_target_cell_from_the_neighbouring_cell() {
+    use crate::brain::{move_to_target_sink, LookTarget, WalkTarget};
+    let mut world = GridWorld::new();
+    world.stone_floor(-2, -6, 12, 6, 0);
+    let mut brain = Brain::new();
+    brain.register_memory(MemoryModuleType::WalkTarget);
+    brain.register_memory(MemoryModuleType::Path);
+    brain.register_memory(MemoryModuleType::CantReachWalkTargetSince);
+    brain.set(
+        MemoryModuleType::WalkTarget,
+        MemoryValue::WalkTarget(WalkTarget {
+            target: LookTarget::block(mc_data::math::BlockPos::new(1, 1, 0)),
+            speed_modifier: 0.5,
+            close_enough_dist: 1,
+        }),
+    );
+    let mut mob = PathMob::default();
+    mob.pos = Vec3::new(0.5, 1.0, 0.5);
+    mob.on_ground = true;
+    let mut nav = PathNavigation::ground(16.0);
+    let mut controls = Controls::default();
+    let mut actions = Vec::new();
+    let mut rng = SimpleRng::new(3);
+    let mut sink = move_to_target_sink(100, 200);
+    {
+        let mut env = BrainEnv {
+            world: &world,
+            nav: &mut nav,
+            controls: &mut controls,
+            actions: &mut actions,
+            rng: &mut rng,
+        };
+        assert!(
+            sink.try_start(&mut brain, &mut mob, &mut env, 0),
+            "centre distance squared 1.25 >= close 1: not reached, the sink starts the walk"
+        );
+    }
+    assert!(
+        brain.has_memory(MemoryModuleType::WalkTarget),
+        "the walk target survives until the body is within the close radius of the centre"
+    );
+}

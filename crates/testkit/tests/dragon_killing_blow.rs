@@ -8,6 +8,7 @@
 //! (`LivingEntity`, 26.2) — sitting or not.
 
 use beichen_player::entity::store::EntData;
+use mc_world::heightmap::HeightmapKind;
 use beichen_server::gameplay::health::mk_simple_source;
 use beichen_server::gameplay::mobs::dragon;
 use beichen_server::gameplay::mobs::dragon::phases::Phase;
@@ -89,4 +90,42 @@ fn lethal_hit_while_sitting_skips_the_second_life() {
     assert_eq!(Phase::from_id(phase), Phase::Takeoff, "the >25% sitting accumulation takes off (EnderDragon)");
     client.until(&mut srv, "dragon death flash", 20, |c| death_flashes(c, eid) >= 1);
     assert_eq!(death_flashes(&client, eid), 1, "die() broadcasts entity event 3 while sitting too (LivingEntity)");
+}
+
+/// The full `/damage` lethal path (`DamageCommand` → `EnderDragon.hurt`
+/// with no part): the quartered 1000 still kills, `DragonDeathPhase`
+/// zeroes the second life inside 10 blocks of the egg target
+/// (`DragonDeathPhase`), and `EnderDragon.tickDeath`'s 200-tick
+/// animation removes the dragon. Pins the mechanism the lockstep
+/// `smp_boss_dragon_respawn` t650 check exercises: before this, the
+/// fight-kill test zeroed health directly and never ran DYING.
+#[test]
+fn lethal_hit_at_the_egg_finishes_the_death_animation() {
+    let (mut srv, mut client, player, eid) = boot_with_dragon();
+    // Latch the dragon's feet on the death-phase target
+    // (`Heightmap.Types.MOTION_BLOCKING` at the fight origin), so the
+    // distance gate is deterministic instead of flight-dependent.
+    let egg = dragon::egg_height(
+        &srv.server,
+        LevelId::OVERWORLD,
+        HeightmapKind::MotionBlocking,
+    )
+    .expect("origin chunk resident");
+    if let Some(e) = srv.server.level_mut(LevelId::OVERWORLD).entities.get_mut(eid) {
+        // Store `pos` is the box center: feet + half the 8-tall box.
+        e.pos = Vec3::new(egg.x as f64 + 0.5, egg.y as f64 + 4.0, egg.z as f64 + 0.5);
+        e.vel = Vec3::ZERO;
+    }
+    let src = mk_simple_source("minecraft:generic");
+    dragon::hurt_dragon(&mut srv.server, eid, None, &src, 1000.0, Some(player));
+    let (health, phase, _) = dragon_state(&srv, eid);
+    assert_eq!(health, 1.0, "second life staged (EnderDragon.handleKillingBlow)");
+    assert_eq!(Phase::from_id(phase), Phase::Dying);
+    client.until_server(&mut srv, "dying dragon removed", 400, |s| {
+        s.level(LevelId::OVERWORLD).entities.get(eid).is_none()
+    });
+    assert!(
+        srv.server.level(LevelId::OVERWORLD).entities.get(eid).is_none(),
+        "tickDeath removed the dragon after its 200-tick animation"
+    );
 }

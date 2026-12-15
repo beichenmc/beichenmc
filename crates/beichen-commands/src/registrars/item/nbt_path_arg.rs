@@ -7,13 +7,19 @@ use mc_nbt::snbt;
 /// `ERROR_INVALID_NODE` (`arguments.nbtpath.node.invalid`).
 const INVALID_NODE: &str = "Invalid NBT path element";
 
-/// A parse error: its message and its byte offset in the argument's text.
+/// A parse error: its message and its byte offset in the argument's text (relative to `text`'s start; see
+/// [`path_extent`] for the one message that embeds absolute line positions instead).
 pub(crate) type PathError = (String, usize);
 
 /// The bytes of `text` that the path spans. Nodes are read until a space or the end of the text; a `{…}` compound inside a
 /// node may hold spaces of its own, which is why the caller passes the argument's whole text.
-pub(crate) fn path_extent(text: &str) -> Result<usize, PathError> {
-    let mut r = Reader { s: text, pos: 0 };
+///
+/// `line_start` is the byte offset of `text` in the whole command line and `line_len` that line's byte length: the
+/// grammar reads the path from a reader over the line, so a peek at the line's very end is the end of the line, not
+/// merely of `text` (a trailing separator after `[` is still readable). Passing `0`/`text.len()` reads `text` as a
+/// line of its own.
+pub(crate) fn path_extent(text: &str, line_start: usize, line_len: usize) -> Result<usize, PathError> {
+    let mut r = Reader { s: text, pos: 0, line_start, line_len };
     let mut first = true;
     while let Some(c) = r.peek() {
         if c == ' ' {
@@ -32,6 +38,10 @@ pub(crate) fn path_extent(text: &str) -> Result<usize, PathError> {
 struct Reader<'a> {
     s: &'a str,
     pos: usize,
+    /// Byte offset of `s` in the whole command line.
+    line_start: usize,
+    /// Byte length of the whole command line.
+    line_len: usize,
 }
 
 impl Reader<'_> {
@@ -73,6 +83,15 @@ fn node(r: &mut Reader, first: bool) -> Result<(), PathError> {
         }
         Some('[') => {
             r.pos += 1;
+            // Vanilla `parseNode` peeks at the character after `[` with no `canRead` guard (`StringReader.peek`
+            // indexes the line unchecked): at the very end of the line that throws `StringIndexOutOfBounds`, which
+            // the dispatcher surfaces verbatim as `Could not parse command: Index {line_len} out of bounds for
+            // length {line_len}` at that cursor. A following character — a trailing space included — is readable,
+            // so the index read below reports `Expected integer` instead.
+            if r.peek().is_none() && r.line_start + r.pos == r.line_len {
+                let at = r.line_start + r.pos;
+                return Err((format!("Could not parse command: Index {at} out of bounds for length {}", r.line_len), r.pos));
+            }
             match r.peek() {
                 Some('{') => {
                     r.compound()?;
@@ -168,7 +187,10 @@ fn index(r: &mut Reader) -> Result<i32, PathError> {
 
 #[cfg(test)]
 mod tests {
-    use super::path_extent;
+    /// Reads `text` as a line of its own (start `0`, length `text.len()`); errors stay relative to `text`.
+    fn path_extent(text: &str) -> Result<usize, (String, usize)> {
+        super::path_extent(text, 0, text.len())
+    }
 
     fn err(message: &str, at: usize) -> Result<usize, (String, usize)> {
         Err((message.to_string(), at))
@@ -195,6 +217,36 @@ mod tests {
         assert_eq!(path_extent("a[1.5]"), err("Invalid integer '1.5'", 2));
         assert_eq!(path_extent("a..b"), err("Invalid NBT path element", 2));
         assert_eq!(path_extent("a[1]x"), err("Expected '.'", 4));
+    }
+
+    /// Vanilla `parseNode` peeks after `[` with no `canRead` guard: at the very end of the line the peek throws
+    /// `StringIndexOutOfBounds`, surfaced verbatim with the line's absolute index/length, at that cursor — for a
+    /// `[` opening any node (first, after a name, after a dot, after a closed index).
+    #[test]
+    fn bracket_at_line_end_is_out_of_bounds() {
+        assert_eq!(path_extent("foo["), err("Could not parse command: Index 4 out of bounds for length 4", 4));
+        assert_eq!(path_extent("["), err("Could not parse command: Index 1 out of bounds for length 1", 1));
+        assert_eq!(path_extent("foo.["), err("Could not parse command: Index 5 out of bounds for length 5", 5));
+        assert_eq!(path_extent("foo[0]["), err("Could not parse command: Index 7 out of bounds for length 7", 7));
+        // The message embeds absolute line positions while the returned offset stays relative to the text:
+        // `foo[` is the suffix of a 62-byte line starting at byte 58.
+        assert_eq!(
+            super::path_extent("foo[", 58, 62),
+            err("Could not parse command: Index 62 out of bounds for length 62", 4)
+        );
+    }
+
+    /// The out-of-bounds peek fires only at the line's true end: anything readable after `[` (a space, a letter)
+    /// is the index read's `Expected integer`, a text ending before the line's end is not the line's end, and a
+    /// digits/compound node at the end keeps its `Expected ']'`.
+    #[test]
+    fn bracket_before_line_end_is_expected_integer() {
+        assert_eq!(path_extent("foo[ x"), err("Expected integer", 4));
+        assert_eq!(path_extent("foo[a]"), err("Expected integer", 4));
+        assert_eq!(path_extent("foo[ "), err("Expected integer", 4));
+        assert_eq!(super::path_extent("foo[", 58, 63), err("Expected integer", 4));
+        assert_eq!(path_extent("foo[0"), err("Expected ']'", 5));
+        assert_eq!(path_extent("foo[{a:1}"), err("Expected ']'", 9));
     }
 
     /// `StringReader.readStringUntil`: an unclosed quote runs to the end, a bad escape is reported at its character.

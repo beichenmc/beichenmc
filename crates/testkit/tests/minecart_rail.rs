@@ -645,36 +645,23 @@ fn cart_versus_cart_push_matches_vanilla() {
     assert!(feet(&srv, k1).z > 1.0, "the resting cart is shoved clear of k2");
 }
 
-/// A cart that rolls past a **pushable entity while it is still moving** must
-/// not gain speed from the contact.
-///
-/// `OldMinecartBehavior.pushAndPickupEntities` pushes the OTHER
-/// entity: `entity.push(this.minecart)` adds the impulse to the argument's
-/// delta movement (`Entity.push(double,double,double)`, `Entity`).
-/// The port additionally pushed the cart itself by `-xa`, and `xa` is
-/// `0.10000000149011612 * 0.5 = 0.05` whenever the pair is a block apart, so
-/// the cart gained exactly `+0.05` of horizontal speed per contacting tick —
-/// the divergence the lockstep `minecart` scenario reports at tick 4
-/// (`0.271184` vs vanilla `0.221184`).
-///
-/// The assertion is on the invariant rather than a trace: vanilla's cart
-/// decelerates by `0.96` per tick on a powered-off rail, so a tick that
-/// contacts an entity must still come out SLOWER than the previous one. With
-/// the self-push the speed jumps by `+0.05` instead.
+/// Vanilla 26.4 `VanillaMoveOracle`, driverless cart, seven vehicle ticks.
+/// The player's push slows the approaching cart, then speeds it up as it leaves.
 #[test]
-fn a_pushed_entity_does_not_speed_the_cart_up() {
+fn a_rolling_cart_exchanges_an_impulse_with_a_player() {
     let (mut srv, _c) = boot();
     srv.cmd("fill -8 200 0 8 200 0 minecraft:stone");
     srv.cmd("fill -8 201 0 8 201 0 minecraft:rail");
     srv.tick_n(2);
-    // The test player stands on the rail two blocks east of the spawn point,
-    // inside the cart's inflated push box as it passes.
+    // The player stands on the rail 0.7 blocks ahead of the cart.
     srv.tp(N, 1.2, 201.0, 0.5);
     srv.cmd("summon minecraft:minecart 0.5 201.0 0.5 {Motion:[0.4,0.0,0.0]}");
     let cart = carts(&srv).into_iter().next().expect("cart");
-    let mut last = 0.4_f64;
-    let mut contacted = false;
-    for tick in 0..12 {
+    let expected = [
+        0.3566138717166566, 0.3542461518686882, 0.3721254881481727, 0.40148370355902185,
+        0.385424355416661, 0.37000738119999455, 0.35520708595199474,
+    ];
+    for (tick, speed) in expected.into_iter().enumerate() {
         srv.tick_n(1);
         let e = srv
             .server
@@ -683,20 +670,6 @@ fn a_pushed_entity_does_not_speed_the_cart_up() {
             .iter()
             .find(|e| e.eid == cart)
             .expect("cart alive");
-        let v = e.vel.x.abs();
-        assert!(
-            v <= last + 1e-9,
-            "tick {tick}: the cart sped up from {last} to {v} after contacting an entity \
-             (a self-push was applied: OldMinecartBehavior only pushes the OTHER entity)"
-        );
-        // Contact: the player box [1.2..1.8] overlaps the cart box as it passes.
-        if (0.7..1.9).contains(&e.feet_pos().x) {
-            contacted = true;
-        }
-        last = v;
+        assert!((e.vel.x - speed).abs() < EPS, "tick {tick}: expected {speed}, got {}", e.vel.x);
     }
-    assert!(
-        contacted,
-        "the cart never reached the entity, so the push path was not exercised"
-    );
 }

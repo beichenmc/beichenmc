@@ -24,7 +24,10 @@ pub mod traverse;
 
 pub use aabb::AabbExt;
 pub use restitution::{BounceInput, MoveCollisions, block_bounciness, restitute_movement_after_collisions};
-pub use clip::{BlockHit, BorderBox, FluidMode, ShapeMode, clip_blocks, clip_including_border};
+pub use clip::{
+    BlockHit, BorderBox, FluidMode, InvertedClampRange, ShapeMode, clamp_checked, clip_blocks,
+    clip_including_border,
+};
 pub use collide::{CollisionFlags, EntityCtx, box_collides, collides_with_anything_new, collide, find_supporting_block};
 pub use glide::{fall_flying_collision_damage, horizontal_distance, update_fall_flying_movement};
 pub use fluid::{

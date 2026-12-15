@@ -186,6 +186,29 @@ fn canonical_chunk_stream_matches_dom() {
 }
 
 #[test]
+fn vanilla_26_4_and_legacy_chunks_save_a_single_current_status() {
+    for legacy in [false, true] {
+        let mut tag = canonical_chunk_tag();
+        if !legacy {
+            tag.remove("Status");
+            tag.put_str("status", "minecraft:full");
+        }
+        let bytes = encode(&tag);
+        let chunk = mc_world::anvil::decode_stored_chunk(
+            &bytes, HeightRange::OVERWORLD, ChunkPos { x: 3, z: -2 },
+        ).expect("stored terrain must not be quarantined");
+        let dom = chunk_to_nbt(&chunk);
+        assert_eq!(dom.get_str("status"), Some("minecraft:full"));
+        assert!(!dom.contains_key("Status"));
+        let mut stream = Vec::new();
+        mc_world::nbt_conv::write_chunk_nbt_bytes(&chunk, &mut stream).unwrap();
+        assert_eq!(stream, encode(&dom));
+        let reloaded = dom_decode(&stream, HeightRange::OVERWORLD).unwrap().unwrap();
+        assert_eq!(reloaded.status.as_str(), "minecraft:full");
+    }
+}
+
+#[test]
 fn old_dataversion_falls_back_identically() {
     // DataVersion < current runs the DOM + datafix path; the result must be
     // identical (here the fixer drops `block_states` on a `noise` chunk).

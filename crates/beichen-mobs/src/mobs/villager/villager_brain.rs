@@ -173,10 +173,26 @@ fn add_core_activity(brain: &mut Brain) {
             (1, move_to_target_sink(150, 250)),
             // `Pair.of(3, new LookAndFollowTradingPlayerSink(speedModifier))`.
             (3, Box::new(look_and_follow_trading_player(0.5))),
+            // `Pair.of(7, new GoToPotentialJobSite(speedModifier))`
+            // (`VillagerGoalPackages`): the recurring walk back to the
+            // claimed-but-not-yet-assigned job site. Without it the claim
+            // walk is a single walk target that any competing behaviour
+            // (an IDLE stroll, a REST walk home) can overwrite, stranding
+            // the claim until the villager happens within claim distance
+            // again.
+            (7, Box::new(go_to_potential_job_site())),
         ],
         Vec::new(),
         Vec::new(),
     );
+}
+
+/// `GoToPotentialJobSite` (`GoToPotentialJobSite`) — CORE moment 7
+/// (`VillagerGoalPackages`): `SetWalkTargetFromBlockMemory` over
+/// `POTENTIAL_JOB_SITE` (close 2, too-far 100, unreachable 1200, after
+/// which the claim is released through `AiAction::ReleasePoi`).
+fn go_to_potential_job_site() -> OneShot {
+    set_walk_target_from_block_memory(MemoryModuleType::PotentialJobSite, 0.5, 2, 100, 1200)
 }
 
 /// `UseBonemeal` (`UseBonemeal`), the farmer's WORK behaviour.
@@ -365,44 +381,65 @@ fn harvest_farmland() -> Behavior {
             ) < 1.0
         });
         if !(pos.is_none() || close) {
+            // Not in reach of the picked cell. Vanilla posts the walk in
+            // `start` (and on the growing-switch below); here a session
+            // restarts the tick after `stop` sets the 40-tick rearm, so
+            // `on_start`'s rearm gate skips the posting on every session
+            // after the first and the picked cell never gets a walk
+            // target again. Post it here whenever no walk target for
+            // `pos` is currently set (the sink erases it on stop and a
+            // lower-priority stroll may have overwritten it), mirroring
+            // the growing-switch posting below.
+            if let Some(pos) = pos {
+                let posted = matches!(
+                    brain.get(MemoryModuleType::WalkTarget),
+                    Some(MemoryValue::WalkTarget(wt)) if wt.target.block_pos == pos
+                );
+                if !posted {
+                    let target = LookTarget::block(pos);
+                    brain.set(MemoryModuleType::WalkTarget, walk_to(target.clone(), SPEED_MODIFIER, 1));
+                    brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(target));
+                }
+            }
             return;
         }
         if let Some(pos) = pos {
-            if timestamp > lock_bm(&s).next_ok_start {
-                let state = env.world.block_state(pos);
-                if is_ripe_crop(state) {
-                    // `level.destroyBlock(aboveFarmlandPos, true, body)`
-                    //  — the drops scatter from the block.
-                    env.actions.push(AiAction::HarvestCrop { pos });
-                }
-                if state.is_air()
-                    && is_farmland_below(env.world, pos)
-                    && mob.villager_has_farm_seeds
-                {
-                    // `blockState.isAir() && blockBelow instanceof FarmlandBlock
-                    // && body.hasFarmSeeds()`.
-                    env.actions.push(AiAction::ReplantCrop { pos });
-                }
-                if is_growing_crop(state) {
-                    // `block instanceof CropBlock
-                    // && !cropBlock.isMaxAge(blockState)`.
-                    let mut st = lock_bm(&s);
-                    st.valid.retain(|p| *p != pos);
-                    st.above = if st.valid.is_empty() {
-                        None
-                    } else {
-                        Some(st.valid[env.rng.next_int(st.valid.len() as i32) as usize])
-                    };
-                    if let Some(next) = st.above {
-                        st.next_ok_start = timestamp + 20;
-                        let target = LookTarget::block(next);
-                        drop(st);
-                        brain.set(
-                            MemoryModuleType::WalkTarget,
-                            walk_to(target.clone(), SPEED_MODIFIER, 1),
-                        );
-                        brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(target));
-                    }
+            // Vanilla `tick` has no `nextOkStartTime` gate (only `start`'s
+            // walk posting does): a farmer already standing in the
+            // picked cell reaps/replants even inside the rearm window.
+            let state = env.world.block_state(pos);
+            if is_ripe_crop(state) {
+                // `level.destroyBlock(aboveFarmlandPos, true, body)`
+                //  — the drops scatter from the block.
+                env.actions.push(AiAction::HarvestCrop { pos });
+            }
+            if state.is_air()
+                && is_farmland_below(env.world, pos)
+                && mob.villager_has_farm_seeds
+            {
+                // `blockState.isAir() && blockBelow instanceof FarmlandBlock
+                // && body.hasFarmSeeds()`.
+                env.actions.push(AiAction::ReplantCrop { pos });
+            }
+            if is_growing_crop(state) {
+                // `block instanceof CropBlock
+                // && !cropBlock.isMaxAge(blockState)`.
+                let mut st = lock_bm(&s);
+                st.valid.retain(|p| *p != pos);
+                st.above = if st.valid.is_empty() {
+                    None
+                } else {
+                    Some(st.valid[env.rng.next_int(st.valid.len() as i32) as usize])
+                };
+                if let Some(next) = st.above {
+                    st.next_ok_start = timestamp + 20;
+                    let target = LookTarget::block(next);
+                    drop(st);
+                    brain.set(
+                        MemoryModuleType::WalkTarget,
+                        walk_to(target.clone(), SPEED_MODIFIER, 1),
+                    );
+                    brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(target));
                 }
             }
         }
@@ -2107,6 +2144,46 @@ mod block_memory_walk_tests {
                 assert_eq!(t.speed_modifier, 0.5, "`speedModifier` 0.5");
             }
             other => panic!("no walk target set ({other:?})"),
+        }
+    }
+
+    /// `GoToPotentialJobSite` (CORE moment 7, `VillagerGoalPackages`):
+    /// while a `POTENTIAL_JOB_SITE` claim is held, the walk target is
+    /// (re)posted at the claimed block with close 2 every time a
+    /// competing behaviour has erased it — the claim walk must not
+    /// depend on the one target `AcquirePoi` posted when claiming.
+    #[test]
+    fn go_to_potential_job_site_reposts_the_claim_walk_after_an_erase() {
+        let mut world = GridWorld::new();
+        world.stone_floor(-4, -4, 12, 4, 0);
+        let mut brain = Brain::new();
+        brain.register_memory(MemoryModuleType::PotentialJobSite);
+        brain.register_memory(MemoryModuleType::WalkTarget);
+        brain.register_memory(MemoryModuleType::CantReachWalkTargetSince);
+        let site = BlockPos::new(10, 1, 0);
+        brain.set(MemoryModuleType::PotentialJobSite, MemoryValue::BlockPos(site));
+        let mut mob = PathMob::default();
+        mob.pos = Vec3::new(0.5, 1.0, 0.5);
+        mob.on_ground = true;
+        let mut behavior = go_to_potential_job_site();
+        let _ = drive(&mut behavior, &mut brain, &world, &mut mob, 100);
+        match brain.get(MemoryModuleType::WalkTarget) {
+            Some(MemoryValue::WalkTarget(t)) => {
+                assert_eq!(t.close_enough_dist, 2, "`closeEnoughDist` 2");
+                assert_eq!(t.target.block_pos, site, "the target is the claimed site");
+                assert_eq!(t.speed_modifier, 0.5, "`speedModifier` 0.5");
+            }
+            other => panic!("no walk target set ({other:?})"),
+        }
+        // A competing behaviour erases the target; the next CORE tick
+        // must post it again while the claim stands.
+        brain.erase(MemoryModuleType::WalkTarget);
+        let _ = drive(&mut behavior, &mut brain, &world, &mut mob, 101);
+        match brain.get(MemoryModuleType::WalkTarget) {
+            Some(MemoryValue::WalkTarget(t)) => {
+                assert_eq!(t.target.block_pos, site, "the claim walk is re-posted");
+            }
+            other => panic!("claim walk not re-posted ({other:?})"),
         }
     }
 }

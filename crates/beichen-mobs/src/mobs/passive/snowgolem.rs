@@ -127,9 +127,9 @@ pub fn throw_snowball(server: &mut beichen_state::ServerState, eid: i32, target:
 /// here: `LivingEntity.aiStep`'s single site (`LivingEntity`)
 /// applies it, through the shared `water_sensitivity` step.
 pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let (level, pos) = {
+    let (level, feet) = {
         let Some(e) = server.entity_of(eid) else { return };
-        (e.level, e.pos)
+        (e.level, e.feet_pos())
     };
     // `SnowGolem.aiStep` (`SnowGolem`): `SNOW_GOLEM_MELTS` at the golem's position,
     // the biome's override or else the dimension's value, → `hurtServer(onFire, 1.0)`.
@@ -137,7 +137,7 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
     // for every snow golem every tick.
     let dimension = &server.level(level).dimension_name;
     // `Level.getBiome(this.position())`: the block the position falls in (`BlockPos.containing`).
-    let block = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
+    let block = BlockPos::new(feet.x.floor() as i32, feet.y.floor() as i32, feet.z.floor() as i32);
     let biome = crate::spawning::biome_name_at(server, level, block);
     if beichen_world::environment::positional_bool(dimension, biome, "snow_golem_melts", false) {
         let src = beichen_combat::health::mk_simple_source("minecraft:on_fire");
@@ -145,6 +145,9 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
         if server.entity_of(eid).map(|e| e.removed).unwrap_or(true) {
             return;
         }
+        // `SnowGolem.aiStep` is if/else-if: a melting golem burns this tick
+        // instead of trailing snow.
+        return;
     }
     let mob_griefing = beichen_world::gamerules::get_bool(
         &server.core().gamerules,
@@ -155,22 +158,31 @@ pub fn post_tick(server: &mut beichen_state::ServerState, eid: i32) {
     }
     let Some(snow) = mc_data::block::Block::from_name("minecraft:snow") else { return };
     let snow_state = snow.default_state();
-    // The golem pos is the physics centre; the feet are 0.95 down.
-    let feet_y = pos.y - 0.95;
+    // Feet come from `feet_pos()` (the mob's own dims half-height, the same
+    // derivation that centred the store pos): a hard-coded 0.95 literal sits
+    // 1.2e-8 above f64(1.9f32)/2, so a golem standing exactly on a block
+    // boundary floored its feet into the support block below and never
+    // trailed snow.
+    let yy = feet.y.floor() as i32;
     for i in 0..4 {
-        let xx = ((pos.x + ((i % 2 * 2 - 1) as f64) * 0.25).floor()) as i32;
-        let yy = feet_y.floor() as i32;
-        let zz = ((pos.z + (((i / 2) % 2 * 2 - 1) as f64) * 0.25).floor()) as i32;
+        let xx = ((feet.x + ((i % 2 * 2 - 1) as f64) * 0.25).floor()) as i32;
+        let zz = ((feet.z + (((i / 2) % 2 * 2 - 1) as f64) * 0.25).floor()) as i32;
         let snow_pos = BlockPos::new(xx, yy, zz);
         let below = BlockPos::new(xx, yy - 1, zz);
         let world = &server.level(level).world;
         if !world.block_state(snow_pos).is_air() {
             continue;
         }
-        // `SnowLayerBlock.canSurvive` (`SnowLayerBlock`) needs the
-        // block below to be sturdy (or snow itself); approximated with
-        // "below is not air" (the port has no `isFaceSturdy` on the world).
-        if world.block_state(below).is_air() {
+        // `SnowLayerBlock.canSurvive` (`SnowLayerBlock`): the block below
+        // must not be in `#cannot_support_snow_layer` (ice, packed ice, …)
+        // — checked before placing, since a layer set here would not pop
+        // until a neighbour changed. The sturdy-face half stays
+        // approximated with "below is not air" (the port has no
+        // `isFaceSturdy` on the world).
+        let below_state = world.block_state(below);
+        if below_state.is_air()
+            || below_state.block().is_in_tag("minecraft:cannot_support_snow_layer")
+        {
             continue;
         }
         server.set_block(

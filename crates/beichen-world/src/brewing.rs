@@ -9,7 +9,7 @@
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_loot::{number_get_float_in_context, number_get_int_in_context, LootContext, LootRng, NumberProvider};
 use mc_nbt::{Compound, Tag};
-use mc_protocol::item::ItemStack;
+use mc_protocol::item::{DataComponent, ItemStack, Resolvable};
 
 use crate::access::LevelAccess;
 use crate::items_nbt::{empty_stack, items_from_be, items_to_be};
@@ -107,20 +107,78 @@ struct BrewingFuel {
     speed_multiplier: NumberProvider,
 }
 
-/// `ItemStack.get(DataComponents.BREWING_FUEL)` (`BrewingStandBlockEntity`), read from the
-/// item's default component set (`Item.components`, `components_snbt`). 26.3 moved the fuel from the
+/// `ItemStack.get(DataComponents.BREWING_FUEL)` (`BrewingStandBlockEntity`): the stack's
+/// effective component — a patch-added value wins over the item default, a patch removal
+/// (`!minecraft:brewing_fuel`) suppresses it even on an item whose default is fuel, and an
+/// opaque (undecoded) patch entry is read from its raw NBT. 26.3 moved the fuel from the
 /// `#minecraft:brewing_fuel` item tag to a data component (`DataComponents`).
 fn brewing_fuel(stack: &ItemStack) -> Option<BrewingFuel> {
     if stack.is_empty() {
         return None;
     }
+    if let Some(component) = stack.patch.get(mc_data::components::BREWING_FUEL) {
+        return match component {
+            DataComponent::BrewingFuel { uses, speed_multiplier } => Some(BrewingFuel {
+                uses: int_provider(uses)?,
+                speed_multiplier: float_provider(speed_multiplier)?,
+            }),
+            _ => None,
+        };
+    }
+    for (key, tag) in stack.patch.opaque() {
+        let bare = key.strip_prefix('!').unwrap_or(key);
+        let bare = bare.strip_prefix("minecraft:").unwrap_or(bare);
+        if bare != "brewing_fuel" {
+            continue;
+        }
+        if key.starts_with('!') {
+            return None;
+        }
+        return fuel_from_compound(tag.as_compound()?);
+    }
+    if stack.patch.removed().contains(&mc_data::components::BREWING_FUEL) {
+        return None;
+    }
     let snbt = stack.item.components_snbt()?;
     let Ok(Tag::Compound(c)) = mc_nbt::snbt::parse(snbt) else { return None };
     let Some(Tag::Compound(fuel)) = c.get("minecraft:brewing_fuel") else { return None };
+    fuel_from_compound(fuel)
+}
+
+/// `ResolvableInt` (`ResolvableInt`): a constant, or a context-provider reference.
+fn int_provider(value: &Resolvable<i32>) -> Option<NumberProvider> {
+    match value {
+        Resolvable::Constant(v) => Some(NumberProvider::Constant(*v as f32)),
+        Resolvable::Reference(id) => provider(&id.to_string()),
+    }
+}
+
+/// `ResolvableFloat` (`ResolvableFloat`): a constant, or a context-provider reference.
+fn float_provider(value: &Resolvable<f32>) -> Option<NumberProvider> {
+    match value {
+        Resolvable::Constant(v) => Some(NumberProvider::Constant(*v)),
+        Resolvable::Reference(id) => provider(&id.to_string()),
+    }
+}
+
+/// A `brewing_fuel` compound whose fields are provider references (the item-default SNBT)
+/// or literal numbers (a raw patched value).
+fn fuel_from_compound(fuel: &Compound) -> Option<BrewingFuel> {
     Some(BrewingFuel {
-        uses: provider(fuel.get_str("uses")?)?,
-        speed_multiplier: provider(fuel.get_str("speed_multiplier")?)?,
+        uses: tag_provider(fuel.get("uses")?)?,
+        speed_multiplier: tag_provider(fuel.get("speed_multiplier")?)?,
     })
+}
+
+fn tag_provider(tag: &Tag) -> Option<NumberProvider> {
+    match tag {
+        Tag::String(s) => provider(s),
+        Tag::Byte(v) => Some(NumberProvider::Constant(*v as f32)),
+        Tag::Short(v) => Some(NumberProvider::Constant(*v as f32)),
+        Tag::Int(v) => Some(NumberProvider::Constant(*v as f32)),
+        Tag::Float(v) => Some(NumberProvider::Constant(*v)),
+        _ => None,
+    }
 }
 
 /// Resolves a `context_int_provider`/`context_float_provider` reference through the embedded
@@ -419,6 +477,46 @@ mod tests {
         let mut rng = GameRng::stream(1, 2);
         assert_eq!(fuel_values_in(&fuel, &at("minecraft:brewing_stand"), &mut rng), (7, 2.0));
         assert_eq!(fuel_values_in(&fuel, &at("minecraft:stone"), &mut rng), (3, 2.0));
+    }
+
+    /// The `brewing_custom_fuel` fixture edge: a patched `brewing_fuel` on the stack
+    /// overrides the blaze-powder default (`uses:1, speed_multiplier:4.0` ⇒ a 100-tick
+    /// brew), a non-fuel item becomes fuel from the patch alone, and a patch removal
+    /// strips the default fuel from blaze powder.
+    #[test]
+    fn patched_brewing_fuel_wins_over_default_and_removal_strips_it() {
+        let stack = |name: &str| ItemStack { item: Item::from_name(name).unwrap(), count: 1, patch: Default::default() };
+        let ctx = LootContext { block_state: Some(Block::from_name("minecraft:brewing_stand").unwrap().default_state()), origin: Some([0.5, 64.5, 0.5]), ..Default::default() };
+        let patched_fuel = || {
+            DataComponent::BrewingFuel {
+                uses: Resolvable::Constant(1),
+                speed_multiplier: Resolvable::Constant(4.0),
+            }
+        };
+
+        let mut patched = stack("blaze_powder");
+        patched.patch.set(mc_data::components::BREWING_FUEL, patched_fuel());
+        let fuel = brewing_fuel(&patched).expect("patched fuel");
+        let (uses, speed) = fuel_values_in(&fuel, &ctx, &mut GameRng::stream(1, 2));
+        assert_eq!((uses, speed), (1, 4.0));
+        assert_eq!(brew_time_for(speed), 100);
+
+        let mut stone = stack("stone");
+        stone.patch.set(mc_data::components::BREWING_FUEL, patched_fuel());
+        assert!(brewing_fuel(&stone).is_some());
+
+        let mut stripped = stack("blaze_powder");
+        stripped.patch.remove(mc_data::components::BREWING_FUEL);
+        assert!(brewing_fuel(&stripped).is_none());
+
+        // An opaque (undecoded) patch entry still reads from its raw NBT.
+        let mut raw = stack("stone");
+        let mut compound = Compound::new();
+        compound.insert("uses", Tag::Int(1));
+        compound.insert("speed_multiplier", Tag::Float(4.0));
+        raw.patch.push_opaque("minecraft:brewing_fuel".into(), Tag::Compound(compound));
+        let fuel = brewing_fuel(&raw).expect("opaque fuel");
+        assert_eq!(fuel_values_in(&fuel, &ctx, &mut GameRng::stream(1, 2)), (1, 4.0));
     }
 
     #[test]

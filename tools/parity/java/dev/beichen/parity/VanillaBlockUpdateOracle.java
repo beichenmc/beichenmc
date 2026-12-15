@@ -975,6 +975,8 @@ public final class VanillaBlockUpdateOracle {
 
     static void run(JsonObject f, StringBuilder result) throws Exception {
         World w = build(f);
+        // Saplings resolve configured features through the server's world layer.
+        w.registries = ParityData.access;
         Map<BlockPos, BlockState> before = new HashMap<>(w.cells);
         String mode = f.get("mode").getAsString();
         BlockPos p = readPos(f.getAsJsonArray("pos"));

@@ -14,7 +14,9 @@ block items (`redstone_wire` is a block, its item is `redstone`) are oracle erro
     tools/parity/test_place_parity.py --count 3000 --seed 7
     tools/parity/test_place_parity.py --only oak_slab --count 200
 """
+import json
 import random
+from pathlib import Path
 
 try:
     from . import block_update_harness as h
@@ -56,7 +58,18 @@ def cursor_for(rng, face):
 
 def cases(facts, count, seed, only):
     rng = random.Random(seed)
+    # Keep terrain, items and clicks bit-identical to earlier recorded seeds.
+    permissions = random.Random(f'place-permission:{seed}')
     names = [name for name in facts.names if name.startswith('minecraft:') and (not only or only in name)]
+    # Only block items can place; the facts export lists block ids whose
+    # same-named item is a `BlockItem`. Cycling the rest (`air`, fluids,
+    # portals) made every such case an oracle error by construction.
+    try:
+        block_items = set(json.loads((Path(h.oracle.resources()) / 'facts.json').read_text(encoding='utf-8')).get('block_items', []))
+    except Exception:
+        block_items = set()
+    if block_items:
+        names = [name for name in names if name in block_items]
     if not names:
         raise SystemExit(f'no block item matches {only!r}')
     for n in range(count):
@@ -73,6 +86,9 @@ def cases(facts, count, seed, only):
             case['pitch'] = round(rng.choice([-1, 1]) * rng.uniform(45.0, 90.0), 3)
         case['sneak'] = rng.random() < 0.2
         case['creative'] = rng.random() < 0.1
+        # The placer's gamemaster permission (`Player.canUseGameMasterBlocks`
+        # also needs creative); without it the game-master blocks refuse.
+        case['op'] = permissions.getrandbits(1) == 1
         case['count'] = rng.randint(1, 64)
         # The placer stands near the clicked block about half the time, so its box can obstruct the placement.
         if rng.random() < 0.5:

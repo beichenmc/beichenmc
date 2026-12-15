@@ -104,18 +104,20 @@ public final class VanillaPortalOracle {
      * air (an orphan record is filtered by the block check of findClosestPortalPosition).
      */
     static PoiManager pois(VanillaBlockUpdateOracle.World w, JsonObject spec, Path dir) throws Exception {
+        // 26.4 PoiManager(RegionStorageInfo, Path, DataFixer, boolean,
+        // HolderGetter.Provider, ServerLevel): the error-reporter argument
+        // is gone (World here extends ServerLevel; RegistryAccess is a
+        // HolderGetter.Provider), and PoiTypes fields are Holder<PoiType>,
+        // so resolve the bound holder through its key.
         PoiManager manager = new PoiManager(
             new RegionStorageInfo("portal", w.dimension(), "poi"),
             dir,
             DataFixers.getDataFixer(),
             true,
             w.registryAccess(),
-            new ChunkIOErrorReporter() {
-                @Override public void reportChunkLoadFailure(Throwable t, RegionStorageInfo i, net.minecraft.world.level.ChunkPos p) { throw new IllegalStateException(t); }
-                @Override public void reportChunkSaveFailure(Throwable t, RegionStorageInfo i, net.minecraft.world.level.ChunkPos p) { throw new IllegalStateException(t); }
-            },
             w);
-        var portal = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(PoiTypes.NETHER_PORTAL);
+        var portal = BuiltInRegistries.POINT_OF_INTEREST_TYPE.getOrThrow(
+            PoiTypes.NETHER_PORTAL.unwrapKey().orElseThrow());
         for (var entry : new TreeMap<BlockPos, BlockState>(sorted(w.cells)).entrySet()) {
             if (entry.getValue().is(Blocks.NETHER_PORTAL)) manager.add(entry.getKey(), portal);
         }

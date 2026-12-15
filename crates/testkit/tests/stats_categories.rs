@@ -35,12 +35,6 @@ const PICKED_UP: i32 = 4;
 const DROPPED: i32 = 5;
 const KILLED: i32 = 6;
 
-/// `minecraft:item` / `minecraft:block` / `minecraft:entity_type` protocol ids
-/// (`registries.json`).
-const ITEM_KNOWLEDGE_BOOK: i32 = 1458;
-const ITEM_DIRT: i32 = 55;
-const BLOCK_STONE: i32 = 1;
-const ENTITY_ZOMBIE: i32 = 154;
 
 /// The eid of a freshly summoned mob. The reply is vanilla's
 /// `commands.summon.success` ("Summoned new <name>",
@@ -111,27 +105,30 @@ fn each_category_is_its_own_counter_map_and_file_object() {
 #[test]
 fn award_stats_carries_each_category_with_its_own_protocol_ids() {
     let (mut srv, mut c) = boot();
+    let item_knowledge_book = mc_data::registry::protocol_id("minecraft:item", "minecraft:knowledge_book").unwrap();
+    let block_stone = mc_data::registry::protocol_id("minecraft:block", "minecraft:stone").unwrap();
+    let entity_zombie = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:zombie").unwrap();
     let eid = srv.eid(N);
     statistics::award_stat(&mut srv.server, eid, StatCategory::MINED, "minecraft:stone", 2);
     statistics::award_stat(&mut srv.server, eid, StatCategory::USED, "minecraft:knowledge_book", 1);
     statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 1);
     c.request_stats(&mut srv);
     c.until(&mut srv, "the mined counter on the wire", 40, |c| {
-        c.stat_entry(MINED, BLOCK_STONE) == Some(2)
+        c.stat_entry(MINED, block_stone) == Some(2)
     });
 
     assert_eq!(
-        c.stat_entry(MINED, BLOCK_STONE),
+        c.stat_entry(MINED, block_stone),
         Some(2),
         "mined: minecraft:block/stone under stat_type 0"
     );
     assert_eq!(
-        c.stat_entry(USED, ITEM_KNOWLEDGE_BOOK),
+        c.stat_entry(USED, item_knowledge_book),
         Some(1),
         "used: minecraft:item/knowledge_book under stat_type 2"
     );
     assert_eq!(
-        c.stat_entry(KILLED, ENTITY_ZOMBIE),
+        c.stat_entry(KILLED, entity_zombie),
         Some(1),
         "killed: minecraft:entity_type/zombie under stat_type 6"
     );
@@ -144,6 +141,7 @@ fn award_stats_carries_each_category_with_its_own_protocol_ids() {
 #[test]
 fn a_stat_objective_is_accepted_and_updates_on_the_award() {
     let (mut srv, mut c) = boot();
+    let entity_zombie = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:zombie").unwrap();
     let eid = srv.eid(N);
     let out = srv.cmd("scoreboard objectives add zombieKills minecraft.killed:minecraft.zombie");
     assert!(
@@ -162,12 +160,12 @@ fn a_stat_objective_is_accepted_and_updates_on_the_award() {
         score.contains("has 1"),
         "the kill award writes the objective (got {score:?})"
     );
-    // The score mirrors the counter, so a second award is 2 — never 3.
+    // Each award adds its delta, so a second award is 2.
     statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 1);
     let score = srv.cmd(&format!("scoreboard players get {N} zombieKills"));
     assert!(
         score.contains("has 2"),
-        "the objective mirrors the counter, not the award count (got {score:?})"
+        "the second award adds its delta to the score (got {score:?})"
     );
     // A different entity never touches this objective.
     statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:creeper", 5);
@@ -177,9 +175,58 @@ fn a_stat_objective_is_accepted_and_updates_on_the_award() {
     // dirty set, so wait for the frame instead of assuming one `sync`.
     c.request_stats(&mut srv);
     c.until(&mut srv, "the kill counter on the wire", 40, |c| {
-        c.stat_entry(KILLED, ENTITY_ZOMBIE) == Some(2)
+        c.stat_entry(KILLED, entity_zombie) == Some(2)
     });
-    assert_eq!(c.stat_entry(KILLED, ENTITY_ZOMBIE), Some(2));
+    assert_eq!(c.stat_entry(KILLED, entity_zombie), Some(2));
+}
+
+/// A stat objective is event-driven, not a mirror of the lifetime counter
+/// (`ServerPlayer.awardStat`, `Scoreboard.forAllObjectives`): created *after*
+/// an award, it counts only the awards that follow; set by hand, an award
+/// adds its delta to the hand-set value instead of overwriting it with the
+/// counter total. The custom-stat path (`award`) propagates the same way.
+#[test]
+fn a_late_stat_objective_counts_only_later_awards_and_keeps_manual_sets() {
+    let (mut srv, _c) = boot();
+    let eid = srv.eid(N);
+    // One kill banked before the objective exists.
+    statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 1);
+    srv.cmd("scoreboard objectives add zombieKills minecraft.killed:minecraft.zombie");
+    statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 1);
+    let score = srv.cmd(&format!("scoreboard players get {N} zombieKills"));
+    assert!(
+        score.contains("has 1"),
+        "only the post-creation award counts, not the lifetime total of 2 (got {score:?})"
+    );
+    // A stat objective is writable: hand-set scores are kept, and the next
+    // award's delta lands on top of them.
+    srv.cmd(&format!("scoreboard players set {N} zombieKills 41"));
+    let score = srv.cmd(&format!("scoreboard players get {N} zombieKills"));
+    assert!(score.contains("has 41"), "manual set on a stat objective (got {score:?})");
+    statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 1);
+    let score = srv.cmd(&format!("scoreboard players get {N} zombieKills"));
+    assert!(
+        score.contains("has 42"),
+        "the award adds 1 to the hand-set 41, not the lifetime total (got {score:?})"
+    );
+    statistics::award_stat(&mut srv.server, eid, StatCategory::KILLED, "minecraft:zombie", 3);
+    let score = srv.cmd(&format!("scoreboard players get {N} zombieKills"));
+    assert!(score.contains("has 45"), "a multi-unit award adds its full delta (got {score:?})");
+
+    // Custom stats ride the same path: one talk before the objective, then
+    // `award` deltas onto it and onto a hand-set value.
+    statistics::award_talked_to_villager(&mut srv.server, eid);
+    srv.cmd("scoreboard objectives add talked minecraft.custom:minecraft.talked_to_villager");
+    statistics::award_talked_to_villager(&mut srv.server, eid);
+    let score = srv.cmd(&format!("scoreboard players get {N} talked"));
+    assert!(
+        score.contains("has 1"),
+        "the custom award propagates as a delta after creation (got {score:?})"
+    );
+    srv.cmd(&format!("scoreboard players set {N} talked 10"));
+    statistics::award_talked_to_villager(&mut srv.server, eid);
+    let score = srv.cmd(&format!("scoreboard players get {N} talked"));
+    assert!(score.contains("has 11"), "the custom delta lands on the hand-set 10 (got {score:?})");
 }
 
 /// Breaking a block on the platform awards `mined` for that block
@@ -187,6 +234,7 @@ fn a_stat_objective_is_accepted_and_updates_on_the_award() {
 #[test]
 fn breaking_a_block_awards_mined_for_that_block() {
     let (mut srv, mut c) = boot();
+    let block_stone = mc_data::registry::protocol_id("minecraft:block", "minecraft:stone").unwrap();
     let eid = srv.eid(N);
     let pos = BlockPos::new(3, 200, 0);
     srv.cmd("setblock 3 200 0 minecraft:stone");
@@ -206,9 +254,9 @@ fn breaking_a_block_awards_mined_for_that_block() {
     );
     c.request_stats(&mut srv);
     c.until(&mut srv, "the mined counter on the wire", 40, |c| {
-        c.stat_entry(MINED, BLOCK_STONE) == Some(1)
+        c.stat_entry(MINED, block_stone) == Some(1)
     });
-    assert_eq!(c.stat_entry(MINED, BLOCK_STONE), Some(1));
+    assert_eq!(c.stat_entry(MINED, block_stone), Some(1));
 }
 
 /// Picking an item up awards `picked_up` for the amount actually taken
@@ -217,6 +265,7 @@ fn breaking_a_block_awards_mined_for_that_block() {
 #[test]
 fn picking_up_and_dropping_award_their_own_counters() {
     let (mut srv, mut c) = boot();
+    let item_dirt = mc_data::registry::protocol_id("minecraft:item", "minecraft:dirt").unwrap();
     let eid = srv.eid(N);
     // A dirt stack on the player's own tile: the pickup is immediate.
     srv.cmd("summon minecraft:item 0.5 201 0.5 {Item:{id:\"minecraft:dirt\",count:3},PickupDelay:0}");
@@ -243,10 +292,10 @@ fn picking_up_and_dropping_award_their_own_counters() {
     );
     c.request_stats(&mut srv);
     c.until(&mut srv, "the pickup and drop counters on the wire", 40, |c| {
-        c.stat_entry(PICKED_UP, ITEM_DIRT) == Some(3) && c.stat_entry(DROPPED, ITEM_DIRT) == Some(1)
+        c.stat_entry(PICKED_UP, item_dirt) == Some(3) && c.stat_entry(DROPPED, item_dirt) == Some(1)
     });
-    assert_eq!(c.stat_entry(PICKED_UP, ITEM_DIRT), Some(3), "picked_up on the wire");
-    assert_eq!(c.stat_entry(DROPPED, ITEM_DIRT), Some(1), "dropped on the wire");
+    assert_eq!(c.stat_entry(PICKED_UP, item_dirt), Some(3), "picked_up on the wire");
+    assert_eq!(c.stat_entry(DROPPED, item_dirt), Some(1), "dropped on the wire");
 }
 
 /// `Player.killedEntity` → `Stats.ENTITY_KILLED` (`Player`) and
@@ -256,6 +305,7 @@ fn picking_up_and_dropping_award_their_own_counters() {
 #[test]
 fn killing_a_mob_banks_its_type_and_dying_banks_the_killers() {
     let (mut srv, mut c) = boot();
+    let entity_zombie = mc_data::registry::protocol_id("minecraft:entity_type", "minecraft:zombie").unwrap();
     let eid = srv.eid(N);
     srv.give(N, "diamond_sword", 1);
     c.hold(&mut srv, "diamond_sword");
@@ -300,9 +350,9 @@ fn killing_a_mob_banks_its_type_and_dying_banks_the_killers() {
     );
     c.request_stats(&mut srv);
     c.until(&mut srv, "the kill counter on the wire", 40, |c| {
-        c.stat_entry(KILLED, ENTITY_ZOMBIE) == Some(1)
+        c.stat_entry(KILLED, entity_zombie) == Some(1)
     });
-    assert_eq!(c.stat_entry(KILLED, ENTITY_ZOMBIE), Some(1));
+    assert_eq!(c.stat_entry(KILLED, entity_zombie), Some(1));
 
     // Now the player dies to a creeper: `ServerPlayer.die` banks the CAUSING
     // entity's type (`ServerPlayer`), which for a mob melee is the
@@ -369,32 +419,20 @@ fn taking_a_crafting_result_awards_crafted_with_its_count() {
     assert_eq!(c.stat_entry(1, planks), Some(4), "crafted on the wire under stat_type 1");
 }
 
-/// Packet ids are per protocol state (`ConnectionProtocol`):
-/// `award_stats` carries play-state wire id 3, the same number the login state
-/// gives `login_compression` (vanilla `reports/packets.json`, generated into
-/// `mc_data::packets`: `play/clientbound/award_stats = 3`,
-/// `login/clientbound/login_compression = 3`). A client that reads
-/// a compression threshold out of *any* id-3 frame takes the reply's first
-/// VarInt — a stat type — as that threshold, then re-frames its next packet
-/// with `declared` below the server's 256 and the server drops a healthy
-/// connection (`CompressionDecoder`, "badly compressed packet -
-/// size of N is below server threshold of 256"). Vanilla installs compression
-/// only from the LOGIN-state packet (`ServerLoginPacketListenerImpl`
-/// → `Connection.setupCompression`, `Connection`), so the client's
-/// codec must survive the play-state reply.
+/// A play-state statistics packet must never renegotiate the compression
+/// threshold established at login. The following ping exercises the codec.
 #[test]
 fn an_award_stats_reply_keeps_the_compression_codec_installed() {
     let (mut srv, mut c) = boot();
+    let item_dirt = mc_data::registry::protocol_id("minecraft:item", "minecraft:dirt").unwrap();
     let eid = srv.eid(N);
-    // One category, one counter: the first VarInt of the reply body is the
-    // stat type (`DROPPED` = 5), which is exactly the value a state-blind
-    // reader would install as its compression threshold.
+    // One category, one counter followed by a round trip on the same connection.
     statistics::award_stat(&mut srv.server, eid, StatCategory::DROPPED, "minecraft:dirt", 1);
     c.request_stats(&mut srv);
     c.until(&mut srv, "the dropped counter on the wire", 40, |c| {
-        c.stat_entry(DROPPED, ITEM_DIRT) == Some(1)
+        c.stat_entry(DROPPED, item_dirt) == Some(1)
     });
-    assert_eq!(c.stat_entry(DROPPED, ITEM_DIRT), Some(1));
+    assert_eq!(c.stat_entry(DROPPED, item_dirt), Some(1));
 
     // The next client-to-server frame is the one a corrupted threshold
     // re-frames. A ping round trip only answers if the server decoded it.

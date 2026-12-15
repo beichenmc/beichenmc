@@ -5,7 +5,7 @@ use crate::components::entity_eye_height;
 use crate::teleport::{coord_base, parse_uuid, predicate_no_such, resolve_vec3};
 use crate::{
     CommandCtx, Dispatcher, entity_cmds, fillbiome_cmds,
-    item_cmds, item_predicate, item_slots, lang_msg, random_cmds,
+    item_predicate, item_slots, lang_msg, random_cmds,
     scoreboard_cmds, selectors, stopwatch_cmds, world_cmds,
 };
 
@@ -1281,7 +1281,7 @@ impl Dispatcher {
         // a plain slot range counts its slots without `getItem`, so `/execute if slots block <pot>` leaves a
         // pending table pending.
         if col.size_reads_items() {
-            item_cmds::roll_container_loot_targets(ctx, &col.block_targets());
+            col.roll_pending_loot(ctx);
         }
         Ok(Self::col_size(&*ctx, &col) as i32)
     }

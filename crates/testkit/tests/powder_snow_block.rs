@@ -154,6 +154,18 @@ fn freeze_builds_up_thaws_and_hurts_once_full() {
 }
 
 #[test]
+fn freezing_effect_builds_one_per_tick_then_thaws_on_expiry() {
+    let (mut srv, _client) = boot();
+    srv.cmd(&format!("effect give {N} minecraft:freezing 3 2 true"));
+    srv.tick_n(59);
+    assert_eq!(srv.player(N).ticks_frozen, 59);
+    srv.tick_n(1);
+    assert_eq!(srv.player(N).ticks_frozen, 58);
+    srv.tick_n(1);
+    assert_eq!(srv.player(N).ticks_frozen, 56);
+}
+
+#[test]
 fn freeze_immune_wearables_never_freeze() {
     let (mut srv, mut c) = boot();
     srv.cmd("setblock 2 201 0 minecraft:powder_snow");

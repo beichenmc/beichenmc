@@ -93,7 +93,7 @@ fn fire_on_bedrock_burns_out_in_the_overworld_but_not_in_the_end() {
     srv.ensure_chunks(BlockPos::new(0, 200, 0), 2);
     srv.cmd("gamerule fire_spread_radius_around_player -1");
     let chunk = ChunkPos::new(0, 0);
-    srv.server.level_mut(end).world.request_load(chunk);
+    srv.cmd("execute in minecraft:the_end run forceload add 0 0 15 15");
     srv.tick_until("the end chunk is resident", IO_WAIT_TICKS, move |s| s.level(end).world.chunks.contains_key(&chunk));
     let pos = BlockPos::new(0, 201, 0);
     for prefix in ["", "execute in minecraft:the_end run "] {

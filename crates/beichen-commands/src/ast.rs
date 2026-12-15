@@ -36,6 +36,9 @@ pub const CONTEXT_AMOUNT: usize = 10;
 /// `cursor` is a byte offset into `input`, clamped like vanilla
 /// (`Math.min(input.length(), cursor)`) and floored to a char boundary.
 pub(crate) fn syntax_error(input: &str, cursor: usize, message: String) -> String {
+    if cursor == NO_CURSOR {
+        return format!("{NO_CONTEXT_ERR}{message}");
+    }
     let mut cursor = cursor.min(input.len());
     while !input.is_char_boundary(cursor) {
         cursor -= 1;
@@ -59,6 +62,14 @@ pub(crate) fn syntax_error(input: &str, cursor: usize, message: String) -> Strin
 /// Separates the four parts of a syntax error in an error or reply string ([`syntax_error`]): the message,
 /// the context before the cursor (with its `...`), the input from the cursor on, and `command.context.here`.
 pub const CONTEXT_SEP: char = '\u{1e}';
+
+/// The cursor of a syntax error vanilla throws with no reader position (`CommandSyntaxException.getCursor()`
+/// is `-1`): the failure of a sub-parse over its own text — an item component list re-read after the item id
+/// (`give @s minecraft:stone[damage=5,damage=6]`, "was repeated"), a particle's SNBT options decoded by codec
+/// (`particle minecraft:dust`, "Can't parse particle options"), and the scoreboard `operation` argument
+/// (`Invalid operation`). `usize::MAX` because [`SyntaxError::cursor`] is a byte offset; the parity probe
+/// renders it back as `-1`, and [`syntax_error`] emits the message without a context line.
+pub(crate) const NO_CURSOR: usize = usize::MAX;
 
 /// First byte of an error string that is a parse failure with no context: vanilla
 /// `CommandSyntaxException.create()` (`Commands.getParseException`, Commands) —
@@ -313,6 +324,9 @@ pub enum ArgumentKind {
     /// `execute store … storage <target>` identifiers
     /// (`ExecuteCommand`, `250-262`).
     ResourceLocation,
+    /// A `/schedule clear` event id. Uses the identifier wire type, with
+    /// server-side support for cancelling a scheduled function tag by `#id`.
+    ScheduledEvent,
     /// `minecraft:item_slots` (`ItemSlotsArgument`, registry id 35)
     /// — the `execute if|unless items … <slots>` test
     /// (`ExecuteCommand`).
@@ -467,7 +481,7 @@ impl ArgumentKind {
             ArgumentKind::ScoreHolder => {
                 CommandArgument::Raw { id: arg_id("minecraft:score_holder"), bytes: vec![0x01] }
             }
-            ArgumentKind::ResourceLocation => CommandArgument::ResourceLocation,
+            ArgumentKind::ResourceLocation | ArgumentKind::ScheduledEvent => CommandArgument::ResourceLocation,
             ArgumentKind::ItemSlots => CommandArgument::Raw { id: arg_id("minecraft:item_slots"), bytes: Vec::new() },
             ArgumentKind::Heightmap => CommandArgument::Raw { id: arg_id("minecraft:heightmap"), bytes: Vec::new() },
             ArgumentKind::ObjectiveCriteria => {
@@ -611,6 +625,10 @@ pub(crate) struct Stuck {
     pub(crate) redirect: bool,
     /// The node that consumed the last token: its argument children read the separator tail (`empty_tail_errors`).
     pub(crate) node: usize,
+    /// The cursor Brigadier's reader resets to when a child branch fails past an
+    /// executable argument node (`parseNodes` restores the cursor saved before that
+    /// node's child): the start of the first token after that node.
+    pub(crate) reset: Option<usize>,
 }
 
 /// The `CommandSourceStack` modifications an `/execute` modifier
@@ -732,18 +750,51 @@ impl Drop for ExecuteDepthGuard {
 /// `reload_functions` rebuilds it from the datapacks (`ParseRegistries::load`); `vanilla()` holds until the first reload.
 #[derive(Default)]
 pub struct ParseRegistries {
+    /// `minecraft:dialog`, including active pack entries during function parsing.
+    pub(crate) dialogs: std::collections::HashSet<String>,
     /// `minecraft:item_modifier`: the datapack entries (vanilla ships none).
     pub(crate) item_modifiers: std::collections::HashSet<String>,
     /// `minecraft:predicate`: the vanilla ids (`datapack_ids`) and the datapack entries.
     pub(crate) predicates: std::collections::HashSet<String>,
     /// `minecraft:loot_table`: the active merged loot table ids (vanilla + datapack overrides minus filtered entries).
     pub(crate) loot_tables: std::collections::HashSet<String>,
+    /// The vanilla entry ids of the registries a `minecraft:resource` / `resource_key` /
+    /// `resource_or_tag(_key)` / `feature` argument reads (`ResourceArgument`,
+    /// `ResourceKeyArgument`, `ResourceOrTagArgument`, `ResourceOrIdArgument`): vanilla looks the
+    /// id up while parsing, so an unknown id is the parse error, not a handler error. A registry
+    /// with no authoritative table here is resolved by its handler.
+    pub(crate) resources: std::collections::HashMap<&'static str, std::collections::HashSet<&'static str>>,
 }
+
+/// The registries [`ParseRegistries::resources`] carries the vanilla ids of: every registry a
+/// resource-shaped argument resolves against.
+const RESOURCE_REGISTRIES: &[&str] = &[
+    "minecraft:attribute",
+    "minecraft:entity_type",
+    "minecraft:mob_effect",
+    "minecraft:enchantment",
+    "minecraft:damage_type",
+    "minecraft:timeline",
+    "minecraft:world_clock",
+    "minecraft:worldgen/biome",
+    "minecraft:worldgen/structure",
+    "minecraft:worldgen/template_pool",
+    "minecraft:worldgen/feature",
+    "minecraft:advancement",
+    "minecraft:recipe",
+    "minecraft:particle_type",
+    "minecraft:point_of_interest_type",
+];
 
 impl ParseRegistries {
     /// The vanilla ids only: no datapack loaded.
     pub fn vanilla() -> Self {
         Self {
+            dialogs: mc_data::datapack_ids::vanilla("minecraft:dialog")
+                .expect("minecraft:dialog is a datapack_ids registry")
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
             item_modifiers: std::collections::HashSet::new(),
             predicates: mc_data::datapack_ids::vanilla("minecraft:predicate")
                 .expect("minecraft:predicate is a datapack_ids registry")
@@ -754,6 +805,12 @@ impl ParseRegistries {
                 .expect("minecraft:loot_table is a datapack_ids registry")
                 .into_iter()
                 .map(str::to_string)
+                .collect(),
+            resources: RESOURCE_REGISTRIES
+                .iter()
+                .filter_map(|&registry| {
+                    crate::parser::registry_ids(registry).map(|ids| (registry, ids.into_iter().collect()))
+                })
                 .collect(),
         }
     }

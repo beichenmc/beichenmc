@@ -61,12 +61,97 @@ pub(crate) fn identifier_len(tok: &str) -> usize {
 
 /// `Identifier.read` for `ResourceKeyArgument` / `ResourceLocationArgument`: the identifier characters form an identifier
 /// (`argument.id.invalid` at the start otherwise; no characters is the empty identifier), then the separator check.
+/// The 26.4 read accepts an empty path (`minecraft:` reads as the id `minecraft:` — a registry lookup of it then
+/// fails with the element's own error, never `argument.id.invalid`) and an empty namespace (`:x` reads as
+/// `minecraft:x`), so only a second `:` is `argument.id.invalid`.
 pub(crate) fn identifier_arg(tok: &str, start: usize) -> Result<(), SyntaxError> {
     let len = identifier_len(tok);
-    if len > 0 && tok[..len].parse::<mc_protocol::Identifier>().is_err() {
+    let read = &tok[..len];
+    if read.matches(':').count() > 1 {
         return Err(SyntaxError::new("argument.id.invalid", Vec::new(), start));
     }
     expect_separator(tok, start, len)
+}
+
+/// `MinMaxBounds.Floats.fromReader` (`brigadier:float_range`, the `execute … stopwatch <range>` bounds): like
+/// [`int_range_arg`] over floats, but a bound that is not a float is `parsing.double.invalid` over the whole
+/// scanned run (`1.5.5` reads as one run and is not a double), both bounds empty is `argument.range.empty`, and
+/// `min > max` is `argument.range.swapped` — every error at the token's start. An open bound stops the scan
+/// there, so `1..a` reads the range `1..` and the `a` is the separator error after it.
+pub(crate) fn float_range_arg(tok: &str, start: usize) -> Result<(), SyntaxError> {
+    let bytes = tok.as_bytes();
+    let read = |from: usize| -> Result<(Option<f64>, usize), SyntaxError> {
+        let mut end = from;
+        while end < bytes.len() {
+            let c = bytes[end];
+            let dot_ok = c == b'.' && (end + 2 > bytes.len() || bytes[end + 1] != b'.');
+            if !(c.is_ascii_digit() || c == b'-' || dot_ok) {
+                break;
+            }
+            end += 1;
+        }
+        let number = &tok[from..end];
+        if number.is_empty() {
+            return Ok((None, end));
+        }
+        number
+            .parse::<f64>()
+            .map(|v| (Some(v), end))
+            .map_err(|_| SyntaxError::new("parsing.double.invalid", vec![number.to_string()], start))
+    };
+    let (min, mut pos) = read(0)?;
+    let max = if tok[pos..].starts_with("..") {
+        let (max, end) = read(pos + 2)?;
+        pos = end;
+        max
+    } else {
+        min
+    };
+    if min.is_none() && max.is_none() {
+        return Err(SyntaxError::new("argument.range.empty", Vec::new(), start));
+    }
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if lo > hi {
+            return Err(SyntaxError::new("argument.range.swapped", Vec::new(), start));
+        }
+    }
+    expect_separator(tok, start, pos)
+}
+
+/// Every entry name of a registry, in registry order: the synchronized registries first
+/// (`RegistryDataLoader.SYNCHRONIZED_REGISTRIES`, the order the client stores them in), then the static
+/// tables, with the datapack registries `mc_data` carries as id tables, the worldgen structure ids and the
+/// vanilla advancements. `None` when no table carries the registry.
+pub(crate) fn registry_ids(registry: &str) -> Option<Vec<&'static str>> {
+    if let Some(ids) = mc_data::datapack_ids::vanilla(registry) {
+        return Some(ids);
+    }
+    if registry == "minecraft:worldgen/structure" {
+        return Some(mc_worldgen::structure::assets::ids(mc_worldgen::structure::assets::STRUCTURE));
+    }
+    if registry == "minecraft:advancement" {
+        return Some(mc_advancements::ADVANCEMENTS.iter().map(|(id, _)| *id).collect());
+    }
+    if registry == "minecraft:context_float_provider" || registry == "minecraft:context_int_provider" {
+        return Some(mc_loot::context_provider_ids(registry == "minecraft:context_float_provider"));
+    }
+    if let Some(r) = mc_data::synced::ALL.iter().find(|r| r.name == registry) {
+        return Some(r.entries.to_vec());
+    }
+    let tables: &[mc_data::registry::RegistryTable] = &mc_data::registry::ALL;
+    let t = tables
+        .binary_search_by(|r| r.name.cmp(registry))
+        .ok()
+        .map(|i| &tables[i])?;
+    Some(t.entries_by_id.to_vec())
+}
+
+/// The tag ids of a registry (`Registry.listTagIds`), fully qualified.
+pub(crate) fn registry_tag_ids(registry: &str) -> Vec<&'static str> {
+    if registry == "minecraft:worldgen/structure" {
+        return mc_worldgen::structure::assets::STRUCTURE_TAGS.iter().map(|(name, _)| *name).collect();
+    }
+    mc_data::tags::tag_names(registry)
 }
 
 /// `IntegerArgumentType.parse` (bounds reset the cursor to the start) plus the separator check.
@@ -167,7 +252,436 @@ pub(crate) fn hex_color_arg(tok: &str, start: usize) -> Result<(), SyntaxError> 
     if !matches!(len, 3 | 6) {
         return Err(SyntaxError::new("argument.hexcolor.invalid", vec![tok[..len].to_string()], start + len));
     }
+    // The digits are read pair by pair (`Integer.parseInt(pair, 16)` per channel):
+    // a non-hex pair is the number-format error, with the reader at the word's end.
+    let word = &tok[..len];
+    let bad_pair = if len == 6 {
+        (0..len).step_by(2).map(|i| &word[i..i + 2]).find(|pair| !pair.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else {
+        word.chars().find(|c| !c.is_ascii_hexdigit()).map(|c| {
+            let at = word.find(c).unwrap_or(0);
+            &word[at..at + c.len_utf8()]
+        })
+    };
+    if let Some(pair) = bad_pair {
+        return Err(SyntaxError::new(
+            VERBATIM_KEY,
+            vec![format!("Could not parse command: Error at index 0 in: \"{pair}\"")],
+            start + len,
+        ));
+    }
     expect_separator(tok, start, len)
+}
+
+/// `EntitySelectorParser.parseNameOrUUID` over the unquoted word a name token reads:
+/// a UUID, or a 1–16 char `[A-Za-z0-9_]` player name. Anything else (an empty read at a
+/// character the unquoted-string grammar stops on, a 17-char name, a broken UUID) is
+/// `argument.entity.invalid` at the token's start.
+fn entity_name_arg(tok: &str, start: usize) -> Result<(), SyntaxError> {
+    // `parseNameOrUUID` reads a `StringReader` string first: a quoted name is read
+    // through its closing quote (an unclosed one is the quoted-string error at the
+    // text's end), and only the read content is validated as name or UUID.
+    if let Some(quote @ ('"' | '\'')) = tok.chars().next() {
+        let mut content = String::new();
+        let mut esc = false;
+        let mut closed = None;
+        for (i, c) in tok.char_indices().skip(1) {
+            if esc {
+                if c != quote && c != '\\' {
+                    return Err(SyntaxError::new(
+                        VERBATIM_KEY,
+                        vec![format!("Invalid escape sequence '\\{c}' in quoted string")],
+                        start + i,
+                    ));
+                }
+                content.push(c);
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == quote {
+                closed = Some(i + 1);
+                break;
+            } else {
+                content.push(c);
+            }
+        }
+        let Some(end) = closed else {
+            return Err(SyntaxError::new(VERBATIM_KEY, vec!["Unclosed quoted string".to_string()], start + tok.len()));
+        };
+        if !valid_name_or_uuid(&content) {
+            return Err(SyntaxError::new("argument.entity.invalid", Vec::new(), start));
+        }
+        return expect_separator(tok, start, end);
+    }
+    let len = unquoted_len(tok);
+    let read = &tok[..len];
+    if !valid_name_or_uuid(read) {
+        return Err(SyntaxError::new("argument.entity.invalid", Vec::new(), start));
+    }
+    expect_separator(tok, start, len)
+}
+
+fn valid_name_or_uuid(read: &str) -> bool {
+    let groups: Vec<&str> = read.split('-').collect();
+    let uuid = read.len() <= 36
+        && groups.len() == 5
+        && groups.iter().all(|g| !g.is_empty() && i64::from_str_radix(g, 16).is_ok());
+    let name = !read.is_empty()
+        && read.len() <= 16
+        && read.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    uuid || name
+}
+
+/// How many tokens a `Phrase` (`QuotablePhrase`) spans: an unquoted word is one token; a
+/// quoted string runs through its closing quote, spaces included (all tokens when unclosed,
+/// so the quoted-string check reports the unclosed string at the line's end).
+fn phrase_token_count(tokens: &[&str]) -> usize {
+    let Some(first) = tokens.first() else { return 0 };
+    let Some(quote @ ('"' | '\'')) = first.chars().next() else { return 1 };
+    let (mut esc, mut opened) = (false, false);
+    for (i, tok) in tokens.iter().enumerate() {
+        for c in tok.chars() {
+            if !opened {
+                opened = true;
+                continue;
+            }
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == quote {
+                return i + 1;
+            }
+        }
+        if !opened {
+            return i + 1;
+        }
+    }
+    tokens.len()
+}
+
+/// `BlockPredicateArgument.parse` for a `#tag` (`BlockStateParser.parseForPredicate`): the
+/// tag is looked up first (an unknown tag sits on the `#`), then the `[…]` properties are
+/// read against no block at all — a property needs a value and may not repeat, but its name
+/// and value are not checked (a tag spans many blocks), and the errors name the empty
+/// `minecraft:` block.
+fn block_tag_predicate_arg(text: &str, start: usize) -> Result<(), SyntaxError> {
+    let tag_len = 1 + identifier_len(&text[1..]);
+    let id = player_cmds::namespaced(&text[1..tag_len]);
+    if mc_data::tags::get("minecraft:block", &id).is_none() {
+        return Err(SyntaxError::new(VERBATIM_KEY, vec![format!("Unknown block tag '{id}'")], start));
+    }
+    if text.as_bytes().get(tag_len) != Some(&b'[') {
+        return block_tag_suffix(text, start, tag_len);
+    }
+    // The properties are read one by one before the closing `]` is required
+    // (`BlockStateParser.readProperties`): a property without a value or a
+    // repeated property fails where it stands even when the `]` never comes.
+    let close_at = text[tag_len..].find(']').map(|close| tag_len + close);
+    let body = match close_at {
+        Some(close_at) => &text[tag_len + 1..close_at],
+        None => &text[tag_len + 1..],
+    };
+    let mut value_end: Option<usize> = None;
+    if !body.trim().is_empty() {
+        let segs: Vec<&str> = body.split(',').collect();
+        let last = segs.len() - 1;
+        let mut seen: Vec<String> = Vec::new();
+        let mut seg_at = tag_len + 1;
+        for (idx, seg) in segs.iter().enumerate() {
+            let trimmed = seg.trim();
+            let key_at = seg_at + (seg.len() - seg.trim_start().len());
+            seg_at += seg.len() + 1;
+            if trimmed.is_empty() && idx == last && !seen.is_empty() {
+                continue;
+            }
+            let (key, _) = match trimmed.split_once('=') {
+                Some(kv) => kv,
+                None => {
+                    return Err(SyntaxError::new(
+                        "argument.block.property.novalue",
+                        vec![trimmed.to_string(), "minecraft:".to_string()],
+                        start + key_at,
+                    ));
+                }
+            };
+            let eq = trimmed.find('=').unwrap_or(0);
+            value_end = Some(key_at + eq + 1 + unquoted_len(&trimmed[eq + 1..]));
+            let key = key.trim();
+            if seen.iter().any(|name| name == key) {
+                return Err(SyntaxError::new(
+                    "argument.block.property.duplicate",
+                    vec![key.to_string(), "minecraft:".to_string()],
+                    start + key_at,
+                ));
+            }
+            seen.push(key.to_string());
+        }
+    }
+    let Some(close_at) = close_at else {
+        // `readProperties` stands past the last value (whitespace skipped) when
+        // the `]` is missing, so the error sits on the junk or at the end.
+        let at = if text.trim_end().ends_with(',') {
+            text.len()
+        } else {
+            value_end.map_or(text.len(), |mut at| {
+                while text.as_bytes().get(at) == Some(&b' ') {
+                    at += 1;
+                }
+                at
+            })
+        };
+        return Err(SyntaxError::new(
+            VERBATIM_KEY,
+            vec!["Expected closing ] for block state properties".to_string()],
+            start + at,
+        ));
+    };
+    block_tag_suffix(text, start, close_at + 1)
+}
+
+fn block_tag_suffix(text: &str, start: usize, offset: usize) -> Result<(), SyntaxError> {
+    let after = &text[offset..];
+    if after.starts_with('{') {
+        let (tag, used) = snbt_prefix(after, start + offset)?;
+        if !matches!(tag, mc_nbt::Tag::Compound(_)) {
+            return Err(SyntaxError::new("argument.nbt.expected.compound", Vec::new(), start + offset + used));
+        }
+        return expect_separator(after, start + offset, used);
+    }
+    expect_separator(text, start, offset)
+}
+
+/// The SNBT grammar's number failure as vanilla words it: the `NumberFormatException`
+/// detail wrapped in single quotes (`Failed to parse number '<detail>'`), where the
+/// grammar's own store joins it with a colon.
+fn snbt_error_message(message: String) -> String {
+    match message.strip_prefix("Failed to parse number: ") {
+        Some(detail) => format!("Failed to parse number '{detail}'"),
+        None => message,
+    }
+}
+
+/// The parse-time SNBT read of an inline `ResourceOrIdArgument` value: the tag and the
+/// bytes it consumed, with the TagParser's own error at its cursor (the `Component` arm's
+/// precedent).
+fn snbt_prefix(text: &str, start: usize) -> Result<(mc_nbt::Tag, usize), SyntaxError> {
+    mc_nbt::snbt::parse_prefix(text)
+        .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![snbt_error_message(e.message)], start + e.pos))
+}
+
+/// `Failed to parse structure: <detail>` at the inline value's end (`ResourceOrIdArgument`
+///'s codec failures sit at the end of the SNBT that read).
+fn structure_error(detail: String, start: usize, used: usize) -> SyntaxError {
+    SyntaxError::new(VERBATIM_KEY, vec![format!("Failed to parse structure: {detail}")], start + used)
+}
+
+/// The inline loot-predicate value (`ResourceOrIdArgument.lootPredicate`): an SNBT condition
+/// object read by the `loot_condition_type` dispatch codec while parsing. No `type` is
+/// "No key type", an unknown one the registry-key error, and the rest is the production
+/// condition codec's own verdict (`mc_loot::parse_condition`, the execute handler's).
+fn inline_predicate_arg(text: &str, start: usize) -> Result<(), SyntaxError> {
+    let (tag, used) = snbt_prefix(text, start)?;
+    let compact = mc_nbt::snbt::to_snbt(&tag);
+    if !matches!(tag, mc_nbt::Tag::Compound(_)) {
+        return Err(structure_error(format!("Not a map: {compact}"), start, used));
+    }
+    let json = mc_nbt::json::nbt_to_json(&tag);
+    let ty = json
+        .get("type")
+        .and_then(|v| v.as_str())
+        .or_else(|| json.get("condition").and_then(|v| v.as_str()));
+    let Some(ty) = ty else {
+        return Err(structure_error(format!("No key type in MapLike[{compact}]"), start, used));
+    };
+    match mc_loot::parse_condition(&json) {
+        Ok(_) => expect_separator(text, start, used),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("unsupported loot condition") {
+                Err(structure_error(
+                    format!(
+                        "Unknown registry key in ResourceKey[minecraft:root / minecraft:loot_condition_type]: {}",
+                        player_cmds::namespaced(ty)
+                    ),
+                    start,
+                    used,
+                ))
+            } else {
+                Err(structure_error(msg, start, used))
+            }
+        }
+    }
+}
+
+/// Both slot sources and modifiers accept a typed object or a sequence of
+/// them. Report codec failures at the end of the consumed SNBT, not at the
+/// following argument. The runtime codec validates the fields in each object.
+fn inline_collection_arg(arg: &ArgumentKind, text: &str, start: usize) -> Result<(), SyntaxError> {
+    let (tag, used) = snbt_prefix(text, start)?;
+    let slots = matches!(arg, ArgumentKind::SlotSource);
+    let list = matches!(tag, mc_nbt::Tag::List(_));
+    if !list && !matches!(tag, mc_nbt::Tag::Compound(_)) {
+        return Err(structure_error(format!("Not a map: {}", mc_nbt::snbt::to_snbt(&tag)), start, used));
+    }
+    let mut json = mc_nbt::nbt_to_json(&tag);
+    let result = if slots {
+        mc_loot::parse_slot_source(&json).map(drop).map_err(|e| e.to_string())
+    } else {
+        item_cmds::inline_modifier(&mut json).map(drop)
+    };
+    let ty = json.get("type").and_then(|v| v.as_str());
+    if list || ty.is_some() {
+        match &result {
+            Ok(()) => return expect_separator(text, start, used),
+            Err(e) if list => return Err(structure_error(e.clone(), start, used)),
+            _ => {}
+        }
+    }
+    let compact = mc_nbt::snbt::to_snbt(&tag);
+    let first = match (ty, result) {
+        (Some(ty), Err(msg)) => {
+            if msg.starts_with("unsupported loot function") || msg.starts_with("unknown slot source") {
+                let registry = if slots { "minecraft:slot_source_type" } else { "minecraft:loot_function_type" };
+                format!(
+                    "Unknown registry key in ResourceKey[minecraft:root / {registry}]: {}",
+                    player_cmds::namespaced(ty)
+                )
+            } else {
+                msg
+            }
+        }
+        _ => format!("No key type in MapLike[{compact}]"),
+    };
+    Err(structure_error(
+        format!(
+            "Failed to parse either. First: {first}; Second: Failed to parse either. First: Not a string; Second: Failed to parse either. First: Not a list: {compact}; Second: {first}"
+        ),
+        start,
+        used,
+    ))
+}
+
+/// The inline dialog value (`ResourceOrIdArgument.createGrammar` over `Dialog.DIRECT_CODEC`):
+/// the `dialog_type` dispatch and the `title` every dialog requires, mirroring the
+/// `dialog_cmds` handler's own checks. Plain ids use the active parse registry;
+/// a token that reads no identifier is the SNBT string failing as "Not a map".
+fn inline_dialog_arg(text: &str, tok: &str, start: usize) -> Result<(), SyntaxError> {
+    if text.starts_with('{') {
+        let (tag, used) = snbt_prefix(text, start)?;
+        let compact = mc_nbt::snbt::to_snbt(&tag);
+        let mc_nbt::Tag::Compound(map) = &tag else {
+            return Err(structure_error(format!("Not a map: {compact}"), start, used));
+        };
+        let ty = match map.get("type") {
+            Some(mc_nbt::Tag::String(s)) => s.clone(),
+            Some(other) => {
+                return Err(structure_error(
+                    format!("Not a string: {}", mc_nbt::snbt::to_snbt(other)),
+                    start,
+                    used,
+                ));
+            }
+            None => return Err(structure_error(format!("No key type in MapLike[{compact}]"), start, used)),
+        };
+        let bare = ty.strip_prefix("minecraft:").unwrap_or(&ty);
+        if !matches!(bare, "notice" | "server_links" | "dialog_list" | "multi_action" | "confirmation") {
+            return Err(structure_error(
+                format!(
+                    "Unknown registry key in ResourceKey[minecraft:root / minecraft:dialog_type]: {}",
+                    player_cmds::namespaced(&ty)
+                ),
+                start,
+                used,
+            ));
+        }
+        if !map.contains_key("title") {
+            return Err(structure_error(format!("No key title in MapLike[{compact}]"), start, used));
+        }
+        return expect_separator(text, start, used);
+    }
+    if identifier_len(tok) == 0 {
+        let (tag, used) = snbt_prefix(text, start)?;
+        let compact = mc_nbt::snbt::to_snbt(&tag);
+        return Err(structure_error(format!("Not a map: {compact}"), start, used));
+    }
+    expect_separator(tok, start, identifier_len(tok))
+}
+
+/// `ResourceOrIdArgument.parse` for `minecraft:context_float_provider` /
+/// `context_int_provider` over an inline SNBT value (an identifier-shaped token is the
+/// registry branch, [`provider_id_arg`]): the value is a number or a dispatched provider
+/// object, read by the codec while parsing (`Failed to parse either. First: Not a number;
+/// Second: …` at the value's end). Validity is the production codec's
+/// (`mc_loot::parse_context_provider`, the compute handler's), with the dispatch and
+/// missing-field errors rendered as the codec renders them. A provider type the port's
+/// codec does not model yet (`score`/`storage`) is left to the handler.
+fn context_provider_inline(text: &str, start: usize, float: bool) -> Result<(), SyntaxError> {
+    let (tag, used) = snbt_prefix(text, start)?;
+    let compact = mc_nbt::snbt::to_snbt(&tag);
+    let either = |second: String| {
+        structure_error(
+            format!("Failed to parse either. First: Not a number; Second: {second}"),
+            start,
+            used,
+        )
+    };
+    let mc_nbt::Tag::Compound(map) = &tag else {
+        return Err(either(format!("Not a map: {compact}")));
+    };
+    let json = mc_nbt::json::nbt_to_json(&tag);
+    let Some(ty) = json.get("type").and_then(|v| v.as_str()) else {
+        return Err(either(format!("No key type in MapLike[{compact}]")));
+    };
+    match mc_loot::parse_context_provider(&json) {
+        Ok(_) => expect_separator(text, start, used),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.starts_with("unsupported number provider") {
+                let registry = if float {
+                    "minecraft:context_float_provider_type"
+                } else {
+                    "minecraft:context_int_provider_type"
+                };
+                Err(either(format!(
+                    "Unknown registry key in ResourceKey[minecraft:root / {registry}]: {}",
+                    player_cmds::namespaced(ty)
+                )))
+            } else if msg.contains("not modelled") {
+                expect_separator(text, start, used)
+            } else {
+                // The required fields of the known types (the codec's `req` calls), rendered
+                // as the map codec's missing-key list in key order.
+                let required: &[&str] = match ty.strip_prefix("minecraft:").unwrap_or(ty) {
+                    "constant" => &["value"],
+                    "uniform" => &["max", "min"],
+                    "binomial" => &["n", "p"],
+                    "sum" => &["summands"],
+                    "add" | "mul" | "max" | "min" | "avg" | "length" => &["inputs"],
+                    "div" | "sub" | "mod" | "floor_mod" | "floor_div" => &["left", "right"],
+                    "pow" => &["base", "exponent"],
+                    "abs" | "negate" | "floor" | "ceil" | "round" | "truncate" | "sin" | "cos" | "sqrt"
+                    | "from_int" | "from_float" => &["input"],
+                    "conditional" => &["condition", "on_false", "on_true"],
+                    "enchantment_level" => &["amount"],
+                    "environment_attribute" => &["attribute"],
+                    "weighted_list" => &["distribution"],
+                    _ => &[],
+                };
+                let missing: Vec<&str> = required.iter().copied().filter(|f| !map.contains_key(*f)).collect();
+                if missing.is_empty() {
+                    Err(either(msg))
+                } else {
+                    let second = missing
+                        .iter()
+                        .map(|f| format!("No key {f} in MapLike[{compact}]"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    Err(either(second))
+                }
+            }
+        }
+    }
 }
 
 /// `FloatArgumentType.parse` (`argument.float.low|big` print `Float.toString`).
@@ -196,21 +710,21 @@ pub(crate) fn double_arg(tok: &str, start: usize, min: f64, max: f64) -> Result<
     Ok(v)
 }
 
-/// `TimeArgument.parse` (TimeArgument): `readFloat`, then `readUnquotedString` as
+/// `TimeArgument.parse` (TimeArgument): `readDouble`, then `readUnquotedString` as
 /// the unit (`""`/`t` = 1, `s` = 20, `d` = 24000; anything else is
 /// `argument.time.invalid_unit`), `Math.round(value * factor)` and the minimum check, both
 /// with the cursor after the unit.
 pub(crate) fn time_arg(tok: &str, start: usize, min: i32) -> Result<i32, SyntaxError> {
-    let (value, num_len) = read_number::<f32>(tok, start, "parsing.float.expected", "parsing.float.invalid")?;
+    let (value, num_len) = read_number::<f64>(tok, start, "parsing.double.expected", "parsing.double.invalid")?;
     let unit_len = unquoted_len(&tok[num_len..]);
     let end = num_len + unit_len;
-    let factor: f32 = match &tok[num_len..end] {
+    let factor: f64 = match &tok[num_len..end] {
         "" | "t" => 1.0,
         "s" => 20.0,
         "d" => 24000.0,
         _ => return Err(SyntaxError::new("argument.time.invalid_unit", Vec::new(), start + end)),
     };
-    // `Math.round(float)` = `floor(v + 0.5f)`, saturating like the Java cast.
+    // `Math.round(double)` = `floor(v + 0.5)`, saturating like the Java cast.
     let ticks = (value * factor + 0.5).floor() as i32;
     if ticks < min {
         return Err(SyntaxError::new(
@@ -295,6 +809,19 @@ pub(crate) fn snbt_token_count(tokens: &[&str]) -> usize {
     }
 }
 
+/// How many of `tokens` an NBT path spans: the tokens the path's text overlaps, read over the tokens joined by one
+/// space (a quoted node may hold spaces of its own, so `"quoted key".x` is one path over two tokens). A path the
+/// grammar rejects spans the rest of the line, so its error is reported where it is found.
+pub(crate) fn nbt_path_token_count(tokens: &[&str]) -> usize {
+    // Only the extent matters here (the error text is reported by `check_arg` over the line's own suffix), so the
+    // joined tokens are read as a line of their own: a `[` at their end is an error either way and spans the rest.
+    let text = tokens.join(" ");
+    match nbt_path_arg::path_extent(&text, 0, text.len()) {
+        Ok(used) => tokens_covering(tokens, used).max(1),
+        Err(_) => tokens.len(),
+    }
+}
+
 /// The tokens that the first `used` bytes of `tokens` joined by one space overlap.
 pub(crate) fn tokens_covering(tokens: &[&str], used: usize) -> usize {
     let mut start = 0;
@@ -309,10 +836,265 @@ pub(crate) fn tokens_covering(tokens: &[&str], used: usize) -> usize {
     n
 }
 
-/// Registries whose entries are the vanilla set for every server: no datapack adds to them, so `mc_data`'s table is
-/// complete and a `minecraft:resource` of one is looked up at parse time (`ResourceArgument.parse`). Data-driven
-/// registries (biome, enchantment, damage type, timeline, world clock) are left to the handler, which holds the pack entries.
-const STATIC_REGISTRIES: &[&str] = &["minecraft:attribute", "minecraft:entity_type", "minecraft:mob_effect"];
+/// The style fields of a text component (`Style` codec fields, ComponentSerialization).
+const STYLE_KEYS: &[&str] = &[
+    "color",
+    "font",
+    "shadow_color",
+    "bold",
+    "italic",
+    "underlined",
+    "strikethrough",
+    "obfuscated",
+    "insertion",
+    "click_event",
+    "hover_event",
+];
+
+/// The sixteen named text colors (`TextColor.NAMED_COLORS`).
+const NAMED_COLORS: &[&str] = &[
+    "black", "dark_blue", "dark_green", "dark_aqua", "dark_red", "dark_purple", "gold", "gray", "dark_gray", "blue",
+    "green", "aqua", "red", "light_purple", "yellow", "white",
+];
+
+fn snbt_string(tag: &mc_nbt::Tag) -> Option<&str> {
+    match tag {
+        mc_nbt::Tag::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// The inner codec error of a component/style compound's style fields (`Style` codec), or `None` when they read.
+fn style_inner_error(map: &mc_nbt::Compound) -> Option<String> {
+    if let Some(v) = map.get("color").and_then(snbt_string) {
+        if let Some(hex) = v.strip_prefix('#') {
+            if !(hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())) {
+                return Some(format!("Invalid color value: {v}"));
+            }
+        } else if !NAMED_COLORS.contains(&v) {
+            return Some(format!("Invalid color name: {v}"));
+        }
+    }
+    for key in ["bold", "italic", "underlined", "strikethrough", "obfuscated"] {
+        if matches!(map.get(key), Some(mc_nbt::Tag::String(_))) {
+            return Some("Not a number".to_string());
+        }
+    }
+    if let Some(v) = map.get("font").and_then(snbt_string) {
+        let (ns, path) = v.split_once(':').unwrap_or(("minecraft", v));
+        let valid = |t: &str, slash: bool| {
+            !t.is_empty()
+                && t
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-') || (slash && c == '/'))
+        };
+        let ns_ok = valid(ns, false);
+        let path_ok = valid(path, true);
+        if !ns_ok || !path_ok {
+            let full = if v.contains(':') { v.to_string() } else { format!("minecraft:{v}") };
+            let where_ = if v.contains(':') && !ns_ok { "namespace" } else { "path" };
+            return Some(format!(
+                "Not a valid resource location: {v} Non [a-z0-9/._-] character in {where_} of location: {full}"
+            ));
+        }
+    }
+    if let Some(mc_nbt::Tag::Compound(em)) = map.get("click_event") {
+        if let Some(action) = em.get("action").and_then(snbt_string) {
+            let field = match action {
+                "open_url" => Some("url"),
+                "run_command" | "suggest_command" => Some("command"),
+                "change_page" => Some("page"),
+                "copy_to_clipboard" => Some("text"),
+                "open_file" => Some("file"),
+                "show_dialog" => None,
+                _ => return Some(format!("Unknown element name: {action}")),
+            };
+            if let Some(field) = field {
+                if !em.contains_key(field) {
+                    return Some(format!(
+                        "No key {field} in MapLike[{}]",
+                        mc_nbt::snbt::to_snbt(&mc_nbt::Tag::Compound(em.clone()))
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(mc_nbt::Tag::Compound(em)) = map.get("hover_event") {
+        if let Some(action) = em.get("action").and_then(snbt_string) {
+            match action {
+                "show_text" => {
+                    if !em.contains_key("value") {
+                        return Some(format!(
+                            "No key value in MapLike[{}]",
+                            mc_nbt::snbt::to_snbt(&mc_nbt::Tag::Compound(em.clone()))
+                        ));
+                    }
+                }
+                "show_item" | "show_entity" => {}
+                _ => return Some(format!("Unknown element name: {action}")),
+            }
+        }
+    }
+    None
+}
+
+/// Whether a compound's content of the given kind (`text`, `translatable`, …) does not read: a missing or
+/// mistyped content field, an unparseable selector, a score without both fields, an `nbt` without exactly
+/// one source. DFU dispatch then finds no codec for the compound at all.
+fn component_content_invalid(map: &mc_nbt::Compound, kind: &str) -> bool {
+    match kind {
+        "text" => map.get("text").map_or(true, |v| snbt_string(v).is_none()),
+        "translatable" => {
+            if map.get("translate").map_or(true, |v| snbt_string(v).is_none()) {
+                return true;
+            }
+            if matches!(map.get("fallback"), Some(v) if snbt_string(v).is_none()) {
+                return true;
+            }
+            match map.get("with") {
+                None => false,
+                Some(mc_nbt::Tag::List(items)) => items.iter().any(|el| component_inner_error(el).is_some()),
+                Some(_) => true,
+            }
+        }
+        "selector" => {
+            let Some(sel) = map.get("selector").and_then(snbt_string) else { return true };
+            if selectors::EntitySelector::parse_at(sel).is_err() {
+                return true;
+            }
+            matches!(map.get("separator"), Some(v) if component_inner_error(v).is_some())
+        }
+        "score" => match map.get("score") {
+            Some(mc_nbt::Tag::Compound(sm)) => {
+                sm.get("name").and_then(snbt_string).is_none() || sm.get("objective").and_then(snbt_string).is_none()
+            }
+            _ => true,
+        },
+        "nbt" => {
+            if map.get("nbt").and_then(snbt_string).is_none() {
+                return true;
+            }
+            if ["entity", "block", "storage"].iter().filter(|k| map.contains_key(**k)).count() != 1 {
+                return true;
+            }
+            if let Some(sel) = map.get("entity").and_then(snbt_string) {
+                if selectors::EntitySelector::parse_at(sel).is_err() {
+                    return true;
+                }
+            } else if map.contains_key("entity") {
+                return true;
+            }
+            (map.contains_key("block") && map.get("block").and_then(snbt_string).is_none())
+                || (map.contains_key("storage") && map.get("storage").and_then(snbt_string).is_none())
+        }
+        "keybind" => map.get("keybind").and_then(snbt_string).is_none(),
+        "object" => map.get("object").and_then(snbt_string).is_none(),
+        _ => true,
+    }
+}
+
+/// The inner codec error of a text component compound (`ComponentSerialization` dispatch), or `None` when it reads.
+fn component_map_error(map: &mc_nbt::Compound) -> Option<String> {
+    let compact = mc_nbt::snbt::to_snbt(&mc_nbt::Tag::Compound(map.clone()));
+    let no_matching = || {
+        format!(
+            "Failed to parse either. First: Failed to parse either. First: Not a string; Second: Not a list: {compact}; Second: No matching codec found"
+        )
+    };
+    if let Some(t) = map.get("type") {
+        let Some(kind) = snbt_string(t) else { return Some(no_matching()) };
+        if !["text", "translatable", "selector", "score", "nbt", "keybind", "object"].contains(&kind) {
+            return Some(format!(
+                "Failed to parse either. First: Failed to parse either. First: Not a string; Second: Not a list: {compact}; Second: Unknown element id: {kind}"
+            ));
+        }
+        if component_content_invalid(map, kind) {
+            return Some(no_matching());
+        }
+    } else {
+        match ["text", "translate", "selector", "score", "nbt", "keybind", "object"]
+            .iter()
+            .find(|k| map.contains_key(**k))
+        {
+            Some(&key) => {
+                let kind = if key == "translate" { "translatable" } else { key };
+                if component_content_invalid(map, kind) {
+                    return Some(no_matching());
+                }
+            }
+            None => {
+                if map.is_empty() || !map.keys().all(|k| STYLE_KEYS.contains(&k.as_str())) {
+                    return Some(no_matching());
+                }
+            }
+        }
+    }
+    if let Some(extra) = map.get("extra") {
+        match extra {
+            mc_nbt::Tag::List(items) => {
+                for el in items.iter() {
+                    if let Some(e) = component_inner_error(el) {
+                        return Some(e);
+                    }
+                }
+            }
+            other => return Some(format!("Not a list: {}", mc_nbt::snbt::to_snbt(other))),
+        }
+    }
+    style_inner_error(map)
+}
+
+/// The inner codec error of a text component value (`ComponentArgument`'s SNBT reading), or `None` when it reads:
+/// a string is plain text, a non-empty list is a component list, a compound dispatches on its content keys.
+fn component_inner_error(tag: &mc_nbt::Tag) -> Option<String> {
+    match tag {
+        mc_nbt::Tag::String(_) => None,
+        mc_nbt::Tag::List(items) => {
+            if items.iter().count() == 0 {
+                return Some(
+                    "Failed to parse either. First: Failed to parse either. First: Not a string; Second: List must have contents; Second: Not a map: []"
+                        .to_string(),
+                );
+            }
+            // The component-list codec (`ComponentSerialization`): every element that
+            // does not read contributes its error, last element first, and the list
+            // branch then fails the non-empty check before the map branch is tried.
+            let errs: Vec<String> = items.iter().filter_map(component_inner_error).collect();
+            if errs.is_empty() {
+                None
+            } else {
+                // The list branch's own `Failed to parse either. First:` above is the
+                // outermost either level of the first (last-element) error, so that
+                // error contributes the rest of its text only; the following element
+                // errors keep their full either form (the `[1,2]` oracle).
+                let joined = errs
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        if i == 0 {
+                            e.strip_prefix("Failed to parse either. First: ").unwrap_or(e)
+                        } else {
+                            e
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Some(format!(
+                    "Failed to parse either. First: Failed to parse either. First: Not a string; Second: Failed to parse either. First: {joined}; List must have contents; Second: Not a map: {}",
+                    mc_nbt::snbt::to_snbt(tag)
+                ))
+            }
+        }
+        mc_nbt::Tag::Compound(map) => component_map_error(map),
+        other => {
+            let c = mc_nbt::snbt::to_snbt(other);
+            Some(format!(
+                "Failed to parse either. First: Failed to parse either. First: Not a string; Second: Not a list: {c}; Second: Not a map: {c}"
+            ))
+        }
+    }
+}
 
 /// The parse-time check of the argument types whose Brigadier grammar the tree models exactly:
 /// numbers with their bounds, `bool`, `time`, `gamemode` and the `minecraft:entity` selector's
@@ -328,6 +1110,8 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         }
         // `IntRange` (`score … matches`): `MinMaxBounds.Ints.fromReader`, `int_range_arg`.
         ArgumentKind::IntRange => int_range_arg(tok, start),
+        // `FloatRange` (`execute … stopwatch <range>`): `MinMaxBounds.Floats.fromReader`, `float_range_arg`.
+        ArgumentKind::FloatRange => float_range_arg(tok, start),
         // `UuidArgument.parse` (`UuidArgument`), `uuid_arg`.
         ArgumentKind::Uuid => uuid_arg(tok, start),
         // `SwizzleArgument.parse` (`coordinates/SwizzleArgument`), `swizzle_arg`.
@@ -340,6 +1124,7 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         ArgumentKind::BlockState => world_cmds::parse_block_input(full, true)
             .map(drop)
             .map_err(|e| SyntaxError::new(e.key, e.args, start + e.at)),
+        ArgumentKind::BlockPredicate if full.starts_with('#') => block_tag_predicate_arg(full, start),
         ArgumentKind::BlockPredicate if !full.starts_with('#') => world_cmds::parse_block_input(full, true)
             .map(drop)
             .map_err(|e| SyntaxError::new(e.key, e.args, start + e.at)),
@@ -356,6 +1141,13 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         // the identifier's characters, then the separator. `Bad` reads no identifier characters, so it is the separator
         // error at its start.
         ArgumentKind::Dimension | ArgumentKind::ResourceKey { .. } | ArgumentKind::ResourceLocation => identifier_arg(tok, start),
+        // `FunctionArgument.parse` (`FunctionArgument`): an optional `#`, then the identifier
+        // (`Identifier.read` — an uppercase letter reads no identifier, so the separator error
+        // sits where the identifier stood empty).
+        ArgumentKind::ScheduledEvent | ArgumentKind::Function => match tok.strip_prefix('#') {
+            Some(id) => identifier_arg(id, start + 1),
+            None => identifier_arg(tok, start),
+        },
         // `SlotArgument.parse` (`SlotRanges.read`, SlotArgument): the word, then its slot name. An unknown name is
         // `slot.unknown` at the word's end (`SlotRanges.read` throws after the word).
         ArgumentKind::ItemSlot => {
@@ -371,17 +1163,19 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         ArgumentKind::NbtCompound | ArgumentKind::NbtTag => {
             let text = if full.is_empty() { tok } else { full };
             let (tag, used) = mc_nbt::snbt::parse_prefix(text)
-                .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![e.message], start + e.pos))?;
+                .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![snbt_error_message(e.message)], start + e.pos))?;
             if matches!(arg, ArgumentKind::NbtCompound) && !matches!(tag, mc_nbt::Tag::Compound(_)) {
                 return Err(SyntaxError::new("argument.nbt.expected.compound", Vec::new(), start + used));
             }
             expect_separator(text, start, used)
         }
         // `NbtPathArgument.parse` (NbtPathArgument): the path's nodes, read over the argument's text (`full`, which
-        // spans the SNBT of a `{…}` node). The path ends at a space, so only its own errors can fail here.
+        // spans the SNBT of a `{…}` node). The path ends at a space, so only its own errors can fail here. `full` is
+        // the line's suffix from `start` (`try_child`), so `start + text.len()` is the line's length — the absolute
+        // end the unguarded peek after `[` is measured against (the empty-`full` diagnostic reads empty text).
         ArgumentKind::NbtPath => {
             let text = if full.is_empty() { tok } else { full };
-            nbt_path_arg::path_extent(text)
+            nbt_path_arg::path_extent(text, start, start + text.len())
                 .map(drop)
                 .map_err(|(message, at)| SyntaxError::new(VERBATIM_KEY, vec![message], start + at))
         }
@@ -389,15 +1183,31 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         // (`full`, which spans the brackets). An empty `full` is the bare token.
         ArgumentKind::Item => {
             let text = if full.is_empty() { tok } else { full };
-            let used = item_cmds::item_stack_extent(text).map_err(|(key, args, at)| SyntaxError::new(key, args, start + at))?;
+            // Only the syntax error for a repeated component has no cursor.
+            // Completions still need the exact end of the component name.
+            let used = item_cmds::item_stack_extent(text).map_err(|(key, args, at)| {
+                let cursor = if key == "arguments.item.component.repeated" {
+                    crate::ast::NO_CURSOR
+                } else {
+                    start + at
+                };
+                SyntaxError::new(key, args, cursor)
+            })?;
             expect_separator(text, start, used)
         }
         // `ItemPredicateArgument.parse`: the predicate's own grammar, with the error at the cursor the parser stood on.
         ArgumentKind::ItemPredicate => item_predicate::parse_at(full)
             .map(drop)
             .map_err(|(message, at)| SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
-        ArgumentKind::ContextFloatProvider => provider_id_arg(tok, start, true),
-        ArgumentKind::ContextIntProvider => provider_id_arg(tok, start, false),
+        ArgumentKind::ContextFloatProvider | ArgumentKind::ContextIntProvider => {
+            let float = matches!(arg, ArgumentKind::ContextFloatProvider);
+            if tok.parse::<mc_protocol::Identifier>().is_ok() {
+                provider_id_arg(tok, start, float)
+            } else {
+                let text = if full.is_empty() { tok } else { full };
+                context_provider_inline(text, start, float)
+            }
+        }
         ArgumentKind::Gamemode => gamemode_arg(tok, start).map(drop),
         ArgumentKind::SwingAnimation => swing_animation_arg(tok, start).map(drop),
         // `EntitySelectorParser.parse` (`EntitySelectorParser`): a selector needs `allowSelectors` —
@@ -409,21 +1219,109 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
         }
         // `ScoreHolderArgument.parse` (`ScoreHolderArgument`): a `@` token is a selector, read by the same parser as
         // `minecraft:entity`; any other word is a score holder name.
-        ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne if tok.starts_with('@') => match selectors::EntitySelector::parse_at(tok) {
-            Ok(_) => Ok(()),
-            Err((message, at)) => Err(SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
-        },
+        ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne if tok.starts_with('@') => {
+            let text = if full.is_empty() { tok } else { full };
+            match selectors::EntitySelector::parse_at_len(text) {
+                Ok((selector, used)) => {
+                    if matches!(arg, ArgumentKind::ScoreHolderOne) && selector.max_results() > 1 {
+                        Err(SyntaxError::new("argument.entity.toomany", Vec::new(), start + used))
+                    } else if used < text.len() {
+                        Err(SyntaxError::new("command.expected.separator", Vec::new(), start + used))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err((message, at)) => Err(SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
+            }
+        }
+        // `GameProfileArgument.parse` (`GameProfileArgument`): a `@` token is a selector
+        // (with selectors allowed, like `minecraft:entity`), and one that includes entities
+        // is `argument.player.entities` at the selector's end; any other token is the
+        // unquoted name/UUID word.
+        ArgumentKind::GameProfile => {
+            let text = if full.is_empty() { tok } else { full };
+            if !text.starts_with('@') {
+                return expect_separator(tok, start, unquoted_len(tok));
+            }
+            if !selectors {
+                return Err(SyntaxError::new("argument.entity.selector.not_allowed", Vec::new(), start));
+            }
+            let (sel, used) = match selectors::EntitySelector::parse_at_len(text) {
+                Ok(parsed) => parsed,
+                Err((message, at)) => return Err(SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
+            };
+            if sel.includes_entities() {
+                return Err(SyntaxError::new("argument.player.entities", Vec::new(), start + used));
+            }
+            if used < text.len() {
+                return Err(SyntaxError::new("command.expected.separator", Vec::new(), start + used));
+            }
+            Ok(())
+        }
+        // `MessageArgument.parse` (`MessageArgument`): the rest of the line as text and
+        // selector components. With selectors allowed, a malformed selector component
+        // (`@e[`, `@a[limit=0]`) is a parse error; without them the text is literal.
+        ArgumentKind::Message => {
+            if !selectors {
+                return Ok(());
+            }
+            let text = if full.is_empty() { tok } else { full };
+            match selectors::message_error(text) {
+                Some((message, at)) => Err(SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
+                None => Ok(()),
+            }
+        }
+        // `StringArgumentType.word` (`StringReader.readUnquotedString`): the word ends at
+        // the first character outside the unquoted set, and what follows it must be the
+        // argument separator (`bad!name` is the word `bad` and trailing data at `!`).
+        ArgumentKind::Word => expect_separator(tok, start, unquoted_len(tok)),
+        // A quoted phrase may escape only its opening delimiter and the backslash.
+        ArgumentKind::Phrase => {
+            let text = if full.is_empty() { tok } else { full };
+            let Some(quote @ ('"' | '\'')) = text.chars().next() else {
+                return expect_separator(text, start, unquoted_len(text));
+            };
+            let mut esc = false;
+            let mut closed = None;
+            for (i, c) in text.char_indices().skip(1) {
+                if esc {
+                    if c != quote && c != '\\' {
+                        return Err(SyntaxError::new(
+                            VERBATIM_KEY,
+                            vec![format!("Invalid escape sequence '\\{c}' in quoted string")],
+                            start + i,
+                        ));
+                    }
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == quote {
+                    closed = Some(i + 1);
+                    break;
+                }
+            }
+            match closed {
+                Some(end) => expect_separator(text, start, end),
+                None => Err(SyntaxError::new(VERBATIM_KEY, vec!["Unclosed quoted string".to_string()], start + text.len())),
+            }
+        }
         ArgumentKind::Entity { single, players_only } => {
             // `EntityArgument.parse` (`EntityArgument`): a single-target selector with more than one
             // result, then a player-only argument given a selector that includes entities (other than `@s`). Both
             // errors put the cursor at 0 (`reader.setCursor(0)`, so `<--[HERE]` sits at the line start).
-            // `EntitySelectorParser.parse`: a player name is not a selector and is read by the handler; a
-            // selector's own error sits at the cursor the parser stopped on.
-            if !full.starts_with('@') {
+            // `EntitySelectorParser.parse`: a player name is not a selector; it is read by
+            // `parseNameOrUUID` and validated there, and a selector's own error sits at the
+            // cursor the parser stopped on.
+            let text = if full.is_empty() { tok } else { full };
+            if !text.starts_with('@') {
+                entity_name_arg(text, start)?;
+                if *players_only && tok.len() > 16 {
+                    return Err(SyntaxError::new("argument.player.entities", Vec::new(), 0));
+                }
                 return Ok(());
             }
-            let sel = match selectors::EntitySelector::parse_at(full) {
-                Ok(sel) => sel,
+            let (sel, used) = match selectors::EntitySelector::parse_at_len(text) {
+                Ok(parsed) => parsed,
                 Err((message, at)) => return Err(SyntaxError::new(VERBATIM_KEY, vec![message], start + at)),
             };
             if *single && sel.max_results() > 1 {
@@ -432,6 +1330,10 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
             }
             if *players_only && sel.includes_entities() && !sel.is_self_selector() {
                 return Err(SyntaxError::new("argument.player.entities", Vec::new(), 0));
+            }
+            // The selector read cleanly: trailing characters are the dispatcher's separator error.
+            if used < text.len() {
+                return Err(SyntaxError::new("command.expected.separator", Vec::new(), start + used));
             }
             Ok(())
         }
@@ -459,6 +1361,98 @@ pub(crate) fn check_arg(arg: &ArgumentKind, tok: &str, start: usize, full: &str,
                 return Err(SyntaxError::new("argument.color.invalid", vec![word.to_string()], start + len));
             }
             expect_separator(tok, start, len)
+        }
+        // `EntityAnchorArgument.parse` (`EntityAnchorArgument`): `readUnquotedString`, then feet/eyes;
+        // anything else is `argument.anchor.invalid` at the token's start.
+        ArgumentKind::EntityAnchor => {
+            let len = unquoted_len(tok);
+            let word = &tok[..len];
+            if !matches!(word, "feet" | "eyes") {
+                return Err(SyntaxError::new("argument.anchor.invalid", vec![word.to_string()], start));
+            }
+            expect_separator(tok, start, len)
+        }
+        // `HeightmapArgument.parse` (`HeightmapTypeArgument`): `readUnquotedString`, then the heightmap
+        // types by name; anything else is "Invalid value" with the cursor after the word.
+        ArgumentKind::Heightmap => {
+            const HEIGHTMAPS: &[&str] = &[
+                "world_surface",
+                "world_surface_wg",
+                "motion_blocking",
+                "motion_blocking_no_leaves",
+                "ocean_floor",
+                "ocean_floor_wg",
+            ];
+            let len = unquoted_len(tok);
+            let word = &tok[..len];
+            if !HEIGHTMAPS.contains(&word) {
+                return Err(SyntaxError::new(VERBATIM_KEY, vec![format!("Invalid value '{word}'")], start + len));
+            }
+            expect_separator(tok, start, len)
+        }
+        // `OperationArgument.parse` (`OperationArgument`): the operator word, one of the nine scoreboard
+        // operations; anything else is "Invalid operation" with no reader cursor.
+        ArgumentKind::Operation => {
+            const OPERATIONS: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "<", ">", "><"];
+            if !OPERATIONS.contains(&tok) {
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec!["Invalid operation".to_string()],
+                    crate::ast::NO_CURSOR,
+                ));
+            }
+            Ok(())
+        }
+        // `TemplateMirrorArgument` / `TemplateRotationArgument`: the fixed word, else "Invalid value"
+        // with the cursor after the word.
+        ArgumentKind::TemplateMirror | ArgumentKind::TemplateRotation => {
+            let words: &[&str] = match arg {
+                ArgumentKind::TemplateMirror => &["none", "left_right", "front_back"],
+                _ => &["none", "clockwise_90", "180", "counterclockwise_90"],
+            };
+            let len = unquoted_len(tok);
+            let word = &tok[..len];
+            if !words.contains(&word) {
+                return Err(SyntaxError::new(VERBATIM_KEY, vec![format!("Invalid value '{word}'")], start + len));
+            }
+            expect_separator(tok, start, len)
+        }
+        // `ComponentArgument.textComponent` / `StyleArgument.style`: the SNBT value (`TagParser` over the
+        // argument's text), then its codec — a component that does not read is "Invalid chat component
+        // '<codec error>'" and a style that is not a style map "Invalid style '<codec error>'", both at
+        // the token's start; the SNBT grammar's own errors sit where the grammar stopped.
+        ArgumentKind::Component => {
+            let text = if full.is_empty() { tok } else { full };
+            let (tag, used) = mc_nbt::snbt::parse_prefix(text)
+                .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![snbt_error_message(e.message)], start + e.pos))?;
+            if let Some(inner) = component_inner_error(&tag) {
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec![format!("Invalid chat component '{inner}'")],
+                    start,
+                ));
+            }
+            expect_separator(text, start, used)
+        }
+        ArgumentKind::Style => {
+            let text = if full.is_empty() { tok } else { full };
+            let (tag, used) = mc_nbt::snbt::parse_prefix(text)
+                .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![snbt_error_message(e.message)], start + e.pos))?;
+            match &tag {
+                mc_nbt::Tag::Compound(map) => {
+                    if let Some(inner) = style_inner_error(map) {
+                        return Err(SyntaxError::new(VERBATIM_KEY, vec![format!("Invalid style '{inner}'")], start));
+                    }
+                }
+                other => {
+                    return Err(SyntaxError::new(
+                        VERBATIM_KEY,
+                        vec![format!("Invalid style 'Not a map: {}'", mc_nbt::snbt::to_snbt(other))],
+                        start,
+                    ));
+                }
+            }
+            expect_separator(text, start, used)
         }
         _ => Ok(()),
     }
@@ -556,7 +1550,14 @@ pub(crate) fn coordinates_end(s: &str, int: bool) -> Result<usize, SyntaxError> 
 /// `Vec2Argument.parse` / `RotationArgument.parse` / `ColumnPosArgument.parse` (two coordinates separated by one
 /// space, `Vec2Argument`, `RotationArgument`, `ColumnPosArgument`): a missing second
 /// value or separator is `incomplete` at the start.
-pub(crate) fn two_coords(s: &str, int: bool, incomplete: &'static str) -> Result<usize, SyntaxError> {
+pub(crate) fn two_coords(s: &str, int: bool, incomplete: &'static str, local: bool) -> Result<usize, SyntaxError> {
+    if local && s.starts_with('^') {
+        let x = local_coord(s, 0, 0)?;
+        if s.as_bytes().get(x) == Some(&b' ') {
+            return local_coord(s, x + 1, 0);
+        }
+        return Err(SyntaxError::new(incomplete, Vec::new(), 0));
+    }
     let x = world_coord(s, 0, int)?;
     if s.as_bytes().get(x) == Some(&b' ') {
         return world_coord(s, x + 1, int);
@@ -825,52 +1826,283 @@ impl Dispatcher {
         *self.parse_registries.write().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(registries);
     }
 
-    /// `check_arg` plus the registry lookups of [`ParseRegistries`]. A `minecraft:item_modifier` or `minecraft:predicate` id
-    /// that is the whole token and names no element is `argument.resource_or_id.no_such_element`, at the id's end
-    /// (`ResourceOrIdArgument.ReferenceResult.parse`). A `minecraft:resource` of a static registry (`STATIC_REGISTRIES`, which no
-    /// datapack extends) is looked up the same way and fails with `argument.resource.not_found`
-    /// (`ResourceArgument`). An inline `{…}` value, or a token that is no identifier, is left to the handler.
+    /// `check_arg` plus the registry lookups of [`ParseRegistries`]. A `minecraft:resource` /
+    /// `resource_key` / `resource_or_tag(_key)` id is read and looked up while parsing
+    /// (`ResourceArgument` / `ResourceKeyArgument` / `ResourceOrTagArgument`: an empty read is
+    /// `minecraft:`, so an unknown id fails at its end; an unknown `#tag` is
+    /// `argument.resource_tag.not_found`), and a `minecraft:item_modifier` / `predicate` /
+    /// `loot_table` / `feature` id that is the whole token and names no element is
+    /// `argument.resource_or_id.no_such_element` at the id's end
+    /// (`ResourceOrIdArgument.ReferenceResult.parse`). A token that reads no identifier at all
+    /// (`Bad`) is read as an SNBT string and fails the codec as "Not a map". An inline `{…}`
+    /// value is left to the handler, except the particle's typed options, whose required keys
+    /// the codec checks while parsing (`ParticleArgument`).
     fn check_arg_at(&self, arg: &ArgumentKind, tok: &str, start: usize, full: &str, selectors: bool) -> Result<(), SyntaxError> {
+        match arg {
+            ArgumentKind::Resource { registry } | ArgumentKind::ResourceKey { registry } => {
+                return self.check_resource(registry, tok, start, false);
+            }
+            ArgumentKind::ResourceOrTag { registry } | ArgumentKind::ResourceOrTagKey { registry } => {
+                return self.check_resource(registry, tok, start, true);
+            }
+            ArgumentKind::Feature => return self.check_feature(tok, start, full),
+            ArgumentKind::Particle => return self.check_particle(tok, start, full),
+            _ => {}
+        }
         check_arg(arg, tok, start, full, selectors)?;
-        // `ResourceArgument.parse` over a static registry: the identifier is read and looked up (an empty read is `minecraft:`,
-        // so an unknown id fails at the token's start), then the separator follows the identifier.
-        if let ArgumentKind::Resource { registry } = arg {
-            if STATIC_REGISTRIES.contains(registry) {
-                let len = identifier_len(tok);
-                let id = player_cmds::namespaced(&tok[..len]);
-                if mc_data::registry::protocol_id(registry, &id).is_none() {
-                    return Err(SyntaxError::new("argument.resource.not_found", vec![id, registry.to_string()], start + len));
+        // An inline SNBT value of a `ResourceOrIdArgument` is decoded by its codec while
+        // parsing (`ResourceOrIdArgument.ReferenceResult.parse`), not by the handler: a
+        // loot predicate / item modifier / dialog that does not read is a parse error.
+        {
+            let text = if full.is_empty() { tok } else { full };
+            match arg {
+                ArgumentKind::LootPredicate if text.starts_with('{') || text.starts_with('[') => {
+                    return inline_predicate_arg(text, start);
                 }
-                return expect_separator(tok, start, len);
+                ArgumentKind::LootModifier | ArgumentKind::SlotSource if text.starts_with('{') || text.starts_with('[') => {
+                    return inline_collection_arg(arg, text, start);
+                }
+                // An inline loot table reads its SNBT while parsing
+                // (`ResourceOrIdArgument.ReferenceResult.parse`): a grammar failure
+                // is the SNBT error, a non-compound is "Not a map" at its end; the
+                // table codec's own verdict is the handler's.
+                ArgumentKind::LootTable if text.starts_with('{') || text.starts_with('[') => {
+                    let (tag, used) = snbt_prefix(text, start)?;
+                    if !matches!(tag, mc_nbt::Tag::Compound(_)) {
+                        let compact = mc_nbt::snbt::to_snbt(&tag);
+                        return Err(structure_error(format!("Not a map: {compact}"), start, used));
+                    }
+                    return expect_separator(text, start, used);
+                }
+                ArgumentKind::SlotSource if item_cmds::slot_ids(tok).is_ok() => return Ok(()),
+                ArgumentKind::Dialog if text.starts_with('{') || identifier_len(tok) == 0 => {
+                    return inline_dialog_arg(text, tok, start);
+                }
+                _ => {}
             }
         }
         let (registry, key) = match arg {
+            ArgumentKind::Dialog => ("minecraft:dialog", "argument.resource_or_id.no_such_element"),
             ArgumentKind::LootModifier => ("minecraft:item_modifier", "argument.resource_or_id.no_such_element"),
+            ArgumentKind::SlotSource => ("minecraft:slot_source", "argument.resource_or_id.no_such_element"),
             ArgumentKind::LootPredicate => ("minecraft:predicate", "argument.resource_or_id.no_such_element"),
             ArgumentKind::LootTable => ("minecraft:loot_table", "argument.resource_or_id.no_such_element"),
             _ => return Ok(()),
         };
-        let len = identifier_len(tok);
-        if len == 0 || len != tok.len() {
+        if tok.starts_with('{') {
             return Ok(());
         }
+        let len = identifier_len(tok);
+        if len == 0 {
+            // The SNBT string read (`ResourceOrIdArgument`): the codec fails at the
+            // string's end. A loot-modifier value tries the map, tag-id, list and
+            // map codecs in turn (`ItemModifier`'s dispatch), the others the map alone.
+            let word = &tok[..unquoted_len(tok)];
+            let detail = if matches!(arg, ArgumentKind::LootModifier) {
+                format!(
+                    "Failed to parse either. First: Not a map: \"{word}\"; Second: Failed to parse either. First: Not a tag id; Second: Failed to parse either. First: Not a list: \"{word}\"; Second: Not a map: \"{word}\""
+                )
+            } else {
+                format!("Not a map: \"{word}\"")
+            };
+            return Err(SyntaxError::new(
+                VERBATIM_KEY,
+                vec![format!("Failed to parse structure: {detail}")],
+                start + word.len(),
+            ));
+        }
+        if len != tok.len() {
+            return expect_separator(tok, start, len);
+        }
         let id = player_cmds::namespaced(tok);
+        let registries = self.parse_registries();
         let known = match arg {
-            ArgumentKind::LootModifier => {
-                self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).item_modifiers.contains(&id)
-            }
-            ArgumentKind::LootPredicate => {
-                self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).predicates.contains(&id)
-            }
-            ArgumentKind::LootTable => {
-                self.parse_registries.read().unwrap_or_else(|e| e.into_inner()).loot_tables.contains(&id)
-            }
+            ArgumentKind::Dialog => registries.dialogs.contains(&id),
+            ArgumentKind::LootModifier => registries.item_modifiers.contains(&id),
+            ArgumentKind::LootPredicate => registries.predicates.contains(&id),
+            ArgumentKind::LootTable => registries.loot_tables.contains(&id),
             _ => mc_data::registry::protocol_id(registry, &id).is_some(),
         };
         if known {
             return Ok(());
         }
         Err(SyntaxError::new(key, vec![id, registry.to_string()], start + len))
+    }
+
+    /// `ResourceArgument.parse` / `ResourceKeyArgument.parse` / `ResourceOrTagArgument.parse`: the
+    /// identifier (or `#tag`) is read and looked up in the parse registries; an unknown element is
+    /// `argument.resource.not_found`, an unknown tag `argument.resource_tag.not_found`, both at the
+    /// identifier's end (an empty read is `minecraft:` at the token's start). A registry with no
+    /// vanilla table is left to the handler. The separator follows the identifier.
+    fn check_resource(&self, registry: &str, tok: &str, start: usize, tags: bool) -> Result<(), SyntaxError> {
+        let registries = self.parse_registries();
+        if tags && tok.starts_with('#') {
+            let len = 1 + identifier_len(&tok[1..]);
+            let id = player_cmds::namespaced(&tok[1..len]);
+            if registries.resources.contains_key(registry)
+                && mc_data::tags::get(registry, &id).is_none()
+                && !(registry == "minecraft:worldgen/structure"
+                    && mc_worldgen::structure::assets::STRUCTURE_TAGS.iter().any(|(name, _)| *name == id))
+            {
+                return Err(SyntaxError::new(
+                    "argument.resource_tag.not_found",
+                    vec![id, registry.to_string()],
+                    start + len,
+                ));
+            }
+            return expect_separator(tok, start, len);
+        }
+        let len = identifier_len(tok);
+        let read = &tok[..len];
+        if read.matches(':').count() > 1 || read.starts_with(':') {
+            return Err(SyntaxError::new("argument.id.invalid", Vec::new(), start));
+        }
+        let id = player_cmds::namespaced(read);
+        if let Some(set) = registries.resources.get(registry) {
+            if !set.contains(id.as_str()) {
+                return Err(SyntaxError::new(
+                    "argument.resource.not_found",
+                    vec![id, registry.to_string()],
+                    start + len,
+                ));
+            }
+        }
+        expect_separator(tok, start, len)
+    }
+
+    /// `FeatureArgument` (`ResourceOrIdArgument` over `minecraft:worldgen/feature`): an id is looked
+    /// up while parsing (`argument.resource_or_id.no_such_element`, "in registry
+    /// 'minecraft:worldgen/feature'"); a token that reads no identifier is read as an SNBT string and
+    /// fails the feature codec as "Not a map"; an inline `{…}` is left to the handler.
+    fn check_feature(&self, tok: &str, start: usize, full: &str) -> Result<(), SyntaxError> {
+        let registry = "minecraft:worldgen/feature";
+        let text = if full.is_empty() { tok } else { full };
+        if text.starts_with('{') {
+            let (_, used) = mc_nbt::snbt::parse_prefix(text)
+                .map_err(|e| {
+                    SyntaxError::new(
+                        VERBATIM_KEY,
+                        vec![format!("Failed to parse structure: {}", snbt_error_message(e.message))],
+                        start + e.pos,
+                    )
+                })?;
+            return expect_separator(text, start, used);
+        }
+        let len = identifier_len(text);
+        if len == 0 {
+            let word = &text[..unquoted_len(text)];
+            return Err(SyntaxError::new(
+                VERBATIM_KEY,
+                vec![format!("Failed to parse structure: Not a map: \"{word}\"")],
+                start + word.len(),
+            ));
+        }
+        let read = &text[..len];
+        if read.matches(':').count() > 1 || read.starts_with(':') {
+            return Err(SyntaxError::new("argument.id.invalid", Vec::new(), start));
+        }
+        let id = player_cmds::namespaced(read);
+        if let Some(set) = self.parse_registries().resources.get(registry) {
+            if !set.contains(id.as_str()) {
+                return Err(SyntaxError::new(
+                    "argument.resource_or_id.no_such_element",
+                    vec![id, registry.to_string()],
+                    start + len,
+                ));
+            }
+        }
+        expect_separator(text, start, len)
+    }
+
+    /// `ParticleArgument.parse` (`ParticleArgument`): the type id is looked up in the particle type
+    /// registry ("Unknown particle" at the id's end), an optional `{…}` options block follows, and a
+    /// type with required options (`dust`, `block`) has them decoded by codec while parsing — a
+    /// missing key is "Can't parse particle options: No key … in MapLike[…]" with no reader cursor.
+    fn check_particle(&self, tok: &str, start: usize, full: &str) -> Result<(), SyntaxError> {
+        let text = if full.is_empty() { tok } else { full };
+        let id_end = text.find('{').unwrap_or(text.len());
+        let id_tok = &text[..id_end];
+        let len = identifier_len(id_tok);
+        let read = &id_tok[..len];
+        if read.matches(':').count() > 1 || read.starts_with(':') {
+            return Err(SyntaxError::new("argument.id.invalid", Vec::new(), start));
+        }
+        let id = player_cmds::namespaced(read);
+        if let Some(set) = self.parse_registries().resources.get("minecraft:particle_type") {
+            if !set.contains(id.as_str()) {
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec![format!("Unknown particle '{id}'")],
+                    start + len,
+                ));
+            }
+        }
+        if id_tok.len() != len {
+            return expect_separator(text, start, len);
+        }
+        if id_end == text.len() {
+            // No options block: the typed particles that require one fail the codec over the empty map.
+            if id == "minecraft:dust" {
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec!["Can't parse particle options: No key scale in MapLike[{}]; No key color in MapLike[{}]".to_string()],
+                    crate::ast::NO_CURSOR,
+                ));
+            }
+            if id == "minecraft:block" || id == "minecraft:falling_dust" || id == "minecraft:block_marker" {
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec!["Can't parse particle options: No key block_state in MapLike[{}]".to_string()],
+                    crate::ast::NO_CURSOR,
+                ));
+            }
+            return Ok(());
+        }
+        let (tag, used) = mc_nbt::snbt::parse_prefix(&text[id_end..])
+            .map_err(|e| SyntaxError::new(VERBATIM_KEY, vec![snbt_error_message(e.message)], start + id_end + e.pos))?;
+        let opts = match &tag {
+            mc_nbt::Tag::Compound(map) => map.clone(),
+            _ => mc_nbt::Compound::new(),
+        };
+        let compact = mc_nbt::snbt::to_snbt(&tag);
+        if id == "minecraft:dust" {
+            let missing: Vec<&str> = ["scale", "color"].iter().copied().filter(|k| !opts.contains_key(k)).collect();
+            if !missing.is_empty() {
+                let list = missing
+                    .iter()
+                    .map(|k| format!("No key {k} in MapLike[{compact}]"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(SyntaxError::new(
+                    VERBATIM_KEY,
+                    vec![format!("Can't parse particle options: {list}")],
+                    crate::ast::NO_CURSOR,
+                ));
+            }
+        }
+        if id == "minecraft:block" || id == "minecraft:falling_dust" || id == "minecraft:block_marker" {
+            match opts.get("block_state") {
+                None => {
+                    return Err(SyntaxError::new(
+                        VERBATIM_KEY,
+                        vec![format!("Can't parse particle options: No key block_state in MapLike[{compact}]")],
+                        crate::ast::NO_CURSOR,
+                    ));
+                }
+                Some(mc_nbt::Tag::Compound(state)) if !state.contains_key("id") => {
+                    let state_compact = mc_nbt::snbt::to_snbt(&mc_nbt::Tag::Compound(state.clone()));
+                    return Err(SyntaxError::new(
+                        VERBATIM_KEY,
+                        vec![format!(
+                            "Can't parse particle options: Failed to parse either. First: Failed to parse either. First: Not a string; Second: No key id in MapLike[{state_compact}]; Second: Not a string"
+                        )],
+                        crate::ast::NO_CURSOR,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        expect_separator(text, start, id_end + used)
     }
 
     /// Register a literal command name → returns the literal node index.
@@ -1753,6 +2985,10 @@ impl Dispatcher {
         if tokens.is_empty() {
             return None;
         }
+        // At the root Brigadier stops at the first literal space, not a tab.
+        if tokens[0].len() != line.find(' ').unwrap_or(line.len()) {
+            return None;
+        }
         let mut caps = Captures::default();
         if let Some(node) = self.parse_exact(line, 0, &tokens, &mut caps, src) {
             // Brigadier leaves the separator after the last node unread, and `Commands.getParseException`
@@ -1764,7 +3000,7 @@ impl Dispatcher {
             let Captures { args, spans, path } = caps;
             return Some(Parsed { args, spans, node, ok: true, source_level: None, path, exec: None });
         }
-        self.parse_greedy(line, src)
+        self.parse_greedy(line, &tokens, src)
     }
 
     /// Whether the last node of `path` is a greedy argument (`greedyString`, `message`), which reads the rest
@@ -1778,7 +3014,6 @@ impl Dispatcher {
     /// How many tokens argument `arg` spans at the head of `tokens`, or `None` when its shape
     /// cannot start there. The grammar checks of [`check_arg`] come on top of this.
     fn arg_extent(arg: &ArgumentKind, tokens: &[&str]) -> Option<usize> {
-        let tok = tokens[0];
         match arg {
             ArgumentKind::Greedy | ArgumentKind::Message => Some(tokens.len()),
             // `Vec3`/`BlockPos` are read by `coordinate_tokens` in `try_child`; their grammar is not a token shape.
@@ -1786,8 +3021,6 @@ impl Dispatcher {
             ArgumentKind::Integer
             | ArgumentKind::IntegerRange { .. }
             | ArgumentKind::Word
-            | ArgumentKind::Phrase
-            | ArgumentKind::GameProfile
             | ArgumentKind::Player
             | ArgumentKind::ItemSlot
             // `minecraft:gamemode` / `minecraft:resource` / `minecraft:entity_anchor`
@@ -1815,15 +3048,13 @@ impl Dispatcher {
             | ArgumentKind::ResourceOrTagKey { .. }
             | ArgumentKind::Function
             | ArgumentKind::Objective
-            | ArgumentKind::NbtPath
             | ArgumentKind::Uuid
             | ArgumentKind::IntRange
-            | ArgumentKind::ScoreHolder
             | ArgumentKind::ObjectiveCriteria
             | ArgumentKind::Operation
             | ArgumentKind::ScoreboardSlot
-            | ArgumentKind::ScoreHolderOne
             | ArgumentKind::ResourceLocation
+            | ArgumentKind::ScheduledEvent
             | ArgumentKind::ItemSlots
             | ArgumentKind::Heightmap
             | ArgumentKind::DoubleRange { .. }
@@ -1843,12 +3074,31 @@ impl Dispatcher {
             ArgumentKind::BlockState | ArgumentKind::BlockPredicate => Some(item_predicate::token_extent(tokens)),
             // `minecraft:entity` — a selector's `[…]` option block may hold spaces
             // (`EntitySelectorParser.parseOptions` skips whitespace), so the tokens run
-            // through the `]` that closes it (`selectors::token_count`); a bare name is one token.
-            ArgumentKind::Entity { .. } => Some(selectors::token_count(tokens)),
+            // through the `]` that closes it (`selectors::token_count`); a bare name is one token,
+            // and a quoted name runs through its closing quote (`phrase_token_count`), so an
+            // unclosed quote is reported at the line's end.
+            ArgumentKind::Entity { .. } => {
+                Some(if tokens.first().is_some_and(|t| matches!(t.chars().next(), Some('"' | '\''))) {
+                    phrase_token_count(tokens)
+                } else {
+                    selectors::token_count(tokens)
+                })
+            }
+            // `minecraft:score_holder` / `minecraft:game_profile` — the same selector
+            // grammar (`ScoreHolderArgument` / `GameProfileArgument` read through
+            // `EntitySelectorParser`), so the `[…]` block spans tokens the same way.
+            ArgumentKind::GameProfile | ArgumentKind::ScoreHolder | ArgumentKind::ScoreHolderOne => {
+                Some(selectors::token_count(tokens))
+            }
+            // `brigadier:string` phrase (`StringArgumentType.phrase`): a quoted string
+            // spans tokens through its closing quote.
+            ArgumentKind::Phrase => Some(phrase_token_count(tokens)),
             // `minecraft:particle` — a type id plus an optional `{…}` options block that may
             // hold spaces (`ParticleArgument`): the brace-balanced span is one argument.
             ArgumentKind::Particle => match particle_cmds::particle_token_count(tokens) {
-                0 => None,
+                // An unbalanced `{…}` reads to the line's end, where the SNBT
+                // grammar inside it fails (`ParticleArgument`).
+                0 => Some(tokens.len()),
                 n => Some(n),
             },
             // `Vec2`, `Rotation` and `ColumnPos` are read by `coordinate_tokens` in `try_child`.
@@ -1874,12 +3124,14 @@ impl Dispatcher {
             // `CompoundTagArgument` / `NbtTagArgument`: the tokens the SNBT value spans (`snbt_token_count`), so a
             // following token is the next argument, as the grammar reads it.
             ArgumentKind::NbtCompound | ArgumentKind::NbtTag => Some(snbt_token_count(tokens)),
-            // `minecraft:component` and `minecraft:style` still consume the rest of the line.
-            ArgumentKind::Component | ArgumentKind::Style => {
-                Some(tokens.len())
-            }
-            // The template enums accept their fixed names only.
-            ArgumentKind::TemplateMirror | ArgumentKind::TemplateRotation => fixed_token_ok(arg, tok).then_some(1),
+            // `minecraft:nbt_path` — a quoted node may hold spaces, so the path spans the tokens its text
+            // overlaps (`nbt_path_token_count`).
+            ArgumentKind::NbtPath => Some(nbt_path_token_count(tokens)),
+            // `minecraft:component` / `minecraft:style`: one SNBT value (which may hold spaces inside its
+            // brackets or quotes), not the rest of the line — what follows it is the separator error.
+            ArgumentKind::Component | ArgumentKind::Style => Some(snbt_token_count(tokens)),
+            // The template enums read one word; `check_arg` rejects a word outside the fixed names.
+            ArgumentKind::TemplateMirror | ArgumentKind::TemplateRotation => Some(1),
         }
     }
 
@@ -1896,9 +3148,14 @@ impl Dispatcher {
     /// the token with Brigadier's exception `e`.
     fn try_child(&self, line: &str, c: usize, tokens: &[&str], src: &ParseSource) -> Result<usize, Option<SyntaxError>> {
         let tok = tokens[0];
+        // `Commands` reads one separator after the previous token: a literal or argument
+        // begins after exactly one separator, so a second one starts its text (empty for
+        // a literal, the empty read for an argument) before `tok` — never `tok` itself.
+        let at = offset_in(line, tok);
+        let after_sep = line[..at].trim_end().len() + 1;
         match &self.nodes[c].kind {
             NodeKind::Literal(name) => {
-                if name == tok {
+                if name == tok && after_sep >= at {
                     Ok(1)
                 } else {
                     Err(None)
@@ -1911,25 +3168,109 @@ impl Dispatcher {
                     let grammar = |s: &str| match arg {
                         ArgumentKind::Vec3 => coordinates_end(s, false),
                         ArgumentKind::BlockPos => coordinates_end(s, true),
-                        ArgumentKind::Vec2 => two_coords(s, false, "argument.pos2d.incomplete"),
-                        ArgumentKind::Rotation => two_coords(s, false, "argument.rotation.incomplete"),
-                        _ => two_coords(s, true, "argument.pos2d.incomplete"),
+                        // `Vec2Argument` / `ColumnPosArgument` read local coordinates
+                        // (`LocalCoordinates`); `RotationArgument` does not.
+                        ArgumentKind::Vec2 => two_coords(s, false, "argument.pos2d.incomplete", true),
+                        ArgumentKind::Rotation => two_coords(s, false, "argument.rotation.incomplete", false),
+                        _ => two_coords(s, true, "argument.pos2d.incomplete", true),
                     };
                     return coordinate_tokens(line, offset_in(line, tok), grammar).map_err(Some);
                 }
                 let n = Self::arg_extent(arg, tokens).filter(|&n| n > 0).ok_or(None)?;
                 // A selector's `[…]` block may span tokens (`selectors::token_count`);
-                // the parse-time check needs the joined argument text.
+                // the parse-time check needs the joined argument text. A message reads
+                // the line's rest from the token, separators included.
+                // An NBT path reads the line's rest too (`NbtPathArgument` over the whole-line reader): its `[` peek
+                // at the line's end must see the real end — a trailing separator included — not the joined tokens'.
                 let full = match arg {
-                    ArgumentKind::Entity { .. } | ArgumentKind::BlockState | ArgumentKind::BlockPredicate | ArgumentKind::ItemPredicate | ArgumentKind::Item | ArgumentKind::NbtCompound | ArgumentKind::NbtTag | ArgumentKind::NbtPath => tokens[..n].join(" "),
+                    ArgumentKind::Message | ArgumentKind::NbtPath => line[at..].to_string(),
+                    ArgumentKind::Entity { .. }
+                    | ArgumentKind::GameProfile
+                    | ArgumentKind::ScoreHolder
+                    | ArgumentKind::ScoreHolderOne
+                    | ArgumentKind::Phrase
+                    | ArgumentKind::BlockState
+                    | ArgumentKind::BlockPredicate
+                    | ArgumentKind::ItemPredicate
+                    | ArgumentKind::Item
+                    | ArgumentKind::NbtCompound
+                    | ArgumentKind::NbtTag
+                    | ArgumentKind::Particle
+                    | ArgumentKind::Feature
+                    | ArgumentKind::Component
+                    | ArgumentKind::Style
+                    | ArgumentKind::ContextFloatProvider
+                    | ArgumentKind::ContextIntProvider
+                    | ArgumentKind::SlotSource
+                    | ArgumentKind::LootPredicate
+                    | ArgumentKind::LootModifier
+                    | ArgumentKind::LootTable
+                    | ArgumentKind::Dialog => tokens[..n].join(" "),
                     _ => String::new(),
                 };
-                let at = offset_in(line, tok);
-                // `Commands` reads an argument one separator after the previous token: a second space before the token makes
-                // the argument's text empty, and `MinMaxBounds.Bounds.fromReader` reports at that first space.
-                let after_sep = line[..at].trim_end().len() + 1;
-                if matches!(arg, ArgumentKind::IntRange) && after_sep < at {
-                    check_arg(arg, "", after_sep, "", src.selectors).map_err(Some)?;
+                // A bare `@` token: the reader behind the token still holds the character after
+                // the `@` (the separator), so `@ x` reads the unknown type `'@ '` at the space
+                // rather than the missing type of a token at the line's end.
+                let full = if matches!(
+                    arg,
+                    ArgumentKind::Entity { .. }
+                        | ArgumentKind::GameProfile
+                        | ArgumentKind::ScoreHolder
+                        | ArgumentKind::ScoreHolderOne
+                ) && full == "@"
+                {
+                    match line[at + tok.len()..].chars().next().filter(|c| c.is_whitespace()) {
+                        Some(c) => format!("@{c}"),
+                        None => full,
+                    }
+                } else {
+                    full
+                };
+                // `Commands` reads an argument one separator after the previous token: a second space before the token
+                // makes the argument's text empty, read at that second separator. The empty text's own grammar
+                // error rejects the branch (`MinMaxBounds.Bounds.fromReader` reports at that first space); a grammar
+                // the empty text satisfies consumed the empty text instead, so this token is not its to take.
+                if after_sep < at
+                    && matches!(
+                        arg,
+                        ArgumentKind::IntRange
+                            | ArgumentKind::Integer
+                            | ArgumentKind::IntegerRange { .. }
+                            | ArgumentKind::Float
+                            | ArgumentKind::FloatMin { .. }
+                            | ArgumentKind::FloatBounded { .. }
+                            | ArgumentKind::Double
+                            | ArgumentKind::DoubleRange { .. }
+                            | ArgumentKind::Time { .. }
+                            | ArgumentKind::Entity { .. }
+                            | ArgumentKind::GameProfile
+                            | ArgumentKind::Bool
+                            | ArgumentKind::Uuid
+                            | ArgumentKind::Gamemode
+                            | ArgumentKind::SwingAnimation
+                            | ArgumentKind::Dimension
+                            | ArgumentKind::Resource { .. }
+                            | ArgumentKind::ResourceKey { .. }
+                            | ArgumentKind::ResourceLocation
+                            | ArgumentKind::ScheduledEvent
+                            | ArgumentKind::ResourceOrTag { .. }
+                            | ArgumentKind::ResourceOrTagKey { .. }
+                            | ArgumentKind::FloatRange
+                            | ArgumentKind::EntityAnchor
+                            | ArgumentKind::ItemSlot
+                            | ArgumentKind::ObjectiveCriteria
+                            | ArgumentKind::Swizzle
+                            | ArgumentKind::Heightmap
+                            | ArgumentKind::TemplateMirror
+                            | ArgumentKind::TemplateRotation
+                            | ArgumentKind::TeamColor
+                            | ArgumentKind::ScoreboardSlot
+                    )
+                {
+                    match check_arg(arg, "", after_sep, "", src.selectors) {
+                        Err(error) => return Err(Some(error)),
+                        Ok(()) => return Err(None),
+                    }
                 }
                 self.check_arg_at(arg, tok, at, &full, src.selectors).map_err(Some)?;
                 Ok(n)
@@ -2047,8 +3388,10 @@ impl Dispatcher {
                 && self.nodes[g].executable
                 && matches!(&self.nodes[g].kind, NodeKind::Argument { arg: ArgumentKind::Greedy | ArgumentKind::Message, .. })
         })?;
-        let start = (body_end + 1).min(line.len());
-        let rest = line[start..].to_string();
+        // Brigadier consumes a single ASCII space, not the first byte of
+        // an arbitrary Unicode whitespace character.
+        let start = body_end + 1;
+        let rest = line[body_end..].strip_prefix(' ')?.to_string();
         caps.args.push(rest.clone());
         caps.spans.push((start, line.len()));
         caps.path.push((g, rest));
@@ -2096,6 +3439,12 @@ impl Dispatcher {
         if tokens.is_empty() {
             return (lang_msg(UNKNOWN_COMMAND, &[]), 0);
         }
+        // At the root Brigadier stops at the first literal space, not a tab
+        // (`parse_source`): a tab inside the first word makes the whole line an
+        // unknown command at 0.
+        if tokens[0].len() != line.find(' ').unwrap_or(line.len()) {
+            return (lang_msg(UNKNOWN_COMMAND, &[]), 0);
+        }
         let stuck = self.stuck(line, 0, &tokens, true, src);
         if stuck.at_end {
             // Brigadier's reader after the last node: the separator is skipped when `canRead(2)` (or `canRead(1)`
@@ -2108,6 +3457,12 @@ impl Dispatcher {
             let trailing = line.len() - body.len();
             if trailing == 0 || (stuck.redirect && trailing == 1) {
                 return (lang_msg(UNKNOWN_COMMAND, &[]), line.len());
+            }
+            // A branch past an executable argument node failed and the reader was
+            // reset to that node's next token (`stuck.reset`): the unread tail
+            // reports there, whatever separators trail the line.
+            if let Some(reset) = stuck.reset {
+                return (lang_msg("command.unknown.argument", &[]), reset);
             }
             if trailing == 1 {
                 return (lang_msg("command.unknown.argument", &[]), body.len());
@@ -2141,6 +3496,7 @@ impl Dispatcher {
             next_candidate: usize,
             errors: Vec<SyntaxError>,
             best: Option<Stuck>,
+            reset: Option<usize>,
         }
         let mut stack = vec![Frame {
             cur,
@@ -2152,6 +3508,7 @@ impl Dispatcher {
             next_candidate: 0,
             errors: Vec::new(),
             best: None,
+            reset: None,
         }];
         let mut result: Option<Stuck> = None;
         loop {
@@ -2178,6 +3535,7 @@ impl Dispatcher {
                     root: frame.root,
                     redirect: self.nodes[frame.cur].redirect.is_some(),
                     node: frame.cur,
+                    reset: frame.reset,
                 });
                 stack.pop();
                 continue;
@@ -2203,6 +3561,13 @@ impl Dispatcher {
                         .filter(|&c| !matches!(self.nodes[c].kind, NodeKind::Literal(_)) && self.usable(c, src))
                         .collect(),
                 });
+                if frame.candidates.as_ref().unwrap().is_empty() && frame.token > 0 {
+                    // No child can take this token: Brigadier's reader stands one
+                    // separator past the previous token here (`parseNodes` skips
+                    // the separator before looking for a child), so with two
+                    // separators the second is where reading stopped.
+                    frame.cursor = line[..offset_in(line, tokens[frame.token])].trim_end().len() + 1;
+                }
             }
             if frame.next_candidate == frame.candidates.as_ref().unwrap().len() {
                 let frame = stack.pop().expect("diagnostic parser stack is nonempty");
@@ -2213,6 +3578,7 @@ impl Dispatcher {
                     root: frame.root,
                     redirect: false,
                     node: frame.cur,
+                    reset: frame.reset,
                 }));
                 continue;
             }
@@ -2221,6 +3587,27 @@ impl Dispatcher {
             match self.try_child(line, c, &tokens[frame.token..], src) {
                 Ok(n) => {
                     let next_token = frame.token + n;
+                    // Past an argument node, a failed child branch resets the
+                    // reader to the cursor saved before that child — but only a
+                    // sibling argument branch can fail after this child, so only
+                    // a node with two or more argument children to try
+                    // (`teleport`'s targets: location or destination; the
+                    // targets node itself carries no command in vanilla's tree,
+                    // so its own executability does not gate the reset) resets.
+                    // A literal-branching argument (`bossbar`'s id: name/value/…)
+                    // and a single-child argument (`spectate`'s target) keep the
+                    // reader where the child ended.
+                    let reset = frame.reset.or_else(|| {
+                        let arg_siblings = self.nodes[frame.cur]
+                            .children
+                            .iter()
+                            .filter(|&&c| {
+                                self.usable(c, src) && matches!(self.nodes[c].kind, NodeKind::Argument { .. })
+                            })
+                            .count();
+                        (matches!(self.nodes[frame.cur].kind, NodeKind::Argument { .. }) && arg_siblings >= 2)
+                            .then(|| offset_in(line, tokens[frame.token]))
+                    });
                     stack.push(Frame {
                         cur: c,
                         token: next_token,
@@ -2231,6 +3618,7 @@ impl Dispatcher {
                         next_candidate: 0,
                         errors: Vec::new(),
                         best: None,
+                        reset,
                     })
                 }
                 Err(Some(error)) => frame.errors.push(error),
@@ -2265,10 +3653,14 @@ impl Dispatcher {
         let (key, cursor) = match arg {
             ArgumentKind::IntRange => ("argument.range.empty", at),
             ArgumentKind::Entity { .. } | ArgumentKind::Player => ("argument.entity.invalid", at),
-            ArgumentKind::Vec3 => ("argument.pos.missing.double", at + 1),
-            ArgumentKind::BlockPos => ("argument.pos.missing.int", at + 1),
-            ArgumentKind::Item | ArgumentKind::ItemPredicate => ("argument.id.invalid", at + 1),
-            ArgumentKind::NbtCompound | ArgumentKind::NbtTag | ArgumentKind::Component | ArgumentKind::Style => {
+            ArgumentKind::Vec3 | ArgumentKind::Rotation | ArgumentKind::Vec2 => ("argument.pos.missing.double", at + 1),
+            ArgumentKind::BlockPos | ArgumentKind::ColumnPos => ("argument.pos.missing.int", at + 1),
+            ArgumentKind::ItemPredicate => ("argument.id.invalid", at + 1),
+            ArgumentKind::Item => return Some(SyntaxError::new("argument.item.id.invalid", vec!["minecraft:".into()], at)),
+            ArgumentKind::Resource { registry } | ArgumentKind::ResourceOrTag { registry } => {
+                return Some(SyntaxError::new("argument.resource.not_found", vec!["minecraft:".into(), registry.to_string()], at));
+            }
+            ArgumentKind::NbtCompound | ArgumentKind::NbtTag | ArgumentKind::Component | ArgumentKind::Style | ArgumentKind::LootModifier => {
                 ("snbt.parser.expected_unquoted_string", at + 1)
             }
             ArgumentKind::EntityAnchor => return Some(SyntaxError::new("argument.anchor.invalid", vec![String::new()], at)),
@@ -2278,186 +3670,45 @@ impl Dispatcher {
     }
 
     /// First-match walk without backtracking (diagnostic fallback), over the children a source may use.
-    fn parse_greedy(&self, line: &str, src: &ParseSource) -> Option<Parsed> {
-        let mut tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.is_empty() {
-            return None;
-        }
+    fn parse_greedy(&self, line: &str, mut tokens: &[&str], src: &ParseSource) -> Option<Parsed> {
         let mut cur = 0usize;
         let mut args = Vec::new();
         let mut spans = Vec::new();
-        let mut last_ok = false;
         while !tokens.is_empty() {
-            let tok = tokens[0];
-            let mut next = None;
-            // `CommandNode.getRelevantNodes`: a literal child named by the token
-            // is the only candidate, so a greedy sibling never swallows a word
-            // the tree models as its own literal (`/uhc lobby otra` is a parse
-            // error, not a line for the greedy catch-all).
-            for &c in &self.nodes[cur].children {
-                if !self.usable(c, src) {
-                    continue;
-                }
-                if matches!(&self.nodes[c].kind, NodeKind::Literal(name) if name == tok) {
-                    next = Some((c, false));
-                    break;
-                }
+            if self.nodes[cur].children.is_empty() && let Some(target) = self.nodes[cur].redirect {
+                cur = target;
             }
-            if next.is_some() {
-                let (c, _) = next.unwrap();
-                tokens.drain(..1);
-                cur = c;
-                last_ok = self.nodes[cur].executable;
-                continue;
-            }
-            for &c in &self.nodes[cur].children {
-                if !self.usable(c, src) {
-                    continue;
-                }
-                match &self.nodes[c].kind {
-                    NodeKind::Literal(name) => {
-                        if name == tok {
-                            next = Some((c, false));
-                            break;
-                        }
+            // Diagnostics may select the first partial branch, but must never
+            // accept text or consume a different extent than the exact walk.
+            let children = &self.nodes[cur].children;
+            let literal = children.iter().copied().find(|&c| {
+                self.usable(c, src) && matches!(&self.nodes[c].kind, NodeKind::Literal(name) if name == tokens[0])
+            });
+            let (c, n) = if let Some(c) = literal {
+                (c, self.try_child(line, c, tokens, src).ok()?)
+            } else {
+                children.iter().copied().filter(|&c| self.usable(c, src)).find_map(|c| {
+                    self.try_child(line, c, tokens, src).ok().map(|n| (c, n))
+                })?
+            };
+            let (used, rest) = tokens.split_at(n);
+            if let NodeKind::Argument { arg, .. } = &self.nodes[c].kind {
+                if matches!(arg, ArgumentKind::Vec3 | ArgumentKind::BlockPos | ArgumentKind::Rotation | ArgumentKind::Vec2 | ArgumentKind::ColumnPos) {
+                    for &t in used {
+                        let at = offset_in(line, t);
+                        args.push(t.to_string());
+                        spans.push((at, at + t.len()));
                     }
-                    NodeKind::Argument { arg, .. } => {
-                        let matches = match arg {
-                            ArgumentKind::Integer | ArgumentKind::IntegerRange { .. } => tok.parse::<i32>().is_ok(),
-                            ArgumentKind::Word
-                            | ArgumentKind::Phrase
-                            | ArgumentKind::BlockState
-                            | ArgumentKind::GameProfile
-                            | ArgumentKind::Feature
-                            | ArgumentKind::Float
-                            | ArgumentKind::Player
-                            | ArgumentKind::Item
-                            | ArgumentKind::ItemSlot
-                            | ArgumentKind::Message
-                            | ArgumentKind::Entity { .. }
-                            | ArgumentKind::Gamemode
-                            | ArgumentKind::SwingAnimation
-                            | ArgumentKind::Resource { .. }
-                            | ArgumentKind::ResourceKey { .. }
-                            | ArgumentKind::EntityAnchor
-                            | ArgumentKind::Double
-                            | ArgumentKind::FloatRange
-                            | ArgumentKind::Swizzle
-                            | ArgumentKind::BlockPredicate
-                            | ArgumentKind::Dimension
-                            | ArgumentKind::ResourceOrTag { .. }
-                            | ArgumentKind::ResourceOrTagKey { .. }
-                            | ArgumentKind::ItemPredicate
-                            | ArgumentKind::Function
-                            | ArgumentKind::Objective
-                            | ArgumentKind::NbtPath
-                            | ArgumentKind::LootPredicate
-                            | ArgumentKind::LootTable
-                            | ArgumentKind::Uuid
-                            | ArgumentKind::Dialog
-                            | ArgumentKind::IntRange
-                            | ArgumentKind::ScoreHolder
-                            | ArgumentKind::ObjectiveCriteria
-                            | ArgumentKind::Operation
-                            | ArgumentKind::ScoreboardSlot
-                            | ArgumentKind::ScoreHolderOne
-                            | ArgumentKind::ResourceLocation
-                            | ArgumentKind::ItemSlots
-                            | ArgumentKind::Heightmap
-                            | ArgumentKind::DoubleRange { .. }
-                            | ArgumentKind::FloatMin { .. }
-                            | ArgumentKind::FloatBounded { .. }
-                            | ArgumentKind::Particle
-                            | ArgumentKind::Team
-                            | ArgumentKind::TeamColor
-                            | ArgumentKind::HexColor
-                            | ArgumentKind::LootModifier
-                            | ArgumentKind::ContextFloatProvider
-                            | ArgumentKind::ContextIntProvider
-                            | ArgumentKind::SlotSource
-                            | ArgumentKind::Time { .. } => !tok.is_empty(),
-                            // The coordinate kinds read their own grammar (`try_child`), not a token count.
-                            ArgumentKind::Vec3 | ArgumentKind::BlockPos | ArgumentKind::Rotation | ArgumentKind::Vec2 | ArgumentKind::ColumnPos => {
-                                self.try_child(line, c, &tokens, src).is_ok()
-                            }
-                            ArgumentKind::NbtCompound
-                            | ArgumentKind::NbtTag
-                            | ArgumentKind::Component
-                            | ArgumentKind::Style
-                            | ArgumentKind::Greedy => true,
-                            ArgumentKind::Bool | ArgumentKind::TemplateMirror | ArgumentKind::TemplateRotation => {
-                                fixed_token_ok(arg, tok)
-                            }
-                        };
-                        // The grammar checks hold here too: a token Brigadier rejects never
-                        // reaches a handler, whose execution errors would otherwise mask the
-                        // parse error.
-                        let full = match arg {
-                            ArgumentKind::Entity { .. } | ArgumentKind::BlockState | ArgumentKind::BlockPredicate | ArgumentKind::ItemPredicate | ArgumentKind::Item | ArgumentKind::NbtCompound | ArgumentKind::NbtTag | ArgumentKind::NbtPath => {
-                                Self::arg_extent(arg, &tokens).map(|n| tokens[..n].join(" ")).unwrap_or_default()
-                            }
-                            _ => String::new(),
-                        };
-                        if matches && self.check_arg_at(arg, tok, offset_in(line, tok), &full, src.selectors).is_ok() {
-                            next = Some((c, true));
-                            break;
-                        }
-                    }
+                } else {
+                    let end = offset_in(line, used[n - 1]) + used[n - 1].len();
+                    args.push(used.join(" "));
+                    spans.push((offset_in(line, used[0]), end));
                 }
             }
-            // A childless redirect node (`tp` → `teleport`, `pregenerate` → `pregen`,
-            // `ver` → `version`) continues at its target, like `parse_exact`
-            // and Brigadier's `getRedirect` hop.
-            if next.is_none()
-                && self.nodes[cur].children.is_empty()
-                && let Some(r) = self.nodes[cur].redirect
-            {
-                cur = r;
-                last_ok = self.nodes[cur].executable;
-                continue;
-            }
-            let (c, _) = next?;
-            match &self.nodes[c].kind {
-                NodeKind::Literal(_) => {
-                    tokens.drain(..1);
-                }
-                NodeKind::Argument { arg, .. } => {
-                    let n = match arg {
-                        ArgumentKind::Greedy
-                        | ArgumentKind::Message
-                        | ArgumentKind::NbtCompound
-                        | ArgumentKind::Component
-                        | ArgumentKind::Style => tokens.len(),
-                        ArgumentKind::Vec3 | ArgumentKind::BlockPos => 3,
-                        ArgumentKind::Rotation | ArgumentKind::Vec2 | ArgumentKind::ColumnPos => 2,
-                        ArgumentKind::LootModifier => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::LootTable => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::Dialog => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::LootPredicate => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::Feature => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::ContextFloatProvider | ArgumentKind::ContextIntProvider => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::SlotSource => item_predicate::token_extent(&tokens).max(1),
-                        ArgumentKind::BlockState | ArgumentKind::BlockPredicate => item_predicate::token_extent(&tokens).max(1),
-                        _ => 1,
-                    };
-                    let used = &tokens[..n];
-                    let span = |first: &str, last: &str| (offset_in(line, first), offset_in(line, last) + last.len());
-                    if matches!(arg, ArgumentKind::Vec3 | ArgumentKind::BlockPos | ArgumentKind::Rotation | ArgumentKind::Vec2 | ArgumentKind::ColumnPos) {
-                        for t in used {
-                            args.push((*t).to_string());
-                            spans.push(span(*t, *t));
-                        }
-                    } else {
-                        args.push(used.join(" "));
-                        spans.push(span(used[0], used[n - 1]));
-                    }
-                    tokens.drain(..n);
-                }
-            }
+            tokens = rest;
             cur = c;
-            last_ok = self.nodes[cur].executable;
         }
-        Some(Parsed { args, spans, node: cur, ok: last_ok, source_level: None, path: Vec::new(), exec: None })
+        Some(Parsed { args, spans, node: cur, ok: self.nodes[cur].executable, source_level: None, path: Vec::new(), exec: None })
     }
 
 }
@@ -2547,5 +3798,336 @@ mod ft7_parser_tests {
 
         assert_eq!(d.literal_child_ignore_case(0, "MECÁNICAS"), Some(mec));
         assert_eq!(d.literal_child_ignore_case(0, "CMD"), Some(cmd));
+    }
+
+    /// One root literal with one executable argument child, for the grammar checks.
+    fn tiny(arg: ArgumentKind) -> Dispatcher {
+        let mut d = Dispatcher::new();
+        let root = d.literal("t");
+        let a = d.child(root, NodeKind::Argument { name: "a".into(), arg }, 0);
+        d.mark_executable(a);
+        d
+    }
+
+    #[test]
+    fn message_arguments_validate_selector_components() {
+        let d = tiny(ArgumentKind::Message);
+        // Unknown variables are literal text; a malformed selector component is not.
+        assert!(d.parse_as("t @x hello @", 2).is_some());
+        assert!(d.parse_as("t hi @e[type=pig] there", 2).is_some());
+        assert!(d.parse_as("t @e[", 2).is_none());
+        assert_eq!(d.parse_failure("t @e[", 2), ("Expected end of options".to_string(), 5));
+        assert_eq!(d.parse_failure("t @a[limit=0]", 2), ("Limit must be at least 1".to_string(), 11));
+        // Without selector permission the same text is literal (`/me` at permission 0).
+        assert!(d.parse_as("t @e[", 0).is_some());
+    }
+
+    #[test]
+    fn game_profile_arguments_read_selectors_like_entities() {
+        let d = tiny(ArgumentKind::GameProfile);
+        assert!(d.parse_as("t @a", 4).is_some());
+        assert!(d.parse_as("t Steve", 4).is_some());
+        assert!(d.parse_as("t @s", 4).is_none());
+        assert_eq!(
+            d.parse_failure("t @s", 4),
+            (
+                "Only players may be affected by this command, but the provided selector includes entities".to_string(),
+                4
+            )
+        );
+        assert_eq!(
+            d.parse_failure("t @x", 4),
+            ("Unknown selector type '@x'".to_string(), 3)
+        );
+        // The selector spans tokens, so the valueless option reports at its key.
+        assert_eq!(
+            d.parse_failure("t @e[ x", 4),
+            ("Expected value for option 'x'".to_string(), 6)
+        );
+    }
+
+    #[test]
+    fn score_comparisons_require_single_entities_and_slot_sources_resolve_before_dispatch() {
+        let single = tiny(ArgumentKind::ScoreHolderOne);
+        assert!(single.parse_as("t @a", 4).is_none());
+        assert_eq!(single.parse_failure("t @a", 4).1, 4);
+        assert!(single.parse_as("t @e[limit=1]", 4).is_some());
+        assert!(tiny(ArgumentKind::ScoreHolder).parse_as("t @a", 4).is_some());
+        let slots = tiny(ArgumentKind::SlotSource);
+        assert!(slots.parse_as("t container.*", 4).is_some());
+        assert!(slots.parse_as("t {type:\"empty\"}", 4).is_some());
+        assert!(slots.parse_as("t [{type:\"empty\"}]", 4).is_some());
+        assert!(slots.parse_as("t {source:\"container\"}", 4).is_none());
+        assert_eq!(slots.parse_failure("t nope", 4).1, 6);
+    }
+
+    #[test]
+    fn entity_names_are_name_or_uuid_and_double_space_reads_empty() {
+        let d = tiny(ArgumentKind::Entity { single: true, players_only: true });
+        assert!(d.parse_as("t Steve_1", 4).is_some());
+        // A UUID may identify a nonplayer entity, unlike a bare player name.
+        assert!(d.parse_as("t 00000000-0000-0000-0000-000000000000", 4).is_none());
+        let entities = tiny(ArgumentKind::Entity { single: true, players_only: false });
+        assert!(entities.parse_as("t 00000000-0000-0000-0000-000000000000", 4).is_some());
+        assert!(d.parse_as("t é", 4).is_none());
+        assert_eq!(d.parse_failure("t é", 4), ("Invalid name or UUID".to_string(), 2));
+        assert!(d.parse_as("t xyyyyyyyyyyyyyyyy", 4).is_none());
+        // A second separator makes the argument read the empty text at it.
+        assert!(d.parse_as("t  Steve", 4).is_none());
+        assert_eq!(d.parse_failure("t  Steve", 4), ("Invalid name or UUID".to_string(), 2));
+        // A quoted name is read as a string first; an unclosed quote fails at the line's end.
+        assert!(d.parse_as("t \"Steve_1\"", 4).is_some());
+        assert_eq!(d.parse_failure("t \"Bob", 4), ("Unclosed quoted string".to_string(), 6));
+        assert_eq!(d.parse_failure("t \"Bob x", 4), ("Unclosed quoted string".to_string(), 8));
+        // A bare `@` before a separator is the unknown type `'@ '`, not the end-of-line missing type.
+        assert_eq!(
+            d.parse_failure("t @ x", 4),
+            ("Unknown selector type '@ '".to_string(), 3)
+        );
+        assert_eq!(d.parse_failure("t @", 4), ("Missing selector type".to_string(), 3));
+    }
+
+    #[test]
+    fn phrase_arguments_read_quoted_strings() {
+        let d = tiny(ArgumentKind::Phrase);
+        assert!(d.parse_as("t \"quoted phrase\"", 2).is_some());
+        assert!(d.parse_as("t 'quoted phrase'", 2).is_some());
+        assert!(d.parse_as("t plain", 2).is_some());
+        assert_eq!(
+            d.parse_failure("t \"unterminated", 2),
+            ("Unclosed quoted string".to_string(), 15)
+        );
+        let (msg, cursor) = d.parse_failure("t \"bad\\escape\"", 2);
+        assert!(msg.contains("Invalid escape sequence '\\e'"), "{msg}");
+        assert_eq!(cursor, 7);
+    }
+
+    #[test]
+    fn word_arguments_end_at_the_unquoted_charset() {
+        let d = tiny(ArgumentKind::Word);
+        assert!(d.parse_as("t bad-name_1.2", 2).is_some());
+        assert!(d.parse_as("t bad!name", 2).is_none());
+        assert_eq!(
+            d.parse_failure("t bad!name", 2),
+            (
+                "Expected whitespace to end one argument, but found trailing data".to_string(),
+                5
+            )
+        );
+    }
+
+    #[test]
+    fn hex_color_arguments_read_hex_pairs() {
+        let d = tiny(ArgumentKind::HexColor);
+        assert!(d.parse_as("t ff0000", 2).is_some());
+        assert!(d.parse_as("t gggggg", 2).is_none());
+        assert_eq!(
+            d.parse_failure("t gggggg", 2),
+            ("Could not parse command: Error at index 0 in: \"gg\"".to_string(), 8)
+        );
+    }
+
+    #[test]
+    fn block_tag_predicates_check_tag_and_properties() {
+        let d = tiny(ArgumentKind::BlockPredicate);
+        assert!(d.parse_as("t #minecraft:logs[axis=y]", 4).is_some());
+        assert!(d.parse_as("t #minecraft:logs{}", 4).is_some());
+        assert!(d.parse_as("t #minecraft:logs[axis=y,]", 4).is_some());
+        assert_eq!(
+            d.parse_failure("t #nope", 4),
+            ("Unknown block tag 'minecraft:nope'".to_string(), 2)
+        );
+        let (msg, _) = d.parse_failure("t #minecraft:logs[axis]", 4);
+        assert!(msg.contains("Expected value for property 'axis' on block minecraft:"), "{msg}");
+        let (msg, _) = d.parse_failure("t #minecraft:logs[axis=y,axis=x]", 4);
+        assert!(msg.contains("Property 'axis' can only be set once for block minecraft:"), "{msg}");
+        let (msg, cursor) = d.parse_failure("t #minecraft:logs[", 4);
+        assert_eq!(msg, "Expected closing ] for block state properties");
+        assert_eq!(cursor, 18);
+    }
+
+    #[test]
+    fn inline_loot_values_are_decoded_at_parse_time() {
+        let predicate = tiny(ArgumentKind::LootPredicate);
+        assert!(predicate.parse_as("t {type:\"minecraft:random_chance\",chance:0.5}", 4).is_some());
+        assert!(predicate.parse_as("t {}", 4).is_none());
+        assert_eq!(
+            predicate.parse_failure("t {}", 4),
+            ("Failed to parse structure: No key type in MapLike[{}]".to_string(), 4)
+        );
+        let (msg, _) = predicate.parse_failure("t {type:\"minecraft:nope\"}", 4);
+        assert!(msg.contains("minecraft:loot_condition_type"), "{msg}");
+
+        let modifier = tiny(ArgumentKind::LootModifier);
+        assert!(modifier.parse_as("t {type:\"minecraft:set_count\",count:1}", 4).is_some());
+        assert!(modifier.parse_as("t {}", 4).is_none());
+        // The dispatch reads `type`, not the datapack-file `function` key.
+        assert!(modifier.parse_as("t {\"function\":\"minecraft:set_count\",count:1}", 4).is_none());
+        let (msg, _) = modifier.parse_failure("t {}", 4);
+        assert!(msg.starts_with("Failed to parse structure: Failed to parse either. First: No key type in MapLike[{}]"), "{msg}");
+    }
+
+    #[test]
+    fn inline_dialogs_check_type_and_title() {
+        let d = tiny(ArgumentKind::Dialog);
+        assert!(d.parse_as("t {type:\"notice\",title:\"hi\"}", 4).is_some());
+        assert!(d.parse_as("t {type:\"minecraft:nope\"}", 4).is_none());
+        let (msg, _) = d.parse_failure("t {type:\"minecraft:nope\"}", 4);
+        assert!(msg.contains("minecraft:dialog_type"), "{msg}");
+        assert_eq!(
+            d.parse_failure("t Bad", 4),
+            ("Failed to parse structure: Not a map: \"Bad\"".to_string(), 5)
+        );
+        assert!(d.parse_as("t foo:bar", 4).is_none());
+        let mut active = ParseRegistries::vanilla();
+        active.dialogs.insert("foo:bar".to_string());
+        d.set_parse_registries(active);
+        assert!(d.parse_as("t foo:bar", 4).is_some());
+    }
+
+    #[test]
+    fn inline_providers_are_decoded_at_parse_time() {
+        let d = tiny(ArgumentKind::ContextIntProvider);
+        assert!(d.parse_as("t {type:\"minecraft:constant\",value:3}", 4).is_some());
+        assert!(d.parse_as("t {min:1,max:5}", 4).is_none());
+        let (msg, _) = d.parse_failure("t {min:1,max:5}", 4);
+        assert!(msg.contains("No key type in MapLike"), "{msg}");
+        let (msg, _) = d.parse_failure("t {type:\"minecraft:uniform\",min_inclusive:1,max_inclusive:5}", 4);
+        assert!(msg.contains("No key max in MapLike"), "{msg}");
+        assert!(msg.contains("No key min in MapLike"), "{msg}");
+        let (msg, _) = d.parse_failure("t {type:\"minecraft:nope\"}", 4);
+        assert!(msg.contains("context_int_provider_type"), "{msg}");
+        let (msg, _) = d.parse_failure("t [1,2]", 4);
+        assert!(msg.contains("Not a map: [1,2]"), "{msg}");
+    }
+
+    #[test]
+    fn nbt_compounds_do_not_swallow_following_tokens() {
+        let d = tiny(ArgumentKind::NbtCompound);
+        assert!(d.parse_as("t {a:1}", 4).is_some());
+        assert!(d.parse_as("t {} extra", 4).is_none());
+        assert_eq!(
+            d.parse_failure("t {} extra", 4).1,
+            5
+        );
+        // The number detail is wrapped in single quotes, as vanilla words it.
+        assert_eq!(
+            d.parse_failure("t {a:300b}", 4),
+            (
+                "Failed to parse number 'Value out of range. Value:\"300\" Radix:10'".to_string(),
+                9
+            )
+        );
+    }
+
+    #[test]
+    fn identifiers_accept_an_empty_namespace() {
+        assert!(identifier_arg(":x", 0).is_ok());
+        assert_eq!(identifier_arg("minecraft::x", 3).unwrap_err().cursor, 3);
+        let d = Dispatcher::new();
+        assert_eq!(
+            d.parse_failure("attribute @s minecraft:air_drag_modifier modifier add :x x", 4),
+            ("Expected double".to_string(), 57)
+        );
+    }
+
+    #[test]
+    fn enum_words_fail_after_the_word() {
+        let d = tiny(ArgumentKind::Heightmap);
+        assert_eq!(d.parse_failure("t surface", 2), ("Invalid value 'surface'".to_string(), 9));
+        assert!(tiny(ArgumentKind::Heightmap).parse_as("t world_surface", 2).is_some());
+        let d = tiny(ArgumentKind::TemplateRotation);
+        assert_eq!(d.parse_failure("t clockwise", 2), ("Invalid value 'clockwise'".to_string(), 11));
+    }
+
+    #[test]
+    fn component_lists_join_element_errors_last_first() {
+        let (tag, _) = mc_nbt::snbt::parse_prefix("[1,2]").unwrap();
+        assert_eq!(
+            component_inner_error(&tag).unwrap(),
+            "Failed to parse either. First: Failed to parse either. First: Not a string; Second: Failed to parse either. First: Failed to parse either. First: Not a string; Second: Not a list: 2; Second: Not a map: 2; Failed to parse either. First: Failed to parse either. First: Not a string; Second: Not a list: 1; Second: Not a map: 1; List must have contents; Second: Not a map: [1,2]"
+        );
+    }
+
+    #[test]
+    fn block_tag_predicates_read_properties_before_the_close() {
+        let d = tiny(ArgumentKind::BlockPredicate);
+        let (msg, cursor) = d.parse_failure("t #minecraft:logs[ x", 4);
+        assert!(msg.contains("Expected value for property 'x' on block minecraft:"), "{msg}");
+        assert_eq!(cursor, 19);
+        let (msg, cursor) = d.parse_failure("t #minecraft:logs[axis=y x", 4);
+        assert_eq!(msg, "Expected closing ] for block state properties");
+        assert_eq!(cursor, 25);
+    }
+
+    #[test]
+    fn vec2_reads_local_coordinates_but_rotation_does_not() {
+        assert_eq!(two_coords("^ ^", false, "argument.pos2d.incomplete", true).unwrap(), 3);
+        let e = two_coords("^ ^", false, "argument.rotation.incomplete", false).unwrap_err();
+        assert_eq!(e.cursor, 0);
+    }
+
+    #[test]
+    fn failure_walk_reports_separator_cursors() {
+        let d = Dispatcher::new();
+        // A failed branch past the executable targets node resets the reader to
+        // the position of the location/destination argument.
+        assert_eq!(
+            d.parse_failure("teleport @s 0 64 0 ", 4),
+            ("Incorrect argument for command".to_string(), 12)
+        );
+        assert_eq!(
+            d.parse_failure("teleport @s 0 64 0  ", 4),
+            ("Incorrect argument for command".to_string(), 12)
+        );
+        assert_eq!(d.parse_failure("tp @s @s ", 4), ("Incorrect argument for command".to_string(), 6));
+        // One child only: no sibling fails after it, so the reader stays at the tail.
+        assert_eq!(
+            d.parse_failure("spectate @s @s ", 4),
+            ("Incorrect argument for command".to_string(), 14)
+        );
+        // A second separator makes the next argument's text empty.
+        let (msg, cursor) = d.parse_failure("execute facing entity @s  x", 4);
+        assert!(msg.contains("Invalid entity anchor position ''"), "{msg}");
+        assert_eq!(cursor, 25);
+        let (msg, cursor) = d.parse_failure("loot replace entity @s  x", 4);
+        assert!(msg.contains("Unknown slot ''"), "{msg}");
+        assert_eq!(cursor, 23);
+        let (msg, cursor) = d.parse_failure("scoreboard objectives add word  x", 4);
+        assert!(msg.contains("Unknown criterion ''"), "{msg}");
+        assert_eq!(cursor, 31);
+        assert_eq!(
+            d.parse_failure("execute align  x", 4),
+            ("Incorrect argument for command".to_string(), 15)
+        );
+        assert_eq!(
+            d.parse_failure("bossbar set minecraft:stone value 1  x", 4),
+            ("Incorrect argument for command".to_string(), 36)
+        );
+        assert_eq!(
+            d.parse_failure("defaultgamemode survival  x", 4),
+            ("Incorrect argument for command".to_string(), 25)
+        );
+        // A tab is no separator at the root.
+        assert_eq!(
+            d.parse_failure("time\tset 1", 4),
+            ("Unknown or incomplete command. See below for error".to_string(), 0)
+        );
+        assert_eq!(d.parse_failure("spreadplayers ^ ^ x", 4), ("Expected float".to_string(), 18));
+        assert_eq!(
+            d.parse_failure("particle minecraft:dust{", 4),
+            ("Expected literal \"".to_string(), 24)
+        );
+        assert_eq!(
+            d.parse_failure("loot replace entity @s container.0 fish {", 4),
+            ("Expected literal \"".to_string(), 41)
+        );
+        assert_eq!(
+            d.parse_failure("execute if function Foo:bar", 4),
+            (
+                "Expected whitespace to end one argument, but found trailing data".to_string(),
+                20
+            )
+        );
     }
 }

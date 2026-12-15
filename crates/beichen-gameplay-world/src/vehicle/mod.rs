@@ -642,6 +642,7 @@ pub fn vehicle_step_on(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     }
     let (feet, delta) = (e.feet_pos(), e.vel);
+    let entity_type_name = e.kind.type_name();
     let level = server.entity_level(eid);
     let on_pos = step_on::on_pos_legacy(feet);
     let state = server.level(level).world.block_state(on_pos);
@@ -654,6 +655,7 @@ pub fn vehicle_step_on(server: &mut beichen_state::ServerState, eid: i32) {
             living: false,
             player: false,
             warden: false,
+            entity_type_name,
             delta,
             position: feet,
             entity: eid,

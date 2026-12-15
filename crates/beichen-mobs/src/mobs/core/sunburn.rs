@@ -65,6 +65,7 @@ use super::*;
 /// `burnUndead` for tagged types, `Mob`).
 pub(crate) const BURN_IN_DAYLIGHT: &[&str] = &[
     "minecraft:zombie",
+    "minecraft:frostbite",
     "minecraft:zombie_villager",
     "minecraft:drowned",
     "minecraft:skeleton",

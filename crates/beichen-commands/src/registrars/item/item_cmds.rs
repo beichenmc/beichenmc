@@ -8,7 +8,7 @@
 //! `<slots>` is a `SlotSourceArgument` (inline SNBT or a named slot id, see `item_slots`).
 //! A `<modifier>` is an `item_modifier` id
 //! from the datapacks (command/item_modifier_library.rs) or the inline SNBT function form of
-//! `ResourceOrIdArgument.lootModifier` (registry id 54, `{function:…}`), run as a loot function
+//! `ResourceOrIdArgument.lootModifier` (registry id 54, `{type:…}`), run as a loot function
 //! (`ItemCommands.applyModifier`).
 //!
 //! Slot names come from `SlotRanges` (SlotRanges, slot ids via
@@ -22,9 +22,8 @@
 //! (`player.crafting.N` → `InventoryMenu.craftSlots`).
 //! `armor.body`/`saddle`/`horse.*`/`mob.inventory.*` parse for parity but
 //! have no backing slot on this port's `Player` (`getSlot` returns null →
-//! `commands.item.target.no_changed.known_item`), and entity targets are
-//! single players-only (`@s`/name) like every other entity argument in the
-//! port.
+//! `commands.item.target.no_changed.known_item`). Non-player targets expose
+//! equipment, villager inventories and container vehicle slots as applicable.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -262,6 +261,9 @@ pub(crate) fn slot_stack_of(server: &dyn CommandHost, eid: i32, slot: i32) -> Op
     if let Some(p) = server.players().players.get(&eid) {
         let eslot = player_slot(p, slot)?;
         return player_slot_get(server, eid, eslot);
+    }
+    if (0..54).contains(&slot) {
+        return vehicle_items(server, eid)?.get(slot as usize).cloned();
     }
     // `AbstractVillager.getSlot` (`AbstractVillager`): slots
     // 300-307 are the villager/wandering-trader `SimpleContainer(8)`
@@ -1045,7 +1047,7 @@ fn arg(name: &str, arg: ArgumentKind) -> NodeKind {
 }
 
 /// `ResourceOrIdArgument.lootModifier` (`ResourceOrIdArgument.createGrammar`, ResourceOrIdArgument):
-/// an `item_modifier` id, or the inline SNBT function form (`{function:…}`), which may hold spaces.
+/// an `item_modifier` id, or the inline SNBT function form (`{type:…}`), which may hold spaces.
 fn modifier_kind() -> ArgumentKind {
     ArgumentKind::LootModifier
 }
@@ -1097,15 +1099,14 @@ pub(crate) fn roll_container_loot(server: &mut dyn CommandHost, level: LevelId, 
     }
 }
 
-/// [`roll_container_loot`] for the block targets of one command (`/item … block <pos>`,
-/// `/execute if items block <pos>`, `/loot … block <pos>`).
-pub(crate) fn roll_container_loot_targets(ctx: &mut CommandCtx, targets: &[Target]) {
-    for &target in targets {
-        if let Target::Block(level, pos) = target {
-            if let Some(kind) = block_container(&*ctx.server, level, pos) {
-                roll_container_loot(ctx.server, level, pos, kind);
-            }
-        }
+/// Only container vehicles expose inventory slots. The slice length is
+/// authoritative (five for hopper carts, 27 for chest carts and boats).
+pub(crate) fn vehicle_items(server: &dyn CommandHost, eid: i32) -> Option<&[ItemStack]> {
+    use beichen_player::entity::store::EntData;
+    match &server.entity_of(eid)?.data {
+        EntData::Minecart(cart) if cart.is_container() => Some(&cart.items),
+        EntData::Boat(boat) if boat.is_chest() => Some(&boat.items),
+        _ => None,
     }
 }
 
@@ -1181,10 +1182,10 @@ pub(crate) fn item_stack_extent(text: &str) -> Result<usize, (&'static str, Vec<
     at += 1;
     let mut seen: Vec<i32> = Vec::new();
     while at < text.len() && bytes[at] != b']' {
+        // The loop is entered on the first non-`]` character (a space included), and the
+        // component type is read there: `[ ]` reads the empty type `minecraft:` at the `]`,
+        // it is not an empty component list.
         at = skip_spaces(text, at);
-        if bytes.get(at) == Some(&b']') {
-            break;
-        }
         let removed = bytes.get(at) == Some(&b'!');
         if removed {
             at += 1;
@@ -1197,7 +1198,9 @@ pub(crate) fn item_stack_extent(text: &str) -> Result<usize, (&'static str, Vec<
             return Err(("arguments.item.component.unknown", vec![name], name_at));
         };
         if seen.contains(&component) {
-            return Err(("arguments.item.component.repeated", vec![name], name_at));
+            // Suggestions still use the reader position after the name.
+            // Only the syntax exception discards this offset.
+            return Err(("arguments.item.component.repeated", vec![name], name_at + name_len));
         }
         seen.push(component);
         at = skip_spaces(text, name_at + name_len);
@@ -1290,6 +1293,26 @@ pub(crate) fn set_one_entity_slot(server: &mut dyn CommandHost, pid: i32, slot: 
     true
 }
 
+/// Inline commands use `type` in 26.4, not the `function` key accepted
+/// by older datapack files. Apply the same rule to every sequence member.
+pub(crate) fn inline_modifier(value: &mut serde_json::Value) -> Result<mc_loot::LootFunction, String> {
+    fn single(v: &mut serde_json::Value) -> Result<mc_loot::LootFunction, String> {
+        if let Some(map) = v.as_object_mut() {
+            if !map.contains_key("type") {
+                return Err("No key type in modifier".into());
+            }
+            map.remove("function");
+        }
+        mc_loot::parse_item_modifier(v).map_err(|e| e.to_string())
+    }
+    if let Some(values) = value.as_array_mut() {
+        let functions = values.iter_mut().map(single).collect::<Result<Vec<_>, _>>()?;
+        Ok(mc_loot::LootFunction::Sequence { functions, conditions: Vec::new() })
+    } else {
+        single(value)
+    }
+}
+
 /// `ResourceOrIdArgument.Result.parse` for a `<modifier>` operand: the registry element for an id,
 /// or the inline SNBT value decoded as a loot function.
 fn resolve_modifier(ctx: &CommandCtx, raw: &str) -> Result<std::sync::Arc<mc_loot::LootFunction>, String> {
@@ -1306,19 +1329,8 @@ fn resolve_modifier(ctx: &CommandCtx, raw: &str) -> Result<std::sync::Arc<mc_loo
         crate::lang_msg("argument.resource_or_id.failed_to_parse", &[&msg.to_string()])
     };
     // `ResourceOrIdArgument.OPS` is `NbtOps`, so the inline value is SNBT; the function codec then reads it as JSON.
-    // `LootItemFunctions.DIRECT_CODEC` (26.3; the same decode set as the 26.2 ROOT_CODEC) is `either(TYPED, INLINE)`:
-    // a typed function, or an SNBT list of them, which is `SequenceFunction.INLINE_CODEC` (no condition,
-    // SequenceFunction). Any other value fails the decode.
     let tag = mc_nbt::snbt::parse(raw).map_err(|e| failed(&e))?;
-    let json = match &tag {
-        mc_nbt::Tag::Compound(_) => mc_nbt::nbt_to_json(&tag),
-        mc_nbt::Tag::List(_) => serde_json::json!({
-            "function": "minecraft:sequence",
-            "functions": mc_nbt::nbt_to_json(&tag),
-        }),
-        _ => return Err(failed(&format!("expected compound tag, got {}", tag.type_name()))),
-    };
-    mc_loot::parse_item_modifier(&json).map(std::sync::Arc::new).map_err(|e| failed(&e))
+    inline_modifier(&mut mc_nbt::nbt_to_json(&tag)).map(std::sync::Arc::new).map_err(|e| failed(&e))
 }
 
 /// `serverPlayer.containerMenu.broadcastChanges()` in this port's terms.
@@ -1453,7 +1465,24 @@ mod display_name_tests {
     }
 
     #[test]
-    fn item_stack_extent_allows_whitespace_only_brackets() {
-        assert_eq!(item_stack_extent("minecraft:stone[ ]").unwrap(), "minecraft:stone[ ]".len());
+    fn item_stack_extent_stops_after_the_repeated_name() {
+        for text in ["minecraft:stone[damage=5,damage=6]", "minecraft:stone[damage=5,!damage]"] {
+            let err = item_stack_extent(text).unwrap_err();
+            assert_eq!(err.0, "arguments.item.component.repeated");
+            assert_eq!(err.1, vec!["minecraft:damage".to_string()]);
+            assert_eq!(err.2, text.rfind("damage").unwrap() + "damage".len());
+        }
+    }
+
+    #[test]
+    fn item_stack_extent_rejects_whitespace_only_brackets() {
+        // `[ ]` enters the component loop on the space and reads the empty component
+        // type at the `]`: unknown component `minecraft:` at the bracket's end.
+        let err = item_stack_extent("minecraft:stone[ ]").unwrap_err();
+        assert_eq!(err.0, "arguments.item.component.unknown");
+        assert_eq!(err.1, vec!["minecraft:".to_string()]);
+        assert_eq!(err.2, "minecraft:stone[ ]".len() - 1);
+        // The truly empty list reads no component at all.
+        assert_eq!(item_stack_extent("minecraft:stone[]").unwrap(), "minecraft:stone[]".len());
     }
 }

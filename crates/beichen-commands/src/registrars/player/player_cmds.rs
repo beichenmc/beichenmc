@@ -15,7 +15,10 @@
 //! entity variants already exist).
 
 use crate::selectors;
-use crate::{float_in, lang_msg, resource_at, time_at, time_at_min, ArgumentKind, CommandCtx, Dispatcher, NodeKind};
+use crate::{
+    float_in, lang_msg, resource_at, time_at, time_at_min, ArgumentKind, CommandCtx, Dispatcher,
+    NodeKind,
+};
 use beichen_player::conn::ConnExt;
 use mc_protocol::packets::play_clientbound_ui as up;
 use mc_protocol::text::Text;
@@ -158,12 +161,13 @@ pub fn register(d: &mut Dispatcher) {
         Ok(())
     });
 
-    // /effect give <targets:EntityArgument.entities()> <effect:Resource(mob_effect)>
+    // /effect give <targets:EntityArgument.entities()> <effect:ResourceOrTag(mob_effect)>
     //   [<seconds:IntegerRange 1..=1000000> [<amplifier:IntegerRange 0..=255> [<hideParticles:Bool>]]]
     // — vanilla `EffectCommands.give` (`EffectCommands`).
-    // The `effect` argument is `minecraft:resource` with the
-    // `minecraft:mob_effect` registry, so the client completes
-    // `effect give Bot1 minecraft:` itself; the ranges make the
+    // 26.4's `effect` argument is `minecraft:resource_or_tag` with the
+    // `minecraft:mob_effect` registry (`vEffect`): one effect id, or a
+    // `#tag` naming a whole set, so the client completes
+    // `effect give Bot1 minecraft:` (and `#`) itself; the ranges make the
     // tree reject out-of-range values like vanilla does.
     let effect = d.literal("effect");
     d.require(effect, 2); // EffectCommands
@@ -177,7 +181,7 @@ pub fn register(d: &mut Dispatcher) {
         eff_give_p,
         NodeKind::Argument {
             name: "effect".into(),
-            arg: ArgumentKind::Resource { registry: "minecraft:mob_effect" },
+            arg: ArgumentKind::ResourceOrTag { registry: "minecraft:mob_effect" },
         },
         2,
     );
@@ -246,16 +250,25 @@ pub fn register(d: &mut Dispatcher) {
     });
     let eff_clear_e = d.child(
         eff_clear_p,
-        NodeKind::Argument { name: "effect".into(), arg: ArgumentKind::Resource { registry: "minecraft:mob_effect" } },
+        NodeKind::Argument {
+            name: "effect".into(),
+            arg: ArgumentKind::ResourceOrTag { registry: "minecraft:mob_effect" },
+        },
         2,
     );
     d.on(eff_clear_e, 2, |ctx| {
         let args = ctx.parsed.args.clone();
-        // The `effect` argument's registry lookup is a parse error, before the targets resolve.
-        let effect = resource_at(ctx, 1, "minecraft:mob_effect", |id| effect_registry_id(id).is_some())?;
-        let id = effect_registry_id(&effect).ok_or_else(|| lang_msg("commands.effect.clear.specific.failed", &[]))?;
+        // `EffectCommands.clear` (`EffectCommands`): the targets resolve first
+        // (`EntityArgument.getEntities`), then the effect set
+        // (`EffectCommands.getMobEffect`, a `ResourceOrTag` — its unknown id/tag
+        // is the parse error the tree already raised). An empty set is
+        // `commands.effect.no_effects`, thrown before anything is removed.
         let targets = effect_targets(ctx, &args[0])?;
-        clear_specific_effect(ctx, &targets, &args[1], id)
+        let effects = effect_set_at(ctx, 1)?;
+        if effects.is_empty() {
+            return Err(lang_msg("commands.effect.no_effects", &[]));
+        }
+        clear_specific_effect(ctx, &targets, &effects)
     });
 
     // /gamerule <rule> [<value>] — `GameRuleCommand.register` (`GameRuleCommand`) and `buildRuleArguments`
@@ -263,7 +276,23 @@ pub fn register(d: &mut Dispatcher) {
     // spellings), each with the bare query and a `value` of the rule's type: a bool, or an integer in the rule's bounds.
     let gr = d.literal("gamerule");
     d.require(gr, 2); // GameRuleCommand
+    // `GameRules.registerInteger("max_minecart_speed", …, 8, 1, 1000,
+    // FeatureFlagSet.of(FeatureFlags.MINECART_IMPROVEMENTS))` (`GameRules`): the rule exists only
+    // when that experiment is enabled, and this port's active feature set is `DEFAULT_FLAGS =
+    // VANILLA_SET` — the sole enabled feature announced is `minecraft:vanilla`
+    // (`UpdateEnabledFeatures`). Vanilla's `GameRuleCommand.buildRuleArguments` therefore builds
+    // no literal for it on a default world, in either spelling; do the same HERE, at registration,
+    // so it is absent from the wire tree, parsing and suggestions alike — never filtered downstream
+    // (`beichen_world::gamerules::VANILLA_RULES` still lists it: the storage registry is wider than
+    // the live rule set, and `load_file`/`to_nbt` already gate its persistence on the live map).
+    // The gated names live in one place (`beichen_world::gamerules::EXPERIMENT_GATED_RULES`),
+    // which the command-report projection in `command_tree_parity` consults as well. If
+    // experiment enabling is ever wired through, this skip is the one site that must become
+    // feature-driven.
     for &(rule, ty) in beichen_world::gamerules::VANILLA_RULES {
+        if beichen_world::gamerules::is_experiment_gated(rule) {
+            continue;
+        }
         let (min, max) = rule_int_bounds(rule);
         for name in [rule.to_string(), format!("minecraft:{rule}")] {
             let node = d.child(gr, NodeKind::Literal(name), 2);
@@ -931,12 +960,12 @@ fn sample_weather(ctx: &mut CommandCtx, input: i32, range: (i32, i32)) -> i32 {
 /// Living entity's active effects (`LivingEntity.activeEffects`): a player's
 /// or a mob's effect map. `None` for a non-living entity, which
 /// `EffectCommands` skips (`EffectCommands`, `instanceof LivingEntity`).
-fn living_effects(server: &dyn CommandHost, eid: i32) -> Option<EffectMap> {
+fn living_effects(server: &dyn CommandHost, eid: i32) -> Option<&EffectMap> {
     if let Some(p) = server.players().players.get(&eid) {
-        return Some(p.effects.clone());
+        return Some(&p.effects);
     }
     match &server.entity_of(eid)?.data {
-        EntData::Mob(mob) => Some(mob.living.effects.clone()),
+        EntData::Mob(mob) => Some(&mob.living.effects),
         _ => None,
     }
 }
@@ -993,38 +1022,43 @@ fn clear_all_effects(ctx: &mut CommandCtx, targets: &[i32]) -> Result<(), String
 }
 
 /// `EffectCommands.clear <targets> <effect>` (`EffectCommands`,
-/// `clearEffect`): `LivingEntity.removeEffect(effect)` per living target.
-/// Zero counting targets is `commands.effect.clear.specific.failed`.
-fn clear_specific_effect(ctx: &mut CommandCtx, targets: &[i32], effect_text: &str, id: u16) -> Result<(), String> {
+/// `clearEffect`): `LivingEntity.removeEffect(effect)` for every effect in
+/// the set per living target (`EffectCommands.removeEffects`); a non-living
+/// target is tracked at zero, like every other target.
+fn clear_specific_effect(
+    ctx: &mut CommandCtx,
+    targets: &[i32],
+    effects: &[&'static mc_rules::effects::MobEffect],
+) -> Result<(), String> {
     if targets.is_empty() {
         return Err(lang_msg("argument.entity.notfound.entity", &[]));
     }
     let mut response = ResponseTracker::new();
     for &t in targets {
-        if living_effects(ctx.server, t).is_none() {
-            continue;
+        let mut removed = 0;
+        if living_effects(ctx.server, t).is_some() {
+            for &def in effects {
+                removed += remove_living_effect(ctx.server, t, def.id) as i32;
+            }
         }
-        response.track(t, remove_living_effect(ctx.server, t, id) as i32);
+        response.track(t, removed);
     }
-    if response.count(ElementType::NonZero) == 0 {
-        return Err(lang_msg("commands.effect.clear.specific.failed", &[]));
-    }
-    let effect = effect_name(&effect_text);
     let server: &dyn CommandHost = &*ctx.server;
+    if response.count(ElementType::NonZero) == 0 {
+        return Err(response.dispatch(
+            ElementType::Any,
+            |e, _| Text::translatable_with("commands.effect.clear.specific.failed.single",
+                vec![crate::entity_display_name(server, *e)]),
+            |n, _| Text::translatable_with("commands.effect.clear.specific.failed.multiple",
+                vec![Text::literal(n.to_string())]),
+        ).to_plain());
+    }
     let message = response.dispatch(
         ElementType::NonZero,
-        |e, _| {
-            Text::translatable_with(
-                "commands.effect.clear.specific.success.single",
-                vec![effect.clone(), crate::entity_display_name(server, *e)],
-            )
-        },
-        |n, _| {
-            Text::translatable_with(
-                "commands.effect.clear.specific.success.multiple",
-                vec![effect.clone(), Text::literal(n.to_string())],
-            )
-        },
+        |e, total| Text::translatable_with("commands.effect.clear.specific.success.single",
+            vec![Text::literal(total.to_string()), crate::entity_display_name(server, *e)]),
+        |n, total| Text::translatable_with("commands.effect.clear.specific.success.multiple",
+            vec![Text::literal(total.to_string()), Text::literal(n.to_string())]),
     );
     // `return tracker.sendFeedback(...)` (EffectCommands): tracked removals.
     ctx.result = Some((true, response.total_value()));
@@ -1047,77 +1081,84 @@ fn compute_duration_in_ticks(seconds: Option<i32>, instant: bool) -> i32 {
 
 /// `/effect give` body — args: [target, effect, seconds?, amplifier?,
 /// hideParticles?]. `EffectCommands.giveEffect` (`EffectCommands`):
-/// each living target's `LivingEntity.addEffect` result is tracked. A new effect
-/// is stored; an active one changes only through `MobEffectInstance.update`
-/// (`LivingEntity`), so re-giving a weaker or identical effect counts as zero.
-/// Zero counting targets is `commands.effect.give.failed`.
+/// every effect in the set is applied to each living target
+/// (`EffectCommands.addEffects`), and the per-target count of
+/// `LivingEntity.addEffect` successes is tracked (a non-living target
+/// tracks zero). A new effect is stored; an active one changes only
+/// through `MobEffectInstance.update` (`LivingEntity`), so re-giving a
+/// weaker or identical effect counts as zero for that effect. An empty
+/// set is `commands.effect.no_effects`; zero counting targets is
+/// `commands.effect.give.failed` naming the requested set size.
 fn effect_give(ctx: &mut CommandCtx, args: &[String]) -> Result<(), String> {
     // `EffectCommands.giveEffect` takes `EntityArgument.entities()` and applies
     // to every resolved `LivingEntity` (`EffectCommands`), so a
-    // selector or a mob name works like a player name.
-    // The `effect` argument is a `ResourceArgument` over `Registries.MOB_EFFECT`: an unknown
-    // id is a PARSE error (`argument.resource.not_found`), raised before the targets resolve.
-    let id = resource_at(ctx, 1, "minecraft:mob_effect", |id| mc_rules::effects::MobEffect::from_name(id).is_some())?;
-    let def = mc_rules::effects::MobEffect::from_name(&id).ok_or_else(|| lang_msg("commands.effect.give.failed", &[]))?;
+    // selector or a mob name works like a player name. The targets resolve
+    // before the effect set (`EffectCommands`); an unknown id/tag was
+    // already the parse error.
     let targets = effect_targets(ctx, &args[0])?;
     if targets.is_empty() {
         // `EntityArgument.getEntities` → `NO_ENTITIES_FOUND` (`EntityArgument`).
         return Err(lang_msg("argument.entity.notfound.entity", &[]));
     }
+    let effects = effect_set_at(ctx, 1)?;
+    if effects.is_empty() {
+        return Err(lang_msg("commands.effect.no_effects", &[]));
+    }
     // `EffectCommands.giveEffect` (EffectCommands): `infinite` is seconds -1; the duration is
-    // `computeDurationInTicks` (EffectCommands, [`compute_duration_in_ticks`]).
-    let instant = def.is_instantaneous();
+    // `computeDurationInTicks` (EffectCommands, [`compute_duration_in_ticks`]) per effect.
     let seconds = match args.get(2).map(String::as_str) {
         Some("infinite") => Some(-1),
         Some(s) => Some(s.parse::<i32>().map_err(|_| "bad seconds".to_string())?),
         None => None,
     };
-    let duration = compute_duration_in_ticks(seconds, instant);
     let amplifier: i32 = args.get(3).map(|s| s.parse().map_err(|_| "bad amplifier".to_string())).transpose()?.unwrap_or(0);
     // `hideParticles`: `particles = !hide` (EffectCommands). The instance is the 5-argument
     // constructor (`ambient = false`, `visible = particles`, and `showIcon = visible`, MobEffectInstance).
     let hide: bool = args.get(4).map(|s| s.eq_ignore_ascii_case("true")).unwrap_or(false);
-    let inst = MobEffectInstance::with_details(def, duration, amplifier.clamp(0, 255), false, !hide, !hide);
     let mut response = ResponseTracker::new();
     for &t in &targets {
-        let Some(active) = living_effects(ctx.server, t) else { continue };
-        let next = match active.get(&inst.effect) {
-            None => Some(inst.clone()),
-            Some(current) => {
-                let mut updated = current.clone();
-                let changed = updated.update(&inst);
-                changed.then_some(updated)
-            }
-        };
-        match next {
-            Some(next) => {
+        let mut applied = 0;
+        for &def in &effects {
+            let duration = compute_duration_in_ticks(seconds, def.is_instantaneous());
+            let inst = MobEffectInstance::with_details(def, duration, amplifier.clamp(0, 255), false, !hide, !hide);
+            let Some(active) = living_effects(ctx.server, t) else { break };
+            let next = match active.get(&inst.effect) {
+                None => Some(inst),
+                Some(current) => {
+                    let mut updated = current.clone();
+                    let changed = updated.update(&inst);
+                    changed.then_some(updated)
+                }
+            };
+            if let Some(next) = next {
                 // `livingEntity.addEffect(...)` returns `changed` (`LivingEntity`), and the command
                 // reports that boolean (`EffectCommands`): a refused effect counts as a failure.
-                let applied = ctx.server.apply_effect_to(t, next);
-                response.track(t, if applied { 1 } else { 0 });
+                if ctx.server.apply_effect_to(t, next) {
+                    applied += 1;
+                }
             }
-            None => response.track(t, 0),
         }
+        response.track(t, applied);
     }
-    if response.count(ElementType::NonZero) == 0 {
-        return Err(lang_msg("commands.effect.give.failed", &[]));
-    }
-    let effect_text = effect_name(&id);
     let server: &dyn CommandHost = &*ctx.server;
+    if response.count(ElementType::NonZero) == 0 {
+        // Failure reports the number of requested effects (the set size);
+        // success counts actual applications.
+        let requested = effects.len().to_string();
+        return Err(response.dispatch(
+            ElementType::Any,
+            |e, _| Text::translatable_with("commands.effect.give.failed.single",
+                vec![Text::literal(requested.clone()), crate::entity_display_name(server, *e)]),
+            |n, _| Text::translatable_with("commands.effect.give.failed.multiple",
+                vec![Text::literal(requested.clone()), Text::literal(n.to_string())]),
+        ).to_plain());
+    }
     let message = response.dispatch(
         ElementType::NonZero,
-        |e, _| {
-            Text::translatable_with(
-                "commands.effect.give.success.single",
-                vec![effect_text.clone(), crate::entity_display_name(server, *e)],
-            )
-        },
-        |n, _| {
-            Text::translatable_with(
-                "commands.effect.give.success.multiple",
-                vec![effect_text.clone(), Text::literal(n.to_string())],
-            )
-        },
+        |e, total| Text::translatable_with("commands.effect.give.success.single",
+            vec![Text::literal(total.to_string()), crate::entity_display_name(server, *e)]),
+        |n, total| Text::translatable_with("commands.effect.give.success.multiple",
+            vec![Text::literal(total.to_string()), Text::literal(n.to_string())]),
     );
     // `return tracker.sendFeedback(...)` (EffectCommands): tracked successes.
     ctx.result = Some((true, response.total_value()));
@@ -1132,18 +1173,40 @@ fn effect_targets(ctx: &mut CommandCtx, raw: &str) -> Result<Vec<i32>, String> {
     crate::entities_arg(ctx, raw)
 }
 
-/// `MobEffect.getDisplayName()` (`MobEffect`): `Component.translatable(getDescriptionId())`, the
-/// `effect.<namespace>.<path>` key (`Util.makeDescriptionId`), rendered in the reader's language.
-fn effect_name(id: &str) -> Text {
-    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
-    Text::translatable(format!("effect.{namespace}.{path}"))
-}
-
-/// Mob-effect registry id (entry id; the `minecraft:mob_effect` static
-/// registry order, dense u16 — `MobEffect.STREAM_CODEC` holder writes
-/// `id + 1`, so callers must NOT pre-add the bias).
-fn effect_registry_id(name: &str) -> Option<u16> {
-    mc_data::registry::protocol_id("minecraft:mob_effect", name).map(|i| i as u16)
+/// The `effect` argument's set (`EffectCommands.getMobEffect`,
+/// `ResourceOrTagArgument.getResourceOrTag` over `Registries.MOB_EFFECT`):
+/// one effect for a plain id, or every member of a `#tag` in tag order
+/// (`ResourceOrTagArgument.Result.unwrap` — the single holder, or the
+/// tag's `HolderSet.Named`). An unknown element is
+/// `argument.resource.not_found` and an unknown tag
+/// `argument.resource_tag.not_found`, both at the identifier's end — the
+/// parse errors the tree raises first; the handler repeats them so a set
+/// is never resolved loosely. Tag members with no loaded effect are
+/// dropped (a holder set only binds registered holders), so a known but
+/// empty tag resolves to the empty set the caller rejects with
+/// `commands.effect.no_effects`.
+fn effect_set_at(ctx: &CommandCtx, at: usize) -> Result<Vec<&'static mc_rules::effects::MobEffect>, String> {
+    if let Some(tag) = ctx.parsed.args[at].strip_prefix('#') {
+        let tag_id = namespaced(tag);
+        let members = mc_data::tags::get("minecraft:mob_effect", &tag_id).ok_or_else(|| {
+            crate::parse_error(
+                ctx,
+                ctx.arg_start(at) + 1 + tag.len(),
+                "argument.resource_tag.not_found",
+                &[&tag_id, "minecraft:mob_effect"],
+            )
+        })?;
+        return Ok(members
+            .iter()
+            .filter_map(|&id| mc_data::registry::entry_name("minecraft:mob_effect", id))
+            .filter_map(mc_rules::effects::MobEffect::from_name)
+            .collect());
+    }
+    let id = resource_at(ctx, at, "minecraft:mob_effect", |id| {
+        mc_rules::effects::MobEffect::from_name(id).is_some()
+    })?;
+    let def = mc_rules::effects::MobEffect::from_name(&id).expect("validated mob effect");
+    Ok(vec![def])
 }
 
 /// `/xp add` body — args: [target, amount, unit?]. `levels` adds whole
@@ -1393,7 +1456,6 @@ fn rule_int_bounds(rule: &str) -> (Option<i32>, Option<i32>) {
     match rule {
         "fire_spread_radius_around_player" => (Some(-1), None),
         "max_block_modifications" => (Some(1), None),
-        "max_minecart_speed" => (Some(1), Some(1000)),
         "max_snow_accumulation_height" => (Some(0), Some(8)),
         "max_command_forks" | "max_command_sequence_length" | "max_entity_cramming" | "players_nether_portal_creative_delay"
         | "players_nether_portal_default_delay" | "players_sleeping_percentage" | "random_tick_speed" | "respawn_radius" => {

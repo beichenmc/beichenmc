@@ -453,10 +453,6 @@ function loadBaseline(path) {
       '#  - plhide-hidden roots (help, me, version): the production PL-Hide policy removes them from the wire\n' +
         '#    tree (plugins/plhide, the deployed Pl-Hide-Free/config.yml), while\n' +
         '#    dispatch still answers them; a plhide decision, not a commands one.',
-      '#  - gamerule/max_minecart_speed: the rule sits behind the disabled `minecart_improvements` feature flag\n' +
-        '#    (gated behind `minecart_improvements`), so vanilla omits it from `/gamerule`;\n' +
-        '#    filtering the literal belongs to the world-side rule table (crates/beichen-world/src/gamerules.rs),\n' +
-        '#    not to this slice — known gap, tracked here so the count cannot drift unnoticed.',
       '#  - suggest "random value 1..2 ": the oracle world already holds the `minecraft:blocks/oak_leaves`\n' +
         '#    random sequence (created by an earlier seeded run); a fresh world has none, and `suggest` never\n' +
         '#    creates one (`RandomSequences.getOrCreate` only runs on dispatch). Data, not a code difference.',

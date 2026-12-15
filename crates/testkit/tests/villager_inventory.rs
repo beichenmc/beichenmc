@@ -35,7 +35,7 @@ fn villager_and_drop(profession: &str, item: &str, count: i32) -> (TestServer, F
     srv.tp(N, 12.5, 201.0, 12.5);
     c.sync(&mut srv, 4);
     let out = srv.cmd(&format!(
-        "summon minecraft:villager 2 201 0 {{VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
+        "summon minecraft:villager 2 201 0 {{CanPickUpLoot:1b,VillagerData:{{type:\"minecraft:plains\",profession:\"{profession}\",level:1}},Xp:1}}"
     ));
     assert!(out.contains("Summoned"), "summon failed: {out}");
     // An item with no `Item` is discarded on load (`ItemEntity`); the test sets the stack it wants below.
@@ -104,6 +104,23 @@ fn a_librarian_leaves_bone_meal_it_did_not_request() {
     srv.tick_n(60);
     assert_eq!(in_villager(&srv, "minecraft:bone_meal"), 0, "bone meal is outside the librarian's set");
     assert_eq!(on_the_ground(&srv, "minecraft:bone_meal"), 1, "the bone meal stays on the ground");
+}
+
+#[test]
+fn command_villagers_without_pickup_permission_leave_bread_on_the_ground() {
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 12.5, 201.0, 12.5);
+    c.sync(&mut srv, 4);
+    for (x, nbt) in [(2, ""), (6, " {}"), (10, " {CanPickUpLoot:0b}")] {
+        assert!(srv.cmd(&format!("summon minecraft:villager {x} 201 0{nbt}")).contains("Summoned"));
+        assert!(srv.cmd(&format!(
+            "summon minecraft:item {x} 201 0 {{Item:{{id:\"minecraft:bread\",count:3}},Motion:[0.0,0.0,0.0]}}"
+        )).contains("Summoned"));
+    }
+    srv.tick_n(20);
+    assert_eq!(on_the_ground(&srv, "minecraft:bread"), 3);
 }
 
 #[test]
@@ -333,7 +350,7 @@ fn a_villager_picks_up_bread_from_the_ground_and_breeds_at_12_food_points() {
     }
     for x in [4, 6] {
         let out = srv.cmd(&format!(
-            "summon minecraft:villager {x} 201 3 {{FoodLevel:0,VillagerData:{{type:\"minecraft:plains\",profession:\"minecraft:none\",level:1}}}}"
+            "summon minecraft:villager {x} 201 3 {{CanPickUpLoot:1b,FoodLevel:0,VillagerData:{{type:\"minecraft:plains\",profession:\"minecraft:none\",level:1}}}}"
         ));
         assert!(out.contains("Summoned"), "summon failed: {out}");
     }

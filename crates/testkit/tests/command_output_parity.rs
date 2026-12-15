@@ -6,7 +6,7 @@
 //! Every case here was wrong before this slice: `/summon` printed
 //! "Summoned pig (eid 9)" instead of `commands.summon.success` ("Summoned new
 //! Pig"), `/effect give` printed "Gave speed to A4" instead of
-//! `commands.effect.give.success.single` ("Applied effect Speed to A4"), and
+//! `commands.effect.give.success.single` ("Applied 1 effect(s) to A4"), and
 //! the `/effect clear` family printed ad-hoc text instead of its four keys.
 
 use beichen_testkit::{FakeClient, TestServer};
@@ -49,7 +49,7 @@ fn effect_give_uses_its_success_keys() {
     let mut srv = boot();
     assert_eq!(
         srv.cmd(&format!("effect give {N} speed 10")),
-        format!("Applied effect Speed to {N}")
+        format!("Applied 1 effect(s) to {N}")
     );
     // A selector resolving to one entity is still the SINGLE form, with that
     // entity's display name (`EffectCommands` branches on
@@ -57,7 +57,7 @@ fn effect_give_uses_its_success_keys() {
     srv.cmd("summon minecraft:pig 0.5 201 2.5");
     assert_eq!(
         srv.cmd("effect give @e[type=pig] speed 10"),
-        "Applied effect Speed to Pig"
+        "Applied 1 effect(s) to Pig"
     );
     // 26.3 counts `LivingEntity.addEffect` (`EffectCommands`). A pig that
     // already has `speed 10` changes nothing (`MobEffectInstance.update` returns
@@ -66,12 +66,24 @@ fn effect_give_uses_its_success_keys() {
     srv.cmd("summon minecraft:pig 0.5 201 3.5");
     assert_eq!(
         srv.cmd("effect give @e[type=pig] speed 10"),
-        "Applied effect Speed to Pig"
+        "Applied 1 effect(s) to Pig"
     );
     // Two fresh targets for a new effect take the multiple form, which reports the count.
     assert_eq!(
         srv.cmd("effect give @e[type=pig] strength 10"),
-        "Applied effect Strength to 2 targets"
+        "Applied 2 effect(s) to 2 targets"
+    );
+    assert_eq!(
+        srv.cmd("effect give @e[type=pig] strength 10"),
+        "Unable to apply 1 effect(s) (2 targets are either immune to effects, or have something stronger)"
+    );
+    assert_eq!(
+        srv.cmd("effect clear @e[type=pig] strength"),
+        "Removed 2 effect(s) from 2 targets"
+    );
+    assert_eq!(
+        srv.cmd("effect clear @e[type=pig] strength"),
+        "2 targets don't have the requested effect(s)"
     );
 }
 
@@ -94,11 +106,11 @@ fn effect_clear_uses_its_success_and_failure_keys() {
     srv.cmd(&format!("effect give {N} speed 10"));
     assert_eq!(
         srv.cmd(&format!("effect clear {N} speed")),
-        format!("Removed effect Speed from {N}")
+        format!("Removed 1 effect(s) from {N}")
     );
     assert_eq!(
         srv.cmd(&format!("effect clear {N} speed")),
-        "Target doesn't have the requested effect"
+        format!("{N} doesn't have the requested effect(s)")
     );
 }
 

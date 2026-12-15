@@ -115,8 +115,7 @@ pub fn use_campfire(server: &mut beichen_state::ServerState, eid: i32, hand: u8,
     if let Some(tag) = server.level(level).world.block_entity(pos).cloned() {
         crate::blocks::broadcast_block_entity(server, level, pos, tag);
     }
-    // `player.awardStat(INTERACT_WITH_CAMPFIRE)` (`CampfireBlock`) is a
-    // `minecraft:custom` counter this port does not keep yet.
+    crate::statistics::award(server, eid, "minecraft:interact_with_campfire");
     crate::items::consume_one(server, eid, hand);
     InteractionResult::SuccessServer
 }

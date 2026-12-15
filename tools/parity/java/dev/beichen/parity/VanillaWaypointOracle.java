@@ -157,13 +157,27 @@ public final class VanillaWaypointOracle {
             sent.add(new String[] {waypoint.id().left().orElseThrow().toString(), ByteBufUtil.hexDump(buf)});
         }
 
-        /** The attribute flush of LivingEntity. */
+        /** The attribute flush of LivingEntity. Vanilla iterates the dirty hash set, whose order is
+         *  identity-hash based and varies between JVM runs (Track/Untrack pairs flip on a few generated
+         *  cases per rerun), so the harness pins transmit-before-receive — the same order the probe and
+         *  the server's tick_player use. */
         void flushAttributes() {
             Set<AttributeInstance> changed = getAttributes().getAttributesToUpdate();
-            for (AttributeInstance instance : changed) {
+            var ordered = new ArrayList<>(changed);
+            ordered.sort(Comparator.comparingInt(
+                    (AttributeInstance instance) -> rank(instance.getAttribute().unwrapKey().orElseThrow().identifier().toString()))
+                    .thenComparing(instance -> instance.getAttribute().unwrapKey().orElseThrow().identifier().toString()));
+            for (AttributeInstance instance : ordered) {
                 onAttributeUpdated(instance.getAttribute());
             }
             changed.clear();
+        }
+
+        private static int rank(String attribute) {
+            if (attribute.equals("minecraft:waypoint_transmit_range")) {
+                return 0;
+            }
+            return attribute.equals("minecraft:waypoint_receive_range") ? 1 : 2;
         }
 
         void setFirstTick(boolean value) {
