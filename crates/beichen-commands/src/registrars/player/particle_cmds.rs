@@ -372,6 +372,7 @@ pub fn register(d: &mut Dispatcher) {
         send(ctx, Call { pos: at, delta: (0.0, 0.0, 0.0), speed: 0.0, count: 0, force: false, viewers: None })
     });
     let delta = d.child(pos, NodeKind::Argument { name: "delta".into(), arg: ArgumentKind::Vec3 }, OP);
+    d.wire_raw(delta, "minecraft:vec3", vec![0]);
     let speed = d.child(delta, NodeKind::Argument { name: "speed".into(), arg: ArgumentKind::FloatMin { min: 0.0 } }, OP);
     let count = d.child(
         speed,

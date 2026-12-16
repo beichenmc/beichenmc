@@ -1377,17 +1377,22 @@ pub enum StringArgumentKind {
 }
 
 /// Typed argument "properties" for the parser ids we use
-/// (`ArgumentTypeInfos` registration order →
-/// `mc_data::registry::protocol_id("minecraft:command_argument_type", …)`;
-/// registry ids verified against `registries.json`: brigadier:bool 0,
-/// brigadier:float 1, brigadier:double 2, brigadier:integer 3,
-/// brigadier:long 4, brigadier:string 5, minecraft:entity 6,
-/// minecraft:game_profile 7, minecraft:block_pos 8, minecraft:vec3 10,
-/// minecraft:item_stack 14, minecraft:message 20, minecraft:resource_location
-/// 36, minecraft:time 43).
+/// (`mc_data::registry::protocol_id("minecraft:command_argument_type", …)`;
+/// 26.4 registry ids): `minecraft:bool` 4, `minecraft:integer` 24,
+/// `minecraft:long` 29, `minecraft:float` 15, `minecraft:double` 11,
+/// `minecraft:word` 62, `minecraft:quoted_string` 42,
+/// `minecraft:greedy_string` 20, `minecraft:entity` 12,
+/// `minecraft:game_profile` 18, `minecraft:block_pos` 1,
+/// `minecraft:vec3` 61, `minecraft:item_stack` 28, `minecraft:message` 33,
+/// `minecraft:resource_location` 44, `minecraft:time` 58.
 ///
 /// The `Raw` fallback carries the registry id verbatim so graphs can use
-/// parsers we have not modeled.
+/// parsers we have not modeled. Context-key-set parsers
+/// (`minecraft:context_float_provider` 7, `minecraft:context_int_provider` 8,
+/// `minecraft:loot_modifier` 30, `minecraft:loot_predicate` 31,
+/// `minecraft:loot_table` 32, `minecraft:slot_source` 50), `minecraft:vec2`
+/// (60), and the uncentered `minecraft:vec3` form are represented as `Raw`
+/// with their exact property bytes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandArgument {
     /// `brigadier:bool` — no properties.
@@ -1409,7 +1414,9 @@ pub enum CommandArgument {
     GameProfile,
     /// `minecraft:block_pos` — singleton.
     BlockPos,
-    /// `minecraft:vec3` — singleton.
+    /// `minecraft:vec3` — one boolean center-corrected flag. This unit variant
+    /// is the centered form (`true`); the uncentered form
+    /// (`/particle … delta`) is `Raw { id: 61, bytes: vec![0] }`.
     Vec3,
     /// `minecraft:item_stack` — singleton.
     ItemStack,
@@ -1420,8 +1427,10 @@ pub enum CommandArgument {
     /// `minecraft:time` — i32 minimum.
     Time { min: i32 },
     /// Any other registered parser: `command_argument_type` registry id +
-    /// verbatim property bytes (`ArgumentTypeInfo.serializeToNetwork`
-    /// output). `id` must be ≥ 0.
+    /// verbatim property bytes. `id` must be ≥ 0. This also carries the
+    /// one-byte vector flags (`minecraft:vec2` 60 centered is `vec![1]`,
+    /// uncentered `vec![0]`) and the exact `VarInt` `context_key_set` bytes of
+    /// the context providers (7/8), loot parsers (30/31/32) and slot source (50).
     Raw { id: i32, bytes: Vec<u8> },
 }
 
@@ -1455,11 +1464,11 @@ impl CommandArgument {
             CommandArgument::Bool
             | CommandArgument::GameProfile
             | CommandArgument::BlockPos
-            | CommandArgument::Vec3
             | CommandArgument::ItemStack
             | CommandArgument::Message
             | CommandArgument::ResourceLocation
             | CommandArgument::String(_) => {}
+            CommandArgument::Vec3 => true.encode(out),
             CommandArgument::Integer { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
             CommandArgument::Long { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
             CommandArgument::Float { min, max } => write_number_flags(out, *min, *max, |v, o| v.encode(o)),
@@ -1661,6 +1670,15 @@ fn read_number_flags<T>(r: &mut &[u8], get: impl Fn(&mut &[u8]) -> Result<T, Dec
     Ok((min, max))
 }
 
+/// Decode one `VarInt` and return its exact wire bytes so `CommandArgument::Raw`
+/// re-encodes the context id byte-for-byte.
+fn read_raw_varint(r: &mut &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let before = *r;
+    let _ = VarInt::decode(r)?;
+    let consumed = before.len() - r.len();
+    Ok(before[..consumed].to_vec())
+}
+
 /// 26.4 `command_argument_type` registry ids (`0..=62`, alphabetical).
 fn decode_argument_properties(id: i32, r: &mut &[u8]) -> Result<CommandArgument, DecodeError> {
     Ok(match id {
@@ -1689,6 +1707,10 @@ fn decode_argument_properties(id: i32, r: &mut &[u8]) -> Result<CommandArgument,
             let (min, max) = read_number_flags(r, |s| i64::decode(s))?;
             CommandArgument::Long { min, max }
         }
+        7 | 8 | 30 | 31 | 32 | 50 => {
+            // One `VarInt` `minecraft:context_key_set` id; preserve wire bytes.
+            CommandArgument::Raw { id, bytes: read_raw_varint(r)? }
+        }
         33 => CommandArgument::Message,
         41 => {
             // `minecraft:pattern` (`PatternStringArgument`): utf8 pattern + optional Text message.
@@ -1714,12 +1736,25 @@ fn decode_argument_properties(id: i32, r: &mut &[u8]) -> Result<CommandArgument,
             let (min, _max) = read_number_flags(r, |s| i32::decode(s))?;
             CommandArgument::Time { min: min.unwrap_or(0) }
         }
-        61 => CommandArgument::Vec3,
+        60 => {
+            // `minecraft:vec2`: one boolean center-corrected flag.
+            let center_corrected = bool::decode(r)? as u8;
+            CommandArgument::Raw { id, bytes: vec![center_corrected] }
+        }
+        61 => {
+            // `minecraft:vec3`: one boolean center-corrected flag; only the
+            // centered form has a typed variant.
+            if bool::decode(r)? {
+                CommandArgument::Vec3
+            } else {
+                CommandArgument::Raw { id, bytes: vec![0] }
+            }
+        }
         62 => CommandArgument::String(StringArgumentKind::SingleWord),
         // Singleton argument types (empty property body).
-        0 | 2 | 3 | 5 | 6 | 7 | 8 | 9 | 10 | 13 | 14 | 16 | 17 | 19 | 21 | 22 | 23 | 25 | 26
-        | 27 | 30 | 31 | 32 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 47 | 49 | 50 | 51 | 52 | 53
-        | 54 | 55 | 56 | 57 | 59 | 60 => CommandArgument::Raw { id, bytes: Vec::new() },
+        0 | 2 | 3 | 5 | 6 | 9 | 10 | 13 | 14 | 16 | 17 | 19 | 21 | 22 | 23 | 25 | 26
+        | 27 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 47 | 49 | 51 | 52 | 53
+        | 54 | 55 | 56 | 57 | 59 => CommandArgument::Raw { id, bytes: Vec::new() },
         other => {
             return Err(DecodeError::Other(format!(
                 "unmodelled command_argument_type id {other}"
@@ -3288,7 +3323,7 @@ mod tests {
     }
 
     /// Regression: parsers modelled as `CommandArgument::Raw` (`item_slot`
-    /// id 34, `gamemode` id 42, `score_holder` id 31, `resource` id 46 …)
+    /// id 26, `gamemode` id 19, `resource` id 43, `score_holder` id 48 …)
     /// sit between ordinary nodes in a real `ClientboundCommandsPacket`
     /// (e.g. the op-level `/item` + `/gamemode` trees). Their property
     /// bodies must be consumed exactly — the old catch-all took the rest of
@@ -3332,6 +3367,78 @@ mod tests {
             root_index: 0,
         };
         round_trip(&p);
+    }
+
+    /// Hand-built wire graph with argument nodes back to back and a custom
+    /// suggestion at the very end of the frame. The body of each argument must
+    /// end exactly before the next node's flags byte, `vec3` must use its
+    /// boolean flag (centered typed, uncentered raw), `vec2` and the
+    /// context-key-set parsers must consume their one-byte/VarInt payloads,
+    /// and the non-canonical context VarInt bytes must survive a decode/encode
+    /// round-trip. A missed or extra property byte desyncs the next node (or
+    /// the trailing suggestion) and fails the decode/assertions.
+    #[test]
+    fn commands_adjacent_nodes_and_trailing_suggestion_wire() {
+        let wire: Vec<u8> = vec![
+            6, // entry count
+            // 0: root -> [1]
+            0x00, 1, 1,
+            // 1: argument "pos" (vec3, centered) -> [2]
+            0x02, 1, 2, 3, b'p', b'o', b's', 61, 1,
+            // 2: argument "from" (vec2, centered) -> [3]
+            0x02, 1, 3, 4, b'f', b'r', b'o', b'm', 60, 1,
+            // 3: argument "ctx" (context_float_provider, context 6 encoded as
+            // a non-canonical two-byte VarInt) -> [4]
+            0x02, 1, 4, 3, b'c', b't', b'x', 7, 0x86, 0x00,
+            // 4: argument "delta" (uncentered vec3) -> [5]
+            0x02, 1, 5, 5, b'd', b'e', b'l', b't', b'a', 61, 0,
+            // 5: argument "target" (loot_table context 11) + trailing suggestion
+            0x12, 0, 6, b't', b'a', b'r', b'g', b'e', b't', 32, 11, 0,
+            // root index
+            0,
+        ];
+        let mut slice = &wire[..];
+        let decoded = Commands::decode(&mut slice).unwrap();
+        assert!(slice.is_empty(), "trailing bytes after commands graph");
+
+        let expected = Commands {
+            entries: vec![
+                CommandNode::root(vec![1]),
+                CommandNode::argument("pos", CommandArgument::Vec3, vec![2], false),
+                CommandNode::argument(
+                    "from",
+                    CommandArgument::Raw { id: 60, bytes: vec![1] },
+                    vec![3],
+                    false,
+                ),
+                CommandNode::argument(
+                    "ctx",
+                    CommandArgument::Raw { id: 7, bytes: vec![0x86, 0x00] },
+                    vec![4],
+                    false,
+                ),
+                CommandNode::argument(
+                    "delta",
+                    CommandArgument::Raw { id: 61, bytes: vec![0] },
+                    vec![5],
+                    false,
+                ),
+                CommandNode {
+                    redirect: None,
+                    executable: false,
+                    restricted: false,
+                    children: vec![],
+                    stub: CommandNodeStub::Argument {
+                        name: "target".into(),
+                        properties: CommandArgument::Raw { id: 32, bytes: vec![11] },
+                        suggestion: Some(Identifier::vanilla("ask_server")),
+                    },
+                },
+            ],
+            root_index: 0,
+        };
+        assert_eq!(decoded, expected);
+        assert_eq!(encode_to_vec(&decoded), wire);
     }
 
     #[test]

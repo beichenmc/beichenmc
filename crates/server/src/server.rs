@@ -6908,7 +6908,16 @@ impl Server {
         //    followed by a re-pair `spawn_entity` burst the oracle never sends.
         let dirty = std::mem::take(&mut self.0.players.tracker.dirty);
         let viewer_dirty = std::mem::take(&mut self.0.players.tracker.viewer_dirty);
-        if !dirty.is_empty() || !viewer_dirty.is_empty() {
+        // Copy positional viewer dirties into reusable scratch, then clear the
+        // set in place. Unlike `mem::take` on the set itself, this keeps both
+        // allocations across movement-heavy ticks.
+        let mut viewer_pos_dirty = std::mem::take(&mut self.0.players.entity_sync.viewer_pos_scratch);
+        viewer_pos_dirty.clear();
+        if !self.0.players.tracker.viewer_pos_dirty.is_empty() {
+            viewer_pos_dirty.extend(self.0.players.tracker.viewer_pos_dirty.iter().copied());
+            self.0.players.tracker.viewer_pos_dirty.clear();
+        }
+        if !dirty.is_empty() || !viewer_dirty.is_empty() || !viewer_pos_dirty.is_empty() {
             let threshold = self.play_threshold();
             // Entity-moved: re-evaluate the moved entity against viewers. Use the spatial player grid when a
             // batch of entities/players moved (>= 4) to avoid O(dirty * P) full scans.
@@ -6939,7 +6948,22 @@ impl Server {
                     }
                 }
             }
+            // Same-chunk positional moves cannot change chunk visibility, but
+            // can cross the exact continuous tracking-distance boundary. Use
+            // the direct spatial pass for every such viewer (modest bursts and
+            // high-count batches alike): it reads the reverse-seen index plus
+            // `NearbyEntities`/player spatial candidates and never pays the
+            // O(E) `snapshot_tracked` rebuild reserved for chunk-visibility
+            // changes above. The sets are disjoint by construction; the contains
+            // guard also covers direct `viewer_dirty` insertion on restore paths.
+            for &cid in &viewer_pos_dirty {
+                if !viewer_dirty.contains(&cid) {
+                    self.reeval_viewer_entities_direct(cid, &dirty, threshold);
+                }
+            }
         }
+        viewer_pos_dirty.clear();
+        self.0.players.entity_sync.viewer_pos_scratch = viewer_pos_dirty;
 
         // 2) sendChanges — but only for due entities. `send_changes` itself
         //    gates on `tick_count % update_interval == 0`, so passing every
@@ -7791,8 +7815,12 @@ impl Server {
         changes.clear();
 
         // Pre-query `EntityStore`'s always-maintained 32-block grid around `vp`
-        // (needs `&mut EntityStore` to flush any dirty positions first).
-        let mut nearby_non_players: Vec<i32> = Vec::new();
+        // (needs `&mut EntityStore` to flush any dirty positions first). The
+        // candidate vector is reused across viewers and ticks: positional moves
+        // reach this pass on ordinary sub-chunk movement, so a fresh Vec here
+        // would be per-player per-tick allocation churn.
+        let mut nearby_non_players = std::mem::take(&mut self.0.players.entity_sync.nearby_scratch);
+        nearby_non_players.clear();
         if view_blocks > 0.0 {
             let r = view_blocks + 16.0;
             let query_box = mc_data::math::Aabb::new(
@@ -7812,6 +7840,8 @@ impl Server {
             let players = &self.0.players.players;
             let Some(viewer) = players.get(&cid) else {
                 self.0.players.tracker.changes = changes;
+                nearby_non_players.clear();
+                self.0.players.entity_sync.nearby_scratch = nearby_non_players;
                 return;
             };
             let levels = &self.0.worlds.levels;
@@ -7909,17 +7939,37 @@ impl Server {
                         changes.push(crate::entity::Change { id: eid, add: true });
                     }
                 };
-                for eid in nearby_non_players {
+                for &eid in &nearby_non_players {
                     check_add(eid);
                 }
-                for (&other_pid, other_p) in players {
-                    if other_p.level == viewer_level {
-                        check_add(other_pid);
+                // Player subjects are not in `EntityStore`. When the entity
+                // batch already built the player grid this tick (the common
+                // many-movers case), query only cells overlapping this viewer's
+                // tracking box instead of scanning the whole player table per
+                // viewer. A small one-off burst keeps the linear scan: it is
+                // cheaper than building an O(P) grid for one or two movers.
+                if sync.player_grid_built {
+                    if let Some((cx0, cx1, cz0, cz1)) = crate::entity_sync::cell_range(vp, view_blocks) {
+                        for cx in cx0..=cx1 {
+                            for cz in cz0..=cz1 {
+                                for &pidx in sync.player_grid.cell(viewer_level, cx, cz) {
+                                    check_add(sync.player_snaps[pidx as usize].cid);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (&other_pid, other_p) in players {
+                        if other_p.level == viewer_level {
+                            check_add(other_pid);
+                        }
                     }
                 }
             }
         }
 
+        nearby_non_players.clear();
+        self.0.players.entity_sync.nearby_scratch = nearby_non_players;
         self.apply_viewer_changes(cid, &changes, threshold);
         self.0.players.tracker.changes = changes;
     }
@@ -8385,9 +8435,11 @@ impl Server {
     }
 
     /// Movement-path tracking update (`W4`): always marks the moved player as a
-    /// dirty entity, and only marks `viewer_dirty` when the player actually crossed
-    /// a chunk boundary (avoiding a full 8,100-entity `snapshot_tracked` rebuild on
-    /// sub-chunk movement ticks).
+    /// dirty entity. A chunk crossing needs the full viewer pass (newly visible
+    /// chunks can pair entities at any distance inside the view), while a
+    /// same-chunk horizontal move still needs the exact continuous-distance
+    /// term re-evaluated. The latter uses the direct spatial pass, so sub-chunk
+    /// movement never rebuilds the whole-tracker `snapshot_tracked` index.
     pub fn check_move_tracking(&mut self, id: i32, old_pos: Vec3, new_pos: Vec3) {
         let _prof_chunk_cross = crate::movement_profile::Guard::new(crate::movement_profile::CHUNK_CROSS);
         if old_pos == new_pos {
@@ -8400,6 +8452,8 @@ impl Server {
         let new_cz = new_pos.z.floor() as i32 >> 4;
         if old_cx != new_cx || old_cz != new_cz {
             self.0.players.tracker.mark_viewer_dirty(id);
+        } else if old_pos.x != new_pos.x || old_pos.z != new_pos.z {
+            self.0.players.tracker.mark_viewer_pos_dirty(id);
         }
     }
 

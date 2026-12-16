@@ -783,10 +783,16 @@ pub struct EntityTracker {
     /// eids whose viewers must be re-evaluated (entity crossed a chunk
     /// boundary, or a viewer did, or join/leave).
     pub dirty: FxHashSet<i32>,
-    /// Player eids whose viewer must be re-evaluated against every
-    /// entity (a viewer crossed a chunk boundary or (re)joined —
-    /// `ChunkMap.updatePlayers(moved)`).
+    /// Player eids whose viewer must be fully re-evaluated against every
+    /// entity (a viewer crossed a chunk boundary, received newly tracked
+    /// chunks, or (re)joined — `ChunkMap.updatePlayers(moved)`).
     pub viewer_dirty: FxHashSet<i32>,
+    /// Player eids whose continuous XZ position changed inside their current
+    /// chunk. Chunk visibility cannot change on such a move, but the exact
+    /// horizontal distance term of `can_track` can cross a tracking boundary,
+    /// so these viewers receive the direct spatial re-evaluation without a
+    /// whole-tracker snapshot.
+    pub viewer_pos_dirty: FxHashSet<i32>,
     /// Entities whose rider chain changed (a mount, a dismount, a record insert): `entity_sync_tick` recomputes their
     /// `rider_range` before the next pass reads it.
     pub riders_dirty: FxHashSet<i32>,
@@ -804,6 +810,7 @@ impl Default for EntityTracker {
             tracked: FxHashMap::default(),
             dirty: FxHashSet::default(),
             viewer_dirty: FxHashSet::default(),
+            viewer_pos_dirty: FxHashSet::default(),
             riders_dirty: FxHashSet::default(),
             next_recheck: 0,
             snaps: Vec::new(),
@@ -826,7 +833,18 @@ impl EntityTracker {
     /// against every tracked entity (`ChunkMap.updatePlayers(moved)`) —
     /// O(E), not O(P·E).
     pub fn mark_viewer_dirty(&mut self, eid: i32) {
+        self.viewer_pos_dirty.remove(&eid);
         self.viewer_dirty.insert(eid);
+    }
+
+    /// Mark a VIEWER (player) as continuously moved inside the same chunk:
+    /// re-evaluate the exact distance term against nearby entities, without
+    /// the chunk-visibility pass a full [`Self::mark_viewer_dirty`] implies.
+    /// A full dirty mark already covers the positional move.
+    pub fn mark_viewer_pos_dirty(&mut self, eid: i32) {
+        if !self.viewer_dirty.contains(&eid) {
+            self.viewer_pos_dirty.insert(eid);
+        }
     }
 
     /// A rider chain changed around `eid` (see [`EntityTracker::riders_dirty`]).

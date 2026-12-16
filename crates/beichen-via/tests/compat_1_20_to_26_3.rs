@@ -2316,3 +2316,233 @@ fn playtest_778_merchant_offers_two_offers_with_p4_round_trip_via_769() {
         "two-offer MerchantOffers (bookshelf, then P4 with cost_b + stored enchantments) round-trips 778 -> 769 -> 778 byte-for-byte"
     );
 }
+#[test]
+fn layer8_264_command_context_vector_properties_downgrade_rewrite_and_upgrade() {
+    let maps = require_via_mappings!();
+
+    let specs: [(&str, &str); 10] = [
+        ("v2", "minecraft:vec2"),
+        ("v3", "minecraft:vec3"),
+        ("cf", "minecraft:context_float_provider"),
+        ("ci", "minecraft:context_int_provider"),
+        ("mod", "minecraft:loot_modifier"),
+        ("pred", "minecraft:loot_predicate"),
+        ("tbl", "minecraft:loot_table"),
+        ("slot", "minecraft:slot_source"),
+        ("t", "minecraft:time"),
+        ("ent", "minecraft:entity"),
+    ];
+
+    fn encode_tree<F>(specs: &[(&str, &str)], arg: F) -> Vec<u8>
+    where
+        F: Fn(usize) -> (i32, Vec<u8>, Option<Vec<u8>>),
+    {
+        let n = specs.len() as i32;
+        let mut out = Vec::new();
+        write_varint(&mut out, 1 + n * 2);
+        out.push(0x00);
+        write_varint(&mut out, n);
+        for i in 0..n {
+            write_varint(&mut out, 1 + i * 2);
+        }
+        for (i, (lit, _)) in specs.iter().enumerate() {
+            out.push(0x01);
+            write_varint(&mut out, 1);
+            write_varint(&mut out, 2 + i as i32 * 2);
+            write_str(&mut out, lit);
+            let (parser_id, mut props, suggestion) = arg(i);
+            let mut flags = 0x02 | 0x04;
+            if suggestion.is_some() {
+                flags |= 0x10;
+            }
+            out.push(flags);
+            write_varint(&mut out, 0);
+            write_str(&mut out, &format!("{lit}_arg"));
+            write_varint(&mut out, parser_id);
+            out.append(&mut props);
+            if let Some(s) = suggestion {
+                out.extend_from_slice(&s);
+            }
+        }
+        write_varint(&mut out, 0); // root index
+        out
+    }
+
+    let pid = |ver: ProtocolVersion, name: &str| -> i32 {
+        maps.registry_id_by_name(RegistryKind::CommandArgumentType, ver, name)
+            .unwrap_or_else(|| panic!("missing command argument parser {name} in {ver}"))
+    };
+
+    let build_264_actual = || {
+        encode_tree(&specs, |i| {
+            let name = specs[i].1;
+            let mut props = Vec::new();
+            match name {
+                "minecraft:vec2" => write_bool(&mut props, true),
+                "minecraft:vec3" => write_bool(&mut props, false),
+                "minecraft:context_float_provider" => write_varint(&mut props, 7),
+                "minecraft:context_int_provider" => write_varint(&mut props, 8),
+                "minecraft:loot_modifier" => write_varint(&mut props, 4),
+                "minecraft:loot_predicate" => write_varint(&mut props, 3),
+                "minecraft:loot_table" => write_varint(&mut props, 11),
+                "minecraft:slot_source" => write_varint(&mut props, 5),
+                "minecraft:time" => {
+                    props.push(0x03);
+                    1i32.encode(&mut props);
+                    10i32.encode(&mut props);
+                }
+                "minecraft:entity" => props.push(0x01),
+                other => panic!("unexpected parser {other}"),
+            }
+            let suggestion = (i == 7).then(|| {
+                let mut s = Vec::new();
+                write_varint(&mut s, 2);
+                s
+            });
+            (pid(ProtocolVersion::V26_4, name), props, suggestion)
+        })
+    };
+
+    let build_263 = || {
+        encode_tree(&specs, |i| {
+            let name = specs[i].1;
+            let mut props = Vec::new();
+            match name {
+                "minecraft:time" => 1i32.encode(&mut props),
+                "minecraft:entity" => props.push(0x01),
+                _ => {}
+            }
+            let suggestion = (i == 7).then(|| {
+                let mut s = Vec::new();
+                write_str(&mut s, "minecraft:summonable_entities");
+                s
+            });
+            (pid(ProtocolVersion::V26_3, name), props, suggestion)
+        })
+    };
+
+    let build_120 = || {
+        encode_tree(&specs, |i| {
+            let name = specs[i].1;
+            let mut props = Vec::new();
+            let parser_id = match name {
+                "minecraft:vec2" | "minecraft:vec3" | "minecraft:time" | "minecraft:entity" => {
+                    pid(ProtocolVersion::V1_20, name)
+                }
+                _ => {
+                    write_varint(&mut props, 0); // brigadier:string SINGLE_WORD fallback
+                    pid(ProtocolVersion::V1_20, "brigadier:string")
+                }
+            };
+            if name == "minecraft:time" {
+                1i32.encode(&mut props);
+            } else if name == "minecraft:entity" {
+                props.push(0x01);
+            }
+            let suggestion = (i == 7).then(|| {
+                let mut s = Vec::new();
+                write_str(&mut s, "minecraft:summonable_entities");
+                s
+            });
+            (parser_id, props, suggestion)
+        })
+    };
+
+    let build_264_defaults = || {
+        encode_tree(&specs, |i| {
+            let name = specs[i].1;
+            let mut props = Vec::new();
+            match name {
+                "minecraft:vec2" | "minecraft:vec3" => write_bool(&mut props, true),
+                "minecraft:context_float_provider"
+                | "minecraft:context_int_provider" => write_varint(&mut props, 6),
+                "minecraft:loot_modifier" => write_varint(&mut props, 4),
+                "minecraft:loot_predicate" => write_varint(&mut props, 3),
+                "minecraft:loot_table" => write_varint(&mut props, 2),
+                "minecraft:slot_source" => write_varint(&mut props, 5),
+                "minecraft:time" => {
+                    props.push(0x01);
+                    1i32.encode(&mut props);
+                }
+                "minecraft:entity" => props.push(0x01),
+                other => panic!("unexpected parser {other}"),
+            }
+            let suggestion = (i == 7).then(|| {
+                let mut s = Vec::new();
+                write_varint(&mut s, 2);
+                s
+            });
+            (pid(ProtocolVersion::V26_4, name), props, suggestion)
+        })
+    };
+
+    let body_264 = build_264_actual();
+    let body_263 = build_263();
+    let body_120 = build_120();
+    let body_264_defaults = build_264_defaults();
+
+    let mut out = Vec::new();
+    translate_commands(
+        &mut body_264.as_slice(),
+        &mut out,
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V26_4,
+    )
+    .expect("26.4 -> 26.4 commands");
+    assert_eq!(
+        out, body_264,
+        "26.4 -> 26.4 must preserve vector flags, context-key VarInts and suggestions byte-for-byte"
+    );
+
+    let mut out = Vec::new();
+    translate_commands(
+        &mut body_264.as_slice(),
+        &mut out,
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V26_3,
+    )
+    .expect("26.4 -> 26.3 commands");
+    assert_eq!(
+        out, body_263,
+        "26.4 -> 26.3 must strip 26.4-only parser properties while keeping mixed nodes aligned"
+    );
+
+    let mut out = Vec::new();
+    translate_commands(
+        &mut body_264.as_slice(),
+        &mut out,
+        ProtocolVersion::V26_4,
+        ProtocolVersion::V1_20,
+    )
+    .expect("26.4 -> 1.20 commands");
+    assert_eq!(
+        out, body_120,
+        "26.4 -> 1.20 must consume properties even when degrading missing parsers to brigadier:string"
+    );
+
+    let mut out = Vec::new();
+    translate_commands(
+        &mut body_263.as_slice(),
+        &mut out,
+        ProtocolVersion::V26_3,
+        ProtocolVersion::V26_4,
+    )
+    .expect("26.3 -> 26.4 commands");
+    assert_eq!(
+        out, body_264_defaults,
+        "26.3 -> 26.4 must synthesize safe 26.4 parser property defaults"
+    );
+
+    assert_eq!(
+        rewrite_commands_tree(&body_264, ProtocolVersion::V26_4, |_| true, &[])
+            .expect("26.4 rewrite"),
+        body_264,
+        "26.4 rewrite must preserve every mixed-node parser property and node boundary"
+    );
+    assert_eq!(
+        rewrite_commands_tree(&body_263, ProtocolVersion::V26_3, |_| true, &[])
+            .expect("26.3 rewrite"),
+        body_263,
+        "26.3 rewrite must keep stripped mixed nodes aligned"
+    );
+}

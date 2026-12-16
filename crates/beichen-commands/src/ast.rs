@@ -408,6 +408,22 @@ fn arg_id(name: &str) -> i32 {
         .unwrap_or_else(|| panic!("missing command_argument_type {name}"))
 }
 
+/// A `CommandArgument::Raw` with the `command_argument_type` registry id of
+/// `parser` and explicit property `bytes`.
+pub(crate) fn raw_argument(parser: &str, bytes: Vec<u8>) -> CommandArgument {
+    CommandArgument::Raw { id: arg_id(parser), bytes }
+}
+
+/// The wire `VarInt` property body of a `minecraft:context_key_set` entry
+/// (`context_*_provider`, `loot_table`, `slot_source` argument parsers).
+pub(crate) fn context_key_set_bytes(entry: &str) -> Vec<u8> {
+    let id = mc_data::registry::protocol_id("minecraft:context_key_set", entry)
+        .unwrap_or_else(|| panic!("missing context_key_set {entry}"));
+    let mut bytes = Vec::new();
+    mc_protocol::VarInt(id).encode(&mut bytes);
+    bytes
+}
+
 impl ArgumentKind {
     pub(crate) fn wire(&self) -> CommandArgument {
         use mc_protocol::packets::play_clientbound_ui::StringArgumentKind;
@@ -466,7 +482,10 @@ impl ArgumentKind {
             ArgumentKind::Objective => CommandArgument::Raw { id: arg_id("minecraft:objective"), bytes: Vec::new() },
             ArgumentKind::NbtPath => CommandArgument::Raw { id: arg_id("minecraft:nbt_path"), bytes: Vec::new() },
             ArgumentKind::LootPredicate => {
-                CommandArgument::Raw { id: arg_id("minecraft:loot_predicate"), bytes: Vec::new() }
+                CommandArgument::Raw {
+                    id: arg_id("minecraft:loot_predicate"),
+                    bytes: context_key_set_bytes("minecraft:command_predicate"),
+                }
             }
             ArgumentKind::LootTable => CommandArgument::Raw { id: arg_id("minecraft:loot_table"), bytes: Vec::new() },
             ArgumentKind::Dialog => CommandArgument::Raw { id: arg_id("minecraft:dialog"), bytes: Vec::new() },
@@ -497,7 +516,10 @@ impl ArgumentKind {
             ArgumentKind::Component => CommandArgument::Raw { id: arg_id("minecraft:component"), bytes: Vec::new() },
             ArgumentKind::Style => CommandArgument::Raw { id: arg_id("minecraft:style"), bytes: Vec::new() },
             ArgumentKind::LootModifier => {
-                CommandArgument::Raw { id: arg_id("minecraft:loot_modifier"), bytes: Vec::new() }
+                CommandArgument::Raw {
+                    id: arg_id("minecraft:loot_modifier"),
+                    bytes: context_key_set_bytes("minecraft:command_modifier"),
+                }
             }
             ArgumentKind::ContextFloatProvider => {
                 CommandArgument::Raw { id: arg_id("minecraft:context_float_provider"), bytes: Vec::new() }
@@ -506,13 +528,18 @@ impl ArgumentKind {
                 CommandArgument::Raw { id: arg_id("minecraft:context_int_provider"), bytes: Vec::new() }
             }
             ArgumentKind::SlotSource => {
-                CommandArgument::Raw { id: arg_id("minecraft:slot_source"), bytes: Vec::new() }
+                CommandArgument::Raw {
+                    id: arg_id("minecraft:slot_source"),
+                    bytes: context_key_set_bytes("minecraft:command_slot_source"),
+                }
             }
             ArgumentKind::DoubleRange { min, max } => CommandArgument::Double { min: *min, max: *max },
             ArgumentKind::FloatMin { min } => CommandArgument::Float { min: Some(*min), max: None },
             ArgumentKind::FloatBounded { min, max } => CommandArgument::Float { min: Some(*min), max: Some(*max) },
             ArgumentKind::Time { min } => CommandArgument::Time { min: *min },
-            ArgumentKind::Vec2 => CommandArgument::Raw { id: arg_id("minecraft:vec2"), bytes: Vec::new() },
+            ArgumentKind::Vec2 => {
+                CommandArgument::Raw { id: arg_id("minecraft:vec2"), bytes: vec![1] }
+            }
             ArgumentKind::ColumnPos => CommandArgument::Raw { id: arg_id("minecraft:column_pos"), bytes: Vec::new() },
             ArgumentKind::Team => CommandArgument::Raw { id: arg_id("minecraft:team"), bytes: Vec::new() },
             ArgumentKind::TeamColor => CommandArgument::Raw { id: arg_id("minecraft:team_color"), bytes: Vec::new() },
@@ -569,6 +596,10 @@ pub struct Node {
     /// way each vanilla `ArgumentType.listSuggestions` does; declaration sites set it where vanilla attaches a
     /// per-command provider (`BossBarCommands.SUGGEST_BOSS_BAR` and friends).
     pub suggest: Option<crate::suggest::Values>,
+    /// Per-node wire argument override (`ArgumentKind::wire` otherwise). Used
+    /// when the parser's property body depends on the registration context:
+    /// the `context_key_set` ids, `loot_table` source, or uncentered `vec3`.
+    pub(crate) wire: Option<CommandArgument>,
 }
 
 /// A parsed command line: literal path + captured argument values.

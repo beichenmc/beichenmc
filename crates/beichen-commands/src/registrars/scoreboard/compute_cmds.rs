@@ -28,6 +28,17 @@ pub(crate) enum Source {
     Entity { at: usize },
 }
 
+impl Source {
+    /// The `minecraft:context_key_set` entry the provider argument carries.
+    fn context_key_set(self) -> &'static str {
+        match self {
+            Source::Default => "minecraft:command_compute_default",
+            Source::Block { .. } => "minecraft:command_compute_position",
+            Source::Entity { .. } => "minecraft:command_compute_entity",
+        }
+    }
+}
+
 /// A `float` / `integer` leaf: its source and the argument index of its provider.
 #[derive(Clone, Copy)]
 struct Leaf {
@@ -63,8 +74,10 @@ fn arg(name: &str, arg: ArgumentKind) -> NodeKind {
 /// `float <provider> [scale]` and `integer <provider>` under one source
 /// (`ComputeCommand` `addContextSources` / `computeAsFloat` / `computeAsInt`).
 fn register_leaves(d: &mut Dispatcher, parent: usize, leaf: Leaf) {
+    let context = leaf.source.context_key_set();
     let float = d.child(parent, NodeKind::Literal("float".into()), OP);
     let provider = d.child(float, arg("provider", ArgumentKind::ContextFloatProvider), OP);
+    d.wire_context(provider, "minecraft:context_float_provider", context);
     d.on(provider, OP, move |ctx| compute_float(ctx, leaf, None));
     // `FloatArgumentType.floatArg()` is unbounded, and the default scale is 1.0F.
     let scale = d.child(provider, arg("scale", ArgumentKind::Float), OP);
@@ -72,6 +85,7 @@ fn register_leaves(d: &mut Dispatcher, parent: usize, leaf: Leaf) {
 
     let integer = d.child(parent, NodeKind::Literal("integer".into()), OP);
     let provider = d.child(integer, arg("provider", ArgumentKind::ContextIntProvider), OP);
+    d.wire_context(provider, "minecraft:context_int_provider", context);
     d.on(provider, OP, move |ctx| compute_int(ctx, leaf));
 }
 

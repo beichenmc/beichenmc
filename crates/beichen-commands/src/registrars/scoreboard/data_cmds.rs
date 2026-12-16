@@ -230,13 +230,27 @@ enum ComputeFrom {
     Entity,
 }
 
+impl ComputeFrom {
+    /// The `minecraft:context_key_set` entry the provider argument carries.
+    fn context_key_set(self) -> &'static str {
+        match self {
+            ComputeFrom::Default => "minecraft:command_compute_default",
+            ComputeFrom::Block => "minecraft:command_compute_position",
+            ComputeFrom::Entity => "minecraft:command_compute_entity",
+        }
+    }
+}
+
 /// The `float <provider>` and `integer <provider>` leaves under one compute source.
 fn register_compute_leaves(d: &mut Dispatcher, parent: usize, target: Provider, op: &'static str, from: ComputeFrom) {
+    let context = from.context_key_set();
     let float = d.child(parent, NodeKind::Literal("float".into()), 2);
     let float_p = d.child(float, NodeKind::Argument { name: "provider".into(), arg: ArgumentKind::ContextFloatProvider }, 2);
+    d.wire_context(float_p, "minecraft:context_float_provider", context);
     d.on(float_p, 2, move |ctx| modify_compute(ctx, target, op, from, true));
     let integer = d.child(parent, NodeKind::Literal("integer".into()), 2);
     let int_p = d.child(integer, NodeKind::Argument { name: "provider".into(), arg: ArgumentKind::ContextIntProvider }, 2);
+    d.wire_context(int_p, "minecraft:context_int_provider", context);
     d.on(int_p, 2, move |ctx| modify_compute(ctx, target, op, from, false));
 }
 

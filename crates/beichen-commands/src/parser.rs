@@ -1794,6 +1794,7 @@ impl Dispatcher {
                 plugin_permission: None,
                 restricted: false,
                 suggest: None,
+                wire: None,
             }],
             roots: Vec::new(),
             handlers: HashMap::new(),
@@ -2178,6 +2179,18 @@ impl Dispatcher {
         idx
     }
 
+    /// Override `node`'s wire argument with a `Raw` parser id and explicit
+    /// property bytes (per-registration `context_key_set`, uncentered `vec3`).
+    pub(crate) fn wire_raw(&mut self, node: usize, parser: &str, bytes: Vec<u8>) {
+        debug_assert!(matches!(&self.nodes[node].kind, NodeKind::Argument { .. }));
+        self.nodes[node].wire = Some(crate::ast::raw_argument(parser, bytes));
+    }
+
+    /// Set a `context_key_set`-carrying `Raw` argument body on `node`.
+    pub(crate) fn wire_context(&mut self, node: usize, parser: &str, context_key_set: &str) {
+        self.wire_raw(node, parser, crate::ast::context_key_set_bytes(context_key_set));
+    }
+
     fn push(&mut self, kind: NodeKind, executable: bool, op: u8) -> usize {
         self.nodes.push(Node {
             kind,
@@ -2190,6 +2203,7 @@ impl Dispatcher {
             plugin_permission: None,
             restricted: false,
             suggest: None,
+            wire: None,
         });
         self.nodes.len() - 1
     }
@@ -2930,7 +2944,7 @@ impl Dispatcher {
                 NodeKind::Literal(name) => CommandNodeStub::Literal { name: name.clone() },
                 NodeKind::Argument { name, arg } => CommandNodeStub::Argument {
                     name: name.clone(),
-                    properties: arg.wire(),
+                    properties: n.wire.clone().unwrap_or_else(|| arg.wire()),
                     suggestion: n.suggestion.clone(),
                 },
             };

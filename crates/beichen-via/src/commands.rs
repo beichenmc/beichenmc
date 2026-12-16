@@ -31,6 +31,59 @@ fn suggestion_id_to_name(id: i32) -> &'static str {
         .unwrap_or("minecraft:ask_server")
 }
 
+/// 26.4-only parser properties that are absent from `<=26.3` wire schemas.
+#[derive(Clone, Copy)]
+enum ParserProp264 {
+    Bool(bool),
+    ContextKeySet(i32),
+}
+
+impl ParserProp264 {
+    fn write(self, out: &mut Vec<u8>) {
+        match self {
+            Self::Bool(v) => write_bool(out, v),
+            Self::ContextKeySet(id) => write_varint(out, id),
+        }
+    }
+}
+
+/// Safe defaults synthesized when upgrading a `<=26.3` node to a 26.4 parser
+/// that now carries one of the new property fields.
+fn default_264_parser_prop(parser_name: &str) -> Option<ParserProp264> {
+    match parser_name {
+        "minecraft:vec2" | "minecraft:vec3" => Some(ParserProp264::Bool(true)),
+        "minecraft:context_float_provider" | "minecraft:context_int_provider" => {
+            Some(ParserProp264::ContextKeySet(6))
+        }
+        "minecraft:loot_modifier" => Some(ParserProp264::ContextKeySet(4)),
+        "minecraft:loot_predicate" => Some(ParserProp264::ContextKeySet(3)),
+        "minecraft:loot_table" => Some(ParserProp264::ContextKeySet(2)),
+        "minecraft:slot_source" => Some(ParserProp264::ContextKeySet(5)),
+        _ => None,
+    }
+}
+
+/// Write destination parser properties: 26.4-only properties are preserved
+/// between 26.4 peers, stripped on downgrade to `<=26.3`, and synthesized with
+/// safe defaults on upgrade from `<=26.3`.
+fn emit_parser_properties(
+    parser_name: &str,
+    src_264: bool,
+    dst_264: bool,
+    prop_buf: &[u8],
+    out: &mut Vec<u8>,
+) {
+    if src_264 != dst_264 {
+        if let Some(default_prop) = default_264_parser_prop(parser_name) {
+            if dst_264 {
+                default_prop.write(out);
+            }
+            return;
+        }
+    }
+    out.extend_from_slice(prop_buf);
+}
+
 /// Read a 26.4 `command_suggestion_type` entry (`VarInt id`, plus string list if `id == 4` `minecraft:literal`).
 fn read_v264_suggestion(r: &mut &[u8], out_verbatim: Option<&mut Vec<u8>>) -> WireResult<i32> {
     let id = read_varint(r)?;
@@ -293,7 +346,7 @@ pub fn translate_commands(
 
                 if let Some(dst_pid) = mapped_id.filter(|_| exact_equiv) {
                     write_varint(out, dst_pid);
-                    out.extend_from_slice(&prop_buf);
+                    emit_parser_properties(parser_name, src_264, dst_264, &prop_buf, out);
                 } else if dst_264 {
                     write_varint(out, word_dst);
                 } else {
@@ -580,6 +633,22 @@ fn copy_parser_properties(
         | "minecraft:resource_key"
         | "minecraft:resource_selector" => {
             copy_str(r, out)?; // registry identifier
+        }
+        "minecraft:vec2" | "minecraft:vec3" => {
+            if is_264 {
+                let center_correct = read_bool(r)?;
+                write_bool(out, center_correct);
+            }
+        }
+        "minecraft:context_float_provider"
+        | "minecraft:context_int_provider"
+        | "minecraft:loot_modifier"
+        | "minecraft:loot_predicate"
+        | "minecraft:loot_table"
+        | "minecraft:slot_source" => {
+            if is_264 {
+                write_varint(out, read_varint(r)?);
+            }
         }
         _ => {
             // All other vanilla argument types carry zero property bytes on the wire.

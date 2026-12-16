@@ -515,6 +515,162 @@ fn gamemode_suggestion_completes_c() {
     assert!(gm.is_some(), "gamemode argument must be parser id {gm_id}");
 }
 
+/// Follow a literal/argument name path from the wire tree root.
+fn wire_node<'a>(
+    nodes: &'a [mc_protocol::packets::play_clientbound_ui::CommandNode],
+    root: i32,
+    path: &[&str],
+) -> &'a mc_protocol::packets::play_clientbound_ui::CommandNode {
+    use mc_protocol::packets::play_clientbound_ui::CommandNodeStub;
+    let mut at = root as usize;
+    for step in path {
+        at = nodes[at]
+            .children
+            .iter()
+            .copied()
+            .find(|&c| match &nodes[c as usize].stub {
+                CommandNodeStub::Literal { name } => name.as_str() == *step,
+                CommandNodeStub::Argument { name, .. } => name.as_str() == *step,
+                CommandNodeStub::Root => false,
+            })
+            .unwrap_or_else(|| panic!("wire path {path:?} has no node {step}")) as usize;
+    }
+    &nodes[at]
+}
+
+fn wire_argument<'a>(
+    nodes: &'a [mc_protocol::packets::play_clientbound_ui::CommandNode],
+    root: i32,
+    path: &[&str],
+) -> &'a mc_protocol::packets::play_clientbound_ui::CommandArgument {
+    use mc_protocol::packets::play_clientbound_ui::{CommandArgument, CommandNodeStub};
+    match &wire_node(nodes, root, path).stub {
+        CommandNodeStub::Argument { properties, .. } => properties,
+        _ => panic!("wire path {path:?} is not an argument"),
+    }
+}
+
+/// Registration-time vector, context, loot and slot argument properties:
+/// `vec3` centers (except `/particle delta`), `vec2` centers, compute sources
+/// carry their `context_key_set`, and loot sources / slots / predicates /
+/// modifiers carry theirs. These are the exact `Raw` properties on the wire.
+#[test]
+fn command_argument_wire_properties_follow_registration_contexts() {
+    use mc_protocol::packets::play_clientbound_ui::CommandArgument;
+    fn raw(id: i32, bytes: &[u8]) -> CommandArgument {
+        CommandArgument::Raw { id, bytes: bytes.to_vec() }
+    }
+
+    let d = fresh();
+    let (nodes, root) = d.wire_nodes(4, None);
+
+    // `minecraft:vec3` (61): centered unless the registration is uncentered.
+    assert_eq!(
+        wire_argument(&nodes, root, &["summon", "entity", "pos"]),
+        &CommandArgument::Vec3
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["particle", "name", "pos"]),
+        &CommandArgument::Vec3
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["particle", "name", "pos", "delta"]),
+        &raw(61, &[0])
+    );
+    // `minecraft:vec2` (60): center-corrected.
+    assert_eq!(
+        wire_argument(&nodes, root, &["worldborder", "center", "pos"]),
+        &raw(60, &[1])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["spreadplayers", "center"]),
+        &raw(60, &[1])
+    );
+
+    // `/compute`: float/integer providers carry the source's context key set
+    // (default 6, block 7, entity 8).
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "default", "float", "provider"]),
+        &raw(7, &[6])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "default", "integer", "provider"]),
+        &raw(8, &[6])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "block", "computePos", "float", "provider"]),
+        &raw(7, &[7])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "block", "computePos", "integer", "provider"]),
+        &raw(8, &[7])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "entity", "computeTarget", "float", "provider"]),
+        &raw(7, &[8])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["compute", "entity", "computeTarget", "integer", "provider"]),
+        &raw(8, &[8])
+    );
+
+    // `/data modify … compute`: the same three context key sets per source.
+    assert_eq!(
+        wire_argument(
+            &nodes,
+            root,
+            &["data", "modify", "entity", "target", "targetPath", "set", "compute", "default", "float", "provider"]
+        ),
+        &raw(7, &[6])
+    );
+    assert_eq!(
+        wire_argument(
+            &nodes,
+            root,
+            &["data", "modify", "block", "target", "targetPath", "set", "compute", "block", "computePos", "integer", "provider"]
+        ),
+        &raw(8, &[7])
+    );
+    assert_eq!(
+        wire_argument(
+            &nodes,
+            root,
+            &["data", "modify", "storage", "target", "targetPath", "set", "compute", "entity", "computeTarget", "float", "provider"]
+        ),
+        &raw(7, &[8])
+    );
+
+    // `/loot`: fishing uses `minecraft:fishing` (11), loot uses `minecraft:chest` (2).
+    assert_eq!(
+        wire_argument(&nodes, root, &["loot", "give", "players", "fish", "loot_table"]),
+        &raw(32, &[11])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["loot", "give", "players", "loot", "loot_table"]),
+        &raw(32, &[2])
+    );
+
+    // `slot_source` (50) carries `minecraft:command_slot_source` (5);
+    // `loot_modifier` (30) `minecraft:command_modifier` (4);
+    // `loot_predicate` (31) `minecraft:command_predicate` (3).
+    assert_eq!(
+        wire_argument(&nodes, root, &["item", "modify", "block", "target", "slots"]),
+        &raw(50, &[5])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["item", "modify", "block", "target", "slots", "modifier"]),
+        &raw(30, &[4])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["execute", "if", "predicate", "predicate"]),
+        &raw(31, &[3])
+    );
+    assert_eq!(
+        wire_argument(&nodes, root, &["execute", "if", "items", "entity", "source", "slots"]),
+        &raw(50, &[5])
+    );
+}
+
 /// The `gamemode` target argument is a players-only
 /// `minecraft:entity` (registry id 6 with the players-only
 // flag) — vanilla `GameModeCommand`.

@@ -321,6 +321,13 @@ pub struct EntitySyncIndex {
     pub eids_scratch: Vec<i32>,
     pub attr_dirty_scratch: Vec<i32>,
     pub prune_scratch: Vec<i32>,
+    /// Reusable output of one direct `NearbyEntities` broad-phase query. Kept
+    /// across viewer passes so continuous movement does not allocate a fresh
+    /// candidate vector per player per tick.
+    pub nearby_scratch: Vec<i32>,
+    /// Reusable key copy for draining the tracker's positional viewer set
+    /// without dropping the set's allocation every movement tick.
+    pub viewer_pos_scratch: Vec<i32>,
 }
 
 impl EntitySyncIndex {

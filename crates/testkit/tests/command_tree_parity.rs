@@ -28,6 +28,7 @@
 
 use beichen_testkit::{FakeClient, TestServer};
 use mc_protocol::packets::play_clientbound_ui as up;
+use mc_protocol::{Decode, VarInt};
 use serde_json::{Map, Value};
 
 fn report_path() -> std::path::PathBuf {
@@ -125,6 +126,20 @@ fn properties(arg: &up::CommandArgument) -> Option<Value> {
         A::Time { min } => {
             m.insert("min".into(), Value::from(*min));
         }
+        A::Vec3 => {
+            m.insert("auto_center".into(), Value::Bool(true));
+        }
+        A::Raw { id: 60 | 61, bytes } => {
+            m.insert("auto_center".into(), Value::Bool(bytes.first().is_some_and(|b| *b != 0)));
+        }
+        A::Raw { id: 7 | 8 | 30 | 31 | 32 | 50, bytes } => {
+            let mut r = bytes.as_slice();
+            if let Ok(VarInt(ctx)) = VarInt::decode(&mut r) {
+                if let Some(name) = mc_data::registry::entry_name("minecraft:context_key_set", ctx) {
+                    m.insert("context".into(), Value::from(name));
+                }
+            }
+        }
         A::Raw { id: 43 | 45 | 46, bytes } => {
             // `minecraft:resource` (43), `minecraft:resource_or_tag` (45),
             // `minecraft:resource_selector` (46) carry the registry key `Identifier`
@@ -199,7 +214,8 @@ fn node_json(tree: &up::Commands, paths: &[Option<Vec<String>>], idx: usize) -> 
 }
 
 /// Project 26.4's argument codecs onto the packet fields used by `node_json`.
-/// Loot contexts and centering rules are not encoded in ClientboundCommands.
+/// Loot contexts and centering rules are encoded as the `context` / `auto_center`
+/// argument properties.
 fn wire_projection(v: &mut Value) {
     let m = v.as_object_mut().expect("command node");
     m.remove("permissions");
@@ -239,8 +255,6 @@ fn wire_projection(v: &mut Value) {
             }
             other => other,
         };
-        props.remove("context");
-        props.remove("auto_center");
         m.insert("parser".into(), Value::from(parser));
         if !props.is_empty() {
             m.insert("properties".into(), Value::Object(props));

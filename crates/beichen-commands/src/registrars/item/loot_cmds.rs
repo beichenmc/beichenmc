@@ -147,6 +147,7 @@ fn attach_sources(d: &mut Dispatcher, parent: usize, target: Target) {
     // fish <loot_table> <pos> [<tool>|mainhand|offhand]
     let fish = d.child(parent, literal("fish"), OP);
     let table = d.child(fish, arg("loot_table", ArgumentKind::LootTable), OP);
+    d.wire_context(table, "minecraft:loot_table", "minecraft:fishing");
     let pos = d.child(table, arg("pos", ArgumentKind::BlockPos), OP);
     leaf(d, pos, Shape { source: Source::Fish, tool: Tool::None, target });
     let tool = d.child(pos, arg("tool", ArgumentKind::Item), OP);
@@ -159,6 +160,7 @@ fn attach_sources(d: &mut Dispatcher, parent: usize, target: Target) {
     // loot <loot_table>
     let chest = d.child(parent, literal("loot"), OP);
     let table = d.child(chest, arg("loot_table", ArgumentKind::LootTable), OP);
+    d.wire_context(table, "minecraft:loot_table", "minecraft:chest");
     leaf(d, table, Shape { source: Source::Chest, tool: Tool::None, target });
 
     // kill <target>
