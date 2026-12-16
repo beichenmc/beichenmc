@@ -63,7 +63,7 @@ fn main() -> anyhow::Result<()> {
         let name = format!("WpBench{i:03}");
         let uuid = Uuid::from_u128(0xBEEF_0000 + i as u128 + 1);
         names.push(name.clone());
-        let _ = net.inbound.send(NetEvent::Join {
+        let _ = net.inbound.send(NetEvent::Join(Box::new(beichen_net::JoinEvent {
             conn: conn_id,
             profile: Profile {
                 uuid,
@@ -94,7 +94,7 @@ fn main() -> anyhow::Result<()> {
             advancements: None,
             save_generation: 0,
             protocol: beichen_net::ClientProtocol::Java777,
-        });
+        })));
     }
 
     server.pump_events();

@@ -78,7 +78,8 @@ pub struct MenuCtx<'a> {
     pub xp_level: i32,
     /// XP adjustments produced by `menus::on_take` (`AnvilMenu` cost drain,
     /// grindstone award) for the caller to apply to the player
-    /// (`AnvilMenu.onTake`: `giveExperienceLevels(-cost)`).
+    /// (`AnvilMenu.onTake`: `giveExperienceLevels(-cost)`; the grindstone
+    /// award becomes an `ExperienceOrb` at the workstation).
     pub xp_drain: i32,
     pub xp_award: i32,
     /// Stacks to drop in front of the player, each with its `thrownFromHand`

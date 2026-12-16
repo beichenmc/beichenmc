@@ -91,6 +91,13 @@ impl HeightmapKind {
 /// generated tag drives it here.
 #[inline]
 fn is_leaves(state: BlockState) -> bool {
+    if !mc_data::tags::has_overlay() {
+        static BASE_LEAVES: std::sync::OnceLock<Option<&'static [u64]>> =
+            std::sync::OnceLock::new();
+        return BASE_LEAVES
+            .get_or_init(|| mc_data::tags::block_bitset("minecraft:leaves"))
+            .is_some_and(|bits| mc_data::tags::bitset_contains(bits, state.block().0));
+    }
     state.block().is_in_tag("minecraft:leaves")
 }
 
@@ -154,12 +161,29 @@ impl HeightmapStorage {
     }
 
     #[inline(always)]
+    fn cell_and_rem(index: usize, vpl: u8) -> (usize, usize) {
+        match vpl {
+            // Nether/End (8-bit, 8 values per u64): pure shift/mask.
+            8 => (index >> 3, index & 7),
+            // Overworld (9-bit, 7 values per u64): exact reciprocal multiply for index < 256.
+            7 if index < 256 => {
+                let cell = (index * 9363) >> 16;
+                (cell, index - cell * 7)
+            }
+            v => {
+                let v = v as usize;
+                let cell = index / v;
+                (cell, index - cell * v)
+            }
+        }
+    }
+
+    #[inline(always)]
     fn get(&self, index: usize) -> u32 {
         match self {
             Self::Inline { data, bits, vpl, mask, .. } => {
-                let v = *vpl as usize;
-                let cell = index / v;
-                let bit = (index - cell * v) * (*bits as usize);
+                let (cell, rem) = Self::cell_and_rem(index, *vpl);
+                let bit = rem * (*bits as usize);
                 ((data[cell] >> bit) as u32) & *mask
             }
             Self::Heap(bs) => bs.get(index),
@@ -170,9 +194,8 @@ impl HeightmapStorage {
     fn set(&mut self, index: usize, value: u32) {
         match self {
             Self::Inline { data, bits, vpl, mask, .. } => {
-                let v = *vpl as usize;
-                let cell = index / v;
-                let bit = (index - cell * v) * (*bits as usize);
+                let (cell, rem) = Self::cell_and_rem(index, *vpl);
+                let bit = rem * (*bits as usize);
                 let m = *mask as u64;
                 data[cell] = (data[cell] & !(m << bit)) | (((value as u64) & m) << bit);
             }
@@ -396,5 +419,49 @@ impl From<[Heightmap; 4]> for Heightmaps {
     #[inline]
     fn from(maps: [Heightmap; 4]) -> Self {
         Self::from_array(maps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_cell_and_rem_matches_integer_division() {
+        for vpl in [7u8, 8, 9] {
+            let v = vpl as usize;
+            for index in 0..256usize {
+                assert_eq!(
+                    HeightmapStorage::cell_and_rem(index, vpl),
+                    (index / v, index % v),
+                    "mismatch for index={index}, vpl={vpl}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_heightmap_roundtrips_all_columns_for_overworld_and_nether() {
+        for range in [
+            crate::chunk::HeightRange::OVERWORLD,
+            crate::chunk::HeightRange::for_dimension("minecraft:the_nether"),
+            crate::chunk::HeightRange::for_dimension("minecraft:the_end"),
+        ] {
+            let mut h = Heightmap::new(range);
+            let max_val = range.height as i32;
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let v = (((x * 17 + z * 31) as i32) % (max_val + 1)) + range.min_y;
+                    h.set_height(x, z, v - range.min_y);
+                    assert_eq!(h.first_available(x, z), v);
+                }
+            }
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let v = (((x * 17 + z * 31) as i32) % (max_val + 1)) + range.min_y;
+                    assert_eq!(h.first_available(x, z), v);
+                }
+            }
+        }
     }
 }

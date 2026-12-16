@@ -598,3 +598,123 @@ fn merchant_exhausted_p4_offer_is_not_substituted_by_a_reversed_match() {
     assert_eq!(slot_get(&menu, &inv, 0).count, 3, "payments are not consumed by an exhausted offer");
     assert_eq!(slot_get(&menu, &inv, 1).count, 2, "payments are not consumed by an exhausted offer");
 }
+
+/// Grindstone result pickup: `GrindstoneMenu.onTake` consumes the input and
+/// reports the XP sink once (the server turns it into an orb at the stone).
+#[test]
+fn grindstone_pickup_take_reports_the_xp_award_once() {
+    let world = test_world("grindstone-pickup");
+    let mut inv = Inventory::default();
+    let mut menu = menus::grindstone_menu(POS, 7);
+    let mut pick = item("minecraft:diamond_pickaxe", 1);
+    let eff = mc_rules::enchant::registry().id_of("minecraft:efficiency").expect("efficiency");
+    pick.patch.set_named("enchantments", DataComponent::Enchantments(vec![(eff, 3)]));
+    slot_set(&mut menu, &mut inv, 0, pick.clone());
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert_eq!(slot_get(&menu, &inv, 2).item.name(), "minecraft:diamond_pickaxe", "disenchant result");
+    let mut rng = mc_random::LegacyRandomSource::new(31);
+    let expected = crate::enchant::grindstone_experience_amount(
+        mc_rules::enchant::registry(),
+        &pick,
+        &empty_stack(),
+        &mut |bound| if bound > 0 { rng.next_int_bound(bound) } else { 0 },
+    );
+    assert!(expected > 0, "efficiency III pays a positive award");
+    let mut c = ctx(&mut inv, &world, None);
+    clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    assert_eq!(c.xp_award, expected, "the pickup reports the grindstone award once");
+    assert_eq!(c.xp_drain, 0, "the grindstone never drains levels");
+    assert_eq!(carried(&menu).item.name(), "minecraft:diamond_pickaxe", "the result lands on the cursor");
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the input is consumed by the take");
+}
+
+/// Grindstone result shift-click: the same award fires once and the result
+/// moves into the player inventory.
+#[test]
+fn grindstone_shift_take_reports_the_xp_award_once() {
+    let world = test_world("grindstone-shift");
+    let mut inv = Inventory::default();
+    let mut menu = menus::grindstone_menu(POS, 8);
+    let mut pick = item("minecraft:diamond_pickaxe", 1);
+    let eff = mc_rules::enchant::registry().id_of("minecraft:efficiency").expect("efficiency");
+    pick.patch.set_named("enchantments", DataComponent::Enchantments(vec![(eff, 3)]));
+    slot_set(&mut menu, &mut inv, 0, pick.clone());
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert_eq!(slot_get(&menu, &inv, 2).item.name(), "minecraft:diamond_pickaxe", "disenchant result");
+    let mut rng = mc_random::LegacyRandomSource::new(31);
+    let expected = crate::enchant::grindstone_experience_amount(
+        mc_rules::enchant::registry(),
+        &pick,
+        &empty_stack(),
+        &mut |bound| if bound > 0 { rng.next_int_bound(bound) } else { 0 },
+    );
+    let mut c = ctx(&mut inv, &world, None);
+    clicked(&mut c, &mut menu, 2, 0, input::QUICK_MOVE);
+    assert_eq!(c.xp_award, expected, "the shift-take reports the award once");
+    assert_eq!(c.xp_drain, 0, "the grindstone never drains levels");
+    assert!(carried(&menu).is_empty(), "shift-click leaves the cursor empty");
+    assert!(slot_get(&menu, &inv, 2).is_empty(), "the result slot is cleared");
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the input is consumed by the take");
+    assert!(
+        inv.slots[9..45].iter().any(|s| s.0.as_ref().is_some_and(|st| st.item.name() == "minecraft:diamond_pickaxe")),
+        "the disenchanted pickaxe moved into the player inventory"
+    );
+}
+
+/// A curse-only disenchant keeps the curse on the result and pays no XP.
+#[test]
+fn grindstone_curse_only_take_reports_no_xp() {
+    let world = test_world("grindstone-curse");
+    let mut inv = Inventory::default();
+    let mut menu = menus::grindstone_menu(POS, 9);
+    let mut elytra = item("minecraft:elytra", 1);
+    let curse = mc_rules::enchant::registry().id_of("minecraft:vanishing_curse").expect("vanishing curse");
+    elytra.patch.set_named("enchantments", DataComponent::Enchantments(vec![(curse, 1)]));
+    slot_set(&mut menu, &mut inv, 0, elytra);
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert_eq!(slot_get(&menu, &inv, 2).item.name(), "minecraft:elytra", "the cursed result is shown");
+    let mut c = ctx(&mut inv, &world, None);
+    clicked(&mut c, &mut menu, 2, 0, input::PICKUP);
+    assert_eq!(c.xp_award, 0, "curse-only disenchant pays no XP");
+    assert_eq!(c.xp_drain, 0, "the grindstone never drains levels");
+    assert_eq!(carried(&menu).item.name(), "minecraft:elytra", "the cursed elytra is still handed out");
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the input is consumed by the take");
+}
+
+/// Merging two damaged unenchanted tools pays no XP.
+#[test]
+fn grindstone_unenchanted_merge_take_reports_no_xp() {
+    let world = test_world("grindstone-merge");
+    let mut inv = Inventory::default();
+    let mut menu = menus::grindstone_menu(POS, 10);
+    let mut a = item("minecraft:diamond_sword", 1);
+    let mut b = item("minecraft:diamond_sword", 1);
+    a.patch.set_named("damage", DataComponent::Int(100));
+    b.patch.set_named("damage", DataComponent::Int(100));
+    slot_set(&mut menu, &mut inv, 0, a);
+    slot_set(&mut menu, &mut inv, 1, b);
+    {
+        let mut c = ctx(&mut inv, &world, None);
+        menus::slots_changed(&mut c, &mut menu);
+    }
+    assert_eq!(slot_get(&menu, &inv, 2).item.name(), "minecraft:diamond_sword", "the merged result is shown");
+    let mut c = ctx(&mut inv, &world, None);
+    clicked(&mut c, &mut menu, 2, 0, input::QUICK_MOVE);
+    assert_eq!(c.xp_award, 0, "an unenchanted repair merge pays no XP");
+    assert_eq!(c.xp_drain, 0, "the grindstone never drains levels");
+    assert!(slot_get(&menu, &inv, 0).is_empty(), "the first input is consumed");
+    assert!(slot_get(&menu, &inv, 1).is_empty(), "the second input is consumed");
+    assert!(
+        inv.slots[9..45].iter().any(|s| s.0.as_ref().is_some_and(|st| st.item.name() == "minecraft:diamond_sword")),
+        "the merged sword moved into the player inventory"
+    );
+}

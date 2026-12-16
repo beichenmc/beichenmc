@@ -126,7 +126,10 @@ pub struct RawPacket {
 /// frames forward `wire_frame` verbatim without inflating or re-compressing the payload.
 #[derive(Debug, Clone)]
 pub struct RawWireFrame {
-    pub id: i32,
+    /// Leading VarInt packet ID when uncompressed or peeked (`peek_id == true`).
+    /// `None` on compressed frames read in non-passthrough mode so `into_raw_packet`
+    /// inflates the payload only once instead of peeking first.
+    pub id: Option<i32>,
     /// Complete wire frame (`VarInt frame_len | [VarInt data_len] | payload`).
     pub wire_frame: Bytes,
     /// Compressed payload and declared uncompressed length when still compressed.
@@ -139,7 +142,8 @@ impl RawWireFrame {
     /// Materialize the full decoded `(id, body)` packet, inflating lazily only when needed.
     pub fn into_raw_packet(self) -> Result<RawPacket> {
         if let Some(body) = self.uncompressed_body {
-            return Ok(RawPacket { id: self.id, body });
+            let id = self.id.expect("uncompressed RawWireFrame always has packet id");
+            return Ok(RawPacket { id, body });
         }
         let (compressed, expected_len) = self
             .raw_compressed
@@ -647,9 +651,17 @@ impl McConn {
     /// Read and write deadlines are anchored to persistent timestamps (`last_read_at` and
     /// `write_stalled_since`) so `tokio::select!` cancellation/re-entry never resets them.
     pub async fn poll_io(&mut self, allow_read: bool) -> Result<ConnIoEvent> {
+        self.poll_io_mode(allow_read, true).await
+    }
+
+    /// Like [`Self::poll_io`], controlling whether compressed frames peek their leading VarInt
+    /// packet ID up front (`peek_id = true`, needed for `raw_passthrough` interception checks) or
+    /// defer ID extraction to `into_raw_packet()` (`peek_id = false`, avoiding double zlib inflate
+    /// on translated / mismatched-compression sessions).
+    pub async fn poll_io_mode(&mut self, allow_read: bool, peek_id: bool) -> Result<ConnIoEvent> {
         use tokio::io::AsyncRead;
         if allow_read {
-            if let Some(frame) = self.try_read_raw_frame()? {
+            if let Some(frame) = self.try_read_raw_frame_mode(peek_id)? {
                 return Ok(ConnIoEvent::Frame(Some(frame)));
             }
         }
@@ -739,7 +751,7 @@ impl McConn {
                 None => return Ok(ConnIoEvent::Frame(None)),
                 Some(0) => return Ok(ConnIoEvent::Flushed),
                 Some(_) => {
-                    if let Some(frame) = self.try_read_raw_frame()? {
+                    if let Some(frame) = self.try_read_raw_frame_mode(peek_id)? {
                         return Ok(ConnIoEvent::Frame(Some(frame)));
                     }
                 }
@@ -751,6 +763,14 @@ impl McConn {
     /// without inflating compressed payloads (peeks only the leading VarInt packet ID).
     #[inline]
     pub fn try_read_raw_frame(&mut self) -> Result<Option<RawWireFrame>> {
+        self.try_read_raw_frame_mode(true)
+    }
+
+    /// Non-blocking parse of one complete wire frame already buffered in `self.read_buf`.
+    /// When `peek_id` is `false`, compressed frames skip the partial zlib header inflate and
+    /// return `RawWireFrame { id: None, .. }` so `into_raw_packet()` inflates once.
+    #[inline]
+    pub fn try_read_raw_frame_mode(&mut self, peek_id: bool) -> Result<Option<RawWireFrame>> {
         let Some((hdr_len, frame_len)) = try_read_frame_len(&self.read_buf)? else {
             return Ok(None);
         };
@@ -782,7 +802,7 @@ impl McConn {
                 let id = VarInt::decode(&mut id_cur)?.0;
                 let id_len = payload.len() - id_cur.len();
                 Ok(Some(RawWireFrame {
-                    id,
+                    id: Some(id),
                     wire_frame: full_wire,
                     raw_compressed: None,
                     uncompressed_body: Some(payload.slice(id_len..)),
@@ -797,7 +817,11 @@ impl McConn {
                 }
                 let consumed = body_slice.len() - cur.len();
                 let compressed = body_slice.slice(consumed..);
-                let id = peek_compressed_packet_id(&compressed)?;
+                let id = if peek_id {
+                    Some(peek_compressed_packet_id(&compressed)?)
+                } else {
+                    None
+                };
                 Ok(Some(RawWireFrame {
                     id,
                     wire_frame: full_wire,
@@ -813,7 +837,7 @@ impl McConn {
             let id = VarInt::decode(&mut id_cur)?.0;
             let id_len = body_slice.len() - id_cur.len();
             Ok(Some(RawWireFrame {
-                id,
+                id: Some(id),
                 wire_frame: full_wire,
                 raw_compressed: None,
                 uncompressed_body: Some(body_slice.slice(id_len..)),
@@ -1123,5 +1147,34 @@ mod tests {
             limited_conn.try_read_raw_frame().is_err(),
             "second frame exceeding PacketLimiter must surface Err so burst loop disconnects"
         );
+
+        // 3. Verify `try_read_raw_frame_mode(false)` skips peeking compressed packet IDs
+        //    while `into_raw_packet()` inflates once and recovers exact `(id, body)`.
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let (accept_res3, connect_res3) =
+            tokio::join!(listener3.accept(), tokio::net::TcpStream::connect(addr3));
+        let (s3, _) = accept_res3.unwrap();
+        let _c3 = connect_res3.unwrap();
+        let body = vec![0x5Au8; 512];
+        let mut wire = BytesMut::new();
+        let mut tmp3 = Vec::new();
+        encode_frame_with_level(77, &body, Some(64), 4, &mut tmp3);
+        wire.extend_from_slice(&tmp3);
+        let mut comp_conn = McConn::with_prefill(
+            s3,
+            wire,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        comp_conn.set_compression(Some(64));
+        let frame = comp_conn
+            .try_read_raw_frame_mode(false)
+            .unwrap()
+            .expect("compressed frame present");
+        assert_eq!(frame.id, None, "non-passthrough mode must defer compressed ID peek");
+        let pkt = frame.into_raw_packet().unwrap();
+        assert_eq!(pkt.id, 77);
+        assert_eq!(pkt.body.as_ref(), body.as_slice());
     }
 }

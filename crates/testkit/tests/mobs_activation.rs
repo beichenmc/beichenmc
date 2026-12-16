@@ -55,6 +55,24 @@ fn boot() -> (TestServer, FakeClient) {
     (srv, c)
 }
 
+/// Replacing a dimension leaves its old ID reserved. Tick a populated level
+/// each time: empty levels skip activation and would miss the old eight-slot limit.
+#[test]
+fn wakeup_budgets_follow_reloaded_levels() {
+    let mut srv = TestServer::with_profile_dir("test-ear", fixtures_dir()).expect("boot test-ear");
+    for _ in 0..12 {
+        let id = srv.server.add_level("beichen:lobby", None).expect("load lobby");
+        assert_eq!(srv.server.level(id).ear_wakeup.monsters, 0);
+        srv.cmd("execute in beichen:lobby run summon pig 0 65 0 {NoAI:1b}");
+        srv.tick();
+        assert_eq!(srv.server.level(id).ear_wakeup.monsters, 1, "first activation in {id:?}");
+        srv.tick_n(9);
+        assert_eq!(srv.server.level(id).ear_wakeup.monsters, 8, "refill stops at the cap");
+        assert!(srv.server.remove_level(id));
+        assert_eq!(srv.server.level(id).ear_wakeup.monsters, 0, "unload clears the budget");
+    }
+}
+
 /// `/summon <type> <pos> <nbt>` — the reply is vanilla's
 /// `commands.summon.success` ("Summoned new <name>", `SummonCommand`),
 /// which carries no id, so the eid comes from `TestServer::summon_eid` (the

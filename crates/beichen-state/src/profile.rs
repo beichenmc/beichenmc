@@ -50,6 +50,9 @@ const PHASES: &[u8] = &[
     crate::tick_phase::phase::ENTITIES,
     crate::tick_phase::phase::GAME_HOOK,
     crate::tick_phase::phase::CROSS_LEVEL,
+    crate::tick_phase::phase::REPLAY,
+    crate::tick_phase::phase::DEFERRED_COMMANDS,
+    crate::tick_phase::phase::NET_FLUSH,
     crate::tick_phase::phase::PLUGINS,
 ];
 
@@ -462,6 +465,29 @@ impl Profile {
     pub fn is_profiling(&self) -> bool {
         self.profiling
     }
+
+    /// Fold the in-flight tick's per-phase `cur_cpu` and blocked time
+    /// (`wall - cpu - runq`) into the cumulative since-boot tables. Only called
+    /// on ticks where per-phase CPU was actually measured (`self.profiling`), so
+    /// unprofiled CPU work is never misclassified as blocked time.
+    fn fold_phase_cpu_blk(&mut self, runq: u64) {
+        let mut rem_runq = runq;
+        for i in 0..SLOTS {
+            self.sum_cpu[i] += self.cur_cpu[i];
+            let excess = self.cur[i].saturating_sub(self.cur_cpu[i]);
+            let b = if rem_runq > 0 && !is_nested(i as u8) {
+                let take = excess.min(rem_runq);
+                rem_runq -= take;
+                excess - take
+            } else {
+                excess
+            };
+            self.sum_blk[i] += b;
+            self.max_blk[i] = self.max_blk[i].max(b);
+            self.over25_blk[i] += (b > 25_000_000) as u32;
+        }
+        self.cpu_ticks += 1;
+    }
 }
 
 #[inline]
@@ -703,20 +729,8 @@ pub fn finish_tick_on(
             window.totals[i] += p.cur[i];
         }
     }
-    let mut rem_runq = runq;
-    for i in 0..SLOTS {
-        p.sum_cpu[i] += p.cur_cpu[i];
-        let excess = p.cur[i].saturating_sub(p.cur_cpu[i]);
-        let b = if rem_runq > 0 && !is_nested(i as u8) {
-            let take = excess.min(rem_runq);
-            rem_runq -= take;
-            excess - take
-        } else {
-            excess
-        };
-        p.sum_blk[i] += b;
-        p.max_blk[i] = p.max_blk[i].max(b);
-        p.over25_blk[i] += (b > 25_000_000) as u32;
+    if p.profiling {
+        p.fold_phase_cpu_blk(runq);
     }
     p.cur = [0; SLOTS];
     p.cur_cpu = [0; SLOTS];
@@ -734,7 +748,6 @@ pub fn finish_tick_on(
     p.last_wall_ns = wall;
     p.last_cpu_ns = cpu;
     p.last_runq_ns = runq;
-    p.cpu_ticks += 1;
     if core.tick_count % TICKS as u64 == 0 {
         tracing::debug!("tick phases (1m avg/max ms): {}", services.tick_profile.rollup(core.tick_count));
     }
@@ -1130,5 +1143,32 @@ mod tests {
         assert!(note.contains("guest calls 7 longest 8.0ms in player-tick"), "{note}");
         assert!(!note.contains("cpu"), "{note}");
         assert!(!note.contains("pump"), "{note}");
+    }
+
+    #[test]
+    fn post_system_phases_are_named_and_in_phases_table() {
+        use crate::tick_phase::phase;
+        for (id, expected) in [
+            (phase::REPLAY, "replay"),
+            (phase::DEFERRED_COMMANDS, "deferred-commands"),
+            (phase::NET_FLUSH, "net-flush"),
+        ] {
+            assert_eq!(phase::name(id), expected);
+            assert!(PHASES.contains(&id), "PHASES must include {expected}");
+            assert!(!is_nested(id), "{expected} must be additive");
+        }
+    }
+
+    #[test]
+    fn fold_phase_cpu_blk_only_counts_profiled_ticks() {
+        use crate::tick_phase::phase;
+        let mut p = Profile::new(25);
+        // Simulate a profiled tick with 10ms wall, 7ms cpu, 1ms runq -> 2ms blocked.
+        p.record_sample(phase::EVENTS, 10_000_000, 7_000_000);
+        p.fold_phase_cpu_blk(1_000_000);
+        assert_eq!(p.cpu_ticks, 1);
+        assert!((p.cpu_avg(phase::EVENTS) - 7.0).abs() < 1e-6);
+        assert!((p.blk_avg(phase::EVENTS) - 2.0).abs() < 1e-6);
+        assert_eq!(p.max_blk[phase::EVENTS as usize], 2_000_000);
     }
 }

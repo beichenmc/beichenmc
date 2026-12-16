@@ -112,20 +112,20 @@ fn load_saved(server: &dyn CommandHost, level: LevelId) -> Option<SavedTask> {
 }
 
 /// Delete the saved task of `level` once it has finished.
+/// Queued on the FIFO fs-writer so any prior `write_atomic` lands before the delete
+/// without blocking the tick thread on `fswriter::drain()` + synchronous unlink.
 fn remove_saved(server: &dyn CommandHost, level: LevelId) {
-    // A pause or cancel may still have its save queued on the fs-writer; let it land before the delete so the
-    // write cannot resurrect the file after it, the ordering the on-thread write had.
-    beichen_world::fswriter::drain();
-    match fs::remove_file(saved_path(server, level)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            tracing::warn!(
-                "[Pregen] could not remove the saved task of {}: {e}",
-                server.level(level).dimension
-            )
+    let path = saved_path(server, level);
+    let dim = server.level(level).dimension.to_string();
+    beichen_world::fswriter::submit(move || {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("[Pregen] could not remove the saved task of {dim}: {e}");
+            }
         }
-    }
+    });
 }
 
 /// The task that `level`'s saved file holds, resumed at its saved chunk count, when the file holds an unfinished

@@ -614,14 +614,10 @@ pub fn spawn_entity_parts(
     // `sendDirtyEntityData` → `packDirty`), right after the pairing bundle.
     ent.meta_dirty = ent.spawn_dirty_meta();
     // `ServerEntity` constructor inputs (ServerEntity): the wire
-    // position is the feet, the head rotation is 0 for non-living entities
-    // (`Entity.yHeadRot` is only written by `LivingEntity`), and `trackDelta`
-    // comes from the type (`EntityType.trackDeltas`).
-    let y_head = if matches!(ent.data, EntData::Mob(_)) {
-        ent.y_rot
-    } else {
-        0.0
-    };
+    // position is the feet, the head rotation is the entity's `yHeadRot`
+    // (a mob's AI head yaw; 0 for entities without a separate head rotation),
+    // and `trackDelta` comes from the type (`EntityType.trackDeltas`).
+    let y_head = beichen_player::entity::head_yaw_of(&ent.data);
     let (feet, on_ground, vel, y_rot_now, x_rot_now) =
         (ent.feet_pos(), ent.on_ground, ent.vel, ent.y_rot, ent.x_rot);
     // `LivingEntity` → `SteppedInterpolationHandler.create` (`LivingEntity`, server side:
@@ -662,7 +658,13 @@ pub fn retrack_type(server: &mut beichen_state::ServerState, eid: i32) {
         tracked.enable_stepped();
     }
     tracked.init_from_entity(
-        e.feet_pos(), e.y_rot, e.x_rot, e.y_rot, e.on_ground, e.vel, tracks_deltas(name),
+        e.feet_pos(),
+        e.y_rot,
+        e.x_rot,
+        beichen_player::entity::head_yaw_of(&e.data),
+        e.on_ground,
+        e.vel,
+        tracks_deltas(name),
     );
     let old = server.players_mut().tracker.tracked.insert(eid, tracked);
     if let Some(old) = old
@@ -962,7 +964,7 @@ pub fn add_loaded_entity_with_goals(
     // `wasOnGround` start from the entity as it is when it is added.
     let (feet, on_ground, vel, y_rot_now, x_rot_now) =
         (ent.feet_pos(), ent.on_ground, ent.vel, ent.y_rot, ent.x_rot);
-    let y_head = if living { ent.y_rot } else { 0.0 };
+    let y_head = beichen_player::entity::head_yaw_of(&ent.data);
     store.try_insert(ent).ok()?;
     let mut te = TrackedEntity::new(eid, type_id, type_name, pos, level);
     te.range = range;

@@ -1309,7 +1309,12 @@ pub(super) fn reconcile_attributes(server: &mut ServerState, eid: i32, changed: 
     // Fast read-only verification when inputs matched and no slot changed:
     // if limits, clamp, tick-path materialization, and all transient modifiers already match,
     // skip `instances_mut()` (avoiding dirtying `pending_sync_mask` and cloning modifiers on every melee hit).
-    if reuse && limits.is_none() && p.attributes.is_all_materialized(TICK_PATH_ATTR_MASK) {
+    let want_limits = limits.unwrap_or(mc_rules::attributes::AttributeLimits::VANILLA);
+    if reuse
+        && p.attributes.limits == want_limits
+        && p.attributes.is_all_materialized(TICK_PATH_ATTR_MASK)
+        && p.attributes.instances().iter().all(|inst| inst.clamp() == clamp)
+    {
         let mut up_to_date = true;
         for inst in p.attributes.instances() {
             if inst.modifiers_with_permanence().any(|(m, perm)| {
@@ -1332,7 +1337,7 @@ pub(super) fn reconcile_attributes(server: &mut ServerState, eid: i32, changed: 
                 }
             }
         }
-        if up_to_date && clamp {
+        if up_to_date {
             return;
         }
     }

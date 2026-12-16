@@ -28,6 +28,12 @@ pub mod phase {
     pub const LEVEL_EVENT_FLUSH: u8 = 15;
     /// `EffectQueue::cross_level` drain — `CrossLevelOp` moves after GAME_HOOK.
     pub const CROSS_LEVEL: u8 = 16;
+    /// End-of-tick 3D replay sampling & anticheat pose recording.
+    pub const REPLAY: u8 = 19;
+    /// End-of-tick console/RCON deferred command execution (`run_deferred_commands`).
+    pub const DEFERRED_COMMANDS: u8 = 20;
+    /// End-of-tick deferred packet flush (`drop(flush_scope)`).
+    pub const NET_FLUSH: u8 = 21;
     /// `forEachBlockTickingChunk` → `tickChunk` (random ticks).
     pub const RANDOM_TICKS: u8 = 14;
     /// `ServerChunkCache.tickChunks` → `NaturalSpawner.spawnForChunk`.
@@ -70,6 +76,9 @@ pub mod phase {
             GAME_HOOK => "game-hook".into(),
             LEVEL_EVENT_FLUSH => "level-event-flush".into(),
             CROSS_LEVEL => "cross-level".into(),
+            REPLAY => "replay".into(),
+            DEFERRED_COMMANDS => "deferred-commands".into(),
+            NET_FLUSH => "net-flush".into(),
             PLUGINS => "plugins".into(),
             _ => super::label::name_of(p),
         }

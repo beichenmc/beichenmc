@@ -1140,10 +1140,11 @@ pub fn handle_container_click(
     // The open mount menu's two equipment locals as the click found them; the write-back promotes a
     // slot to a guaranteed drop only when the click actually wrote it.
     let mut mount_equip_before: Option<(mc_protocol::item::Slot, mc_protocol::item::Slot)> = None;
-    // XP produced by the click (`AnvilMenu.onTake` cost drain, grindstone
-    // award, enchant table cost) + the anvil-break roll the menu engine
-    // reports through the `ctx` sinks (`AnvilMenu.onTake`).
+    // XP produced by the click (`AnvilMenu.onTake` cost drain, enchant table
+    // cost; grindstone awards become an orb at the workstation below) + the
+    // anvil-break roll the menu engine reports through the `ctx` sinks.
     let (mut xp_drain, mut xp_award) = (0i32, 0i32);
+    let mut grindstone_take: Option<(beichen_state::level::LevelId, BlockPos, i32)> = None;
     let mut anvil_take_pos: Option<BlockPos> = None;
     // The cartography table whose result was taken this click, when its take sound is due.
     let mut cartography_take_at = None;
@@ -1196,6 +1197,12 @@ pub fn handle_container_click(
                 beichen_menu::MenuKind::Anvil { pos } => Some(pos),
                 _ => None,
             };
+            let grindstone_pos = match menu.kind {
+                beichen_menu::MenuKind::Grindstone { pos } => Some(pos),
+                _ => None,
+            };
+            let grindstone_had_result = grindstone_pos.is_some()
+                && menu.locals.get(2).and_then(|slot| slot.0.as_ref()).is_some_and(|stack| !stack.is_empty());
             let mut ctx = MenuCtx {
                 inv: &mut p.inventory,
                 world,
@@ -1239,7 +1246,13 @@ pub fn handle_container_click(
             potions_taken.extend(ctx.potions_taken);
             bundle_sounds.extend(ctx.bundle_sounds);
             xp_drain += ctx.xp_drain;
-            xp_award += ctx.xp_award;
+            let click_xp_award = ctx.xp_award;
+            // Non-grindstone clicks keep their existing direct XP path. A
+            // grindstone take is decided below from the result slot, so 0-XP
+            // takes still play the use effect and failed moves play nothing.
+            if grindstone_pos.is_none() && click_xp_award > 0 {
+                xp_award += click_xp_award;
+            }
             // `CartographyTableMenu.resultSlot.onTake` (`CartographyTableMenu`): the take
             // sound at the table, once per game tick per menu (`lastSoundTime`).
             if std::mem::take(&mut menu.cartography_take_pending) {
@@ -1284,6 +1297,20 @@ pub fn handle_container_click(
             // `CraftingMenu`: the slot-0 packets go out during the
             // click, in order, BEFORE the `broadcastChanges` diff below.
             flush_open_result_sends(p, &mut menu);
+            // `GrindstoneMenu.onTake` runs on every successful result take:
+            // the result goes from present to cleared after `slots_changed`
+            // recomputes from the consumed inputs. A failed quick move leaves
+            // the recomputed result present, so it leaks no feedback.
+            if let Some(pos) = grindstone_pos {
+                let result_cleared = menu
+                    .locals
+                    .get(2)
+                    .and_then(|slot| slot.0.as_ref())
+                    .is_none_or(|stack| stack.is_empty());
+                if grindstone_had_result && result_cleared {
+                    grindstone_take = Some((lid, pos, click_xp_award));
+                }
+            }
             need_close_check = {
                 let eye = beichen_combat::interaction_range::eye_position(p.pos, p.pose);
                 let block_range = p.attributes.value_now("block_interaction_range");
@@ -1492,6 +1519,15 @@ pub fn handle_container_click(
                 beichen_combat::health::give_experience_points(p, xp_award);
             }
             p.sync_xp();
+        }
+    }
+    if let Some((lid, pos, award)) = grindstone_take {
+        // `GrindstoneMenu.onTake`: `level.levelEvent(LevelEvent.SOUND_GRINDSTONE_USE, pos, 0)`
+        // for every successful result take, then `ExperienceOrb.award` only
+        // when the enchantment min-cost calculation yields a positive award.
+        server.broadcast_level_event_at(lid, 1042, pos, 0);
+        if award > 0 {
+            crate::entities::spawn_experience_orb(server, lid, crate::entities::block_center(pos), award);
         }
     }
     if let Some((lid, pos)) = cartography_take_at {
@@ -2143,6 +2179,21 @@ pub fn handle_container_button(server: &mut beichen_state::ServerState, player_i
             crate::advancements::enchanted_item(server, player_id, &stack, levels);
         }
         broadcast_open_menu(server, player_id);
+        // `EnchantmentMenu.clickMenuButton`: `level.playSound(null, pos,
+        // SoundEvents.ENCHANTMENT_TABLE_USE, SoundSource.BLOCKS, 1.0F,
+        // level.getRandom().nextFloat() * 0.1F + 0.9F)` — only on an accepted
+        // enchant (the guard chain and `EnchantItemEvent` veto return above).
+        let level = server.player_level(player_id);
+        let pitch = server.game_rng().next_f32() * 0.1 + 0.9;
+        crate::entities::broadcast_sound(
+            server,
+            level,
+            "minecraft:block.enchantment_table.use",
+            crate::entities::block_center(table_pos),
+            SoundSource::Blocks,
+            1.0,
+            pitch,
+        );
         // Paper `ServerGamePacketListenerImpl` #75
         // (`handleContainerButtonClick`, inside the accepted branch): force
         // the equipment/attribute refresh when

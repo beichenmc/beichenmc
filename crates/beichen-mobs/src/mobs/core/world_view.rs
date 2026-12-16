@@ -148,10 +148,6 @@ pub struct MobAiScratch {
     pub(crate) actp_level: u8,
     pub(crate) actp_tick: u64,
     pub(crate) act_players: Vec<ActPlayer>,
-    /// `Level.wakeupInactiveRemaining*` — one budget set per level index
-    /// (`LevelId` is a small dimension index; the fixed table avoids a
-    /// runtime-sized allocation on the tick path).
-    pub(crate) ear_wakeup: [EarWakeUpRemaining; 8],
     /// Spatial index behind `LevelMobWorld`'s box and radius queries; its
     /// mob half follows `snapshot`, its player half follows `player_epoch`.
     pub(crate) query: query_index::MobQueryIndex,
@@ -223,7 +219,6 @@ impl Default for MobAiScratch {
             actp_level: u8::MAX,
             actp_tick: u64::MAX,
             act_players: Vec::new(),
-            ear_wakeup: std::array::from_fn(|_| EarWakeUpRemaining::default()),
             query: query_index::MobQueryIndex::default(),
             query_player_level: u8::MAX,
             query_player_tick: u64::MAX,

@@ -612,6 +612,9 @@ pub fn equipment_components(server: &ServerState, eid: i32) -> Vec<(EquipmentSlo
 /// `equipment_components`; a mob with no enchanted equipment returns before any allocation.
 pub fn run_tick(server: &mut ServerState, eid: i32) {
     let reg: &mc_rules::enchant::Enchantments = &server.core().enchantments;
+    if !reg.has_tick_effects() {
+        return;
+    }
     let equipment = equipment_components(server, eid);
     if equipment.is_empty() {
         return;

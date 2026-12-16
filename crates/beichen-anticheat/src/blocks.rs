@@ -245,7 +245,15 @@ impl BlockVerifier {
         }
 
         if !input.creative {
-            if self.same_tick_places > cfg.max_places_per_tick {
+            let cutoff = ts_us.saturating_sub(1_000_000);
+            let recent = self.place_times_us[..self.place_len]
+                .iter()
+                .filter(|&&t| t >= cutoff)
+                .count() as u32;
+            let extreme_tick_burst = self.same_tick_places > cfg.max_places_per_tick.saturating_mul(3);
+            if extreme_tick_burst
+                || (self.same_tick_places > cfg.max_places_per_tick && recent > cfg.max_places_per_sec)
+            {
                 out.push(Finding {
                     check: CheckKind::Scaffold,
                     severity: (self.same_tick_places as f64 / cfg.max_places_per_tick as f64)
@@ -254,21 +262,14 @@ impl BlockVerifier {
                     actual: self.same_tick_places as f64,
                     note: "too many blocks placed in a single tick",
                 });
-            } else {
-                let cutoff = ts_us.saturating_sub(1_000_000);
-                let recent = self.place_times_us[..self.place_len]
-                    .iter()
-                    .filter(|&&t| t >= cutoff)
-                    .count() as u32;
-                if recent > cfg.max_places_per_sec {
-                    out.push(Finding {
-                        check: CheckKind::Scaffold,
-                        severity: (recent as f64 / cfg.max_places_per_sec as f64).clamp(1.5, 10.0),
-                        expected: cfg.max_places_per_sec as f64,
-                        actual: recent as f64,
-                        note: "block placement rate exceeds vanilla limit",
-                    });
-                }
+            } else if recent > cfg.max_places_per_sec {
+                out.push(Finding {
+                    check: CheckKind::Scaffold,
+                    severity: (recent as f64 / cfg.max_places_per_sec as f64).clamp(1.5, 10.0),
+                    expected: cfg.max_places_per_sec as f64,
+                    actual: recent as f64,
+                    note: "block placement rate exceeds vanilla limit",
+                });
             }
         }
 
@@ -757,5 +758,47 @@ mod tests {
             bv.verify_break(&world, &break_far, 400_000, &cfg).contains(CheckKind::Nuker),
             "9.5b break under block_interaction_range=8.0 must flag Nuker"
         );
+    }
+
+    #[test]
+    fn scaffold_tcp_stall_burst_zero_fp_and_extreme_burst_detected() {
+        let cfg = BlockConfig::default();
+        let world = WallWorld { wall_z: 2 };
+        let base = BlockPlaceInput {
+            eye: Vec3::new(0.5, 65.62, 0.5),
+            y_rot: 0.0,
+            x_rot: 10.0,
+            clicked_pos: BlockPos::new(0, 65, 2),
+            placed_pos: BlockPos::new(0, 65, 1),
+            face: 2,
+            creative: false,
+            tick: 10,
+            max_reach: None,
+        };
+
+        // 1. Legit side: 5 placements flushed in 1 server tick after a brief TCP stall
+        // (while 1-second rolling count is 5 <= max_places_per_sec) must not flag Scaffold.
+        let mut bv = BlockVerifier::new();
+        for i in 0..5u64 {
+            let f = bv.verify_place(&world, &base, 1_000_000 + i * 1_000, &cfg);
+            assert!(
+                f.is_empty(),
+                "5-block TCP stall flush within 1s budget flagged on #{i}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side: extreme 7-block single-tick burst (> 3 * max_places_per_tick)
+        // must still reliably flag Scaffold.
+        let mut bv_cheat = BlockVerifier::new();
+        let mut caught = false;
+        for i in 0..7u64 {
+            if bv_cheat
+                .verify_place(&world, &base, 2_000_000 + i * 1_000, &cfg)
+                .contains(CheckKind::Scaffold)
+            {
+                caught = true;
+            }
+        }
+        assert!(caught, "7-block single-tick burst must flag Scaffold");
     }
 }

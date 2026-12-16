@@ -225,10 +225,8 @@ impl ChunkSeenSet {
         }
     }
 
-    pub fn insert(&mut self, pos: ChunkPos) -> bool {
-        if self.bit_count == 0 && self.overflow.is_empty() {
-            self.origin = ChunkPos::new(pos.x - 16, pos.z - 16);
-        }
+    #[inline]
+    fn insert_no_reinit(&mut self, pos: ChunkPos) -> bool {
         if let Some(idx) = self.bit_index(pos) {
             let word = &mut self.bits[idx >> 6];
             let mask = 1u64 << (idx & 63);
@@ -240,6 +238,54 @@ impl ChunkSeenSet {
             true
         } else {
             self.overflow.insert(pos)
+        }
+    }
+
+    pub fn insert(&mut self, pos: ChunkPos) -> bool {
+        if self.bit_count == 0 && self.overflow.is_empty() {
+            self.origin = ChunkPos::new(pos.x.saturating_sub(16), pos.z.saturating_sub(16));
+        }
+        self.insert_no_reinit(pos)
+    }
+
+    /// Re-center the 32×32 inline bitset around `center` once the player has
+    /// moved ≥8 chunks from the current origin center so roamed views stay in
+    /// the zero-alloc 128 B bitset instead of permanently spilling into `overflow`.
+    pub fn recenter(&mut self, center: ChunkPos) {
+        let new_origin = ChunkPos::new(center.x.saturating_sub(16), center.z.saturating_sub(16));
+        if self.bit_count == 0 && self.overflow.is_empty() {
+            self.origin = new_origin;
+            return;
+        }
+        let dx = new_origin.x.wrapping_sub(self.origin.x);
+        let dz = new_origin.z.wrapping_sub(self.origin.z);
+        if dx.abs() < 8 && dz.abs() < 8 {
+            return;
+        }
+        let old_origin = self.origin;
+        let old_bits = self.bits;
+        let mut old_overflow = std::mem::take(&mut self.overflow);
+        self.origin = new_origin;
+        self.bits = [0u64; 16];
+        self.bit_count = 0;
+        for (wi, &word) in old_bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let idx = (wi << 6) | tz;
+                let pos = ChunkPos::new(
+                    old_origin.x + (idx & 31) as i32,
+                    old_origin.z + (idx >> 5) as i32,
+                );
+                self.insert_no_reinit(pos);
+            }
+        }
+        for pos in old_overflow.drain() {
+            self.insert_no_reinit(pos);
+        }
+        if self.overflow.is_empty() && old_overflow.capacity() <= 64 {
+            self.overflow = old_overflow;
         }
     }
 
@@ -819,6 +865,7 @@ impl ChunkSender {
     fn send_next_chunks_inner(&mut self, player_pos: ChunkPos, conn: &ConnHandle,
                             resolve: &mut dyn FnMut(ChunkPos) -> Probe,
                             framed: bool) -> usize {
+        self.seen.recenter(player_pos);
         if self.unacknowledged_batches >= self.max_unacknowledged_batches {
             if self.pending.is_empty() {
                 return 0;
@@ -1830,5 +1877,39 @@ mod tests {
         let s3 = sender.send_next_chunks_framed(ChunkPos::new(0, 0), &conn, &mut |_| Probe::Send(bytes::Bytes::from_static(&[1])));
         assert_eq!(s3, 6, "unacked>=3 tapers to 6 chunks");
         assert_eq!(sender.unacknowledged_batches, 4);
+    }
+
+    #[test]
+    fn chunk_seen_set_recenters_and_drains_overflow_after_walk() {
+        let mut set = ChunkSeenSet::default();
+        // Start around (0, 0), keep it resident while walking to (40, -32) so
+        // `seen` never becomes empty (matching continuous player travel).
+        set.insert(ChunkPos::new(0, 0));
+        let mut expected = Vec::new();
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                let p = ChunkPos::new(40 + dx, -32 + dz);
+                assert!(set.insert(p));
+                expected.push(p);
+            }
+        }
+        // Now drop the old chunk at (0, 0): all 81 active chunks sit in `overflow`.
+        assert!(set.remove(&ChunkPos::new(0, 0)));
+        assert_eq!(set.overflow.len(), expected.len());
+        set.recenter(ChunkPos::new(40, -32));
+        assert!(
+            set.overflow.is_empty(),
+            "recenter must pull all nearby chunks back into the 32x32 inline bitset"
+        );
+        assert_eq!(set.len(), expected.len());
+        for &p in &expected {
+            assert!(set.contains(&p), "missing {p:?} after recenter");
+        }
+        // Far chunk stays in overflow alongside inline entries.
+        let far = ChunkPos::new(200, 200);
+        assert!(set.insert(far));
+        set.recenter(ChunkPos::new(40, -32)); // within 8 chunks of center: no-op
+        assert!(set.contains(&far));
+        assert_eq!(set.len(), expected.len() + 1);
     }
 }

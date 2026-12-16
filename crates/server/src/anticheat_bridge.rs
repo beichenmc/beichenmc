@@ -639,77 +639,87 @@ pub fn record_tick_poses(server: &mut Server) {
             const { std::cell::RefCell::new(Vec::new()) };
         static RECORDED_MOBS: std::cell::RefCell<rustc_hash::FxHashSet<i32>> =
             std::cell::RefCell::new(rustc_hash::FxHashSet::default());
+        static NEARBY_EIDS: std::cell::RefCell<Vec<i32>> =
+            const { std::cell::RefCell::new(Vec::new()) };
         static EXPIRED_DECOYS: std::cell::RefCell<Vec<(i32, u32, i32)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     PLAYER_BOXES.with(|pb_cell| {
         RECORDED_MOBS.with(|rm_cell| {
-            let mut player_boxes = pb_cell.borrow_mut();
-            let mut recorded_mobs = rm_cell.borrow_mut();
-            player_boxes.clear();
-            recorded_mobs.clear();
-            for p in server.0.players.players.values() {
-                player_boxes.push((
-                    p.level,
-                    Aabb::new(
-                        p.pos.x - 16.0,
-                        p.pos.y - 16.0,
-                        p.pos.z - 16.0,
-                        p.pos.x + 16.0,
-                        p.pos.y + 16.0,
-                        p.pos.z + 16.0,
-                    ),
-                ));
-            }
-            for &(lvl_id, area) in player_boxes.iter() {
-                let entities = &mut server.0.worlds.levels[lvl_id.0 as usize].entities;
-                if entities.is_empty() {
-                    continue;
-                }
-                let nearby = entities.nearby_entity_eids_in_order(area);
-                for eid in nearby {
-                    if !recorded_mobs.insert(eid) {
-                        continue;
-                    }
-                    let Some(ent) = entities.get(eid) else {
-                        continue;
-                    };
-                    if ent.removed {
-                        continue;
-                    }
-                    if !ent.kind.is_mob() && ent.kind != crate::entity::store::EntityKind::EnderDragon {
-                        continue;
-                    }
-                    let half = mc_physics::Kinematics::default_half_extents(ent.kind.type_name());
-                    let (hw, h) = if ent.kind == crate::entity::store::EntityKind::EnderDragon {
-                        (8.0, 8.0)
-                    } else {
-                        (half.x.max(0.3), (half.y * 2.0).max(0.6))
-                    };
-                    let aabb = Aabb::new(
-                        ent.pos.x - hw,
-                        ent.pos.y,
-                        ent.pos.z - hw,
-                        ent.pos.x + hw,
-                        ent.pos.y + h,
-                        ent.pos.z + hw,
-                    );
-                    server
-                        .0
-                        .services
-                        .anticheat
-                        .engine
-                        .record_entity_pose(EntityId(ent.eid), tick, aabb);
-                }
-            }
-            if player_boxes.capacity() > 512 {
+            NEARBY_EIDS.with(|ne_cell| {
+                let mut player_boxes = pb_cell.borrow_mut();
+                let mut recorded_mobs = rm_cell.borrow_mut();
+                let mut nearby = ne_cell.borrow_mut();
                 player_boxes.clear();
-                player_boxes.shrink_to(128);
-            }
-            if recorded_mobs.capacity() > 1024 {
                 recorded_mobs.clear();
-                recorded_mobs.shrink_to(256);
-            }
+                for p in server.0.players.players.values() {
+                    player_boxes.push((
+                        p.level,
+                        Aabb::new(
+                            p.pos.x - 16.0,
+                            p.pos.y - 16.0,
+                            p.pos.z - 16.0,
+                            p.pos.x + 16.0,
+                            p.pos.y + 16.0,
+                            p.pos.z + 16.0,
+                        ),
+                    ));
+                }
+                for &(lvl_id, area) in player_boxes.iter() {
+                    let entities = &mut server.0.worlds.levels[lvl_id.0 as usize].entities;
+                    if entities.is_empty() {
+                        continue;
+                    }
+                    nearby.clear();
+                    entities.nearby_entity_eids(area, &mut nearby);
+                    for &eid in nearby.iter() {
+                        if !recorded_mobs.insert(eid) {
+                            continue;
+                        }
+                        let Some(ent) = entities.get(eid) else {
+                            continue;
+                        };
+                        if ent.removed {
+                            continue;
+                        }
+                        if !ent.kind.is_mob() && ent.kind != crate::entity::store::EntityKind::EnderDragon {
+                            continue;
+                        }
+                        let half = mc_physics::Kinematics::default_half_extents(ent.kind.type_name());
+                        let (hw, h) = if ent.kind == crate::entity::store::EntityKind::EnderDragon {
+                            (8.0, 8.0)
+                        } else {
+                            (half.x.max(0.3), (half.y * 2.0).max(0.6))
+                        };
+                        let aabb = Aabb::new(
+                            ent.pos.x - hw,
+                            ent.pos.y,
+                            ent.pos.z - hw,
+                            ent.pos.x + hw,
+                            ent.pos.y + h,
+                            ent.pos.z + hw,
+                        );
+                        server
+                            .0
+                            .services
+                            .anticheat
+                            .engine
+                            .record_entity_pose(EntityId(ent.eid), tick, aabb);
+                    }
+                }
+                if nearby.capacity() > 1024 {
+                    nearby.clear();
+                    nearby.shrink_to(256);
+                }
+                if player_boxes.capacity() > 512 {
+                    player_boxes.clear();
+                    player_boxes.shrink_to(128);
+                }
+                if recorded_mobs.capacity() > 1024 {
+                    recorded_mobs.clear();
+                    recorded_mobs.shrink_to(256);
+                }
+            });
         });
     });
     if tick % 40 == 0 {
@@ -753,10 +763,6 @@ pub fn record_tick_poses(server: &mut Server) {
             || server.0.services.anticheat.combat_batch.len() >= COMBAT_BATCH_MAX)
     {
         flush_combat_batch_to_guest(server);
-    }
-
-    if tick % 200 == 0 {
-        server.0.services.anticheat.engine.prune_stale_entities(tick, 200);
     }
 }
 
@@ -880,6 +886,31 @@ fn declared_input_of(p: &Player, has_seen_on_foot_input: bool) -> Option<Declare
     None
 }
 
+/// Resolve `minecraft:use_effects` (`speed_multiplier`, `can_sprint`) for an actively used stack,
+/// honoring per-stack `DataComponent::UseEffects` overrides before falling back to item defaults
+/// and vanilla `(0.2, false)`.
+fn item_use_effects(stack: &ItemStack) -> (f32, bool) {
+    if let Some(mc_protocol::item::DataComponent::UseEffects {
+        can_sprint,
+        speed_multiplier,
+        ..
+    }) = stack.patch.get(mc_data::components::USE_EFFECTS)
+    {
+        return (speed_multiplier.clamp(0.0, 1.0), *can_sprint);
+    }
+    if stack.patch.removed().contains(&mc_data::components::USE_EFFECTS) {
+        return (0.2, false);
+    }
+    if let Some(mc_nbt::Tag::Compound(c)) = beichen_menu::defaults::for_item(stack.item)
+        .patch
+        .get("minecraft:use_effects")
+    {
+        let ue = mc_rules::consumables::parse_use_effects(c);
+        return (ue.speed_multiplier.clamp(0.0, 1.0), ue.can_sprint);
+    }
+    (0.2, false)
+}
+
 fn build_player_context(
     p: &mut Player,
     pose_id: i32,
@@ -908,9 +939,10 @@ fn build_player_context(
         let sh = p.attributes.value("step_height") as f32;
         if sh > 0.0 { sh } else { 0.6 }
     };
-    // Only items that actually apply vanilla's 0.2x movement slowdown count for NoSlow
-    // (excludes 0-duration items like ender_eye, kinetic weapons like spears, and stale
-    // `use_item_stack` entries whose hand slot was already cleared/replaced by a plugin).
+    // Only items that actually slow or restrict movement count for NoSlow
+    // (excludes 0-duration items like ender_eye, kinetic weapons like spears, items with
+    // `use_effects { speed_multiplier: 1.0, can_sprint: true }`, and stale `use_item_stack`
+    // entries whose hand slot was already cleared/replaced by a plugin).
     let hand_slot = if p.use_item_hand == 1 {
         45
     } else {
@@ -922,12 +954,23 @@ fn build_player_context(
         .get(hand_slot)
         .and_then(|s| s.0.as_ref())
         .map(|s| s.item);
-    let using_item = p.use_item_stack.as_ref().is_some_and(|s| {
-        p.use_item_duration > 0
-            && held_item == Some(s.item)
-            && s.item.name() != "minecraft:ender_eye"
-            && !crate::gameplay::spear::is_kinetic_weapon(s)
-    });
+    let (using_item, use_item_speed_multiplier, use_item_can_sprint) =
+        match p.use_item_stack.as_ref() {
+            Some(s)
+                if p.use_item_duration > 0
+                    && held_item == Some(s.item)
+                    && s.item.name() != "minecraft:ender_eye"
+                    && !crate::gameplay::spear::is_kinetic_weapon(s) =>
+            {
+                let (mult, can_sprint) = item_use_effects(s);
+                if mult >= 0.999 && can_sprint {
+                    (false, 1.0, true)
+                } else {
+                    (true, mult, can_sprint)
+                }
+            }
+            _ => (false, 0.2, false),
+        };
     let entity_push = p.expected_dist.x.abs() > 1.0e-6 || p.expected_dist.z.abs() > 1.0e-6;
     // Protocol 775 `ServerboundPlayerInput` only after a real on-foot input
     // packet (see `declared_input_of`); `None` keeps the engine on its grid
@@ -972,6 +1015,8 @@ fn build_player_context(
         depth_strider,
         swift_sneak,
         using_item,
+        use_item_speed_multiplier,
+        use_item_can_sprint,
         may_fly,
         flying: p.is_flying || p.gamemode == player::GAMEMODE_SPECTATOR,
         spectator: p.gamemode == player::GAMEMODE_SPECTATOR || p.dead,

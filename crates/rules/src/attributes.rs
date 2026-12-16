@@ -634,6 +634,12 @@ impl AttributeInstance {
         }
     }
 
+    /// Current `clamp-attributes` setting (`true` = vanilla/Paper range clamp).
+    #[inline]
+    pub fn clamp(&self) -> bool {
+        self.clamp
+    }
+
     /// Purpur `clamp-attributes`: when `false`, skip `RangedAttribute.sanitizeValue`
     /// range clamp (`RangedAttribute`).
     pub fn set_clamp(&mut self, clamp: bool) {

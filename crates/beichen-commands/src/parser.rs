@@ -2985,6 +2985,12 @@ impl Dispatcher {
         if tokens.is_empty() {
             return None;
         }
+        // The swap-out placeholder carries no root node. It is transiently visible
+        // to reentrant plugin code while the live tree is checked out; fail closed
+        // instead of indexing node 0 if no active tree is available.
+        if self.nodes.is_empty() {
+            return None;
+        }
         // At the root Brigadier stops at the first literal space, not a tab.
         if tokens[0].len() != line.find(' ').unwrap_or(line.len()) {
             return None;
@@ -3443,6 +3449,11 @@ impl Dispatcher {
         // (`parse_source`): a tab inside the first word makes the whole line an
         // unknown command at 0.
         if tokens[0].len() != line.find(' ').unwrap_or(line.len()) {
+            return (lang_msg(UNKNOWN_COMMAND, &[]), 0);
+        }
+        // A placeholder has no root whose children could reject the token; the
+        // whole command is unknown at cursor 0 rather than an indexing panic.
+        if self.nodes.is_empty() {
             return (lang_msg(UNKNOWN_COMMAND, &[]), 0);
         }
         let stuck = self.stuck(line, 0, &tokens, true, src);

@@ -60,17 +60,17 @@ impl ReplayRegion {
     }
 
     pub fn center_x(&self) -> i32 {
-        (self.min_x + self.max_x) / 2
+        ((i64::from(self.min_x) + i64::from(self.max_x)) / 2) as i32
     }
 
     pub fn center_z(&self) -> i32 {
-        (self.min_z + self.max_z) / 2
+        ((i64::from(self.min_z) + i64::from(self.max_z)) / 2) as i32
     }
 
     pub fn half_size(&self) -> u16 {
-        let hx = (self.max_x - self.min_x).abs() / 2;
-        let hz = (self.max_z - self.min_z).abs() / 2;
-        hx.max(hz).min(u16::MAX as i32) as u16
+        let hx = (i64::from(self.max_x) - i64::from(self.min_x)).abs() / 2;
+        let hz = (i64::from(self.max_z) - i64::from(self.min_z)).abs() / 2;
+        hx.max(hz).min(i64::from(u16::MAX)) as u16
     }
 }
 
@@ -1290,5 +1290,20 @@ mod tests {
         let dec = ReplayFile::decode_gzip(&gz).expect("decode v7 replay");
         assert_eq!(dec.header.seeds, [1234567890123456789, -987654321098765432, 42]);
         assert_eq!(dec.embedded_arena, rep.embedded_arena);
+    }
+
+    #[test]
+    fn replay_region_extreme_bounds_do_not_overflow() {
+        let r = ReplayRegion {
+            min_x: i32::MIN,
+            max_x: i32::MAX,
+            min_y: -64,
+            max_y: 319,
+            min_z: 1_500_000_000,
+            max_z: 2_000_000_000,
+        };
+        assert_eq!(r.center_x(), 0);
+        assert_eq!(r.center_z(), 1_750_000_000);
+        assert_eq!(r.half_size(), u16::MAX);
     }
 }

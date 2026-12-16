@@ -989,6 +989,9 @@ impl GameHooks for PluginGame {
         if let Some(inner) = &mut self.inner {
             inner.on_damage_committed(host, info, dealt, absorbed);
         }
+        if !self.plugins.supports_damage_receipts() {
+            return;
+        }
         let hit = beichen_plugin_host::DamageReceipt {
             victim: self.pid_cached(host, info.victim),
             attacker: info.attacker

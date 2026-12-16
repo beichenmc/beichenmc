@@ -588,20 +588,36 @@ pub fn translate_slot_to_hashed(
         .map_registry(RegistryKind::Item, src, dst, src_item)
         .unwrap_or(1);
 
-    let mut discard = Vec::new();
+    let mut comp_buf = Vec::new();
     let added_cnt = read_count(r, 512)?;
     let rem_cnt = read_count(r, 512)?;
-    let mut added_ids = Vec::with_capacity(bounded_cap(added_cnt, r.len(), 1));
+    let mut added_hashes: Vec<(i32, i32)> = Vec::with_capacity(bounded_cap(added_cnt, r.len(), 1));
     for _ in 0..added_cnt {
         let cid = read_varint(r)?;
         let cname = maps
             .registry_name(RegistryKind::DataComponentType, src, cid)
             .unwrap_or("");
         let short = cname.strip_prefix("minecraft:").unwrap_or(cname);
-        discard.clear();
-        let _ = translate_single_component(short, r, &mut discard, src, dst, false, false, 1, None)?;
-        if let Some(mcid) = maps.map_registry(RegistryKind::DataComponentType, src, dst, cid) {
-            added_ids.push(mcid);
+        let mapped_cid = maps.map_registry(RegistryKind::DataComponentType, src, dst, cid);
+        comp_buf.clear();
+        let dropped = translate_single_component(
+            short,
+            r,
+            &mut comp_buf,
+            src,
+            dst,
+            mapped_cid.is_some(),
+            false,
+            1,
+            None,
+        )?;
+        if !dropped && let Some(mcid) = mapped_cid {
+            let dst_name = maps
+                .registry_name(RegistryKind::DataComponentType, dst, mcid)
+                .unwrap_or(short);
+            let dst_short = dst_name.strip_prefix("minecraft:").unwrap_or(dst_name);
+            let hash = crate::hashops::hash_wire_component(dst_short, &comp_buf, dst).unwrap_or(0);
+            added_hashes.push((mcid, hash));
         }
     }
     let mut rem_ids = Vec::with_capacity(bounded_cap(rem_cnt, r.len(), 1));
@@ -615,10 +631,10 @@ pub fn translate_slot_to_hashed(
     write_bool(out, true);
     write_varint(out, dst_item);
     write_varint(out, count);
-    write_varint(out, added_ids.len() as i32);
-    for mcid in added_ids {
+    write_varint(out, added_hashes.len() as i32);
+    for (mcid, hash) in added_hashes {
         write_varint(out, mcid);
-        0i32.encode(out);
+        hash.encode(out);
     }
     write_varint(out, rem_ids.len() as i32);
     for mcid in rem_ids {
@@ -1045,13 +1061,15 @@ fn translate_single_component(
         }
         "custom_data"
         | "intangible_projectile"
-        | "map_decorations"
         | "debug_stick_state"
         | "bucket_entity_data"
         | "recipes"
         | "container_loot"
         | "dispense_behavior" => {
             copy_nbt(r, w)?;
+        }
+        "map_decorations" => {
+            translate_map_decorations_component(r, w, src, dst, maps)?;
         }
         "lock" => {
             translate_lock_component(r, w, src, dst, maps)?;
@@ -2267,6 +2285,42 @@ fn remap_item_predicate_id(
         .and_then(|did| maps.registry_name(RegistryKind::Item, dst, did))
         .map(str::to_owned)
         .unwrap_or_else(|| raw.to_owned())
+}
+
+/// Downgrade unknown newer `minecraft:map_decoration_type` identifiers inside
+/// `minecraft:map_decorations` NBT (e.g. 26.3 explorer map icons or 1.21 `trial_chambers`)
+/// to `"minecraft:target_x"` when `dst` does not know the decoration type.
+fn translate_map_decorations_component(
+    r: &mut &[u8],
+    w: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    maps: &ViaMappings,
+) -> WireResult<()> {
+    if dst >= src {
+        return copy_nbt(r, w);
+    }
+    let mut tag = read_nbt(r)?;
+    if let mc_nbt::Tag::Compound(ref mut root) = tag {
+        for (_k, v) in root.iter_mut() {
+            if let mc_nbt::Tag::Compound(entry) = v
+                && let Some(mc_nbt::Tag::String(ty)) = entry.get_mut("type")
+            {
+                let canon = if ty.contains(':') {
+                    ty.clone()
+                } else {
+                    format!("minecraft:{ty}")
+                };
+                if maps
+                    .registry_id_by_name(RegistryKind::MapDecorationType, dst, &canon)
+                    .is_none()
+                {
+                    *ty = "minecraft:target_x".to_string();
+                }
+            }
+        }
+    }
+    try_write_nbt(w, &tag)
 }
 
 fn translate_lock_component(

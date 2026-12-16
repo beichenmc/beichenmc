@@ -277,6 +277,25 @@ pub fn with_active_dispatcher<R>(d: &Dispatcher, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Run `f` with the dispatcher active on this tick thread, if one is active.
+///
+/// `Server::run_command` and datapack function execution move the tree out of
+/// `server.commands` while handlers run. A reentrant command issued by a plugin
+/// inside one of those handlers must parse against that same live tree, not the
+/// empty placeholder left in the server state. The active pointer is restored
+/// by [`with_active_dispatcher`]'s guard before the tree it names can drop, so
+/// the reference is valid for the duration of `f`.
+pub fn with_current_dispatcher<R>(f: impl FnOnce(&Dispatcher) -> R) -> Option<R> {
+    let active = ACTIVE_DISPATCHER.with(|c| c.get());
+    if active.is_null() {
+        return None;
+    }
+    // SAFETY: `active` is installed only by `with_active_dispatcher` for the
+    // dynamic extent of a live dispatcher and is restored before that dispatcher
+    // is moved or dropped. Nested activations form a stack on this thread.
+    Some(f(unsafe { &*active }))
+}
+
 /// Run `f` with `self.commands` moved out (the `Server::run_command`
 /// pattern: a handler cannot re-enter the tree `Server` still holds).
 fn with_dispatcher<R>(server: &mut dyn CommandHost, f: impl FnOnce(&Dispatcher, &mut dyn CommandHost) -> R) -> R {

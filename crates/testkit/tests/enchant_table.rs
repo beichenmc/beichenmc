@@ -19,7 +19,8 @@
 
 use beichen_testkit::{FakeClient, TestServer};
 use mc_data::math::BlockPos;
-use mc_protocol::item::DataComponent;
+use mc_protocol::item::{DataComponent, SoundEvent};
+use mc_protocol::packets::play_clientbound_world as wp;
 use mc_protocol::packets::play_serverbound::ContainerButtonClick;
 
 const N: &str = "EnchT";
@@ -228,6 +229,54 @@ fn an_enchant_rerolls_the_seed_and_is_never_applied_twice() {
         c.open_data[3] as i32,
         (new_seed as i16) as i32,
         "the rerolled seed persists for the next item"
+    );
+}
+
+/// `EnchantmentMenu.clickMenuButton` plays
+/// `level.playSound(null, pos, ENCHANTMENT_TABLE_USE, BLOCKS, 1.0, random*0.1 + 0.9)`
+/// only after an accepted enchant: once at the table centre, source BLOCKS,
+/// and silent on a refused click.
+#[test]
+fn an_accepted_enchant_plays_the_table_use_sound_and_a_refused_one_does_not() {
+    let (mut srv, mut c) = boot();
+    srv.cmd("setblock 1 201 0 minecraft:enchanting_table");
+    place_bookshelves(&mut srv, 15);
+    let out = srv.cmd(&format!("xp add {N} 40 levels"));
+    assert!(out.contains("levels"), "xp: {out}");
+    srv.give(N, "diamond_sword", 1);
+    srv.give(N, "diamond_sword", 1);
+    srv.give(N, "lapis_lazuli", 16);
+    c.sync(&mut srv, 4);
+    open_with_sword(&mut srv, &mut c);
+    let use_sound = |c: &FakeClient| -> Vec<wp::Sound> {
+        c.all::<wp::Sound>()
+            .into_iter()
+            .filter(|s| s.sound == SoundEvent::named("minecraft:block.enchantment_table.use"))
+            .collect()
+    };
+
+    c.clear_journal();
+    click_button(&mut srv, &mut c, 2);
+    c.until(&mut srv, "enchanted item and cleared offers", 3000, |c| {
+        c.open_data.iter().take(3).all(|d| *d == 0)
+    });
+    assert!(
+        !enchantments(&server_slot0(&srv).0).is_empty(),
+        "the accepted click enchanted the item"
+    );
+    let sounds = use_sound(&c);
+    assert_eq!(sounds.len(), 1, "one table use sound for the accepted enchant");
+    let sound = &sounds[0];
+    assert_eq!((sound.x, sound.y, sound.z), (12, 1612, 4), "the sound is at the table centre in eighths");
+    assert_eq!(sound.source, 4, "SoundSource.BLOCKS");
+    assert_eq!(sound.volume, 1.0, "volume 1.0");
+    assert!((0.9..=1.0).contains(&sound.pitch), "pitch 0.9..1.0, got {}", sound.pitch);
+
+    c.clear_journal();
+    click_button(&mut srv, &mut c, 2);
+    assert!(
+        use_sound(&c).is_empty(),
+        "a refused enchant click must not play the table use sound"
     );
 }
 

@@ -514,6 +514,13 @@ pub struct DeferredTravelItem {
     pub stage: DeferredResumeStage,
 }
 
+/// Returns true iff `a` and `b` lie in different 64×64 (`>> 6`) spatial compaction tiles.
+#[inline]
+fn spatial_tile_changed(a: Vec3, b: Vec3) -> bool {
+    ((a.x.floor() as i32) >> 6) != ((b.x.floor() as i32) >> 6)
+        || ((a.z.floor() as i32) >> 6) != ((b.z.floor() as i32) >> 6)
+}
+
 /// Persistent per-batch output buffers (one per tile-aligned batch, reused
 /// across ticks in strict ascending `slot` order so Join requires zero sorting
 /// and zero allocations).
@@ -523,7 +530,8 @@ pub struct BatchOutput {
     pub actions: Vec<AiAction>,
     pub deferred_travel: Vec<DeferredTravelItem>,
     pub serial_residual: Vec<(usize, i32)>,
-    pub moved_slots: Vec<(usize, i32)>,
+    /// `(slot, eid, tile_changed)` — `tile_changed` is true iff the entity crossed a 64×64 spatial compaction tile.
+    pub moved_slots: Vec<(usize, i32, bool)>,
     pub stats: Tier2EntityStats,
     #[cfg(feature = "fleet-profile")]
     pub batch_wall_ns: u64,
@@ -2343,8 +2351,8 @@ pub fn tick_level_entities_parallel(
         let lvl_entities = &mut worlds.levels[li].entities;
         for out in &mut outputs[..num_batches] {
             total_stats.add_assign(out.stats);
-            for &(slot, eid) in &out.moved_slots {
-                lvl_entities.mark_nearby_moved(slot, eid);
+            for &(slot, eid, tile_changed) in &out.moved_slots {
+                lvl_entities.mark_nearby_moved_checked(slot, eid, tile_changed);
             }
             effects_q.merge_from(&mut out.effects);
         }
@@ -5477,7 +5485,7 @@ fn travel_and_post_parallel(
             out.effects
                 .push_post_hook(PostEntityHook::MobPostTravel { eid });
             if e.pos != old_pos {
-                out.moved_slots.push((slot, eid));
+                out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
             }
             let new_chunk =
                 ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
@@ -5531,7 +5539,7 @@ fn travel_and_post_parallel(
             e.vel = kin.vel;
             e.on_ground = r.on_ground;
             if e.pos != old_pos {
-                out.moved_slots.push((slot, eid));
+                out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
             }
             let new_chunk =
                 ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
@@ -5599,7 +5607,7 @@ fn travel_and_post_parallel(
             e.vel = kin.vel;
             e.on_ground = r.on_ground;
             if e.pos != old_pos {
-                out.moved_slots.push((slot, eid));
+                out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
             }
             let new_chunk =
                 ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
@@ -5614,7 +5622,7 @@ fn travel_and_post_parallel(
             out.effects
                 .push_post_hook(PostEntityHook::MobPostTravel { eid });
             if e.pos != old_pos {
-                out.moved_slots.push((slot, eid));
+                out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
             }
             let new_chunk =
                 ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
@@ -6245,7 +6253,7 @@ fn travel_and_post_parallel(
     }
 
     if new_pos != old_pos {
-        out.moved_slots.push((slot, eid));
+        out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, new_pos)));
     }
     let new_chunk = ChunkPos::new(new_pos.x.floor() as i32 >> 4, new_pos.z.floor() as i32 >> 4);
     if new_chunk != old_chunk {
@@ -6411,7 +6419,7 @@ fn tick_item_parallel(
     }
 
     if e.pos != old_pos {
-        out.moved_slots.push((slot, eid));
+        out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
     }
     let new_chunk = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
     if new_chunk != old_chunk {
@@ -6550,7 +6558,7 @@ fn tick_orb_parallel(
     }
 
     if e.pos != old_pos {
-        out.moved_slots.push((slot, eid));
+        out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
     }
     let new_chunk = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
     if new_chunk != old_chunk {
@@ -6759,7 +6767,7 @@ fn tick_arrow_parallel(
     e.vel = mc_physics::fluid::entity_current_push(e.vel, post_aabb, cached, snap.fast_lava);
 
     if e.pos != old_pos {
-        out.moved_slots.push((slot, eid));
+        out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
     }
     let new_chunk = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
     if new_chunk != old_chunk {
@@ -6868,7 +6876,7 @@ fn tick_falling_block_parallel(
     }
 
     if e.pos != old_pos {
-        out.moved_slots.push((slot, eid));
+        out.moved_slots.push((slot, eid, spatial_tile_changed(old_pos, e.pos)));
     }
     let new_chunk = ChunkPos::new(e.pos.x.floor() as i32 >> 4, e.pos.z.floor() as i32 >> 4);
     if new_chunk != old_chunk {
@@ -7271,7 +7279,7 @@ mod tests {
         bo.actions.reserve(4096);
         bo.actions.push(AiAction::ClearTarget);
         bo.moved_slots.reserve(4096);
-        bo.moved_slots.push((0, 1));
+        bo.moved_slots.push((0, 1, true));
         bo.record_hwm();
         assert!(bo.maybe_shrink_hwm());
         assert!(bo.actions.capacity() < 4096);

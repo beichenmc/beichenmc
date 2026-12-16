@@ -203,6 +203,38 @@ fn load_tag_runs_once_after_reload_and_tick_tag_every_tick() {
     assert!(storage.contains("ticked: 1"), "#minecraft:tick did not run: {storage}");
 }
 
+/// `#minecraft:tick` holds the dispatcher out of server state while its body
+/// runs. A plugin-style command handler that re-enters dispatch in that window
+/// must use the active tree instead of parsing the empty swap-out.
+#[test]
+fn tick_function_reentrant_command_uses_the_active_dispatcher() {
+    let mut srv = TestServer::new().expect("boot");
+    let outer = srv.server.commands_mut().literal("reentryouter");
+    srv.server.commands_mut().mark_executable(outer);
+    srv.server.commands_mut().on(outer, 0, move |ctx| {
+        ctx.server.run_command_as(
+            None,
+            "Server",
+            "data modify storage test:out reentered set value 1",
+            2,
+        );
+        Ok(())
+    });
+    let world = srv.server.core.config.world_dir.clone();
+    write_pack(
+        &world,
+        "reentry",
+        &[
+            ("data/minecraft/tags/function/tick.json", r#"{"values":["test:ticked"]}"#),
+            ("data/test/function/ticked.mcfunction", "reentryouter\n"),
+        ],
+    );
+    srv.cmd("reload");
+    srv.tick_n(1);
+    let storage = out_storage(&mut srv);
+    assert!(storage.contains("reentered: 1"), "reentrant command did not run from #minecraft:tick: {storage}");
+}
+
 #[test]
 fn schedule_function_fires_after_its_delay_and_clear_cancels_it() {
     let mut srv = TestServer::new().expect("boot");

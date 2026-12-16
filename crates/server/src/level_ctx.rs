@@ -768,6 +768,9 @@ impl Server {
         if let Some((yaw, pitch)) = rot {
             ent.y_rot = yaw;
             ent.x_rot = pitch;
+            if let crate::entity::store::EntData::Mob(mob) = &mut ent.data {
+                mob.ai.state.y_head_rot = yaw;
+            }
         }
         ent.fall_distance = 0.0;
         ent.last_known_position = None;
@@ -789,7 +792,7 @@ impl Server {
             ent.feet_pos(),
             ent.y_rot,
             ent.x_rot,
-            if matches!(ent.data, crate::entity::store::EntData::Mob(_)) { ent.y_rot } else { 0.0 },
+            crate::entity::head_yaw_of(&ent.data),
             ent.on_ground,
             ent.vel,
         );

@@ -83,7 +83,8 @@ impl<'a> GoalCtx<'a> {
             return;
         }
         let id = target.map(|t| t.id);
-        let acquired = id.is_some() && self.mob.target.as_ref().map(|t| t.id) != id;
+        let prev_id = self.mob.target.as_ref().map(|t| t.id);
+        let acquired = id.is_some() && prev_id != id;
         if acquired {
             // `EndermanLookForPlayerGoal.tick`'s pending arm (`Enderman`): the tick the
             // pending player becomes the target skips the stare/teleport arm, so the server stamps
@@ -92,7 +93,20 @@ impl<'a> GoalCtx<'a> {
             self.mob.target_acquired_tick = self.mob.tick_count;
         }
         self.mob.target = target.copied();
-        self.actions.push(AiAction::SetTarget(id));
+        // Diff-guard `AiAction::SetTarget`: `TargetGoalBase::can_continue_to_use`
+        // re-asserts an unchanged target every 2 ticks. Skipping the redundant
+        // action keeps aggroed mobs in fused parallel Pass 2 instead of spilling
+        // into single-threaded Join, while still emitting for species whose
+        // `setTarget` override carries per-call side effects even when unchanged
+        // (`Enderman`, `ZombifiedPiglin`, and `Fox` clearing `defending` on `None`).
+        let always_emit = matches!(
+            mc_data::entity::EntityType(self.mob.type_id).name(),
+            "minecraft:enderman" | "minecraft:zombified_piglin"
+        ) || (id.is_none()
+            && mc_data::entity::EntityType(self.mob.type_id).name() == "minecraft:fox");
+        if prev_id != id || always_emit {
+            self.actions.push(AiAction::SetTarget(id));
+        }
     }
 
     /// `Mob.canAttack(LivingEntity)`: alive, not the same entity, no ally, and

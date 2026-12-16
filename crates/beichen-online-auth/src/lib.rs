@@ -8,7 +8,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aes::cipher::{BlockCipherEncrypt, KeyInit};
+use aes::cipher::{
+    BlockCipherEncBackend, BlockCipherEncClosure, BlockCipherEncrypt, BlockSizeUser, KeyInit,
+    ParBlocks, consts::U16, typenum::Unsigned,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use hmac::{Hmac, Mac};
 use mc_protocol::item::ProfileProperty;
@@ -56,12 +59,64 @@ impl std::fmt::Debug for Cfb8HalfState {
 
 /// AES-128/CFB8 encryptor used for serverbound (client) or clientbound (server) Minecraft streams.
 ///
-/// Built directly on `aes 0.9` (runtime `AT_HWCAP` ARMv8 AES + AES-NI/VAES dispatch).
+/// Built directly on `aes 0.9` (`Aes128Enc`) using `encrypt_with_backend` so CPU feature
+/// dispatch and target-feature entry happen once per buffer rather than once per byte.
 #[derive(Clone)]
 pub struct Aes128Cfb8Enc {
-    cipher: aes::Aes128,
+    cipher: aes::Aes128Enc,
     key: [u8; 16],
     iv: [u8; 16],
+}
+
+struct Cfb8EncInPlace<'a> {
+    iv: &'a mut [u8; 16],
+    data: &'a mut [u8],
+}
+
+impl BlockSizeUser for Cfb8EncInPlace<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for Cfb8EncInPlace<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        let mut iv = *self.iv;
+        for b in self.data.iter_mut() {
+            let mut block = aes::Block::from(iv);
+            backend.encrypt_block_inplace(&mut block);
+            let ct = *b ^ block[0];
+            *b = ct;
+            iv.copy_within(1.., 0);
+            iv[15] = ct;
+        }
+        *self.iv = iv;
+    }
+}
+
+struct Cfb8EncB2b<'a> {
+    iv: &'a mut [u8; 16],
+    src: &'a [u8],
+    dst: &'a mut [u8],
+}
+
+impl BlockSizeUser for Cfb8EncB2b<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for Cfb8EncB2b<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        let mut iv = *self.iv;
+        for (&s, d) in self.src.iter().zip(self.dst.iter_mut()) {
+            let mut block = aes::Block::from(iv);
+            backend.encrypt_block_inplace(&mut block);
+            let ct = s ^ block[0];
+            *d = ct;
+            iv.copy_within(1.., 0);
+            iv[15] = ct;
+        }
+        *self.iv = iv;
+    }
 }
 
 impl Aes128Cfb8Enc {
@@ -73,7 +128,7 @@ impl Aes128Cfb8Enc {
     #[inline]
     pub fn new_with_iv(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
-            cipher: aes::Aes128::new(key.into()),
+            cipher: aes::Aes128Enc::new(key.into()),
             key: *key,
             iv: *iv,
         }
@@ -96,14 +151,13 @@ impl Aes128Cfb8Enc {
 
     #[inline]
     pub fn encrypt_in_place(&mut self, data: &mut [u8]) {
-        for b in data.iter_mut() {
-            let mut block = aes::Block::from(self.iv);
-            self.cipher.encrypt_block(&mut block);
-            let ct = *b ^ block[0];
-            *b = ct;
-            self.iv.copy_within(1.., 0);
-            self.iv[15] = ct;
+        if data.is_empty() {
+            return;
         }
+        self.cipher.encrypt_with_backend(Cfb8EncInPlace {
+            iv: &mut self.iv,
+            data,
+        });
     }
 
     #[inline]
@@ -113,29 +167,108 @@ impl Aes128Cfb8Enc {
             dst.len(),
             "encrypt_cfb8_b2b requires equal-length slices"
         );
-        for (&s, d) in src.iter().zip(dst.iter_mut()) {
-            let mut block = aes::Block::from(self.iv);
-            self.cipher.encrypt_block(&mut block);
-            let ct = s ^ block[0];
-            *d = ct;
-            self.iv.copy_within(1.., 0);
-            self.iv[15] = ct;
+        if src.is_empty() {
+            return;
         }
+        self.cipher.encrypt_with_backend(Cfb8EncB2b {
+            iv: &mut self.iv,
+            src,
+            dst,
+        });
     }
 }
 
-/// 16-byte batched parallel AES-128/CFB8 decryptor for Minecraft streams.
+/// Full-backend-width parallel AES-128/CFB8 decryptor for Minecraft streams.
 ///
 /// CFB8 decryption is data-independent across every byte of an inbound ciphertext
 /// buffer: the 16-byte AES input block for byte `i` is the sliding window
-/// `(iv || ct)[i..i + 16]`. Batching up to 16 blocks into `Aes128::encrypt_blocks`
-/// saturates 8-wide AES-NI (`x86-64-v3`), 16-wide VAES (`x86-64-v4`), and
-/// interleaved ARMv8 AES pipelines while remaining bit-identical to NIST SP 800-38A.
+/// `(iv || ct)[i..i + 16]`. Running inside `Aes128Enc::encrypt_with_backend`
+/// dispatches once per buffer and batches at each backend's native `ParBlocksSize`
+/// (64-wide VAES-512, 30-wide VAES-256, 8-wide AES-NI / ARMv8 AES) — including
+/// padded SIMD tails for typical 20–63 byte Minecraft C2S packets — while
+/// remaining bit-identical to NIST SP 800-38A.
 #[derive(Clone)]
 pub struct Aes128Cfb8Dec {
-    cipher: aes::Aes128,
+    cipher: aes::Aes128Enc,
     key: [u8; 16],
     iv: [u8; 16],
+}
+
+struct Cfb8DecInPlace<'a> {
+    iv: &'a mut [u8; 16],
+    data: &'a mut [u8],
+}
+
+impl BlockSizeUser for Cfb8DecInPlace<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockCipherEncClosure for Cfb8DecInPlace<'_> {
+    #[inline(always)]
+    fn call<B: BlockCipherEncBackend<BlockSize = U16>>(self, backend: &B) {
+        let len = self.data.len();
+        let par = B::ParBlocksSize::USIZE;
+        let mut iv = *self.iv;
+        let mut pos = 0usize;
+        let mut head = [0u8; 32];
+        let mut blocks = ParBlocks::<B>::default();
+
+        while pos + par <= len {
+            let n_head = par.min(16);
+            head[..16].copy_from_slice(&iv);
+            head[16..16 + n_head].copy_from_slice(&self.data[pos..pos + n_head]);
+            let mut next_iv = [0u8; 16];
+            if par >= 16 {
+                next_iv.copy_from_slice(&self.data[pos + par - 16..pos + par]);
+            } else {
+                next_iv.copy_from_slice(&head[par..par + 16]);
+            }
+            for k in 0..n_head {
+                blocks[k].copy_from_slice(&head[k..k + 16]);
+            }
+            for k in 16..par {
+                blocks[k].copy_from_slice(&self.data[pos + k - 16..pos + k]);
+            }
+            backend.encrypt_par_blocks_inplace(&mut blocks);
+            for k in 0..par {
+                self.data[pos + k] ^= blocks[k][0];
+            }
+            iv = next_iv;
+            pos += par;
+        }
+
+        let rem = len - pos;
+        if rem > 0 {
+            let n_head = rem.min(16);
+            head[..16].copy_from_slice(&iv);
+            head[16..16 + n_head].copy_from_slice(&self.data[pos..pos + n_head]);
+            let mut next_iv = [0u8; 16];
+            if rem >= 16 {
+                next_iv.copy_from_slice(&self.data[pos + rem - 16..pos + rem]);
+            } else {
+                next_iv.copy_from_slice(&head[rem..rem + 16]);
+            }
+            for k in 0..n_head {
+                blocks[k].copy_from_slice(&head[k..k + 16]);
+            }
+            for k in 16..rem {
+                blocks[k].copy_from_slice(&self.data[pos + k - 16..pos + k]);
+            }
+            // Padded SIMD tail: for >=4 bytes on SIMD backends (par >= 8), one
+            // parallel VAES/AES-NI batch beats serial 1-wide tail encryption.
+            if rem >= 4 && par >= 8 {
+                backend.encrypt_par_blocks_inplace(&mut blocks);
+            } else {
+                backend.encrypt_tail_blocks_inplace(&mut blocks[..rem]);
+            }
+            for k in 0..rem {
+                self.data[pos + k] ^= blocks[k][0];
+            }
+            iv = next_iv;
+        }
+
+        *self.iv = iv;
+    }
 }
 
 impl Aes128Cfb8Dec {
@@ -147,7 +280,7 @@ impl Aes128Cfb8Dec {
     #[inline]
     pub fn new_with_iv(key: &[u8; 16], iv: &[u8; 16]) -> Self {
         Self {
-            cipher: aes::Aes128::new(key.into()),
+            cipher: aes::Aes128Enc::new(key.into()),
             key: *key,
             iv: *iv,
         }
@@ -170,41 +303,13 @@ impl Aes128Cfb8Dec {
 
     #[inline]
     pub fn decrypt_in_place(&mut self, data: &mut [u8]) {
-        let len = data.len();
-        if len == 0 {
+        if data.is_empty() {
             return;
         }
-        let mut pos = 0;
-        let mut win = [0u8; 32];
-        let mut blocks = [aes::Block::default(); 16];
-
-        while pos + 16 <= len {
-            win[..16].copy_from_slice(&self.iv);
-            win[16..32].copy_from_slice(&data[pos..pos + 16]);
-            for k in 0..16 {
-                blocks[k].copy_from_slice(&win[k..k + 16]);
-            }
-            self.cipher.encrypt_blocks(&mut blocks);
-            for k in 0..16 {
-                data[pos + k] ^= blocks[k][0];
-            }
-            self.iv.copy_from_slice(&win[16..32]);
-            pos += 16;
-        }
-
-        let rem = len - pos;
-        if rem > 0 {
-            win[..16].copy_from_slice(&self.iv);
-            win[16..16 + rem].copy_from_slice(&data[pos..pos + rem]);
-            for k in 0..rem {
-                blocks[k].copy_from_slice(&win[k..k + 16]);
-            }
-            self.cipher.encrypt_blocks(&mut blocks[..rem]);
-            for k in 0..rem {
-                data[pos + k] ^= blocks[k][0];
-            }
-            self.iv.copy_from_slice(&win[rem..rem + 16]);
-        }
+        self.cipher.encrypt_with_backend(Cfb8DecInPlace {
+            iv: &mut self.iv,
+            data,
+        });
     }
 }
 
@@ -1130,7 +1235,10 @@ mod tests {
             (state >> 24) as u8
         };
 
-        let lengths = [0usize, 1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 63, 64, 255, 1031, 4097];
+        let lengths = [
+            0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 29, 30, 31, 32, 33, 36, 63, 64, 65, 128, 255,
+            1031, 4097,
+        ];
         for &len in &lengths {
             let mut key = [0u8; 16];
             for b in &mut key {
@@ -1145,11 +1253,16 @@ mod tests {
                 ref_enc.encrypt_block(std::array::from_mut(b).into());
             }
 
-            // Our encrypt must match reference byte-for-byte
+            // Our encrypt_in_place and encrypt_b2b must match reference byte-for-byte
             let mut our_ct = plaintext.clone();
             let mut our_enc = new_encryptor(&key);
             encrypt_cfb8(&mut our_enc, &mut our_ct);
             assert_eq!(our_ct, ref_ct, "encrypt mismatch at len={len}");
+
+            let mut our_b2b = vec![0u8; len];
+            let mut our_enc_b2b = new_encryptor(&key);
+            encrypt_cfb8_b2b(&mut our_enc_b2b, &plaintext, &mut our_b2b);
+            assert_eq!(our_b2b, ref_ct, "encrypt_b2b mismatch at len={len}");
 
             // Single-shot batched decrypt must recover plaintext
             let mut dec_one_shot = ref_ct.clone();

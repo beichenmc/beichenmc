@@ -904,6 +904,12 @@ fn accept_teleportation(
     p.step_contact_dy = 0.0;
     p.last_good = pos;
     p.delta = Vec3::default();
+    // The 26.3+ ack echoes the rotation the client actually ended at after
+    // applying the teleport (relative teleports resolve against the client's
+    // rotation). Adopt it so the tracker's next head/body sync matches the
+    // client instead of snapping a player seen by other viewers.
+    p.y_rot = movement::wrap_degrees(y_rot);
+    p.x_rot = beichen_player::rotation::snap_x_rot(movement::wrap_degrees(x_rot));
     // A teleport ack resets the authoritative position under any buffered
     // anticheat move: the stale claim must never be evaluated after it.
     p.ac_pending_move = None;

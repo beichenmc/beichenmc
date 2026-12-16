@@ -277,6 +277,48 @@ impl OreVeinAotSampler {
         self.last_mask = None;
     }
 
+    /// Conservative check whether ANY block in the 8-block Y cell `[y0, y0 + 8)`
+    /// (`y0 = y & !7`) at `(x, z)` can produce a positive ore-vein density.
+    ///
+    /// Mirrors `RuntimeOreVeinFast::cell_can_have_vein` (`EG6`) for vanilla
+    /// Overworld `CopperDensity` and `IronDensity`; returns `None` for other kinds.
+    /// Returns `Some(false)` only when guaranteed negative for all 8 Y levels.
+    #[inline]
+    pub fn cell_can_have_vein<N: OverworldNoises>(
+        &mut self,
+        noises: &N,
+        x: i32,
+        y0: i32,
+        z: i32,
+    ) -> Option<bool> {
+        debug_assert_eq!(y0 & 7, 0);
+        let (is_iron, y_min, y_max) = match self.kind {
+            OreVeinKind::CopperDensity => (false, 0.0f32, 50.0f32),
+            OreVeinKind::IronDensity => (true, -60.0f32, -8.0f32),
+            _ => return None,
+        };
+        let y_lo_f = y0.clamp(-4064, 4062) as f32;
+        let y_hi_f = (y0 + 7).clamp(-4064, 4062) as f32;
+        if y_hi_f < y_min || y_lo_f >= y_max {
+            return Some(false);
+        }
+        let z0 = z & !3;
+        let key = (x, y0, z0);
+        let (lo, hi) = match self.toggle_interp.lerps {
+            Some((old, _, lo, hi)) if old == key => (lo, hi),
+            _ => {
+                // Force-populate `toggle_interp.lerps` via `y0 + 1` (guaranteed non-corner
+                // because `y0 & 7 == 0`, so all 4 X-interpolated edges for `[y0, y0 + 8)` are cached).
+                let _ = self.sample_toggle(noises, x, y0 + 1, z);
+                match self.toggle_interp.lerps {
+                    Some((old, _, lo, hi)) if old == key => (lo, hi),
+                    _ => return Some(true),
+                }
+            }
+        };
+        Some(if !is_iron { hi >= 0.399f32 } else { lo <= -0.399f32 })
+    }
+
     #[inline(always)]
     fn sample_toggle<N: OverworldNoises>(&mut self, noises: &N, x: i32, y: i32, z: i32) -> f32 {
         let pos = (x, y, z);

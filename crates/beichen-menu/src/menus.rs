@@ -712,7 +712,8 @@ pub fn can_take_for_pick_all(menu: &Menu, index: usize) -> bool {
 
 /// `Slot.onTake` dispatch — result-slot consumption. XP cost/award flows into
 /// the `ctx` sinks for the caller to apply to the player (`AnvilMenu.onTake`:
-/// `giveExperienceLevels(-cost)`; grindstone XP shower).
+/// `giveExperienceLevels(-cost)`; the grindstone award becomes an orb at the
+/// workstation).
 pub fn on_take(ctx: &mut MenuCtx, menu: &mut Menu, index: usize, taken: &ItemStack) {
     let kind = menu.slots[index].kind;
     let (drain, award) = match kind {
@@ -876,7 +877,8 @@ fn crafting_maps<'b>(ctx: &'b mut MenuCtx<'_>) -> Option<&'b mut dyn crate::clic
 /// - anvil: `giveExperienceLevels(-cost)`, repair-count-aware input consume,
 ///   anvil damage handled by the caller (needs world access).
 /// - smithing: `shrinkStackInSlot(0..2)`.
-/// - grindstone: consume both inputs; XP award for removed non-curse enchants.
+/// - grindstone: consume both inputs; XP award for removed non-curse enchants
+///   (spawned as an orb at the workstation by the server glue).
 fn combiner_on_take(ctx: &mut MenuCtx, menu: &mut Menu, taken: &ItemStack) -> (i32, i32) {
     match menu.kind {
         MenuKind::Anvil { .. } => {

@@ -158,14 +158,20 @@ impl MoveControl {
     /// `MoveControl.isWalkable(float, float)` — `MoveControl`: the
     /// target block's mob-aware path type must be `WALKABLE`.
     fn is_walkable(&mut self, world: &dyn MobWorld, mob: &PathMob, dx: f32, dz: f32) -> bool {
-        let mut eval = crate::pathfinder::WalkNodeEvaluator::new();
-        eval.prepare(mob);
-        let pos = mob.block_position();
-        let x = mth::floor_f64(mob.pos.x + dx as f64);
-        let z = mth::floor_f64(mob.pos.z + dz as f64);
-        let ty = eval.get_path_type_of_mob(world, mob, x, pos.y, z);
-        eval.done();
-        ty == PathType::Walkable
+        thread_local! {
+            static WALK_EVAL: std::cell::RefCell<crate::pathfinder::WalkNodeEvaluator> =
+                std::cell::RefCell::new(crate::pathfinder::WalkNodeEvaluator::new());
+        }
+        WALK_EVAL.with(|cell| {
+            let mut eval = cell.borrow_mut();
+            eval.prepare(mob);
+            let pos = mob.block_position();
+            let x = mth::floor_f64(mob.pos.x + dx as f64);
+            let z = mth::floor_f64(mob.pos.z + dz as f64);
+            let ty = eval.get_path_type_of_mob(world, mob, x, pos.y, z);
+            eval.done();
+            ty == PathType::Walkable
+        })
     }
 }
 

@@ -420,7 +420,7 @@ impl BenchWorld {
             let uuid = Uuid::from_u128(0x0050_0000_0000_0000 + i as u128 + 1);
             let vd = client_vds.get(i).copied().unwrap_or(server_view_dist as i8);
             names.push(name.clone());
-            let _ = net.inbound.send(NetEvent::Join {
+            let _ = net.inbound.send(NetEvent::Join(Box::new(beichen_net::JoinEvent {
                 conn: conn_id,
                 profile: Profile {
                     uuid,
@@ -451,7 +451,7 @@ impl BenchWorld {
                 advancements: None,
                 save_generation: 0,
                 protocol: beichen_net::ClientProtocol::Java777,
-            });
+            })));
         }
 
         server.pump_events();

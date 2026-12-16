@@ -290,21 +290,37 @@ const FLAMMABLE: &[(&str, i32, i32)] = &[
     ("minecraft:spruce_shelf", 30, 20),
 ];
 
+/// Static O(1) flammability LUT indexed by `BlockState.0`, pre-zeroed for
+/// `waterlogged=true` states (`FireBlock.getBurnOdds`/`getIgniteOdds`).
+fn flammability_lut() -> &'static [(u8, u8)] {
+    static LUT: std::sync::OnceLock<Box<[(u8, u8)]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut by_name: rustc_hash::FxHashMap<&'static str, (u8, u8)> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(FLAMMABLE.len(), Default::default());
+        for &(name, ignite, burn) in FLAMMABLE {
+            by_name.entry(name).or_insert((ignite as u8, burn as u8));
+        }
+        let n = mc_data::block::state_count();
+        let mut lut = vec![(0u8, 0u8); n];
+        for id in 0..n {
+            let st = BlockState(id as u16);
+            if let Some(&pair) = by_name.get(st.block().name())
+                && st.property("waterlogged") != Some("true")
+            {
+                lut[id] = pair;
+            }
+        }
+        lut.into_boxed_slice()
+    })
+}
+
 /// `(ignite, burn)` for a block state — 0 when waterlogged (vanilla
 /// `getBurnOdds`/`getIgniteOdds` check `WATERLOGGED` first).
+#[inline]
 pub fn flammability(state: BlockState) -> (i32, i32) {
-    if state.property("waterlogged") == Some("true") {
-        return (0, 0);
-    }
-    let name = state.block().name();
-    // Linear scan is fine: fire ticks touch a handful of positions per tick,
-    // and the table is ~220 entries. Sorted by name would save little.
-    for &(n, ignite, burn) in FLAMMABLE {
-        if n == name {
-            return (ignite, burn);
-        }
-    }
-    (0, 0)
+    flammability_lut()
+        .get(state.0 as usize)
+        .map_or((0, 0), |&(ig, br)| (ig as i32, br as i32))
 }
 
 #[inline]

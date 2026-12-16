@@ -252,6 +252,32 @@ fn absorb_config_payload(payload: &cfgpkt::CustomPayload, brand: &mut Option<Str
     }
 }
 
+/// Payload for [`NetEvent::Join`], boxed out of the enum so hot `NetEvent::Packet`
+/// messages stay compact on the `crossbeam_channel` ring buffer.
+pub struct JoinEvent {
+    pub conn: ConnId,
+    pub profile: Profile,
+    pub client_info: ClientInfo,
+    /// `minecraft:brand` string the client sent during configuration.
+    pub brand: Option<String>,
+    /// The handshake the client sent: the host and port it typed, and the protocol it speaks.
+    pub handshake: Handshake,
+    /// The plugin channels the client registered (`minecraft:register`, less `unregister`).
+    pub channels: BTreeSet<String>,
+    /// The saved player data, read by the login task (`PlayerList.load`, off the tick thread).
+    /// `None` only when that read failed; the tick thread then reads it again and refuses the join if that fails too.
+    pub playerdata: Option<beichen_world::playerdata::PlayerData>,
+    /// The saved statistics (`ServerStatsCounter`), read by the login task. `None`: read on the tick.
+    pub stats: Option<beichen_world::stats::ServerStatsCounter>,
+    /// The advancement save file's text, read by the login task. `None`: read on the tick.
+    pub advancements: Option<std::io::Result<String>>,
+    /// The player's save generation (`playerdata::save_generation`) captured before the login task read the three
+    /// files above. The tick discards those reads when it has moved, or when this is a duplicate session (H1).
+    pub save_generation: u64,
+    /// Wire protocol spoken by this session (`ClientProtocol::Java777` or `ClientProtocol::Bedrock`).
+    pub protocol: ClientProtocol,
+}
+
 /// Events flowing from connection tasks into the tick thread.
 pub enum NetEvent {
     /// Connection opened (before handshake completes).
@@ -268,33 +294,11 @@ pub enum NetEvent {
     /// resolve `reply` so the connection can send `finish_configuration`.
     SpawnPrepare { conn: ConnId, reply: oneshot::Sender<()> },
     /// Configuration finished — place the player (`PlayerList.placeNewPlayer`).
-    Join {
-        conn: ConnId,
-        profile: Profile,
-        client_info: ClientInfo,
-        /// `minecraft:brand` string the client sent during configuration.
-        brand: Option<String>,
-        /// The handshake the client sent: the host and port it typed, and the protocol it speaks.
-        handshake: Handshake,
-        /// The plugin channels the client registered (`minecraft:register`, less `unregister`).
-        channels: BTreeSet<String>,
-        /// The saved player data, read by the login task (`PlayerList.load`, off the tick thread).
-        /// `None` only when that read failed; the tick thread then reads it again and refuses the join if that fails too.
-        playerdata: Option<beichen_world::playerdata::PlayerData>,
-        /// The saved statistics (`ServerStatsCounter`), read by the login task. `None`: read on the tick.
-        stats: Option<beichen_world::stats::ServerStatsCounter>,
-        /// The advancement save file's text, read by the login task. `None`: read on the tick.
-        advancements: Option<std::io::Result<String>>,
-        /// The player's save generation (`playerdata::save_generation`) captured before the login task read the three
-        /// files above. The tick discards those reads when it has moved, or when this is a duplicate session (H1).
-        save_generation: u64,
-        /// Wire protocol spoken by this session (`ClientProtocol::Java777` or `ClientProtocol::Bedrock`).
-        protocol: ClientProtocol,
-    },
+    Join(Box<JoinEvent>),
     /// A console/RCON command, run on the tick thread with op level 4.
     Command { source: String, line: String, reply: oneshot::Sender<String> },
-    /// Native Bedrock `PlayerAuthInput` tick frame.
-    BedrockAuthInput { conn: ConnId, input: BedrockAuthInputEvent },
+    /// Native Bedrock `PlayerAuthInput` tick frame (boxed to keep `NetEvent` compact).
+    BedrockAuthInput { conn: ConnId, input: Box<BedrockAuthInputEvent> },
     /// Native Bedrock atomic `ItemStackRequest` batch.
     BedrockItemStackRequest { conn: ConnId, requests: Vec<BedrockStackRequest> },
     /// Native Bedrock `ModalFormResponse` (`response_json = None` means the player dismissed the form).
@@ -333,6 +337,10 @@ pub enum NetEvent {
         event: BedrockLecternUpdateEvent,
     },
 }
+
+// Keep `NetEvent` compact so high-frequency `NetEvent::Packet` messages do not
+// pay ~1 KiB per-slot copies across the inbound crossbeam channel.
+const _: () = assert!(std::mem::size_of::<NetEvent>() <= 128);
 
 /// Messages flowing from the tick thread to a connection's writer task.
 pub enum OutMsg {
@@ -4286,7 +4294,7 @@ async fn run_configuration_handshake(
     };
     shared
         .inbound
-        .send(NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: ClientProtocol::Java777 })
+        .send(NetEvent::Join(Box::new(JoinEvent { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: ClientProtocol::Java777 })))
         .map_err(|_| anyhow::anyhow!("tick thread gone"))?;
     Ok(())
 }
@@ -6801,7 +6809,7 @@ mod connection_limit_tests {
             }
             received = recv_configuration_event(events) => received,
         };
-        assert!(matches!(event, NetEvent::Join { .. }), "the slow client reaches the player join");
+        assert!(matches!(event, NetEvent::Join(_)), "the slow client reaches the player join");
         drop(events);
         client.shutdown().await.unwrap();
         let res = tokio::time::timeout(Duration::from_secs(5), task).await;

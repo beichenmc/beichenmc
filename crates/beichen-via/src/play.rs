@@ -523,7 +523,7 @@ pub fn translate_play_clientbound(
             };
             let mut r = body;
             let eid = read_varint(&mut r)?;
-            let (x, y, z, yaw, pitch, on_ground) = if src >= ProtocolVersion::V26_3 {
+            let (x, y, z, yaw, pitch, head_yaw, on_ground) = if src >= ProtocolVersion::V26_3 {
                 let kind = read_varint(&mut r)?;
                 let (x, y, z) = if kind == 1 {
                     let n = read_count(&mut r, 4096)?;
@@ -538,10 +538,12 @@ pub fn translate_play_clientbound(
                 };
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
-                if src >= ProtocolVersion::V26_4 {
-                    let _head_yaw = read_f32(&mut r)?;
-                }
-                (x, y, z, yaw, pitch, read_bool(&mut r)?)
+                let head_yaw = if src >= ProtocolVersion::V26_4 {
+                    read_f32(&mut r)?
+                } else {
+                    yaw
+                };
+                (x, y, z, yaw, pitch, head_yaw, read_bool(&mut r)?)
             } else {
                 let x = read_f64(&mut r)?;
                 let y = read_f64(&mut r)?;
@@ -551,10 +553,7 @@ pub fn translate_play_clientbound(
                 let _dz = read_f64(&mut r)?;
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
-                if src >= ProtocolVersion::V26_4 {
-                    let _head_yaw = read_f32(&mut r)?;
-                }
-                (x, y, z, yaw, pitch, read_bool(&mut r)?)
+                (x, y, z, yaw, pitch, yaw, read_bool(&mut r)?)
             };
             let mut out = Vec::with_capacity(32);
             write_varint(&mut out, eid);
@@ -564,7 +563,9 @@ pub fn translate_play_clientbound(
             ((yaw * 256.0 / 360.0).floor() as i8).encode(&mut out);
             ((pitch * 256.0 / 360.0).floor() as i8).encode(&mut out);
             write_bool(&mut out, on_ground);
-            return Ok(vec![(tp_id, out)]);
+            let mut packets = vec![(tp_id, out)];
+            push_translated_rotate_head(&mut packets, maps, dst, eid, yaw, head_yaw);
+            return Ok(packets);
         }
         // 1.21.2+ MoveMinecartAlongTrack -> <=1.21.1 TeleportEntity + SetEntityMotion
         PlayClientbound::MoveMinecartAlongTrack if dst <= ProtocolVersion::V1_21 => {
@@ -1096,7 +1097,7 @@ pub fn translate_play_clientbound(
                 yaw.encode(&mut out);
                 pitch.encode(&mut out);
                 let mut pkts = vec![(ap_id, out)];
-                if head_yaw != 0
+                if head_yaw != yaw
                     && let Some(rh_id) = maps.play_s2c(dst, PlayClientbound::RotateHead)
                 {
                     let mut rh = Vec::with_capacity(6);
@@ -1343,7 +1344,9 @@ pub fn translate_play_clientbound(
                 pitch.encode(&mut out);
                 write_bool(&mut out, on_ground);
             }
-            Ok(vec![(dst_id, out)])
+            let mut packets = vec![(dst_id, out)];
+            push_translated_rotate_head(&mut packets, maps, dst, eid, yaw, head_yaw);
+            Ok(packets)
         }
 
         PlayClientbound::SetEntityData => {
@@ -3463,6 +3466,15 @@ pub fn translate_play_serverbound(
         PlayServerbound::UseItem => {
             let src_rot = src >= ProtocolVersion::V1_21;
             let dst_rot = dst >= ProtocolVersion::V1_21;
+            if src_rot {
+                let mut probe = body;
+                let _hand = read_varint(&mut probe)?;
+                let _sequence = read_varint(&mut probe)?;
+                if let (Ok(yaw), Ok(pitch)) = (read_f32(&mut probe), read_f32(&mut probe)) {
+                    play.player_pos.3 = yaw;
+                    play.player_pos.4 = pitch;
+                }
+            }
             if src_rot == dst_rot {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
@@ -4118,6 +4130,37 @@ fn read_move_delta(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<(i16, i16,
         let og = read_bool(r)?;
         Ok((xa, ya, za, og))
     }
+}
+
+/// Pack a float yaw to the vanilla protocol byte angle.
+#[inline]
+fn pack_angle_byte(angle: f32) -> i8 {
+    ((angle * 256.0 / 360.0).floor() as i32) as i8
+}
+
+/// Emit `RotateHead` after a translated sync/teleport packet when the source
+/// carried a head yaw distinct from the body yaw and the target protocol has no
+/// `yHeadRot` field in that packet (pre-26.4 clients would otherwise reset the
+/// head to the body yaw).
+fn push_translated_rotate_head(
+    packets: &mut Vec<(i32, Vec<u8>)>,
+    maps: &ViaMappings,
+    dst: ProtocolVersion,
+    eid: i32,
+    yaw: f32,
+    head_yaw: f32,
+) {
+    let head = pack_angle_byte(head_yaw);
+    if head == pack_angle_byte(yaw) {
+        return;
+    }
+    let Some(id) = maps.play_s2c(dst, PlayClientbound::RotateHead) else {
+        return;
+    };
+    let mut body = Vec::with_capacity(6);
+    write_varint(&mut body, eid);
+    head.encode(&mut body);
+    packets.push((id, body));
 }
 
 fn write_move_delta(out: &mut Vec<u8>, ver: ProtocolVersion, xa: i16, ya: i16, za: i16, on_ground: bool) {

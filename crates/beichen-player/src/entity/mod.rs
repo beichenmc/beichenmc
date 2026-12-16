@@ -384,6 +384,16 @@ impl VecDeltaCodec {
     }
 }
 
+/// `Entity.yHeadRot` for a non-player entity: `Mob` keeps the head yaw in its
+/// AI body state (`PathMob.y_head_rot`), independently of the body `Entity.yRot`.
+/// Every other entity has no separate head rotation and carries 0 on the wire.
+pub fn head_yaw_of(data: &store::EntData) -> f32 {
+    match data {
+        store::EntData::Mob(mob) => mob.ai.state.y_head_rot,
+        _ => 0.0,
+    }
+}
+
 /// Build the `add_entity` body bytes once per broadcastable spawn — shared
 /// via `Bytes` (ARCHITECTURE.md: encode-once-share-Bytes).
 pub fn encode_add_entity(
@@ -1033,6 +1043,13 @@ enum MovePacket {
 /// `ServerEntity.createMovePacket` (ServerEntity). `wasOnGround`
 /// and `teleportDelay` reset only on the forced-sync branch (ServerEntity),
 /// not when a sync is chosen after `tryEncode` fails.
+fn forces_position_sync(tr: &TrackedEntity, on_ground: bool) -> bool {
+    tr.requires_precise_position
+        || tr.teleport_delay > 400
+        || tr.was_riding
+        || tr.was_on_ground != on_ground
+}
+
 fn choose_move_packet(
     tr: &mut TrackedEntity,
     path: &wp::PositionPath,
@@ -1040,11 +1057,7 @@ fn choose_move_packet(
     should_send_position: bool,
     should_send_rotation: bool,
 ) -> MovePacket {
-    if tr.requires_precise_position
-        || tr.teleport_delay > 400
-        || tr.was_riding
-        || tr.was_on_ground != on_ground
-    {
+    if forces_position_sync(tr, on_ground) {
         tr.was_on_ground = on_ground;
         tr.teleport_delay = 0;
         return MovePacket::PositionSync;
@@ -1281,6 +1294,7 @@ fn send_changes_inner(
         && tr.min_viewer_dist_sq > DISTANT_ROT_DEADBAND_DIST_SQ;
     let distant_throttled = lod_eligible
         && tr.min_viewer_dist_sq > DISTANT_THROTTLE_DIST_SQ
+        && !forces_position_sync(tr, on_ground)
         && !tr.needs_sync
         && !metadata_dirty
         && !tr.sync_velocity
@@ -1523,6 +1537,7 @@ mod sync_position_tests {
 mod move_packet_tests {
     use super::*;
     use beichen_world::LevelId;
+    use mc_protocol::Decode;
 
     /// A tracker whose position base sits at `(0, 64, 0)`, so deltas to nearby
     /// positions stay inside `i16`.
@@ -1744,6 +1759,138 @@ mod move_packet_tests {
     #[test]
     fn quantiser_rounds_ties_like_java_math_round() {
         assert_eq!(enc(-0.5 / 4096.0), 0);
+    }
+
+    fn tracked_with_rot(
+        name: &str,
+        y_rot: f32,
+        x_rot: f32,
+        y_head_rot: f32,
+        on_ground: bool,
+    ) -> TrackedEntity {
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let mut tr = TrackedEntity::new(7, 0, name, at, LevelId(0));
+        tr.init_from_entity(at, y_rot, x_rot, y_head_rot, on_ground, Vec3::default(), track_deltas_for(name));
+        tr.tick_count = 3; // due for the zombie interval, not a 60-tick reminder
+        tr
+    }
+
+    /// A mob whose head yaw turns while body yaw stays fixed sends only
+    /// `RotateHead`, not a body rotation or position sync.
+    #[test]
+    fn independent_head_only_change_sends_rotate_head_without_body_packet() {
+        let mut tr = tracked_with_rot("minecraft:zombie", 30.0, 0.0, -70.0, true);
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let mut out = Vec::new();
+        send_changes(
+            &mut tr,
+            at,
+            30.0,
+            0.0,
+            -10.0,
+            true,
+            Vec3::default(),
+            None,
+            None,
+            false,
+            |_, id, body| out.push((id, body)),
+        );
+        assert_eq!(out.len(), 1, "only the head rotation changes: {:?}", out.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        assert_eq!(out[0].0, wp::RotateHead::ID);
+        let p = wp::RotateHead::decode(&mut &out[0].1[..]).expect("RotateHead");
+        assert_eq!(p.entity_id, 7);
+        assert_eq!(p.y_head_rot.0, pack_degrees(-10.0));
+        assert_eq!(tr.last_sent_y_head_rot, pack_degrees(-10.0));
+    }
+
+    /// Body and head yaw changes in one pass are sent body-first and head-second,
+    /// each with its own angle (the head must not be replaced by the body yaw).
+    #[test]
+    fn body_rotation_precedes_distinct_head_rotation() {
+        let mut tr = tracked_with_rot("minecraft:zombie", 30.0, 0.0, -70.0, true);
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let mut out = Vec::new();
+        send_changes(
+            &mut tr,
+            at,
+            60.0,
+            0.0,
+            -10.0,
+            true,
+            Vec3::default(),
+            None,
+            None,
+            false,
+            |_, id, body| out.push((id, body)),
+        );
+        assert_eq!(
+            out.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![wp::MoveEntityRot::ID, wp::RotateHead::ID],
+        );
+        let body = wp::MoveEntityRot::decode(&mut &out[0].1[..]).expect("MoveEntityRot");
+        assert_eq!(body.entity_id, 7);
+        assert_eq!(body.y_rot.0, pack_degrees(60.0));
+        let head = wp::RotateHead::decode(&mut &out[1].1[..]).expect("RotateHead");
+        assert_eq!(head.entity_id, 7);
+        assert_eq!(head.y_head_rot.0, pack_degrees(-10.0));
+    }
+
+    /// An on-ground change forces `EntityPositionSync`, which carries the
+    /// independent head yaw itself; no redundant `RotateHead` follows.
+    #[test]
+    fn on_ground_change_sends_position_sync_with_distinct_head_yaw() {
+        let mut tr = tracked_with_rot("minecraft:zombie", 30.0, 10.0, -70.0, true);
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let mut out = Vec::new();
+        send_changes(
+            &mut tr,
+            at,
+            30.0,
+            10.0,
+            -70.0,
+            false,
+            Vec3::default(),
+            None,
+            None,
+            false,
+            |_, id, body| out.push((id, body)),
+        );
+        assert_eq!(out.len(), 1, "only the position sync leaves this pass");
+        assert_eq!(out[0].0, wp::EntityPositionSync::ID);
+        let sync = wp::EntityPositionSync::decode(&mut &out[0].1[..]).expect("EntityPositionSync");
+        assert_eq!(sync.y_rot, 30.0);
+        assert_eq!(sync.x_rot, 10.0);
+        assert_eq!(sync.y_head_rot, -70.0, "sync carries the AI head yaw, not body yaw");
+        assert!(!sync.on_ground);
+    }
+
+    /// Distant-mob LOD throttling must never skip a forced position sync
+    /// (on-ground flip, teleport-delay sync, or riding transition).
+    #[test]
+    fn distant_throttled_entity_still_sends_on_ground_position_sync() {
+        let mut tr = tracked_with_rot("minecraft:zombie", 30.0, 10.0, -70.0, true);
+        tr.min_viewer_dist_sq = (DISTANT_THROTTLE_DIST_SQ + 1.0).max(DISTANT_ROT_DEADBAND_DIST_SQ + 1.0);
+        assert!(tr.update_due() && ((tr.tick_count / tr.update_interval) & 1) == 1, "fixture is in the throttled half");
+        let at = Vec3::new(0.0, 64.0, 0.0);
+        let mut out = Vec::new();
+        send_changes(
+            &mut tr,
+            at,
+            30.0,
+            10.0,
+            -70.0,
+            false,
+            Vec3::default(),
+            None,
+            None,
+            false,
+            |_, id, body| out.push((id, body)),
+        );
+        assert_eq!(out.len(), 1, "forced on-ground sync must not be throttled away");
+        assert_eq!(out[0].0, wp::EntityPositionSync::ID);
+        let sync = wp::EntityPositionSync::decode(&mut &out[0].1[..]).expect("EntityPositionSync");
+        assert_eq!(sync.y_head_rot, -70.0);
+        assert!(!sync.on_ground);
     }
 
     fn linear(end: Vec3) -> wp::PositionPath {

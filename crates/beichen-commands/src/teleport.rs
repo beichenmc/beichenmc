@@ -430,6 +430,9 @@ pub(crate) fn teleport_mob(ctx: &mut CommandCtx, eid: i32, lvl: beichen_state::l
         if let Some((y_rot, x_rot)) = rot {
             e.y_rot = y_rot;
             e.x_rot = x_rot;
+            if let beichen_player::entity::store::EntData::Mob(mob) = &mut e.data {
+                mob.ai.state.y_head_rot = y_rot;
+            }
         }
         ctx.server.send_teleport_transition_to_players(
             eid,

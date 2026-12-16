@@ -75,7 +75,7 @@ fn join_dummy(net: &NetShared, conn_id: u64, name: &str, uuid: Uuid) -> mpsc::Un
         sink: false,
     });
     net.conns.lock().insert(conn_id, handle);
-    let _ = net.inbound.send(NetEvent::Join {
+    let _ = net.inbound.send(NetEvent::Join(Box::new(beichen_net::JoinEvent {
         conn: conn_id,
         profile: Profile {
             uuid,
@@ -106,7 +106,7 @@ fn join_dummy(net: &NetShared, conn_id: u64, name: &str, uuid: Uuid) -> mpsc::Un
         advancements: None,
         save_generation: 0,
         protocol: beichen_net::ClientProtocol::Java777,
-    });
+    })));
     rx
 }
 

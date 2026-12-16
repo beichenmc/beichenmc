@@ -240,18 +240,6 @@ impl ActivationKnobs {
     }
 }
 
-/// Per-level wake-up budgets (`Level.wakeupInactiveRemaining*`,
-/// `0005-Entity-Activation-Range-2.0.patch`'s `Level` hunk). They live
-/// outside `Level` because they are ephemeral EAR state (vanilla does not
-/// save them; the port starts every level at `0` like a fresh `Level`).
-#[derive(Default)]
-pub struct EarWakeUpRemaining {
-    pub(crate) animals: i32,
-    pub(crate) villagers: i32,
-    pub(crate) monsters: i32,
-    pub(crate) flying: i32,
-}
-
 /// `ActivationRange.activateEntities(world)` —
 /// `0005-Entity-Activation-Range-2.0.patch`'s `ServerLevel` hunk, run
 /// once per level tick right before the entity loop.
@@ -275,11 +263,9 @@ pub fn activate_entities(server: &mut beichen_state::ServerState, level: LevelId
         return;
     }
     let k = ActivationKnobs::from_knobs(lk);
-    let li = level.0 as usize;
-    // Per-tick budgets refill by one (capped), then every wake-up consumes
-    // one.
+    // Per-tick budgets refill by one (capped), then every wake-up consumes one.
     {
-        let w = &mut server.mob_ai_mut().ear_wakeup[li];
+        let w = &mut server.level_mut(level).ear_wakeup;
         w.animals = (w.animals + 1).min(k.wake_up_inactive_animals_max_per_tick);
         w.villagers = (w.villagers + 1).min(k.wake_up_inactive_villagers_max_per_tick);
         w.monsters = (w.monsters + 1).min(k.wake_up_inactive_monsters_max_per_tick);
@@ -948,7 +934,7 @@ pub(crate) fn is_animal_variant(v: &MobVariant) -> bool {
 
 /// `ActivationRange.checkInactiveWakeup(entity)` — pay one unit of the
 /// category's wake-up budget when the entity has been inactive long enough.
-/// The budget (`EarWakeUpRemaining`) refills in `activate_entities`.
+/// The level's budget refills in `activate_entities`.
 pub(crate) fn ear_check_inactive_wakeup(
     server: &mut beichen_state::ServerState,
     level: LevelId,
@@ -958,38 +944,35 @@ pub(crate) fn ear_check_inactive_wakeup(
     let k = ActivationKnobs::from_knobs(server.level_knobs(level));
     let now = server.core().tick_count as i64;
     let inactive_for = now - activated_tick;
-    let li = level.0 as usize;
-    match t {
-        ActivationType::Villager
-            if inactive_for > i64::from(k.wake_up_inactive_villagers_every)
-                && server.mob_ai().ear_wakeup[li].villagers > 0 =>
-        {
-            server.mob_ai_mut().ear_wakeup[li].villagers -= 1;
-            i64::from(k.wake_up_inactive_villagers_for)
-        }
-        ActivationType::Animal
-            if inactive_for > i64::from(k.wake_up_inactive_animals_every)
-                && server.mob_ai().ear_wakeup[li].animals > 0 =>
-        {
-            server.mob_ai_mut().ear_wakeup[li].animals -= 1;
-            i64::from(k.wake_up_inactive_animals_for)
-        }
-        ActivationType::FlyingMonster
-            if inactive_for > i64::from(k.wake_up_inactive_flying_every)
-                && server.mob_ai().ear_wakeup[li].flying > 0 =>
-        {
-            server.mob_ai_mut().ear_wakeup[li].flying -= 1;
-            i64::from(k.wake_up_inactive_flying_for)
-        }
-        ActivationType::Monster | ActivationType::Raider
-            if inactive_for > i64::from(k.wake_up_inactive_monsters_every)
-                && server.mob_ai().ear_wakeup[li].monsters > 0 =>
-        {
-            server.mob_ai_mut().ear_wakeup[li].monsters -= 1;
-            i64::from(k.wake_up_inactive_monsters_for)
-        }
-        _ => -1,
+    let w = &mut server.level_mut(level).ear_wakeup;
+    let (remaining, every, duration) = match t {
+        ActivationType::Villager => (
+            &mut w.villagers,
+            k.wake_up_inactive_villagers_every,
+            k.wake_up_inactive_villagers_for,
+        ),
+        ActivationType::Animal => (
+            &mut w.animals,
+            k.wake_up_inactive_animals_every,
+            k.wake_up_inactive_animals_for,
+        ),
+        ActivationType::FlyingMonster => (
+            &mut w.flying,
+            k.wake_up_inactive_flying_every,
+            k.wake_up_inactive_flying_for,
+        ),
+        ActivationType::Monster | ActivationType::Raider => (
+            &mut w.monsters,
+            k.wake_up_inactive_monsters_every,
+            k.wake_up_inactive_monsters_for,
+        ),
+        _ => return -1,
+    };
+    if inactive_for <= i64::from(every) || *remaining <= 0 {
+        return -1;
     }
+    *remaining -= 1;
+    i64::from(duration)
 }
 
 /// `AgeableMob.inactiveTick` (`0005-Entity-Activation-Range-2.0.patch`'s

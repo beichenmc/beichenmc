@@ -3016,7 +3016,16 @@ impl EntityStore {
     /// bulk `entries_and_grid_mut` movement pass.
     #[inline]
     pub fn mark_nearby_moved(&mut self, slot: usize, eid: i32) {
-        self.misplaced_hint = self.misplaced_hint.saturating_add(1);
+        self.mark_nearby_moved_checked(slot, eid, true);
+    }
+
+    /// Variant of [`Self::mark_nearby_moved`] that only bumps `misplaced_hint`
+    /// when the entity crossed a 64×64 spatial compaction tile boundary.
+    #[inline]
+    pub fn mark_nearby_moved_checked(&mut self, slot: usize, eid: i32, tile_changed: bool) {
+        if tile_changed {
+            self.misplaced_hint = self.misplaced_hint.saturating_add(1);
+        }
         if let Some(nearby) = &mut self.nearby {
             nearby.mark(slot, eid);
         }
@@ -3061,12 +3070,17 @@ impl EntityStore {
         }
 
         if misplaced == 0 {
+            self.misplaced_hint = 0;
             if cadence_due {
                 self.last_compact_tick = tick_count;
             }
             return false;
         }
         if !cadence_due && misplaced.saturating_mul(4) <= n {
+            // Re-anchor upper-bound hint to the measured count so subsequent
+            // non-cadence ticks don't repeat this O(E) scan until enough new
+            // tile crossings accumulate.
+            self.misplaced_hint = misplaced;
             return false;
         }
 

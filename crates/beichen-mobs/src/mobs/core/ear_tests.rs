@@ -265,7 +265,7 @@ fn inactive_wakeup_is_off_for_water_and_misc() {
 #[test]
 fn wakeup_budgets_refill_by_one_and_cap() {
     // `Math.min(x + 1, cap)` per tick, then one unit per wake-up.
-    let mut w = EarWakeUpRemaining::default();
+    let mut w = beichen_state::level::EarWakeUpRemaining::default();
     for _ in 0..50 {
         w.monsters = (w.monsters + 1).min(8);
     }

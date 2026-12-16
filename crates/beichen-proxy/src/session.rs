@@ -32,7 +32,9 @@ use uuid::Uuid;
 
 use crate::antibot::SlidingRateLimiter;
 use crate::backend::{connect_backend, BackendConnection};
-use crate::bungee_channel::{handle_bungee_plugin_message, BungeeAction, BUNGEECORD_CHANNEL};
+use crate::bungee_channel::{
+    handle_bungee_plugin_message, BungeeAction, BUNGEECORD_CHANNEL, MAX_BUNGEE_C2S_PAYLOAD,
+};
 use crate::chat_signing::{
     player_chat_to_disguised_chat, signed_command_to_unsigned_body,
     strip_login_enforces_secure_chat, strip_serverbound_chat,
@@ -2412,7 +2414,14 @@ async fn bridge_play(
                         return Ok(PlayLoopExit::RefreshSkin(props));
                     }
                     PlayerControl::ForwardPluginMessage { channel, payload } => {
-                        if let Some(cp_id) = b_c2s_custom_payload {
+                        if payload.len() > MAX_BUNGEE_C2S_PAYLOAD {
+                            tracing::warn!(
+                                channel = %channel,
+                                len = payload.len(),
+                                max = MAX_BUNGEE_C2S_PAYLOAD,
+                                "dropping oversized forwarded C2S plugin message"
+                            );
+                        } else if let Some(cp_id) = b_c2s_custom_payload {
                             let mut msg = Vec::with_capacity(channel.len() + payload.len() + 8);
                             mc_protocol::write_utf8(&mut msg, &channel, 32767);
                             msg.extend_from_slice(&payload);
@@ -2549,7 +2558,7 @@ async fn bridge_play(
             // Keep flushing queued C2S bytes even while S2C reads are gated on a parked
             // single-flight follower (N04) or client backpressure; `allow_s2c_read`
             // guarantees no subsequent S2C frame is read out of order.
-            b_res = backend.poll_io(allow_s2c_read), if allow_s2c_read || backend.has_pending_writes() => {
+            b_res = backend.poll_io_mode(allow_s2c_read, raw_passthrough), if allow_s2c_read || backend.has_pending_writes() => {
                 let first_frame = match b_res {
                     Ok(crate::framing::ConnIoEvent::Flushed) => continue,
                     Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
@@ -2595,7 +2604,7 @@ async fn bridge_play(
                 if raw_passthrough {
                     let mut burst_count = 0u64;
                     while let Some(frame) = pending_frame.take() {
-                        if !is_s2c_intercepted(frame.id) {
+                        if !is_s2c_intercepted(frame.id.expect("raw_passthrough peeks S2C packet id")) {
                             client.enqueue_raw_wire_frame(&frame.wire_frame);
                             burst_count += 1;
                             if burst_count < 32 && !client.write_backpressured() {
@@ -2779,7 +2788,14 @@ async fn bridge_play(
                                     return Ok(PlayLoopExit::Kicked(reason));
                                 }
                                 BungeeAction::ReplyToBackend(reply_bytes) => {
-                                    if let Some(cp_id) = b_c2s_custom_payload {
+                                    if reply_bytes.len() > MAX_BUNGEE_C2S_PAYLOAD {
+                                        tracing::warn!(
+                                            channel = %channel,
+                                            len = reply_bytes.len(),
+                                            max = MAX_BUNGEE_C2S_PAYLOAD,
+                                            "dropping oversized BungeeCord reply exceeding C2S CustomPayload limit"
+                                        );
+                                    } else if let Some(cp_id) = b_c2s_custom_payload {
                                         let mut msg = Vec::with_capacity(channel.len() + reply_bytes.len() + 8);
                                         mc_protocol::write_utf8(&mut msg, &channel, 32767);
                                         msg.extend_from_slice(&reply_bytes);
@@ -3027,7 +3043,7 @@ async fn bridge_play(
             }
 
             // 4. Client -> Backend packets + non-blocking S2C flush (full-duplex)
-            c_res = client.poll_io(allow_c2s_read) => {
+            c_res = client.poll_io_mode(allow_c2s_read, raw_passthrough) => {
                 let first_frame = match c_res {
                     Ok(crate::framing::ConnIoEvent::Flushed) => continue,
                     Ok(crate::framing::ConnIoEvent::Frame(Some(f))) => f,
@@ -3046,7 +3062,7 @@ async fn bridge_play(
                 if raw_passthrough {
                     let mut burst_count = 0u64;
                     while let Some(frame) = pending_frame.take() {
-                        if !is_c2s_intercepted(frame.id) {
+                        if !is_c2s_intercepted(frame.id.expect("raw_passthrough peeks C2S packet id")) {
                             backend.enqueue_raw_wire_frame(&frame.wire_frame);
                             burst_count += 1;
                             if burst_count < 32 && !backend.write_backpressured() {

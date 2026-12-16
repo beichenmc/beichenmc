@@ -1295,7 +1295,9 @@ pub fn adopt_hot_players(
             if let Some(te) = server.0.players.tracker.tracked.get_mut(&subject_eid)
                 && te.is_player
             {
-                te.seen_by.insert(viewer_eid);
+                if te.seen_by.insert(viewer_eid) {
+                    server.0.players.entity_sync.record_pair(viewer_eid, subject_eid);
+                }
             }
         }
     }
@@ -1805,7 +1807,9 @@ fn restore_tier2_world_overlay(
                             if let Some(te) = players.tracker.tracked.get_mut(eid) {
                                 for &viewer in viewers {
                                     if online_players.contains(&viewer) {
-                                        te.seen_by.insert(viewer);
+                                        if te.seen_by.insert(viewer) {
+                                            players.entity_sync.record_pair(viewer, *eid);
+                                        }
                                     }
                                 }
                             }

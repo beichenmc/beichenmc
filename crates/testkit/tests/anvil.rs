@@ -5,9 +5,11 @@
 //! `ItemCombinerMenu.stillValid` (ItemCombinerMenu),
 //! `AnvilMenu.onTake` damage roll (AnvilMenu).
 
+use beichen_player::entity::store::EntData;
 use beichen_testkit::{FakeClient, TestServer};
 use mc_data::math::BlockPos;
 use mc_protocol::item::DataComponent;
+use mc_protocol::packets::play_clientbound_world as wp;
 use mc_protocol::text::TextContent;
 
 const N: &str = "AnvA";
@@ -667,4 +669,240 @@ fn swap_from_hotbar_into_a_grindstone_slot_with_the_same_number_moves_the_stack(
     let inv = &srv.player(N).inventory.slots;
     assert_eq!(inv[43].0.as_ref().map(|s| s.item.name()), Some("minecraft:stone"), "the stone lands in flat 43");
     assert!(inv[37].0.is_none(), "hotbar 1 is empty after the swap");
+}
+
+/// Live XP orbs as `(value, count, centre)`.
+fn live_orbs(srv: &TestServer) -> Vec<(i32, i32, mc_data::math::Vec3)> {
+    srv.server
+        .overworld()
+        .entities
+        .iter()
+        .filter(|e| !e.removed)
+        .filter_map(|e| match &e.data {
+            EntData::Orb { value, count, .. } => Some((*value, *count, e.pos)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Total live orb XP in the overworld.
+fn orb_xp(srv: &TestServer) -> i32 {
+    live_orbs(srv).iter().map(|(value, count, _)| value * count).sum()
+}
+
+/// Level events of one type.
+fn level_events(c: &FakeClient, event_type: i32) -> Vec<wp::LevelEvent> {
+    c.all::<wp::LevelEvent>()
+        .into_iter()
+        .filter(|e| e.event_type == event_type)
+        .collect()
+}
+
+/// Open a grindstone with one Efficiency III pickaxe in input 0, wait for the
+/// disenchant result, then move the player out of orb pickup range while
+/// keeping the menu valid (still inside the 4.5 + 4 block interaction buffer).
+fn grindstone_with_efficiency_three() -> (TestServer, FakeClient) {
+    let mut srv = TestServer::new().expect("boot");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.give(N, "diamond_pickaxe", 1);
+    srv.cmd(&format!("enchant {N} minecraft:efficiency 3"));
+    srv.tick_n(2);
+    open_grindstone(&mut srv, &mut c);
+    place_input(&mut srv, &mut c, "diamond_pickaxe", 0);
+    c.until(&mut srv, "grindstone disenchant result", 3000, |c| {
+        c.open_slot_name(2) == Some("minecraft:diamond_pickaxe")
+    });
+    srv.tp(N, 4.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    assert!(c.open_id != 0, "the grindstone menu stays valid away from orb pickup range");
+    (srv, c)
+}
+
+/// Efficiency III min cost 21: `ceil(21 / 2)` plus `nextInt(ceil(21 / 2))`
+/// from the menu's `top.count * 31 + bottom.count = 31` seed.
+fn efficiency_three_award() -> i32 {
+    let mut rng = mc_random::LegacyRandomSource::new(31);
+    11 + rng.next_int_bound(11)
+}
+
+/// `GrindstoneMenu.onTake` on a normal pickup: level event 1042 at the stone
+/// and an `ExperienceOrb.award` orb there, never a direct XP grant.
+#[test]
+fn grindstone_pickup_spawns_the_orb_and_use_effect_at_the_stone() {
+    let (mut srv, mut c) = grindstone_with_efficiency_three();
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.click_open(&mut srv, 2);
+
+    let events = level_events(&c, 1042);
+    assert_eq!(events.len(), 1, "one grindstone use effect for the take");
+    assert_eq!(events[0].pos, GRINDSTONE, "the effect sits at the grindstone");
+    assert_eq!(events[0].data, 0, "grindstone use data 0");
+    assert_eq!(srv.player(N).xp_total, xp_before, "no direct XP grant");
+    let expected = efficiency_three_award();
+    assert_eq!(orb_xp(&srv) - orbs_before, expected, "the orb carries the award once");
+    assert!(
+        live_orbs(&srv).iter().any(|(_, _, pos)| {
+            (pos.x - 1.5).abs() < 1.5 && (pos.y - 201.5).abs() < 2.0 && (pos.z - 0.5).abs() < 1.5
+        }),
+        "the orb spawns at the grindstone workstation: {:?}",
+        live_orbs(&srv).iter().map(|(_, _, p)| *p).collect::<Vec<_>>()
+    );
+    assert_eq!(c.carried_name(), Some("minecraft:diamond_pickaxe"), "the result is on the cursor");
+    assert_eq!(c.open_slot_name(0), None, "the input is consumed");
+}
+
+/// The same workstation orb/effect on a shift-click take, with no double grant.
+#[test]
+fn grindstone_shift_click_spawns_the_orb_and_use_effect_once() {
+    let (mut srv, mut c) = grindstone_with_efficiency_three();
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.shift_click_open(&mut srv, 2);
+
+    let events = level_events(&c, 1042);
+    assert_eq!(events.len(), 1, "one grindstone use effect for the shift-take");
+    assert_eq!(events[0].pos, GRINDSTONE, "the effect sits at the grindstone");
+    assert_eq!(srv.player(N).xp_total, xp_before, "no direct XP grant");
+    let expected = efficiency_three_award();
+    assert_eq!(orb_xp(&srv) - orbs_before, expected, "exactly one orb award");
+    assert_eq!(c.open_slot_name(0), None, "the input is consumed");
+    assert_eq!(c.open_slot_name(2), None, "the result slot is cleared");
+    assert!(c.carried_name().is_none(), "shift-click leaves the cursor empty");
+    assert_eq!(srv.count_item(N, "diamond_pickaxe"), 1, "the disenchanted pickaxe moved to the player");
+}
+
+/// A curse-only disenchant is a valid take: it plays the use effect once at
+/// the stone but pays 0 XP and spawns no orb.
+#[test]
+fn grindstone_curse_only_take_plays_use_effect_without_orb() {
+    let mut srv = TestServer::new().expect("boot");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.give(N, "elytra", 1);
+    srv.cmd(&format!("enchant {N} minecraft:vanishing_curse 1"));
+    srv.tick_n(2);
+    open_grindstone(&mut srv, &mut c);
+    place_input(&mut srv, &mut c, "elytra", 0);
+    c.until(&mut srv, "cursed elytra result", 3000, |c| {
+        c.open_slot_name(2) == Some("minecraft:elytra")
+    });
+    srv.tp(N, 4.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.click_open(&mut srv, 2);
+
+    assert_eq!(c.carried_name(), Some("minecraft:elytra"), "the curse-only result is taken");
+    let events = level_events(&c, 1042);
+    assert_eq!(events.len(), 1, "curse-only still plays the use effect once");
+    assert_eq!(events[0].pos, GRINDSTONE, "the effect sits at the grindstone");
+    assert_eq!(events[0].data, 0, "grindstone use data 0");
+    assert_eq!(orb_xp(&srv), orbs_before, "curse-only spawns no orb");
+    assert_eq!(srv.player(N).xp_total, xp_before, "curse-only grants no XP");
+}
+
+/// Merging two damaged unenchanted items is a valid take: it plays the use
+/// effect once at the stone but pays 0 XP and spawns no orb.
+#[test]
+fn grindstone_unenchanted_merge_plays_use_effect_without_orb() {
+    let mut srv = TestServer::new().expect("boot");
+    let mut c = FakeClient::connect(&mut srv, N);
+    open_grindstone(&mut srv, &mut c);
+    srv.cmd(&format!("give {N} minecraft:diamond_sword[damage=100] 1"));
+    c.sync(&mut srv, 4);
+    place_input(&mut srv, &mut c, "diamond_sword", 0);
+    srv.cmd(&format!("give {N} minecraft:diamond_sword[damage=100] 1"));
+    c.sync(&mut srv, 4);
+    place_input(&mut srv, &mut c, "diamond_sword", 1);
+    c.until(&mut srv, "merged sword result", 3000, |c| {
+        c.open_slot_name(2) == Some("minecraft:diamond_sword")
+    });
+    srv.tp(N, 4.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.click_open(&mut srv, 2);
+
+    assert_eq!(c.carried_name(), Some("minecraft:diamond_sword"), "the merged sword is taken");
+    let events = level_events(&c, 1042);
+    assert_eq!(events.len(), 1, "an unenchanted repair still plays the use effect once");
+    assert_eq!(events[0].pos, GRINDSTONE, "the effect sits at the grindstone");
+    assert_eq!(events[0].data, 0, "grindstone use data 0");
+    assert_eq!(orb_xp(&srv), orbs_before, "an unenchanted repair spawns no orb");
+    assert_eq!(srv.player(N).xp_total, xp_before, "an unenchanted repair grants no XP");
+}
+
+/// A failed shift-click (no inventory room) leaves the result present and
+/// leaks no use effect/orb.
+#[test]
+fn grindstone_failed_quick_move_plays_no_use_effect() {
+    let (mut srv, mut c) = grindstone_with_efficiency_three();
+    for _ in 0..36 {
+        srv.cmd(&format!("give {N} stone 64"));
+    }
+    c.sync(&mut srv, 4);
+    assert_eq!(srv.count_item(N, "stone"), 36 * 64, "the player inventory is full");
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.shift_click_open(&mut srv, 2);
+
+    assert_eq!(c.open_slot_name(2), Some("minecraft:diamond_pickaxe"), "the result stays in the grindstone");
+    assert_eq!(c.open_slot_name(0), Some("minecraft:diamond_pickaxe"), "the input stays in the grindstone");
+    assert!(level_events(&c, 1042).is_empty(), "a failed shift move leaks no use effect");
+    assert_eq!(orb_xp(&srv), orbs_before, "a failed shift move spawns no orb");
+    assert_eq!(srv.player(N).xp_total, xp_before, "a failed shift move grants no XP");
+}
+
+/// A cancelled `InventoryClickEvent` (the Hastey/Fortune guard cancellation
+/// shape) takes nothing and spawns no orb/use effect.
+#[test]
+fn a_cancelled_grindstone_click_takes_nothing_and_spawns_no_orb() {
+    use beichen_server::gameplay::{EventKind, EventMask, GameMode};
+    use beichen_server::server::Server;
+    use mc_protocol::item::ItemStack;
+
+    struct CancelInventoryClick;
+    impl GameMode for CancelInventoryClick {
+        fn listens(&self) -> EventMask {
+            EventMask::EMPTY.with(EventKind::InventoryClick)
+        }
+        fn on_inventory_click(
+            &mut self,
+            _server: &mut Server,
+            _player: i32,
+            _current: Option<&ItemStack>,
+            _cursor: Option<&ItemStack>,
+        ) -> bool {
+            false
+        }
+    }
+
+    let (mut srv, mut c) = grindstone_with_efficiency_three();
+    srv.server.set_game(Box::new(CancelInventoryClick));
+    let xp_before = srv.player(N).xp_total;
+    let orbs_before = orb_xp(&srv);
+    c.clear_journal();
+    c.click_open(&mut srv, 2);
+    c.sync(&mut srv, 2);
+
+    let menu = srv.player(N).open_menu.as_ref().expect("the grindstone menu is still open");
+    assert_eq!(
+        menu.locals[0].0.as_ref().map(|s| s.item.name()),
+        Some("minecraft:diamond_pickaxe"),
+        "the cancelled click leaves the input in place"
+    );
+    assert_eq!(
+        menu.locals[2].0.as_ref().map(|s| s.item.name()),
+        Some("minecraft:diamond_pickaxe"),
+        "the cancelled click leaves the result in place"
+    );
+    assert!(menu.carried.0.is_none(), "the cancelled click moves nothing to the cursor");
+    assert!(level_events(&c, 1042).is_empty(), "a cancelled click plays no use effect");
+    assert_eq!(orb_xp(&srv), orbs_before, "a cancelled click spawns no orb");
+    assert_eq!(srv.player(N).xp_total, xp_before, "a cancelled click grants no XP");
 }

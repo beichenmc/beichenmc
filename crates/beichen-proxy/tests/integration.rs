@@ -76,8 +76,12 @@ fn parses_production_deploy_velocity_toml() {
 }
 
 #[tokio::test]
-async fn status_ping_advertises_every_supported_protocol_769_to_777() {
+async fn status_ping_advertises_every_supported_protocol_up_to_26_4() {
     let _via_maps = require_via_mappings!();
+    assert!(
+        ProtocolVersion::ALL.contains(&ProtocolVersion::V26_4),
+        "ProtocolVersion::ALL must include 26.4 (778)"
+    );
     let mut cfg = ProxyConfig {
         bind: "127.0.0.1:0".into(),
         player_info_forwarding_mode: ForwardingMode::None,

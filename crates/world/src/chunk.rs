@@ -838,16 +838,30 @@ impl Chunk {
         Arc::make_mut(slot)
     }
 
+    /// Read a block directly from `sections` and `range` — lets callers
+    /// split-borrow `&mut self.heightmaps` and `&self.sections` without
+    /// `std::mem::take(&mut self.heightmaps)` (which allocates a throwaway
+    /// 1,280 B `Box<[Heightmap; 4]>`).
+    #[inline]
+    pub fn get_block_in_sections(
+        sections: &[Option<Arc<Section>>],
+        range: HeightRange,
+        pos: BlockPos,
+    ) -> BlockState {
+        let idx = (pos.y >> 4) - range.min_section();
+        if idx < 0 || (idx as usize) >= sections.len() {
+            return BlockState::AIR;
+        }
+        sections[idx as usize]
+            .as_deref()
+            .map(|s| s.get_block(pos.x as usize & 15, pos.y as usize & 15, pos.z as usize & 15))
+            .unwrap_or(BlockState::AIR)
+    }
+
     /// `getBlockState` — AIR for absent sections / out of range.
     #[inline]
     pub fn get_block(&self, pos: BlockPos) -> BlockState {
-        match self.section_index(pos.y) {
-            Some(i) => self.sections[i]
-                .as_deref()
-                .map(|s| s.get_block(pos.x as usize & 15, pos.y as usize & 15, pos.z as usize & 15))
-                .unwrap_or(BlockState::AIR),
-            None => BlockState::AIR,
-        }
+        Self::get_block_in_sections(&self.sections, self.range, pos)
     }
 
     /// Write a block and update its stored block entity without live hooks.
@@ -902,14 +916,15 @@ impl Chunk {
                 self.random_tick_section_mask &= !(1u32 << idx);
             }
         }
-        // Heightmap updates (LevelChunk).
-        let mut maps = std::mem::take(&mut self.heightmaps);
-        for (m, &kind) in maps.iter_mut().zip(HEIGHTMAP_KINDS.iter()) {
+        // Heightmap updates (LevelChunk) — split-borrow `heightmaps` and `sections`
+        // directly so every block write avoids allocating a throwaway 1.25 KiB `Heightmaps` box.
+        let range = self.range;
+        let sections = &self.sections;
+        for (m, &kind) in self.heightmaps.iter_mut().zip(HEIGHTMAP_KINDS.iter()) {
             m.update(lx, pos.y, lz, state, kind, |x, y, z| {
-                self.get_block(BlockPos { x, y, z })
+                Self::get_block_in_sections(sections, range, BlockPos { x, y, z })
             });
         }
-        self.heightmaps = maps;
         self.invalidate_cache();
         Some(old)
     }
@@ -1037,11 +1052,13 @@ impl Chunk {
     /// `primeHeightmaps` (Heightmap) for all tracked kinds — used
     /// when a chunk has no usable stored heightmap data.
     pub fn prime_heightmaps(&mut self) {
-        let mut maps = std::mem::take(&mut self.heightmaps);
-        for (m, &kind) in maps.iter_mut().zip(HEIGHTMAP_KINDS.iter()) {
-            m.prime(kind, |x, y, z| self.get_block(BlockPos { x, y, z }));
+        let range = self.range;
+        let sections = &self.sections;
+        for (m, &kind) in self.heightmaps.iter_mut().zip(HEIGHTMAP_KINDS.iter()) {
+            m.prime(kind, |x, y, z| {
+                Self::get_block_in_sections(sections, range, BlockPos { x, y, z })
+            });
         }
-        self.heightmaps = maps;
     }
 
     /// `setHeightmap` from stored data (Heightmap.setRawData); a length
@@ -1056,9 +1073,11 @@ impl Chunk {
                 kind.nbt_key(),
                 data.len()
             );
-            let mut maps = std::mem::take(&mut self.heightmaps);
-            maps[i].prime(kind, |x, y, z| self.get_block(BlockPos { x, y, z }));
-            self.heightmaps = maps;
+            let range = self.range;
+            let sections = &self.sections;
+            self.heightmaps[i].prime(kind, |x, y, z| {
+                Self::get_block_in_sections(sections, range, BlockPos { x, y, z })
+            });
         }
     }
 

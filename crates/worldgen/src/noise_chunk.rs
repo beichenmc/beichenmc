@@ -4216,16 +4216,26 @@ impl NoiseChunk {
         }
         self.interp.interpolating = true;
         self.interp.interpolation_counter = 0;
+        #[cfg(feature = "vanilla-aot")]
+        let aot_active = self.aot_overworld.is_some() || self.aot_nether.is_some();
+        #[cfg(not(feature = "vanilla-aot"))]
+        let aot_active = false;
         // `FG5`: batch-evaluate all 25 `(cx, cz)` chunk corners of every batchable 2D
         // `UniformY` node in `final_fn` via 16-wide AVX-512 `get_xz_batch` + `FlatSpline`.
-        if !self.yinv_prepassed && self.interp.blend.is_none() && self.interp.cell_count_xz == 4 {
+        // Skipped when AOT is active because `fill_slice` dispatches directly to the
+        // compiled AOT kernel and never consults `interp`'s 2D prepass or `rg.toggle_grid`.
+        if !aot_active && !self.yinv_prepassed && self.interp.blend.is_none() && self.interp.cell_count_xz == 4 {
             let final_fn = self.final_field.0;
             prepass_2d_yinv_for_chunk(&mut self.interp, &self.fns[final_fn]);
             self.yinv_prepassed = true;
         }
         // `FG2`: pre-evaluate the gating toggle interpolator (e.g. Overworld `noodle_toggle`)
         // across all `nx × nz × ny` corners so `fill_slice` can prune ~75% of dead noodle corners.
-        if let Some(mut rg) = self.range_guard.take() {
+        // Skipped when AOT is active: `fill_slice` populates `ip.slice0`/`slice1` via AOT directly,
+        // which `select_cell_yz` reads without touching `rg.toggle_grid`.
+        if !aot_active
+            && let Some(mut rg) = self.range_guard.take()
+        {
             if !rg.populated {
                 let ip = &self.interp.interpolators[rg.toggle_ip];
                 let (fn_i, inner) = (ip.fn_i, ip.inner);
@@ -5558,6 +5568,9 @@ mod tests {
                 );
                 assert!(aot.aot_overworld.is_some());
                 dyn_nc.aot_overworld = None;
+                // Disable `FG2` corner pruning on `dyn_nc` so raw `slice0`/`slice1` buffers
+                // of all 5 interpolators are populated at every corner for direct bit comparison.
+                dyn_nc.range_guard = None;
 
                 // Preliminary surface level parity across quart grid
                 for z in (cz * 16 - 16..=cz * 16 + 32).step_by(4) {

@@ -28,7 +28,7 @@ pub async fn probe_backend_status(addr: &str, timeout: Duration) -> Result<Backe
         .map_err(|_| anyhow!("status probe connect timeout to {addr}"))??;
     let mut conn = McConn::new(stream, timeout, PacketLimiter::unlimited());
 
-    // Handshake (id 0): protocol=777, host, port, next_state=1 (Status)
+    // Handshake (id 0): protocol=MAX (26.4 / 778), host, port, next_state=1 (Status)
     let (host, port) = split_host_port(addr);
     let mut hs = Vec::with_capacity(64);
     VarInt(ProtocolVersion::MAX.protocol()).encode(&mut hs);
@@ -179,8 +179,8 @@ async fn build_status_json(
         )
     };
 
-    // Report client's own protocol if multi-version tables are loaded and client is in 1.20..26.3;
-    // when running in native MC 26.3 fallback mode (no `via/mappings.bin.zlib`), advertise 26.3 (777).
+    // Report client's own protocol if multi-version tables are loaded and client is in 1.20..26.4;
+    // when running in native MC 26.4 fallback mode (no `via/mappings.bin.zlib`), advertise 26.4 (778).
     let multi_ver = beichen_via::ViaMappings::has_multi_version();
     let advertised_protocol = if multi_ver
         && via_enabled
@@ -556,7 +556,12 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
                 }
                 t if t.starts_with("color:") && (parse_hex_rgb(&t[6..]).is_some() || named_rgb(&t[6..]).is_some()) => {
                     style.emit(std::mem::take(&mut cur_text), &mut parts);
-                    style.color = Some(t[6..].to_owned());
+                    let norm = match &t[6..] {
+                        "grey" => "gray",
+                        "dark_grey" => "dark_gray",
+                        other => other,
+                    };
+                    style.color = Some(norm.to_owned());
                     true
                 }
                 t if named_rgb(t).is_some() => {
@@ -598,7 +603,7 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
 
 /// Convert a MiniMessage and/or legacy `&`/`§` formatted string into a Minecraft
 /// Network NBT Text Component (`ComponentSerialization` over `NbtOps`, compatible with
-/// every protocol version from 1.20 through 26.3).
+/// every protocol version from 1.20 through 26.4).
 pub fn formatted_text_to_nbt(input: &str) -> mc_nbt::Tag {
     let json = minimessage_to_component_json(input);
     mc_nbt::json_to_nbt(&json)
@@ -670,5 +675,38 @@ mod tests {
         assert_eq!(text.extra[3].style.bold, None);
         assert_eq!(text.extra[4].style.color, mc_protocol::text::TextColor::named("yellow"));
         assert_eq!(text.extra[4].style.bold, Some(true));
+    }
+
+    #[test]
+    fn normalizes_grey_and_dark_grey_in_both_short_and_color_tags() {
+        let comp = minimessage_to_component_json(
+            "<grey>A</grey><dark_grey>B</dark_grey><color:grey>C</color><color:dark_grey>D</color>",
+        );
+        let extra = comp["extra"].as_array().unwrap();
+        assert_eq!(extra.len(), 4);
+        assert_eq!(extra[0]["color"], "gray");
+        assert_eq!(extra[1]["color"], "dark_gray");
+        assert_eq!(extra[2]["color"], "gray");
+        assert_eq!(extra[3]["color"], "dark_gray");
+    }
+
+    #[tokio::test]
+    async fn build_status_json_advertises_26_4_and_clamps_out_of_range_protocols() {
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.motd = "<color:grey>Beichen</color> <gold>26.4".into();
+        cfg.show_max_players = 250;
+        let state = ProxyState::new(cfg, None).unwrap();
+
+        let raw_26_4 = build_status_json(&state, ProtocolVersion::V26_4.protocol(), "play.test").await;
+        let val_26_4: serde_json::Value = serde_json::from_str(&raw_26_4).unwrap();
+        assert_eq!(val_26_4["version"]["protocol"].as_i64(), Some(778));
+        assert_eq!(val_26_4["players"]["max"].as_i64(), Some(250));
+        assert!(val_26_4["version"]["name"].as_str().unwrap().contains("26.4"));
+
+        // Unknown future protocol falls back cleanly to max configured protocol (778)
+        let raw_future = build_status_json(&state, 999, "play.test").await;
+        let val_future: serde_json::Value = serde_json::from_str(&raw_future).unwrap();
+        assert_eq!(val_future["version"]["protocol"].as_i64(), Some(778));
     }
 }

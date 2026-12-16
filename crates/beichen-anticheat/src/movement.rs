@@ -310,6 +310,10 @@ pub struct PlayerContext {
     pub swift_sneak: u8,
     /// Client is actively using an item (eating, drinking, blocking, pulling bow).
     pub using_item: bool,
+    /// `minecraft:use_effects.speed_multiplier` for the active item (vanilla default `0.2`).
+    pub use_item_speed_multiplier: f32,
+    /// `minecraft:use_effects.can_sprint` for the active item (vanilla default `false`).
+    pub use_item_can_sprint: bool,
     pub may_fly: bool,
     pub flying: bool,
     /// True when the player is in Spectator mode or dead (noclip + free flight, `MH-058`).
@@ -373,6 +377,15 @@ impl PlayerContext {
             JUMP_Y
         }
     }
+    /// Effective `minecraft:use_effects.speed_multiplier` while using an item (vanilla default `0.2`).
+    #[inline]
+    pub fn effective_use_item_speed_multiplier(&self) -> f64 {
+        if self.use_item_speed_multiplier.is_finite() {
+            f64::from(self.use_item_speed_multiplier.clamp(0.0, 1.0))
+        } else {
+            0.2
+        }
+    }
 }
 
 impl Default for PlayerContext {
@@ -389,6 +402,8 @@ impl Default for PlayerContext {
             depth_strider: 0,
             swift_sneak: 0,
             using_item: false,
+            use_item_speed_multiplier: 0.2,
+            use_item_can_sprint: false,
             may_fly: false,
             flying: false,
             spectator: false,
@@ -1492,11 +1507,12 @@ impl MovementVerifier {
         let stuck_count = if stuck_boundary && stuck_now.is_some() { 2 } else { 1 };
 
         // Grounded takeoff edge: the verifier's carried `on_ground` can lag the client's
-        // physical support by one tick at a ledge (e.g. the previous packet claimed
-        // airborne while standing exactly on the block top). When the old box is in exact
-        // contact with support (a -1e-4 probe neither moves nor penetrates) and the client
-        // rose this tick, also simulate as-grounded so a vanilla jump from that contact is
-        // a legal candidate. Mid-air double jumps fail the exact-contact probe.
+        // physical support by one tick at a ledge or after a small landing step whose
+        // `MovePlayerStatusOnly(on_ground = true)` fell below the client's position-reminder
+        // threshold (sqrt(2e-4) ≈ 0.01414b on 1.20-1.21.1). When `old_box` has physical
+        // solid support within 0.016b below it and the client rose this tick, also simulate
+        // as-grounded so a vanilla jump from that surface is a legal candidate. Mid-air
+        // double jumps (> 0.016b above solid support) fail the probe.
         let grounded_opts: [bool; 2] = if !self.on_ground
             && self.vel.y <= 0.05
             && actual_delta.y > 0.05
@@ -1505,16 +1521,16 @@ impl MovementVerifier {
             && !on_climbable
             && !new_on_climbable
         {
-            let (probe_mv, probe_flags) = collide_dyn(
+            let (_probe_mv, probe_flags) = collide_dyn(
                 old_box,
-                Vec3::new(0.0, -0.0001, 0.0),
+                Vec3::new(0.0, -0.016, 0.0),
                 0.0,
                 false,
                 world,
                 &ctx.extra_boxes,
                 Some(EntityCtx { entity_bottom: self.pos.y, ..ectx }),
             );
-            if probe_flags.on_ground && probe_mv.y.abs() <= 1.0e-7 {
+            if probe_flags.on_ground {
                 [false, true]
             } else {
                 [false, false]
@@ -1860,6 +1876,7 @@ impl MovementVerifier {
         };
         let mut flagged_this_tick = false;
         let mut noslow_carried_vel: Option<Vec3> = None;
+        let mut noslow_matched = false;
 
         // Airborne flat hover check (catches slow/zero-dy Fly that hides inside step-to-step tol).
         if !real_on_ground && !in_fluid && !any_climbable && ctx.levitation_level == 0
@@ -1929,6 +1946,52 @@ impl MovementVerifier {
         let flagged_h = h_bad && self.buffer_h >= cfg.buffer_threshold;
         let flagged_v = v_bad && self.buffer_v >= cfg.buffer_threshold;
 
+        // Evaluate unslowed item-use candidate whenever `effective_using_item` has a horizontal
+        // mismatch (even on tick 1 before `flagged_h` crosses `buffer_threshold`), so a 1-2 tick
+        // `MovePlayerPos`/`ReleaseUseItem` packet race carries the unslowed velocity instead of
+        // poisoning `self.vel` and cascading into Speed on tick 2+.
+        if h_bad && !is_bedrock && effective_using_item && up_excess <= v_tol {
+            let unslowed_vel = match best.kb_slot.and_then(|idx| self.pending_velocities.get(idx)) {
+                Some(pv) if pv.additive => Vec3::new(
+                    self.vel.x + pv.vec.x,
+                    self.vel.y + pv.vec.y,
+                    self.vel.z + pv.vec.z,
+                ),
+                Some(pv) => pv.vec,
+                None => self.vel,
+            };
+            let unslowed = simulate_best_input(
+                world,
+                old_box,
+                self.pos,
+                unslowed_vel,
+                self.on_ground,
+                in_water,
+                in_lava,
+                on_climbable,
+                new_on_climbable,
+                is_scaffolding,
+                stuck_now,
+                actual_delta,
+                client,
+                ctx,
+                eff_step_height,
+                self.last_input,
+                false,
+                ectx,
+                h_tol,
+                v_tol,
+                false,
+            );
+            if unslowed.err_h <= h_tol {
+                noslow_matched = true;
+                noslow_carried_vel = Some(unslowed.next_vel);
+                self.noslow_streak = self.noslow_streak.saturating_add(1);
+            } else {
+                self.noslow_streak = 0;
+            }
+        }
+
         if flagged_h || flagged_v {
             let excess_ratio = if is_bedrock {
                 (up_excess.max(0.0) / v_tol).max(down_excess.max(0.0) / (v_tol * 2.0))
@@ -1952,33 +2015,7 @@ impl MovementVerifier {
                         note: "fluid surface walk or unsupported fluid hover",
                     });
                 } else if flagged_h && !is_bedrock && effective_using_item && best.err_h > h_tol && up_excess <= v_tol {
-                    // Check if unslowed input explains the move -> NoSlow.
-                    let unslowed = simulate_best_input(
-                        world,
-                        old_box,
-                        self.pos,
-                        self.vel,
-                        self.on_ground,
-                        in_water,
-                        in_lava,
-                        on_climbable,
-                        new_on_climbable,
-                        is_scaffolding,
-                        stuck_now,
-                        actual_delta,
-                        client,
-                        ctx,
-                        eff_step_height,
-                        self.last_input,
-                        false,
-                        ectx,
-                        h_tol,
-                        v_tol,
-                        false,
-                    );
-                    if unslowed.err_h <= h_tol {
-                        noslow_carried_vel = Some(unslowed.next_vel);
-                        self.noslow_streak = self.noslow_streak.saturating_add(1);
+                    if noslow_matched {
                         if self.noslow_streak >= 3 {
                             out.push(Finding {
                                 check: CheckKind::NoSlow,
@@ -1991,7 +2028,6 @@ impl MovementVerifier {
                             flagged_this_tick = false;
                         }
                     } else {
-                        self.noslow_streak = 0;
                         out.push(Finding {
                             check: CheckKind::Speed,
                             severity: (best.err_h / h_tol).min(10.0),
@@ -2149,8 +2185,10 @@ impl MovementVerifier {
             Some(di) => {
                 let (dfwd, dstrf) = di.axes();
                 let dsneak = di.shift || client.sneaking;
-                let dsprint =
-                    (di.sprint || client.sprinting) && !dsneak && !effective_using_item && dfwd > 0;
+                let dsprint = (di.sprint || client.sprinting)
+                    && !dsneak
+                    && !(effective_using_item && !ctx.use_item_can_sprint)
+                    && dfwd > 0;
                 (dfwd, dstrf, dsprint, di.jump, dsneak)
             }
             None => {
@@ -2388,6 +2426,7 @@ fn simulate_best_input(
 
     let zero_cand = (0, 0, false, false, false);
     let any_climbable = on_climbable || new_on_climbable;
+    let block_sprint_for_use = using_item && !ctx.use_item_can_sprint;
 
     // Stage 0 (Protocol 775 O(1) exact-input path): when `ServerboundPlayerInput` is supplied,
     // verify directly against the client's declared key state + 1-tick edge transitions, and
@@ -2398,7 +2437,7 @@ fn simulate_best_input(
         let dsneak = di.shift || client.sneaking;
         let dsprint = (di.sprint || client.sprinting)
             && !dsneak
-            && !using_item
+            && !block_sprint_for_use
             && (dfwd > 0 || !was_on_ground);
         let can_jump = was_on_ground || in_water || in_lava || any_climbable || stuck.is_some();
         let djump = di.jump && can_jump;
@@ -2410,7 +2449,7 @@ fn simulate_best_input(
         if last_input != declared && eval_cand(last_input) {
             return best.unwrap();
         }
-        if (dfwd > 0 || !was_on_ground) && !dsneak && !using_item {
+        if (dfwd > 0 || !was_on_ground) && !dsneak && !block_sprint_for_use {
             let toggle_sprint = (dfwd, dstrf, !dsprint, djump, dsneak);
             if eval_cand(toggle_sprint) {
                 return best.unwrap();
@@ -2425,7 +2464,7 @@ fn simulate_best_input(
                 && actual_delta.y > 0.05
                 && (dfwd > 0 || !was_on_ground)
                 && !dsneak
-                && !using_item
+                && !block_sprint_for_use
             {
                 eval_via_combined_edge.set(true);
                 let toggle_sprint_jump = (dfwd, dstrf, !dsprint, !djump, dsneak);
@@ -2476,7 +2515,7 @@ fn simulate_best_input(
                 if cand.3 && !can_jump {
                     continue;
                 }
-                if cand.2 && (cand.4 || using_item) {
+                if cand.2 && (cand.4 || block_sprint_for_use) {
                     continue;
                 }
                 if cand.2 && cand.0 <= 0 && was_on_ground {
@@ -2502,7 +2541,7 @@ fn simulate_best_input(
                 if (f, s) == (dfwd, dstrf) || (f, s) == (0, 0) {
                     continue;
                 }
-                let sp = allow_sprint && !dsneak && !using_item && (f > 0 || !was_on_ground);
+                let sp = allow_sprint && !dsneak && !block_sprint_for_use && (f > 0 || !was_on_ground);
                 if eval_cand((f, s, sp, djump, dsneak)) {
                     return best.unwrap();
                 }
@@ -2516,7 +2555,7 @@ fn simulate_best_input(
     let jump_hint = (was_on_ground || in_water || in_lava || any_climbable || stuck.is_some())
         && actual_delta.y > 0.05;
     let (inf_fwd, inf_strf) = infer_input_axes(actual_delta, base_vel, client.y_rot);
-    let inf_sprint = client.sprinting && !client.sneaking && !using_item && inf_fwd > 0;
+    let inf_sprint = client.sprinting && !client.sneaking && !block_sprint_for_use && inf_fwd > 0;
     let inferred = (inf_fwd, inf_strf, inf_sprint, jump_hint, client.sneaking);
 
     if eval_cand(last_input) {
@@ -2530,7 +2569,7 @@ fn simulate_best_input(
     }
 
     // Stage 2: full discrete Grim fallback grid (knockback, wall slides, transitions, or cheats).
-    let sprint_opts: &[bool] = if using_item {
+    let sprint_opts: &[bool] = if block_sprint_for_use {
         &[false, true]
     } else if client.sprinting {
         &[true, false]
@@ -2677,8 +2716,9 @@ fn step_player_tick_precomputed(
         s_in *= sneak_factor;
     }
     if using_item {
-        f_in *= 0.2;
-        s_in *= 0.2;
+        let mult = ctx.effective_use_item_speed_multiplier();
+        f_in *= mult;
+        s_in *= mult;
     }
     let input = Vec3::new(s_in, 0.0, f_in);
 
@@ -2767,8 +2807,15 @@ fn step_player_tick_precomputed(
         };
         if flags.horizontal {
             let probe = Vec3::new(next_vel.x, next_vel.y + 0.6000000238418579 - applied.y, next_vel.z);
-            let (free_mv, _) = collide_dyn(old_box.moved(applied.x, applied.y, applied.z), probe, 0.0, false, world, &[], None);
-            if (free_mv.x - probe.x).abs() < 1e-7 && (free_mv.y - probe.y).abs() < 1e-7 && (free_mv.z - probe.z).abs() < 1e-7 {
+            let moved_box = old_box.moved(applied.x, applied.y, applied.z);
+            let (free_mv, _) = collide_dyn(moved_box, probe, 0.0, false, world, &[], None);
+            let dest_box = moved_box.moved(probe.x, probe.y, probe.z);
+            if (free_mv.x - probe.x).abs() < 1e-7
+                && (free_mv.y - probe.y).abs() < 1e-7
+                && (free_mv.z - probe.z).abs() < 1e-7
+                && !is_in_water_dyn(dest_box, world)
+                && !is_in_lava_dyn(dest_box, world)
+            {
                 next_vel.y = 0.300_000_011_920_928_96;
             }
         }
@@ -2798,8 +2845,15 @@ fn step_player_tick_precomputed(
         }
         if flags.horizontal {
             let probe = Vec3::new(next_vel.x, next_vel.y + 0.6000000238418579 - applied.y, next_vel.z);
-            let (free_mv, _) = collide_dyn(old_box.moved(applied.x, applied.y, applied.z), probe, 0.0, false, world, &[], None);
-            if (free_mv.x - probe.x).abs() < 1e-7 && (free_mv.y - probe.y).abs() < 1e-7 && (free_mv.z - probe.z).abs() < 1e-7 {
+            let moved_box = old_box.moved(applied.x, applied.y, applied.z);
+            let (free_mv, _) = collide_dyn(moved_box, probe, 0.0, false, world, &[], None);
+            let dest_box = moved_box.moved(probe.x, probe.y, probe.z);
+            if (free_mv.x - probe.x).abs() < 1e-7
+                && (free_mv.y - probe.y).abs() < 1e-7
+                && (free_mv.z - probe.z).abs() < 1e-7
+                && !is_in_water_dyn(dest_box, world)
+                && !is_in_lava_dyn(dest_box, world)
+            {
                 next_vel.y = 0.300_000_011_920_928_96;
             }
         }
@@ -3095,7 +3149,7 @@ fn climbable_info_at_pos(pos: Vec3, world: &dyn BlockGetter) -> (bool, bool) {
         pos.z.floor() as i32,
     );
     let st = world.block_state(bp);
-    if st.is_in_tag("minecraft:climbable") {
+    if st.is_climbable() {
         return (true, st.block().name() == "minecraft:scaffolding");
     }
     if st.block().name().ends_with("trapdoor") && st.property("open") == Some("true") {
@@ -4998,6 +5052,305 @@ mod tests {
         }
         assert!(caught_speed, "horizontal overspeed must flag Speed");
         assert!(!caught_fly, "horizontal-only cheat must not flag Fly (separate buffers)");
+    }
+
+    #[test]
+    fn use_effects_custom_speed_multiplier_and_can_sprint_zero_fp_and_noslow_speed_detected() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+
+        // 1. Legit side: item with `minecraft:use_effects { speed_multiplier: 0.6, can_sprint: true }`
+        // walking & sprinting while using must produce zero Speed/NoSlow findings.
+        let custom_use_ctx = PlayerContext {
+            using_item: true,
+            use_item_speed_multiplier: 0.6,
+            use_item_can_sprint: true,
+            ..Default::default()
+        };
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut pos = v.pos;
+        let mut vel = Vec3::ZERO;
+        for t in 1..=20u64 {
+            let sprint = t > 10;
+            let (a, nv) = step_player_tick(
+                &world,
+                player_aabb(pos, custom_use_ctx.half_extents),
+                pos,
+                vel,
+                true,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                1,
+                0,
+                sprint,
+                false,
+                false,
+                true,
+                &custom_use_ctx,
+                EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: sprint,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &custom_use_ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit custom use_effects (0.6x, can_sprint={sprint}) flagged on tick {t}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side A (NoSlow): moving at full 1.0x speed while item has 0.6x speed_multiplier
+        // must flag NoSlow (not be ignored).
+        let mut v_noslow = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut pos_c = v_noslow.pos;
+        let mut vel_c = Vec3::ZERO;
+        let mut caught_noslow = false;
+        let normal_ctx = PlayerContext::default();
+        for t in 1..=14u64 {
+            let (a, nv) = step_player_tick(
+                &world,
+                player_aabb(pos_c, normal_ctx.half_extents),
+                pos_c,
+                vel_c,
+                true,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                1,
+                0,
+                false,
+                false,
+                false,
+                false,
+                &normal_ctx,
+                EntityCtx::moving(pos_c.y, false),
+            );
+            pos_c = v_add(pos_c, a);
+            vel_c = nv;
+            let cm = ClientMove {
+                pos: pos_c,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_noslow
+                .verify_tick(&world, &cm, &custom_use_ctx, &cfg)
+                .contains(CheckKind::NoSlow)
+            {
+                caught_noslow = true;
+            }
+        }
+        assert!(caught_noslow, "full 1.0x walk under 0.6x use_effects must flag NoSlow");
+
+        // 3. Cheat side B (Speed while using item): 0.5 b/t horizontal burst must flag Speed.
+        let mut v_sp = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let mut caught_speed = false;
+        for t in 1..=6u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 64.0, 0.5 + t as f64 * 0.5),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: true,
+                sprinting: true,
+                sneaking: false,
+                tick: t,
+            };
+            if v_sp
+                .verify_tick(&world, &cm, &custom_use_ctx, &cfg)
+                .contains(CheckKind::Speed)
+            {
+                caught_speed = true;
+            }
+        }
+        assert!(caught_speed, "0.5 b/t speed hack while using item must flag Speed");
+    }
+
+    #[test]
+    fn underwater_submerged_wall_no_false_autohop_and_underwater_fly_detected() {
+        // Water tank from y=60..=70 with a solid stone wall at z=2 (y=60..=66).
+        // Swimming against the wall at y=62 has water above (y+0.6 = 62.6 is water),
+        // so vanilla must NOT trigger the +0.30 water-ledge auto-hop.
+        struct SubmergedWallWorld;
+        impl BlockGetter for SubmergedWallWorld {
+            fn block_state(&self, pos: BlockPos) -> BlockState {
+                if pos.y <= 59 || (pos.z >= 2 && pos.y <= 66) {
+                    mc_data::block::state_from_name_and_props("minecraft:stone", &[]).unwrap()
+                } else if pos.y <= 70 {
+                    mc_data::block::state_from_name_and_props("minecraft:water", &[]).unwrap()
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+
+        let world = SubmergedWallWorld;
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // 1. Legit side: swimming horizontally into the submerged wall (z=1.7) without
+        // triggering +0.30 auto-hop must produce zero Fly findings.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 62.0, 1.6), false);
+        let mut pos = v.pos;
+        let mut vel = Vec3::ZERO;
+        for t in 1..=12u64 {
+            let (a, nv) = step_player_tick(
+                &world,
+                player_aabb(pos, ctx.half_extents),
+                pos,
+                vel,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                1,
+                0,
+                false,
+                false,
+                false,
+                false,
+                &ctx,
+                EntityCtx::moving(pos.y, false),
+            );
+            assert!(
+                nv.y < 0.1,
+                "submerged wall must not trigger +0.30 water-ledge auto-hop on tick {t}: nv={nv:?}"
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit swimming against submerged wall flagged on tick {t}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side: ascending at +0.30 b/t underwater against the submerged wall must flag Fly.
+        let mut v_fly = MovementVerifier::new(Vec3::new(0.5, 62.0, 1.7), false);
+        let mut caught_fly = false;
+        for t in 1..=6u64 {
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, 62.0 + t as f64 * 0.30, 1.7),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_fly.verify_tick(&world, &cm, &ctx, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "illegal +0.30 b/t underwater wall climb must flag Fly");
+    }
+
+    #[test]
+    fn near_ground_status_only_landing_takeoff_zero_fp_and_midair_jump_fly_detected() {
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // 1. Legit side: player landed with a 0.010b step dropped by MovePlayerStatusOnly
+        // (verifier still at y=64.010, on_ground=false, vel.y=-0.0784), then jumps from
+        // y=64.000 -> 64.420 and flies the vanilla arc -> zero Fly findings.
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.010, 0.5), false);
+        v.vel = Vec3::new(0.0, -0.0784, 0.0);
+        let mut pos = Vec3::new(0.5, 64.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        for t in 1..=8u64 {
+            let (a, nv) = step_player_tick(
+                &world,
+                player_aabb(pos, ctx.half_extents),
+                pos,
+                vel,
+                t == 1,
+                false,
+                false,
+                false,
+                false,
+                None,
+                0.0,
+                0,
+                0,
+                false,
+                t == 1,
+                false,
+                false,
+                &ctx,
+                EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            let cm = ClientMove {
+                pos,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            let f = v.verify_tick(&world, &cm, &ctx, &cfg);
+            assert!(
+                f.is_empty(),
+                "legit jump after 0.010b MovePlayerStatusOnly landing flagged on tick {t}: {f:?}"
+            );
+        }
+
+        // 2. Cheat side: mid-air double jump at y=64.25 (0.25b above ground, > 0.016b probe)
+        // must still flag Fly.
+        let mut v_air = MovementVerifier::new(Vec3::new(0.5, 64.25, 0.5), false);
+        v_air.vel = Vec3::new(0.0, -0.0784, 0.0);
+        let mut pos_a = Vec3::new(0.5, 64.25, 0.5);
+        let mut vel_a = Vec3::new(0.0, 0.42, 0.0);
+        let mut caught_fly = false;
+        for t in 1..=5u64 {
+            pos_a.y += vel_a.y;
+            vel_a.y = (vel_a.y - 0.08) * 0.98;
+            let cm = ClientMove {
+                pos: pos_a,
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick: t,
+            };
+            if v_air.verify_tick(&world, &cm, &ctx, &cfg).contains(CheckKind::Fly) {
+                caught_fly = true;
+            }
+        }
+        assert!(caught_fly, "mid-air jump 0.25b above ground must still flag Fly");
     }
 }
 

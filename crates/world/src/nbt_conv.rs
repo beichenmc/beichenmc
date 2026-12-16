@@ -608,10 +608,12 @@ pub fn chunk_from_nbt(tag: &Compound, range: HeightRange) -> Result<Option<Chunk
 
 fn chunk_missing_heightmap(chunk: &mut Chunk, kind: HeightmapKind) {
     // prime just this kind (Heightmap.primeHeightmaps over the missing set)
-    let mut maps = std::mem::take(&mut chunk.heightmaps);
     let i = HEIGHTMAP_KINDS.iter().position(|&k| k == kind).unwrap();
-    maps[i].prime(kind, |x, y, z| chunk.get_block(BlockPos { x, y, z }));
-    chunk.heightmaps = maps;
+    let range = chunk.range;
+    let sections = &chunk.sections;
+    chunk.heightmaps[i].prime(kind, |x, y, z| {
+        Chunk::get_block_in_sections(sections, range, BlockPos { x, y, z })
+    });
 }
 
 /// The section's two paletted containers plus each container compound's

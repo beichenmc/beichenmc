@@ -860,6 +860,9 @@ pub fn write_and_upload_run(
             if !uploaded_arenas.contains(&cache_key) {
                 let arena_url = format!("{base}/arena/{hex}");
                 if uploader.head_exists(&arena_url, secret, 8) {
+                    if uploaded_arenas.len() >= 512 {
+                        uploaded_arenas.clear();
+                    }
                     uploaded_arenas.insert(cache_key);
                 } else {
                     match uploader.post_bytes(&arena_url, secret, arena_timeout, arena_gz) {

@@ -1138,6 +1138,10 @@ pub struct Enchantments {
     /// item components and the `RegistryData` packet both index this list, so
     /// the server and its clients must agree on it.
     ids: Vec<String>,
+    /// Precomputed flag: true iff at least one registered enchantment declares
+    /// a `minecraft:tick` effect component. Vanilla 26.4 has none, letting
+    /// `enchant_effects::run_tick` skip per-tick equipment NBT serialization in O(1).
+    has_tick_effects: bool,
 }
 
 static REGISTRY: LazyLock<Enchantments> = LazyLock::new(|| {
@@ -1158,10 +1162,17 @@ static REGISTRY: LazyLock<Enchantments> = LazyLock::new(|| {
         defs.push(def);
     }
     let ids = reg.entries.iter().map(|n| n.to_string()).collect();
-    Enchantments { defs, by_name, ids }
+    let has_tick_effects = defs.iter().any(|d| d.effects.get("minecraft:tick").is_some());
+    Enchantments { defs, by_name, ids, has_tick_effects }
 });
 
 impl Enchantments {
+    /// True iff any registered enchantment defines a `minecraft:tick` effect.
+    #[inline]
+    pub fn has_tick_effects(&self) -> bool {
+        self.has_tick_effects
+    }
+
     /// Build a registry from vanilla's synced entries plus `extra` pack
     /// definitions (later entries replace a vanilla id of the same name).
     /// `parse_def_tag` is the `Enchantment.CODEC` parse; a definition that
@@ -1186,7 +1197,8 @@ impl Enchantments {
                 Err(e) => failed.push(format!("{id}: {e}")),
             }
         }
-        (Self { defs, by_name, ids }, failed)
+        let has_tick_effects = defs.iter().any(|d| d.effects.get("minecraft:tick").is_some());
+        (Self { defs, by_name, ids, has_tick_effects }, failed)
     }
 }
 

@@ -30,6 +30,16 @@ pub fn preset_for(dim: &mc_protocol::Identifier) -> &'static str {
 
 pub use beichen_world::LevelId;
 
+/// Entity activation range wake-up budgets. These are transient: every load
+/// starts at zero, even when re-opening the same dimension from disk.
+#[derive(Default)]
+pub struct EarWakeUpRemaining {
+    pub animals: i32,
+    pub villagers: i32,
+    pub monsters: i32,
+    pub flying: i32,
+}
+
 /// One loaded dimension — `ServerLevel`'s per-level state (see module
 /// docs). `id` doubles as the index into `Server::levels`.
 ///
@@ -76,6 +86,7 @@ pub struct Level {
     pub border: WorldBorderState,
     /// `entityTickList` — non-player entities living in this level.
     pub entities: EntityStore,
+    pub ear_wakeup: EarWakeUpRemaining,
     /// `ServerLevel.players()` in tracking-start order (`ServerLevel`).
     pub player_order: indexmap::IndexSet<i32>,
     /// Pending client `block_update` broadcasts (position-level batching).
@@ -232,6 +243,7 @@ impl Level {
             world_ticks: WorldTicks::new(),
             border: WorldBorderState::default(),
             entities: EntityStore::default(),
+            ear_wakeup: Default::default(),
             player_order: Default::default(),
             block_updates: Vec::new(),
             neighbor_queue: Default::default(),
@@ -278,6 +290,7 @@ impl Level {
             world_ticks: WorldTicks::new(),
             border: WorldBorderState::default(),
             entities: EntityStore::default(),
+            ear_wakeup: Default::default(),
             player_order: Default::default(),
             block_updates: Vec::new(),
             neighbor_queue: Default::default(),

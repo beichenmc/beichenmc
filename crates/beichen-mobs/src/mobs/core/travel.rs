@@ -199,7 +199,7 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
         }
     }
     let Some((world, e)) = server.entity_and_world_mut(eid) else { return };
-    let getter = PhysicsWorld { world };
+    let getter = beichen_world::chunk_map::CachedWorld4x4::new(world);
     let (gravity, step_height, half, omnidirectional) = {
         let EntData::Mob(mob) = &mut e.data else { return };
         // The collision box is the mob's live `EntityDimensions` (`mob.dims()`:
@@ -211,8 +211,12 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
             // `noGravity` for the whole move (`FlyingMoveControl`),
             // and `Vex.tick` does the same (`Vex`), so a flying mob in
             // a MOVE_TO must not fall.
-            if mob.ai.state.no_gravity { 0.0 } else { mob.living.attributes.value("gravity") },
-            mob.living.attributes.value("step_height") as f32,
+            if mob.ai.state.no_gravity {
+                0.0
+            } else {
+                mob.living.attributes.value_of_now(&mc_rules::attributes::GRAVITY)
+            },
+            mob.living.attributes.value_of_now(&mc_rules::attributes::STEP_HEIGHT) as f32,
             Vec3::new(w as f64 / 2.0, h as f64 / 2.0, w as f64 / 2.0),
             matches!(mob.type_name(), "minecraft:bee" | "minecraft:parrot" | "minecraft:sulfur_cube"),
         )
@@ -246,7 +250,10 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
             let EntData::Mob(mob) = &e.data else { return };
             // `getJumpPower()` = JUMP_STRENGTH * blockJumpFactor (1.0 for the
             // ported blocks) + jump-boost power.
-            let mut p = mob.living.attributes.value_now("jump_strength") as f32;
+            let mut p = mob
+                .living
+                .attributes
+                .value_of_now(&mc_rules::attributes::JUMP_STRENGTH) as f32;
             if let Some(inst) = mob
                 .living
                 .effects

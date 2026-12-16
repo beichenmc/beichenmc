@@ -508,7 +508,7 @@ async fn run_bedrock_session(
         port: conn.peer.port(),
         protocol_version: mc_data::PROTOCOL_VERSION,
     };
-    let _ = shared.inbound.send(NetEvent::Join {
+    let _ = shared.inbound.send(NetEvent::Join(Box::new(crate::JoinEvent {
         conn: conn_id,
         profile,
         client_info,
@@ -520,7 +520,7 @@ async fn run_bedrock_session(
         advancements: None,
         save_generation: 0,
         protocol: ClientProtocol::Bedrock(meta),
-    });
+    })));
 
     // 6. Bidirectional Play loop powered by `JavaToBedrockEncoder`
     let in_gate = InGate::new();
@@ -702,7 +702,7 @@ async fn run_bedrock_session(
                                     }
                                     let _ = shared.inbound.send(NetEvent::BedrockAuthInput {
                                         conn: conn_id,
-                                        input: ev,
+                                        input: Box::new(ev),
                                     });
                                 }
                                 Err(err) => {

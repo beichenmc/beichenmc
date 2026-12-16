@@ -278,11 +278,52 @@ pub fn ingest_legacy_registry_codec(
         let Some(client_spec) = maps.synced_registry(client_ver, &reg_name) else {
             continue;
         };
-        let mut client_idx_by_key: FxHashMap<&str, i32> = FxHashMap::default();
+        let mut client_idx_by_key: FxHashMap<String, i32> = FxHashMap::default();
+        let mut client_entries: Vec<(String, Option<Tag>)> =
+            Vec::with_capacity(client_spec.entries.len());
         for (i, (k, _)) in client_spec.entries.iter().enumerate() {
-            client_idx_by_key.insert(k.as_str(), i as i32);
+            client_idx_by_key.insert(k.clone(), i as i32);
             if reg_name == "minecraft:dimension_type" {
                 state.dimension_name_to_id.insert(k.clone(), i as i32);
+            }
+            if client_ver >= ProtocolVersion::V1_20_5 {
+                let payload = if state.client_accepted_core_pack {
+                    None
+                } else {
+                    maps.synced_entry_nbt(client_ver, &reg_name, k)
+                };
+                client_entries.push((k.clone(), payload));
+            }
+        }
+
+        // Preserve and sanitize custom server entries (non-vanilla or custom datapack entries)
+        // when upgrading a `<= 1.20.4` backend registry codec to a `>= 1.20.5` client.
+        if client_ver >= ProtocolVersion::V1_20_5 {
+            for (_bid, key, elem) in &parsed {
+                if key.is_empty()
+                    || client_idx_by_key.contains_key(key.as_str())
+                    || is_vanilla_only_newer_entry(maps, backend_ver, &reg_name, key)
+                {
+                    continue;
+                }
+                let cid = client_entries.len() as i32;
+                client_idx_by_key.insert(key.clone(), cid);
+                if reg_name == "minecraft:dimension_type" {
+                    state.dimension_name_to_id.insert(key.clone(), cid);
+                }
+                let payload = match elem.clone() {
+                    Some(mut tag) => {
+                        if backend_ver != client_ver {
+                            sanitize_registry_entry_nbt(&reg_name, &mut tag, backend_ver, client_ver);
+                        }
+                        Some(tag)
+                    }
+                    None => client_spec
+                        .entries
+                        .first()
+                        .and_then(|(k, _)| maps.synced_entry_nbt(client_ver, &reg_name, k)),
+                };
+                client_entries.push((key.clone(), payload));
             }
         }
 
@@ -315,14 +356,12 @@ pub fn ingest_legacy_registry_codec(
         {
             let mut body = Vec::with_capacity(512);
             write_str(&mut body, &reg_name);
-            write_varint(&mut body, client_spec.entries.len() as i32);
-            for (k, _) in &client_spec.entries {
+            write_varint(&mut body, client_entries.len() as i32);
+            for (k, nbt_opt) in &client_entries {
                 write_str(&mut body, k);
-                if state.client_accepted_core_pack {
-                    write_bool(&mut body, false);
-                } else if let Some(tag) = maps.synced_entry_nbt(client_ver, &reg_name, k) {
+                if let Some(tag) = nbt_opt {
                     write_bool(&mut body, true);
-                    write_nbt(&mut body, &tag);
+                    write_nbt(&mut body, tag);
                 } else {
                     write_bool(&mut body, false);
                 }

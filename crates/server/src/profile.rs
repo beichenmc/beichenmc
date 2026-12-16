@@ -30,7 +30,7 @@ pub fn time_from(
     f(s);
     let end = std::time::Instant::now();
     let wall = end.duration_since(start).as_nanos() as u64;
-    let cpu = if s.services.tick_profile.is_profiling() {
+    let cpu = if profiling && s.services.tick_profile.is_profiling() {
         beichen_profiler::thread_cpu_ns().saturating_sub(c0)
     } else {
         0
@@ -110,6 +110,25 @@ mod tests {
         assert_eq!(w1.saturating_add(w2), span, "chained walls must sum to the span");
         assert!(w1 >= 200_000, "first section lost its sleep: {w1} ns");
         assert!(w2 >= 200_000, "second section lost its sleep: {w2} ns");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enabling_profiling_mid_section_does_not_record_bogus_cumulative_cpu() {
+        let (mut s, dir) = test_server("mid-toggle");
+        assert!(!s.services.tick_profile.is_profiling());
+        let start = std::time::Instant::now();
+        let _ = time_from(&mut s, crate::tick::phase::DEFERRED_COMMANDS, start, |srv| {
+            srv.services.tick_profile.set_profiling(true);
+        });
+        finish_tick(&mut s);
+        // Because profiling was off at entry (`c0 = 0`), the exit must not record
+        // cumulative thread CPU since boot into `DEFERRED_COMMANDS`.
+        assert_eq!(
+            s.services.tick_profile.cpu_avg(crate::tick::phase::DEFERRED_COMMANDS),
+            0.0,
+            "mid-section profiling toggle must not attribute cumulative thread CPU"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

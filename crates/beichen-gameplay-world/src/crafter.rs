@@ -56,17 +56,21 @@ pub fn tick(server: &mut beichen_state::ServerState) {
             .collect();
         for pos in positions {
             let state = server.level(id).world.block_state(pos);
-            let Some(be) = server.level(id).world.block_entity(pos).cloned() else {
-                continue;
+            let stored = {
+                let Some(be) = server.level(id).world.block_entity(pos) else {
+                    continue;
+                };
+                be.get_int("crafting_ticks_remaining").unwrap_or(0)
             };
-            let stored = be.get_int("crafting_ticks_remaining").unwrap_or(0);
             // `serverTick`: only a counter of 0 or more does anything, and it drops
             // to `-1` after the last frame, so an idle crafter costs one read and no write.
             let remaining = stored - 1;
             if remaining < 0 {
                 continue;
             }
-            let mut be = be;
+            let Some(mut be) = server.level(id).world.block_entity(pos).cloned() else {
+                continue;
+            };
             be.insert("crafting_ticks_remaining", Tag::Int(remaining));
             server.level_mut(id).world.set_block_entity(pos, be);
             if remaining == 0 && prop(state, "crafting") == Some("true") {

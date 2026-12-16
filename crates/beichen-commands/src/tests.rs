@@ -51,6 +51,13 @@ fn gated_roots_are_unknown_below_their_level() {
 }
 
 #[test]
+fn empty_placeholder_fails_closed_without_indexing_node_zero() {
+    let d = Dispatcher::default();
+    assert!(d.parse("say hi").is_none());
+    assert_eq!(d.parse_failure("say hi", u8::MAX), (lang_msg(UNKNOWN_COMMAND, &[]), 0));
+}
+
+#[test]
 fn registry_ids_are_read_while_the_command_parses() {
     // `ResourceOrIdArgument.ReferenceResult.parse`: an unknown id is the parse error, at the id's end.
     let d = Dispatcher::new();

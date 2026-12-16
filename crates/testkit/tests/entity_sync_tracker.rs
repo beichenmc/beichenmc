@@ -356,3 +356,162 @@ mod live_entity_sync_parity {
         }
     }
 }
+
+/// End-to-end clientbound packet outcomes for independent head vs body yaw.
+mod head_sync_packets {
+    use beichen_player::entity::store::EntData;
+    use beichen_player::pack_degrees;
+    use beichen_testkit::{FakeClient, TestServer};
+    use mc_protocol::packets::play_clientbound_world as wp;
+    use mc_protocol::packets::play_serverbound as sb;
+    use mc_protocol::Decode;
+
+    #[test]
+    fn mob_head_yaw_is_independent_in_pairing_sync_and_rotate_head() {
+        let mut srv = TestServer::new().expect("boot");
+        srv.setup_platform();
+        let mob = srv.summon_eid(
+            "minecraft:zombie",
+            4.5,
+            201.0,
+            0.5,
+            "{NoAI:1b,PersistenceRequired:1b}",
+        );
+        {
+            let e = srv.server.entity_of_mut(mob).expect("summoned zombie");
+            e.y_rot = 30.0;
+            e.x_rot = 10.0;
+            let EntData::Mob(m) = &mut e.data else { panic!("zombie mob data") };
+            m.ai.state.y_rot = 30.0;
+            m.ai.state.y_head_rot = -70.0;
+        }
+        let mut viewer = FakeClient::connect(&mut srv, "HeadViewer");
+        srv.tp("HeadViewer", 0.5, 201.0, 0.5);
+        viewer.sync(&mut srv, 6);
+
+        let add = viewer
+            .all::<wp::AddEntity>()
+            .into_iter()
+            .find(|p| p.id == mob)
+            .expect("mob AddEntity pairing");
+        assert_eq!(add.y_rot.0, pack_degrees(30.0), "body yaw");
+        assert_eq!(add.y_head_rot.0, pack_degrees(-70.0), "AddEntity must carry the AI head yaw");
+
+        // Force a position sync with a body/head pair that differ.
+        viewer.clear_journal();
+        {
+            let e = srv.server.entity_of_mut(mob).expect("zombie");
+            e.y_rot = 60.0;
+            let EntData::Mob(m) = &mut e.data else { panic!("zombie mob data") };
+            m.ai.state.y_rot = 60.0;
+            m.ai.state.y_head_rot = -10.0;
+            let tr = srv.server.players.tracker.tracked.get_mut(&mob).expect("tracked mob");
+            tr.teleport_delay = 401;
+            tr.needs_sync = true;
+        }
+        viewer.sync(&mut srv, 6);
+        let sync = viewer
+            .all::<wp::EntityPositionSync>()
+            .into_iter()
+            .rev()
+            .find(|p| p.id == mob)
+            .expect("forced EntityPositionSync");
+        assert_eq!(sync.y_rot, 60.0);
+        assert_eq!(sync.x_rot, 10.0);
+        assert_eq!(sync.y_head_rot, -10.0, "EntityPositionSync carries the AI head yaw, not body yaw");
+        assert!(
+            viewer.all::<wp::RotateHead>().iter().all(|p| p.entity_id != mob || p.y_head_rot.0 == pack_degrees(-10.0)),
+            "no stale RotateHead may follow the position sync"
+        );
+
+        // Head-only rotation: RotateHead without another position sync.
+        viewer.clear_journal();
+        {
+            let e = srv.server.entity_of_mut(mob).expect("zombie");
+            let EntData::Mob(m) = &mut e.data else { panic!("zombie mob data") };
+            m.ai.state.y_head_rot = 110.0;
+        }
+        viewer.sync(&mut srv, 6);
+        let rh = viewer
+            .all::<wp::RotateHead>()
+            .into_iter()
+            .rev()
+            .find(|p| p.entity_id == mob)
+            .expect("RotateHead for head-only turn");
+        assert_eq!(rh.y_head_rot.0, pack_degrees(110.0));
+        assert!(
+            viewer.all::<wp::EntityPositionSync>().iter().all(|p| p.id != mob),
+            "a head-only turn must not force a position sync"
+        );
+    }
+
+    #[test]
+    fn player_look_input_and_teleport_sync_head_and_body_yaw_to_viewers() {
+        let mut srv = TestServer::new().expect("boot");
+        srv.setup_platform();
+        let mut viewer = FakeClient::connect(&mut srv, "PlayerHeadViewer");
+        let mut subject = FakeClient::connect(&mut srv, "HeadSubject");
+        srv.tp("PlayerHeadViewer", 0.5, 201.0, 0.5);
+        srv.tp("HeadSubject", 4.5, 201.0, 0.5);
+        let viewer_eid = srv.eid("PlayerHeadViewer");
+        let subject_eid = srv.eid("HeadSubject");
+        assert!(viewer_eid != subject_eid);
+        viewer.sync(&mut srv, 10);
+        subject.sync(&mut srv, 3);
+        assert!(
+            viewer.all::<wp::AddEntity>().iter().any(|p| p.id == subject_eid),
+            "viewer tracks the subject player"
+        );
+
+        // A look-only input packet rotates the player; viewers receive the body
+        // rotation and then the head rotation.
+        srv.player_mut("HeadSubject").on_ground = true;
+        viewer.clear_journal();
+        subject.send(
+            sb::MovePlayerRot::ID,
+            &sb::MovePlayerRot { y_rot: 45.0, x_rot: 10.0, on_ground: true, horizontal_collision: false },
+        );
+        subject.sync(&mut srv, 4);
+        viewer.sync(&mut srv, 4);
+        let packets = viewer.packets();
+        let body_idx = packets.iter().position(|(id, body)| {
+            if *id == wp::MoveEntityRot::ID {
+                wp::MoveEntityRot::decode(&mut &body[..])
+                    .ok()
+                    .is_some_and(|p| p.entity_id == subject_eid && p.y_rot.0 == pack_degrees(45.0))
+            } else if *id == wp::MoveEntityPosRot::ID {
+                wp::MoveEntityPosRot::decode(&mut &body[..])
+                    .ok()
+                    .is_some_and(|p| p.entity_id == subject_eid && p.y_rot.0 == pack_degrees(45.0))
+            } else {
+                false
+            }
+        });
+        let head_idx = packets.iter().position(|(id, body)| {
+            *id == wp::RotateHead::ID
+                && wp::RotateHead::decode(&mut &body[..])
+                    .ok()
+                    .is_some_and(|p| p.entity_id == subject_eid && p.y_head_rot.0 == pack_degrees(45.0))
+        });
+        assert!(body_idx.is_some(), "viewer received the player's body yaw packet");
+        assert!(head_idx.is_some(), "viewer received the player's RotateHead");
+        assert!(body_idx.unwrap() < head_idx.unwrap(), "body rotation must precede head rotation");
+
+        // A teleport with an explicit rotation sends EntityPositionSync to viewers
+        // with the player's head yaw equal to its body yaw.
+        viewer.clear_journal();
+        let out = srv.cmd("tp HeadSubject 6.5 201.0 4.5 135 20");
+        assert!(!out.contains("No entity") && !out.contains("found"), "tp failed: {out}");
+        subject.sync(&mut srv, 4);
+        viewer.sync(&mut srv, 6);
+        let sync = viewer
+            .all::<wp::EntityPositionSync>()
+            .into_iter()
+            .rev()
+            .find(|p| p.id == subject_eid)
+            .expect("teleported player EntityPositionSync");
+        assert_eq!(sync.y_rot, 135.0);
+        assert_eq!(sync.x_rot, 20.0);
+        assert_eq!(sync.y_head_rot, 135.0, "player head yaw follows the teleported body yaw");
+    }
+}

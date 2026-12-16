@@ -11,6 +11,7 @@
 
 use beichen_testkit::{FakeClient, TestServer};
 use mc_protocol::packets::play_clientbound_world as wp;
+use mc_protocol::packets::play_serverbound as sb;
 
 const N: &str = "TpRot";
 
@@ -124,10 +125,50 @@ fn a_tilde_yaw_from_the_console_is_absolute_against_a_zero_source() {
     srv.cmd(&format!("tp {N} 0 201 0 ~10 ~"));
     c.sync(&mut srv, 3);
 
-    assert_eq!(
-        srv.player(N).y_rot,
-        10.0,
-        "from the console ~10 lands on yaw 10"
-    );
+    assert_eq!(srv.player(N).y_rot, 10.0, "from the console ~10 lands on yaw 10");
     assert_eq!(srv.player(N).x_rot, 0.0, "from the console ~ lands on pitch 0");
+}
+
+/// `ServerboundAcceptTeleportationPacket` (26.3+) echoes the rotation the client
+/// ended at; the server adopts that echoed rotation instead of keeping a stale
+/// server-side angle that would snap the player's head on the next tracker sync.
+#[test]
+fn an_accept_teleportation_echo_adopts_the_clients_rotation() {
+    let (mut srv, c) = boot(90.0, 30.0);
+    srv.tp_unsettled(N, 5.0, 201.0, 5.0);
+    let tid = srv.player(N).awaiting_teleport;
+    let pos = srv.player(N).awaiting_pos.expect("pending teleport destination");
+    c.send(
+        sb::AcceptTeleportation::ID,
+        &sb::AcceptTeleportation {
+            id: tid,
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            y_rot: -135.0,
+            x_rot: 45.0,
+        },
+    );
+    srv.tick();
+    let p = srv.player(N);
+    assert!(p.awaiting_pos.is_none(), "matching ACK consumes the pending teleport");
+    assert!((p.pos.x - 5.0).abs() < 1e-6 && (p.pos.z - 5.0).abs() < 1e-6, "pending position applied: {:?}", p.pos);
+    assert!((p.y_rot + 135.0).abs() < 1e-4, "echoed yaw adopted, got {}", p.y_rot);
+    assert!((p.x_rot - 45.0).abs() < 1e-4, "echoed pitch adopted, got {}", p.x_rot);
+}
+
+/// An absolute teleport rotation is clamped before both the player state and
+/// the `PlayerPosition` wire fields are written.
+#[test]
+fn an_absolute_teleport_clamps_pitch_on_the_wire_and_in_state() {
+    let (mut srv, mut c) = boot(90.0, 30.0);
+    let eid = srv.eid(N);
+    let pos = srv.player(N).pos;
+    let level = srv.player(N).level;
+    srv.server.teleport_player_with(eid, level, pos, 120.0, 120.0, 0);
+    assert_eq!(srv.player(N).x_rot, 90.0, "state pitch is clamped");
+    c.sync(&mut srv, 3);
+    let p = last_position(&c);
+    assert_eq!(p.change.x_rot, 90.0, "absolute pitch is clamped on the wire");
+    assert_eq!(p.change.y_rot, 120.0, "yaw survives the absolute teleport");
 }

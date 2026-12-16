@@ -102,16 +102,25 @@ pub struct PyramidStep {
 
 /// `ChunkPyramid.GENERATION_PYRAMID` (`ChunkPyramid`), with each
 /// step's direct dependencies expanded to the staircase `(status, radius)`
-/// list (see the module docs):
+/// list (see the module docs).
 ///
-/// | step | vanilla `addRequirement` chain |
+/// Note on transitive `StructureStarts@8`: `GenEntry` advances strictly
+/// monotonically through the staircase and `GenShell` is immutable once
+/// published (and retained across any offline eviction margin >= 12).
+/// Therefore once `StructureReferences` completes for a chunk, every
+/// neighbour within Chebyshev radius 8 has already completed
+/// `StructureStarts`; re-scanning all 289 neighbours on `Biomes`, `Noise`,
+/// `Surface`, `Carvers`, and `Features` is a redundant no-op (1,445 extra
+/// `GenCache::entry` lookups per chunk) and is omitted here.
+///
+/// | step | direct requirements enforced by driver |
 /// |---|---|
-/// | `STRUCTURE_REFERENCES` | STARTS@8 |
-/// | `BIOMES` | STARTS@8 |
-/// | `NOISE` | `BIOMES@1`, STARTS@8 |
-/// | `SURFACE` | `NOISE@0`, `BIOMES@1`, STARTS@8 |
-/// | `CARVERS` | `SURFACE@0`, STARTS@8 |
-/// | `FEATURES` | `CARVERS@1`, STARTS@8 |
+/// | `STRUCTURE_REFERENCES` | `STARTS@8` |
+/// | `BIOMES` | (transitively holds `STARTS@8`) |
+/// | `NOISE` | `BIOMES@1` |
+/// | `SURFACE` | `NOISE@0`, `BIOMES@1` |
+/// | `CARVERS` | `SURFACE@0` |
+/// | `FEATURES` | `CARVERS@1` |
 /// | `INITIALIZE_LIGHT` | `FEATURES@0` |
 /// | `LIGHT` | `INITIALIZE_LIGHT@1` |
 /// | `SPAWN` | `LIGHT@0`, `BIOMES@1` |
@@ -134,27 +143,27 @@ pub const GENERATION_PYRAMID: [PyramidStep; 12] = [
     },
     PyramidStep {
         status: ChunkStatus::Biomes,
-        requires: &[(ChunkStatus::StructureStarts, 8)],
+        requires: &[],
         write_radius: -1,
     },
     PyramidStep {
         status: ChunkStatus::Noise,
-        requires: &[(ChunkStatus::Biomes, 1), (ChunkStatus::StructureStarts, 8)],
+        requires: &[(ChunkStatus::Biomes, 1)],
         write_radius: 0,
     },
     PyramidStep {
         status: ChunkStatus::Surface,
-        requires: &[(ChunkStatus::Noise, 0), (ChunkStatus::Biomes, 1), (ChunkStatus::StructureStarts, 8)],
+        requires: &[(ChunkStatus::Noise, 0), (ChunkStatus::Biomes, 1)],
         write_radius: 0,
     },
     PyramidStep {
         status: ChunkStatus::Carvers,
-        requires: &[(ChunkStatus::Surface, 0), (ChunkStatus::StructureStarts, 8)],
+        requires: &[(ChunkStatus::Surface, 0)],
         write_radius: 0,
     },
     PyramidStep {
         status: ChunkStatus::Features,
-        requires: &[(ChunkStatus::Carvers, 1), (ChunkStatus::StructureStarts, 8)],
+        requires: &[(ChunkStatus::Carvers, 1)],
         write_radius: 1,
     },
     PyramidStep {

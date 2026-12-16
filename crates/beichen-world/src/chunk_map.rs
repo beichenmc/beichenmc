@@ -280,6 +280,14 @@ impl<V> ChunkMap<V> {
     pub fn values_mut<'a>(&'a mut self) -> impl Iterator<Item = &'a mut V> + 'a {
         self.iter_mut().map(|(_, v)| v)
     }
+
+    /// Mutable `(position, value)` pairs in dense slot order — zero heap
+    /// allocation and sequential cache-friendly memory traversal. Use when the
+    /// caller is order-independent (e.g. deterministic heap/age sweeps).
+    #[inline]
+    pub fn iter_mut_dense(&mut self) -> impl Iterator<Item = (&ChunkPos, &mut V)> {
+        self.keys.iter().zip(self.slots.iter_mut())
+    }
 }
 
 impl<V> Index<&ChunkPos> for ChunkMap<V> {

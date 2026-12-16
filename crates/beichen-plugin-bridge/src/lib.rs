@@ -801,6 +801,13 @@ impl Plugins {
             .map_or(self.is_capture, |h| h.channel_listened(channel))
     }
 
+    #[inline]
+    pub fn supports_damage_receipts(&self) -> bool {
+        self.host
+            .as_ref()
+            .map_or(self.is_capture, |h| h.any_supports_damage_receipts())
+    }
+
     pub fn plugin_files(&self) -> Vec<beichen_plugin_host::PluginInfo> {
         self.host.as_ref().map_or_else(Vec::new, |h| h.plugins())
     }

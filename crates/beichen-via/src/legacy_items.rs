@@ -286,14 +286,29 @@ pub fn translate_legacy_to_hashed(
     let maps = ViaMappings::global();
     let src_item = read_varint(r)?;
     let count = (read_i8(r)? as i32).max(1);
-    let _nbt = read_nbt_ver(r, src)?;
+    let nbt = read_nbt_ver(r, src)?;
     let dst_item = maps
         .map_registry(RegistryKind::Item, src, dst, src_item)
         .unwrap_or(1);
+    let comps = match nbt {
+        Tag::Compound(c) if !c.is_empty() => {
+            legacy_nbt_to_component_entries(&c, src, dst, 1, None)?
+        }
+        _ => Vec::new(),
+    };
     write_bool(out, true);
     write_varint(out, dst_item);
     write_varint(out, count);
-    write_varint(out, 0); // added hashes
+    write_varint(out, comps.len() as i32);
+    for (dcid, bytes) in comps {
+        let dst_name = maps
+            .registry_name(RegistryKind::DataComponentType, dst, dcid)
+            .unwrap_or("");
+        let dst_short = dst_name.strip_prefix("minecraft:").unwrap_or(dst_name);
+        let hash = crate::hashops::hash_wire_component(dst_short, &bytes, dst).unwrap_or(0);
+        write_varint(out, dcid);
+        hash.encode(out);
+    }
     write_varint(out, 0); // removed ids
     Ok(())
 }
@@ -992,7 +1007,7 @@ fn write_legacy_nbt_as_component_patch(
     dst: ProtocolVersion,
     dst_delimited: bool,
     as_exact_matcher: bool,
-    _depth: usize,
+    depth: usize,
     cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
     let Some(c) = nbt else {
@@ -1002,7 +1017,28 @@ fn write_legacy_nbt_as_component_patch(
         }
         return Ok(());
     };
+    let comps = legacy_nbt_to_component_entries(c, src, dst, depth, cfg)?;
+    write_varint(out, comps.len() as i32);
+    if !as_exact_matcher {
+        write_varint(out, 0); // removed_count = 0
+    }
+    for (dcid, bytes) in comps {
+        write_varint(out, dcid);
+        if dst_delimited {
+            write_varint(out, bytes.len() as i32);
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(())
+}
 
+fn legacy_nbt_to_component_entries(
+    c: &Compound,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    _depth: usize,
+    cfg: Option<&ConfigState>,
+) -> WireResult<Vec<(i32, Vec<u8>)>> {
     let maps = ViaMappings::global();
     let mut comps: Vec<(i32, Vec<u8>)> = Vec::new();
     let hide_flags = c.get_int("HideFlags").unwrap_or(0);
@@ -1548,19 +1584,7 @@ fn write_legacy_nbt_as_component_patch(
         push_comp("minecraft:custom_data", buf);
     }
 
-    // Emit patch or exact matcher
-    write_varint(out, comps.len() as i32);
-    if !as_exact_matcher {
-        write_varint(out, 0); // removed_count = 0
-    }
-    for (dcid, bytes) in comps {
-        write_varint(out, dcid);
-        if dst_delimited {
-            write_varint(out, bytes.len() as i32);
-        }
-        out.extend_from_slice(&bytes);
-    }
-    Ok(())
+    Ok(comps)
 }
 
 // ---------------------------------------------------------------------------

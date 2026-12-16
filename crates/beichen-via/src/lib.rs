@@ -11,6 +11,7 @@ pub mod chunks;
 pub mod commands;
 pub mod config_phase;
 pub mod generated;
+pub mod hashops;
 pub mod items;
 pub mod legacy_items;
 pub mod mappings;
@@ -2848,6 +2849,75 @@ mod security_tests {
         assert_eq!(cmd_back[0].1, cmd263);
     }
 
+    /// 26.4 `EntityPositionSync` carries a separate `yHeadRot`; protocols
+    /// without that field must receive a following `RotateHead` or the client
+    /// snaps the head to the body yaw. The light and entity-sync paths also
+    /// keep the player's tracked look yaw current for relative teleports.
+    #[test]
+    fn entity_position_sync_head_yaw_downgrade_and_player_rotation_tracking() {
+        let maps = require_via_mappings!();
+
+        let id_eps_264 = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::EntityPositionSync).unwrap();
+        let mut eps = Vec::new();
+        write_varint(&mut eps, 42);
+        write_varint(&mut eps, 0); // Linear
+        1.0f64.encode(&mut eps);
+        64.0f64.encode(&mut eps);
+        (-2.0f64).encode(&mut eps);
+        30.0f32.encode(&mut eps); // body yaw
+        15.0f32.encode(&mut eps); // pitch
+        (-70.0f32).encode(&mut eps); // head yaw (distinct)
+        write_bool(&mut eps, true);
+
+        // 26.4 -> 26.3: EntityPositionSync (without yHeadRot) followed by RotateHead.
+        let mut d263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
+        let out = d263.translate_clientbound(Phase::Play, id_eps_264, &eps).unwrap();
+        assert_eq!(out.len(), 2, "downgrade must emit EntityPositionSync + RotateHead");
+        assert_eq!(out[0].0, maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::EntityPositionSync).unwrap());
+        assert_eq!(out[1].0, maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::RotateHead).unwrap());
+        let mut r = out[1].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        assert_eq!(read_i8(&mut r).unwrap(), ((-70.0f32 * 256.0 / 360.0).floor() as i32) as i8);
+
+        // 26.4 -> 1.21.1: TeleportEntity (no head field) followed by RotateHead.
+        let mut d121 = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_4);
+        let out = d121.translate_clientbound(Phase::Play, id_eps_264, &eps).unwrap();
+        assert_eq!(out.len(), 2, "legacy TeleportEntity must be followed by RotateHead");
+        assert_eq!(out[0].0, maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::TeleportEntity).unwrap());
+        assert_eq!(out[1].0, maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::RotateHead).unwrap());
+
+        // Equal head/body yaw needs no extra RotateHead.
+        let mut eps_same = Vec::new();
+        write_varint(&mut eps_same, 42);
+        write_varint(&mut eps_same, 0);
+        1.0f64.encode(&mut eps_same);
+        64.0f64.encode(&mut eps_same);
+        (-2.0f64).encode(&mut eps_same);
+        30.0f32.encode(&mut eps_same);
+        15.0f32.encode(&mut eps_same);
+        30.0f32.encode(&mut eps_same);
+        write_bool(&mut eps_same, true);
+        let out_same = d263.translate_clientbound(Phase::Play, id_eps_264, &eps_same).unwrap();
+        assert_eq!(out_same.len(), 1, "equal body/head yaw must not emit RotateHead");
+
+        // Serverbound UseItem rotation participates in the tracked player look
+        // used by older clients' relative teleports / synthesized teleport ACKs.
+        let id_use_264 = maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::UseItem).unwrap();
+        let mut up = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_4);
+        up.play.player_pos.3 = 0.0;
+        up.play.player_pos.4 = 0.0;
+        let mut use_body = Vec::new();
+        write_varint(&mut use_body, 0); // hand
+        write_varint(&mut use_body, 1); // sequence
+        45.0f32.encode(&mut use_body);
+        (-10.0f32).encode(&mut use_body);
+        let id_use_client = maps.play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::UseItem).unwrap();
+        let out = up.translate_serverbound(Phase::Play, id_use_client, &use_body).unwrap();
+        assert_eq!(out[0].0, id_use_264);
+        assert_eq!(up.play.player_pos.3, 45.0);
+        assert_eq!(up.play.player_pos.4, -10.0);
+    }
+
     #[test]
     fn f1_synced_registry_nbt_uses_vanilla_codec_types() {
         let maps = require_via_mappings!();
@@ -3740,6 +3810,320 @@ mod security_tests {
             assert_eq!(read_u8(&mut r_stop).unwrap(), 0x03);
             assert_eq!(read_varint(&mut r_stop).unwrap(), 0);
             assert_eq!(read_str(&mut r_stop).unwrap(), "custom:music.boss");
+        }
+    }
+
+    #[test]
+    fn hashops_map_decorations_and_legacy_custom_registry_parity() {
+        use crate::config_phase::ingest_legacy_registry_codec;
+        use crate::hashops::{crc32c, hash_value, H};
+        use crate::wire::{read_bool, read_i32, read_nbt, read_str, read_varint, write_bool, write_nbt, write_varint};
+        use mc_nbt::{Compound, List, Tag};
+        use mc_protocol::Encode;
+
+        let maps = ViaMappings::global();
+
+        // 0. Standard Castagnoli CRC-32C test vector
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+        // 1. 1.21.4 -> 26.4 translate_slot_to_hashed computes real HashOps CRC-32C component hashes
+        {
+            let sword_1214 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_21_4, "minecraft:diamond_sword")
+                .unwrap();
+            let dmg_1214 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:damage")
+                .unwrap();
+            let cname_1214 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:custom_name")
+                .unwrap();
+            let unb_1214 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:unbreakable")
+                .unwrap();
+            let dye_1214 = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:dyed_color")
+                .unwrap();
+
+            let mut slot_1214 = Vec::new();
+            write_varint(&mut slot_1214, 1); // count
+            write_varint(&mut slot_1214, sword_1214);
+            write_varint(&mut slot_1214, 4); // 4 added components
+            write_varint(&mut slot_1214, 0); // 0 removed
+            // damage = 12
+            write_varint(&mut slot_1214, dmg_1214);
+            write_varint(&mut slot_1214, 12);
+            // custom_name = "Excalibur"
+            write_varint(&mut slot_1214, cname_1214);
+            write_nbt(&mut slot_1214, &Tag::String("Excalibur".into()));
+            // unbreakable (show_in_tooltip = true on 1.21.4)
+            write_varint(&mut slot_1214, unb_1214);
+            write_bool(&mut slot_1214, true);
+            // dyed_color = 0x123456 (show_in_tooltip = true on 1.21.4)
+            write_varint(&mut slot_1214, dye_1214);
+            0x0012_3456i32.encode(&mut slot_1214);
+            write_bool(&mut slot_1214, true);
+
+            let mut hashed_264 = Vec::new();
+            let mut r = slot_1214.as_slice();
+            crate::items::translate_slot_to_hashed(
+                &mut r,
+                &mut hashed_264,
+                ProtocolVersion::V1_21_4,
+                ProtocolVersion::V26_4,
+            )
+            .unwrap();
+            assert!(r.is_empty());
+
+            let mut rh = hashed_264.as_slice();
+            assert!(read_bool(&mut rh).unwrap());
+            let sword_264 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, "minecraft:diamond_sword")
+                .unwrap();
+            assert_eq!(read_varint(&mut rh).unwrap(), sword_264);
+            assert_eq!(read_varint(&mut rh).unwrap(), 1);
+            assert_eq!(read_varint(&mut rh).unwrap(), 4);
+
+            let mut hashes = std::collections::HashMap::new();
+            for _ in 0..4 {
+                let cid = read_varint(&mut rh).unwrap();
+                let h = read_i32(&mut rh).unwrap();
+                let name = maps
+                    .registry_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, cid)
+                    .unwrap()
+                    .to_string();
+                hashes.insert(name, h);
+            }
+            assert_eq!(read_varint(&mut rh).unwrap(), 0);
+            assert!(rh.is_empty());
+
+            assert_eq!(hashes["minecraft:damage"], hash_value(&H::Int(12)));
+            assert_eq!(hashes["minecraft:custom_name"], hash_value(&H::Str("Excalibur".into())));
+            assert_eq!(hashes["minecraft:unbreakable"], hash_value(&H::Map(Vec::new())));
+            assert_eq!(hashes["minecraft:dyed_color"], hash_value(&H::Int(0x0012_3456)));
+        }
+
+        // 2. 1.20.2 -> 26.4 translate_slot_to_hashed converts legacy NBT and hashes components
+        {
+            let sword_1202 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_20_2, "minecraft:diamond_sword")
+                .unwrap();
+            let mut legacy_nbt = Compound::new();
+            legacy_nbt.put_int("Damage", 7);
+            legacy_nbt.put_bool("Unbreakable", true);
+            let mut disp = Compound::new();
+            disp.put_str("Name", "\"Legacy Blade\"");
+            legacy_nbt.insert("display", Tag::Compound(disp));
+
+            let mut slot_1202 = Vec::new();
+            write_bool(&mut slot_1202, true);
+            write_varint(&mut slot_1202, sword_1202);
+            1i8.encode(&mut slot_1202);
+            write_nbt(&mut slot_1202, &Tag::Compound(legacy_nbt));
+
+            let mut hashed_264 = Vec::new();
+            let mut r = slot_1202.as_slice();
+            crate::items::translate_slot_to_hashed(
+                &mut r,
+                &mut hashed_264,
+                ProtocolVersion::V1_20_2,
+                ProtocolVersion::V26_4,
+            )
+            .unwrap();
+            assert!(r.is_empty());
+
+            let mut rh = hashed_264.as_slice();
+            assert!(read_bool(&mut rh).unwrap());
+            let _item = read_varint(&mut rh).unwrap();
+            assert_eq!(read_varint(&mut rh).unwrap(), 1);
+            let added_n = read_varint(&mut rh).unwrap();
+            assert!(added_n >= 3, "expected damage, custom_name, unbreakable hashes");
+            let mut hashes = std::collections::HashMap::new();
+            for _ in 0..added_n {
+                let cid = read_varint(&mut rh).unwrap();
+                let h = read_i32(&mut rh).unwrap();
+                let name = maps
+                    .registry_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, cid)
+                    .unwrap()
+                    .to_string();
+                hashes.insert(name, h);
+            }
+            assert_eq!(hashes["minecraft:damage"], hash_value(&H::Int(7)));
+            assert_eq!(hashes["minecraft:unbreakable"], hash_value(&H::Map(Vec::new())));
+            assert_eq!(hashes["minecraft:custom_name"], hash_value(&H::Str("Legacy Blade".into())));
+        }
+
+        // 3. 26.3 -> 26.2 map_decorations downgrades unknown 26.3 explorer icon to target_x
+        {
+            let map_263 = maps
+                .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_3, "minecraft:filled_map")
+                .unwrap();
+            let dec_263 = maps
+                .registry_id_by_name(
+                    RegistryKind::DataComponentType,
+                    ProtocolVersion::V26_3,
+                    "minecraft:map_decorations",
+                )
+                .unwrap();
+            let mut root = Compound::new();
+            let mut known = Compound::new();
+            known.put_str("type", "minecraft:mansion");
+            known.put_double("x", 100.0);
+            known.put_double("z", 200.0);
+            known.put_float("rotation", 0.0);
+            root.insert("home", Tag::Compound(known));
+
+            let mut newer = Compound::new();
+            newer.put_str("type", "minecraft:abandoned_camp");
+            newer.put_double("x", -50.0);
+            newer.put_double("z", 300.0);
+            newer.put_float("rotation", 180.0);
+            root.insert("camp", Tag::Compound(newer));
+
+            let mut slot_263 = Vec::new();
+            write_varint(&mut slot_263, 1);
+            write_varint(&mut slot_263, map_263);
+            write_varint(&mut slot_263, 1);
+            write_varint(&mut slot_263, 0);
+            write_varint(&mut slot_263, dec_263);
+            write_nbt(&mut slot_263, &Tag::Compound(root));
+
+            let mut slot_262 = Vec::new();
+            let mut r = slot_263.as_slice();
+            crate::items::translate_slot(&mut r, &mut slot_262, ProtocolVersion::V26_3, ProtocolVersion::V26_2)
+                .unwrap();
+            assert!(r.is_empty());
+
+            let mut r2 = slot_262.as_slice();
+            assert_eq!(read_varint(&mut r2).unwrap(), 1);
+            let _item = read_varint(&mut r2).unwrap();
+            assert_eq!(read_varint(&mut r2).unwrap(), 1);
+            assert_eq!(read_varint(&mut r2).unwrap(), 0);
+            let _cid = read_varint(&mut r2).unwrap();
+            let out_nbt = read_nbt(&mut r2).unwrap();
+            let out_c = out_nbt.as_compound().unwrap();
+            assert_eq!(
+                out_c.get_compound("home").unwrap().get_str("type"),
+                Some("minecraft:mansion")
+            );
+            assert_eq!(
+                out_c.get_compound("camp").unwrap().get_str("type"),
+                Some("minecraft:target_x"),
+                "26.3-only map decoration must fall back to minecraft:target_x on <=26.2"
+            );
+        }
+
+        // 4. ingest_legacy_registry_codec preserves & sanitizes custom biome + dimension_type for >=1.20.5
+        {
+            let mut codec = Compound::new();
+
+            // Custom biome in minecraft:worldgen/biome
+            let mut biome_elem = Compound::new();
+            biome_elem.put_bool("has_precipitation", false);
+            biome_elem.put_float("temperature", 2.0);
+            biome_elem.put_float("downfall", 0.0);
+            let mut effects = Compound::new();
+            effects.put_int("sky_color", 0xFF4400);
+            effects.put_int("fog_color", 0x882200);
+            effects.put_int("water_color", 0x331100);
+            effects.put_int("water_fog_color", 0x220800);
+            biome_elem.insert("effects", Tag::Compound(effects));
+
+            let mut biome_entry = Compound::new();
+            biome_entry.put_str("name", "myserver:volcano");
+            biome_entry.put_int("id", 0);
+            biome_entry.insert("element", Tag::Compound(biome_elem));
+
+            let mut biome_reg = Compound::new();
+            biome_reg.put_str("type", "minecraft:worldgen/biome");
+            biome_reg.insert("value", Tag::List(List(vec![Tag::Compound(biome_entry)])));
+            codec.insert("minecraft:worldgen/biome", Tag::Compound(biome_reg));
+
+            // Custom dimension_type in minecraft:dimension_type
+            let mut dim_elem = Compound::new();
+            dim_elem.put_int("min_y", 0);
+            dim_elem.put_int("height", 256);
+            dim_elem.put_int("logical_height", 256);
+            dim_elem.put_double("coordinate_scale", 1.0);
+            dim_elem.put_bool("ultrawarm", false);
+            dim_elem.put_bool("natural", true);
+            dim_elem.put_bool("has_skylight", true);
+            dim_elem.put_bool("has_ceiling", false);
+            dim_elem.put_bool("piglin_safe", false);
+            dim_elem.put_bool("bed_works", true);
+            dim_elem.put_bool("respawn_anchor_works", false);
+            dim_elem.put_bool("has_raids", false);
+            dim_elem.put_str("infiniburn", "#minecraft:infiniburn_overworld");
+            dim_elem.put_str("effects", "minecraft:overworld");
+            dim_elem.put_float("ambient_light", 0.0);
+            dim_elem.put_int("monster_spawn_light_level", 0);
+            dim_elem.put_int("monster_spawn_block_light_limit", 0);
+
+            let mut dim_entry = Compound::new();
+            dim_entry.put_str("name", "myserver:skyblock");
+            dim_entry.put_int("id", 0);
+            dim_entry.insert("element", Tag::Compound(dim_elem));
+
+            let mut dim_reg = Compound::new();
+            dim_reg.put_str("type", "minecraft:dimension_type");
+            dim_reg.insert("value", Tag::List(List(vec![Tag::Compound(dim_entry)])));
+            codec.insert("minecraft:dimension_type", Tag::Compound(dim_reg));
+
+            let mut state = ConfigState::default();
+            let pkts = ingest_legacy_registry_codec(
+                &Tag::Compound(codec),
+                ProtocolVersion::V1_20_2,
+                ProtocolVersion::V26_4,
+                &mut state,
+            );
+            assert_eq!(pkts.len(), 2);
+
+            let vanilla_biomes = maps
+                .synced_registry(ProtocolVersion::V26_4, "minecraft:worldgen/biome")
+                .unwrap()
+                .entries
+                .len() as i32;
+            let vanilla_dims = maps
+                .synced_registry(ProtocolVersion::V26_4, "minecraft:dimension_type")
+                .unwrap()
+                .entries
+                .len() as i32;
+
+            assert_eq!(
+                state.map_dynamic("minecraft:worldgen/biome", 0),
+                vanilla_biomes,
+                "custom legacy biome should map to its preserved appended client ID"
+            );
+            assert_eq!(
+                state.map_dynamic("minecraft:dimension_type", 0),
+                vanilla_dims,
+                "custom legacy dimension_type should map to its preserved appended client ID"
+            );
+            assert_eq!(
+                state.dimension_name_to_id.get("myserver:skyblock"),
+                Some(&vanilla_dims)
+            );
+
+            // Verify the emitted RegistryData packets actually contain both custom entries
+            let mut saw_volcano = false;
+            let mut saw_skyblock = false;
+            for (_pid, body) in &pkts {
+                let mut rp = body.as_slice();
+                let rname = read_str(&mut rp).unwrap();
+                let count = read_varint(&mut rp).unwrap();
+                for _ in 0..count {
+                    let k = read_str(&mut rp).unwrap();
+                    let has_nbt = read_bool(&mut rp).unwrap();
+                    let nbt = if has_nbt { Some(read_nbt(&mut rp).unwrap()) } else { None };
+                    if rname == "minecraft:worldgen/biome" && k == "myserver:volcano" {
+                        saw_volcano = nbt.is_some();
+                    }
+                    if rname == "minecraft:dimension_type" && k == "myserver:skyblock" {
+                        saw_skyblock = nbt.is_some();
+                    }
+                }
+            }
+            assert!(saw_volcano, "RegistryData must include sanitized myserver:volcano");
+            assert!(saw_skyblock, "RegistryData must include sanitized myserver:skyblock");
         }
     }
 }

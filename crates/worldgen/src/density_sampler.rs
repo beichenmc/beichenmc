@@ -1295,6 +1295,10 @@ impl PointDensitySampler {
     /// Returns `Some(false)` iff guaranteed negative for all `y in y0..y0+8` at `(x, z)`.
     #[inline]
     pub(crate) fn cell_can_have_vein(&mut self, x: i32, y0: i32, z: i32) -> Option<bool> {
+        #[cfg(feature = "vanilla-aot")]
+        if let Some(aot) = &mut self.aot_ore_vein {
+            return cell_can_have_vein_aot(&mut aot.sampler, aot.noises.as_ref(), x, y0, z);
+        }
         let fast = self.runtime_ore_vein.as_mut()?;
         Some(fast.cell_can_have_vein(&self.function, x, y0, z))
     }
@@ -1507,6 +1511,40 @@ mod tests {
             for y in (-64..64).chain([-4065, 4063]).filter(|y| !band.contains(y)) {
                 assert!(df.compute(FunctionContext::new(17, y, 19)) <= 0.0);
             }
+        }
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[test]
+    fn aot_ore_vein_cell_can_have_vein_matches_runtime_fast_and_never_prunes_positive() {
+        let rs = RandomState::create("minecraft:overworld", 20260930);
+        for field in ["copper_density", "iron_density"] {
+            let df = rs.named_density(&format!("minecraft:overworld/ore_vein/{field}")).unwrap();
+            let mut aot_sampler = PointDensitySampler::for_surface(df.clone());
+            assert!(aot_sampler.aot_ore_vein.is_some(), "expected AOT sampler for {field}");
+            let mut rt_sampler = PointDensitySampler::for_surface(df.clone().with_aot_ore_vein(None));
+            assert!(rt_sampler.runtime_ore_vein.is_some(), "expected RuntimeOreVeinFast for {field}");
+
+            aot_sampler.reset((0, -64, 0), 384);
+            rt_sampler.reset((0, -64, 0), 384);
+            let mut pruned = 0usize;
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y0 in (-64..64).step_by(8) {
+                        let aot_ans = aot_sampler.cell_can_have_vein(x, y0, z);
+                        let rt_ans = rt_sampler.cell_can_have_vein(x, y0, z);
+                        assert_eq!(aot_ans, rt_ans, "{field} cell_can_have_vein mismatch at ({x},{y0},{z})");
+                        if aot_ans == Some(false) {
+                            pruned += 1;
+                            for dy in 0..8 {
+                                let v = aot_sampler.sample(FunctionContext::new(x, y0 + dy, z));
+                                assert!(v <= 0.0, "{field} pruned positive sample {v} at ({x},{},{z})", y0 + dy);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(pruned > 0, "{field}: expected AOT cell_can_have_vein to prune empty cells");
         }
     }
 
@@ -2006,4 +2044,62 @@ fn sample_ore_vein_aot(
     }
     #[allow(unreachable_code)]
     sampler.sample(noises, x, y, z)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+unsafe fn cell_can_have_vein_aot_avx512(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+    x: i32,
+    y0: i32,
+    z: i32,
+) -> Option<bool> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx512(noises);
+    sampler.cell_can_have_vein(&wrapped, x, y0, z)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx2")]
+unsafe fn cell_can_have_vein_aot_avx2(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+    x: i32,
+    y0: i32,
+    z: i32,
+) -> Option<bool> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx2(noises);
+    sampler.cell_can_have_vein(&wrapped, x, y0, z)
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[inline(always)]
+fn cell_can_have_vein_aot(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+    x: i32,
+    y0: i32,
+    z: i32,
+) -> Option<bool> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            return unsafe { cell_can_have_vein_aot_avx512(sampler, noises, x, y0, z) };
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            return unsafe { cell_can_have_vein_aot_avx2(sampler, noises, x, y0, z) };
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { cell_can_have_vein_aot_avx2(sampler, noises, x, y0, z) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let wrapped = crate::random_state::OverworldAotNoisesNeon(noises);
+        return sampler.cell_can_have_vein(&wrapped, x, y0, z);
+    }
+    #[allow(unreachable_code)]
+    sampler.cell_can_have_vein(noises, x, y0, z)
 }

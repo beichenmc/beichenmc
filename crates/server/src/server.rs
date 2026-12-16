@@ -1363,14 +1363,28 @@ impl Server {
         // (`Entity`). A command rotation can overflow to infinity (`/tp @s ~ ~ ~ 0 1e39`, then
         // `wrapDegrees` makes it NaN), so the destination angle is replaced by "no change" before it is stored or sent:
         // the current rotation when absolute, a zero delta when relative.
-        let y_rot = if y_rot.is_finite() { y_rot } else if relatives & Relatives::Y_ROT != 0 { 0.0 } else { p.y_rot };
-        let x_rot = if x_rot.is_finite() { x_rot } else if relatives & Relatives::X_ROT != 0 { 0.0 } else { p.x_rot };
-        let mut abs_y_rot = if relatives & Relatives::Y_ROT != 0 { p.y_rot + y_rot } else { y_rot };
+        let y_rot_relative = relatives & Relatives::Y_ROT != 0;
+        let x_rot_relative = relatives & Relatives::X_ROT != 0;
+        let y_rot = if y_rot.is_finite() { y_rot } else if y_rot_relative { 0.0 } else { p.y_rot };
+        let x_rot = if x_rot.is_finite() { x_rot } else if x_rot_relative { 0.0 } else { p.x_rot };
+        let mut abs_y_rot = if y_rot_relative { p.y_rot + y_rot } else { y_rot };
+        let mut packet_y_rot = y_rot;
         // A finite relative sum can still overflow `f32`.
         if !abs_y_rot.is_finite() {
             abs_y_rot = p.y_rot;
+            packet_y_rot = if y_rot_relative { 0.0 } else { p.y_rot };
         }
-        let abs_x_rot = (if relatives & Relatives::X_ROT != 0 { p.x_rot } else { 0.0 } + x_rot).clamp(-90.0, 90.0);
+        let (abs_x_rot, packet_x_rot) = if x_rot_relative {
+            let sum = p.x_rot + x_rot;
+            if sum.is_finite() {
+                (sum.clamp(-90.0, 90.0), x_rot)
+            } else {
+                (p.x_rot, 0.0)
+            }
+        } else {
+            let clamped = x_rot.clamp(-90.0, 90.0);
+            (clamped, clamped)
+        };
         // Cross-level moves queue for `CROSS_LEVEL` (Phase 10 runs the
         // real dimension-change sequence there); same-level falls through.
         let dest_chunk = ChunkPos::new(pos.x.floor() as i32 >> 4, pos.z.floor() as i32 >> 4);
@@ -1407,7 +1421,7 @@ impl Server {
             // of waiting for next tick's `PlayersTick` view diff.
             p_conn.send(wp::SetChunkCacheCenter::ID, &wp::SetChunkCacheCenter { x: dest_chunk.x, z: dest_chunk.z });
         }
-        self.send_connection_teleport_with(id, pos, y_rot, x_rot, relatives);
+        self.send_connection_teleport_with(id, pos, packet_y_rot, packet_x_rot, relatives);
         // `Entity.setPos` → `levelCallback.onMove` (`Entity`):
         // a teleport is a move for the waypoint manager too.
         crate::gameplay::waypoints::on_move(self, id);
@@ -1929,12 +1943,13 @@ impl Server {
                     self.queue_spawn_area();
                     self.0.services.pending_spawns.push((conn, reply));
                 }
-                NetEvent::Join { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: _ } => {
+                NetEvent::Join(join) => {
+                    let beichen_net::JoinEvent { conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels, protocol: _ } = *join;
                     self.join_player(conn, profile, client_info, brand, playerdata, stats, advancements, save_generation, handshake, channels);
                 }
                 NetEvent::BedrockAuthInput { conn, input } => {
                     if let Some(&eid) = self.0.players.conn_eid.get(&conn) {
-                        crate::bedrock_play::handle_auth_input(self, eid, input);
+                        crate::bedrock_play::handle_auth_input(self, eid, *input);
                     }
                 }
                 NetEvent::BedrockItemStackRequest { conn, requests } => {
@@ -2696,11 +2711,76 @@ impl Server {
         } else {
             line
         };
+        if self.commands().is_empty() {
+            // A plugin or datapack function can re-enter command dispatch while an
+            // enclosing dispatch holds the tree out of `server.commands`. Use that
+            // live tree, but build the parse source from THIS nested command's
+            // sender, op level, and permission snapshot inside dispatch_with_tree.
+            if let Some(run) = beichen_commands::functions::with_current_dispatcher(|cmds| {
+                let (res, output, result) = self.dispatch_with_tree(
+                    cmds,
+                    player,
+                    source_name,
+                    line,
+                    op_level,
+                    capture,
+                    base.clone(),
+                );
+                self.finish_command_run(line, capture, res, output, result)
+            }) {
+                return run;
+            }
+            // No enclosing tree exists (only reachable through an externally
+            // forced placeholder): fail closed as an empty tree instead of
+            // indexing node 0 in the parser.
+            let placeholder = Dispatcher::default();
+            let (res, output, result) = self.dispatch_with_tree(
+                &placeholder,
+                player,
+                source_name,
+                line,
+                op_level,
+                capture,
+                base,
+            );
+            return self.finish_command_run(line, capture, res, output, result);
+        }
+
         // Take the dispatcher out (two-phase borrow: parse borrows
         // `self.commands`, dispatch needs `&mut self`), but swap in a
         // placeholder with `Default` — NOT `Dispatcher::new()`, which would
         // re-register every builtin and invalidate node indexes on return.
         let cmds = std::mem::replace(self.commands_mut(), Dispatcher::default());
+        let (res, output, result) = self.dispatch_with_tree(
+            &cmds,
+            player,
+            source_name,
+            line,
+            op_level,
+            capture,
+            base,
+        );
+        if self.commands().is_empty() {
+            *self.commands_mut() = cmds;
+        } else {
+            self.commands().set_parse_registries_arc(cmds.parse_registries());
+        }
+        self.finish_command_run(line, capture, res, output, result)
+    }
+
+    /// Parse and dispatch one already-rewritten command line against `cmds`.
+    /// The tree is borrowed independently of `self` so handlers may mutate the
+    /// server; the caller owns any swap-out/restoration of `server.commands`.
+    fn dispatch_with_tree(
+        &mut self,
+        cmds: &Dispatcher,
+        player: Option<i32>,
+        source_name: &str,
+        line: &str,
+        op_level: u8,
+        capture: bool,
+        base: Option<crate::command::ExecSource>,
+    ) -> (Result<(), String>, Vec<String>, Option<(bool, i32)>) {
         // The line parses as the source is: its level, its selector permission and the nodes its permission nodes open
         // (`Dispatcher::source`), so a non-op holding `minecraft.command.selector` gets selectors and nothing else extra.
         let perms = player.and_then(|eid| self.0.players.players.get(&eid)).and_then(|p| p.perms.as_deref());
@@ -2714,7 +2794,7 @@ impl Server {
         if capture {
             crate::command::begin_feedback_tap();
         }
-        let (res, output, result) = match claimed {
+        match claimed {
             Some(_) => match cmds.parse_source(line, &src) {
                 Some(mut parsed) => {
                     if let Some(base) = base {
@@ -2729,14 +2809,14 @@ impl Server {
                         output: Vec::new(),
                         // The tree moved out of `self` above; hand the handler
                         // the same tree (`/help`'s smart usage, `/function`'s body).
-                        dispatcher: Some(&cmds),
+                        dispatcher: Some(cmds),
                         result: None,
                         ret: None,
                         reports_nothing: false,
                         silent: false,
                         line: line.to_string(),
                     };
-                    let r = beichen_commands::functions::with_active_dispatcher(&cmds, || {
+                    let r = beichen_commands::functions::with_active_dispatcher(cmds, || {
                         cmds.dispatch(&mut ctx)
                     });
                     // An execution error (no context, `CommandSyntaxException.create`) reports `(false, 0)` to its
@@ -2761,12 +2841,21 @@ impl Server {
                 None => (Err(cmds.parse_error_source(line, &src)), Vec::new(), None),
             },
             None => (Err(cmds.parse_error_source(line, &src)), Vec::new(), None),
-        };
-        if self.commands().is_empty() {
-            *self.commands_mut() = cmds;
-        } else {
-            self.commands().set_parse_registries_arc(cmds.parse_registries());
         }
+    }
+
+    /// Restore deferred permission-tree resends and render one dispatch result.
+    /// This runs after the caller has put an owned tree back into
+    /// `server.commands`; reentrant dispatch leaves restoration to its enclosing
+    /// owner, while its permission changes stay queued for that owner.
+    fn finish_command_run(
+        &mut self,
+        line: &str,
+        capture: bool,
+        res: Result<(), String>,
+        output: Vec<String>,
+        result: Option<(bool, i32)>,
+    ) -> crate::command::CommandRun {
         self.flush_permission_levels();
         let raw = match res {
             Ok(()) => output.join("\n"),
@@ -4119,10 +4208,14 @@ impl Server {
         let name = player.identity.name.clone();
         let uuid = player.identity.uuid;
         crate::gameplay::advancements::forget(self, uuid);
-        // Un-pair from every tracker.
-        for (&sub_eid, tr) in self.0.players.tracker.tracked.iter_mut() {
-            if tr.seen_by.remove(&eid) {
-                self.0.players.entity_sync.dec_expected_seen(sub_eid);
+        // Un-pair from every tracker this viewer actually sees in O(seen) via `viewer_seeing`.
+        if let Some(seeing) = self.0.players.entity_sync.viewer_seeing.remove(&eid) {
+            for sub_eid in seeing {
+                if let Some(tr) = self.0.players.tracker.tracked.get_mut(&sub_eid)
+                    && tr.seen_by.remove(&eid)
+                {
+                    self.0.players.entity_sync.dec_expected_seen(sub_eid);
+                }
             }
         }
         // `ServerEntity.removePairing` (`ServerEntity`) removes
@@ -4278,27 +4371,44 @@ impl Server {
             telem_phases[bucket as usize] = telem_phases[bucket as usize].saturating_add(dt);
             i = end;
         }
-        crate::anticheat_bridge::record_tick_poses(self);
-        crate::replay::tick(self);
+        crate::tick::set_phase(crate::tick::phase::REPLAY);
+        let (_, boundary) = crate::profile::time_from(self, crate::tick::phase::REPLAY, boundary, |srv| {
+            crate::anticheat_bridge::record_tick_poses(srv);
+            crate::replay::tick(srv);
+        });
         // `MinecraftServer.runAllTasks` (after `tickServer`): console commands
         // queued during this tick's `pump_events` run now, so their entity
         // spawns/slot writes are first seen by the next tick's `sendChanges`.
-        self.run_deferred_commands();
-        // End-of-tick safety barrier: invalidate cached transmitter snaps after
-        // all tick phases and deferred commands complete.
-        self.0.invalidate_waypoint_transmitters();
+        crate::tick::set_phase(crate::tick::phase::DEFERRED_COMMANDS);
+        let (_, boundary) = crate::profile::time_from(
+            self,
+            crate::tick::phase::DEFERRED_COMMANDS,
+            boundary,
+            |srv| {
+                srv.run_deferred_commands();
+                // End-of-tick safety barrier: invalidate cached transmitter snaps after
+                // all tick phases and deferred commands complete.
+                srv.0.invalidate_waypoint_transmitters();
+            },
+        );
         // Resume flushing (`MinecraftServer`).
-        let flush_t0 = std::time::Instant::now();
-        drop(flush_scope);
-        let total_tick_ns = tick_t0.elapsed().as_nanos() as u64;
+        crate::tick::set_phase(crate::tick::phase::NET_FLUSH);
+        let (net_flush_ns, flush_end) = crate::profile::time_from(
+            self,
+            crate::tick::phase::NET_FLUSH,
+            boundary,
+            |_| {
+                drop(flush_scope);
+            },
+        );
+        let total_tick_ns = flush_end.duration_since(tick_t0).as_nanos() as u64;
         let chunk_io_ns = telem_phases[beichen_telemetry::TickPhase::ChunkSend as usize];
         self.0
             .core
             .stats
             .record_non_chunk_io_ms(total_tick_ns.saturating_sub(chunk_io_ns) as f64 / 1e6);
         if self.0.core.config.telemetry.enabled {
-            telem_phases[beichen_telemetry::TickPhase::NetFlush as usize] =
-                flush_t0.elapsed().as_nanos() as u64;
+            telem_phases[beichen_telemetry::TickPhase::NetFlush as usize] = net_flush_ns;
             self.0.services.telemetry
                 .ticks()
                 .record_tick_phases(&telem_phases, total_tick_ns);
@@ -6900,7 +7010,7 @@ impl Server {
                             mc_data::registry::protocol_id("minecraft:entity_type", e.kind.type_name()),
                             Some(tr.entity_type), "entity type changed without retrack_type",
                         );
-                        let y_head = if matches!(e.data, EntData::Mob(_)) { e.y_rot } else { 0.0 };
+                        let y_head = crate::entity::head_yaw_of(&e.data);
                         let power = e.hurting_projectile_power();
                         let snap = (e.feet_pos(), e.y_rot, e.x_rot, y_head, e.on_ground, e.vel, e.vehicle.is_some());
                         let fly = matches!(&e.data, EntData::Mob(m) if m.living.fall_flying);
@@ -7172,8 +7282,7 @@ impl Server {
                                 Some(tr.entity_type),
                                 "entity type changed without retrack_type",
                             );
-                            let y_head =
-                                if matches!(e.data, EntData::Mob(_)) { e.y_rot } else { 0.0 };
+                            let y_head = crate::entity::head_yaw_of(&e.data);
                             let power = e.hurting_projectile_power();
                             let fly = matches!(&e.data, EntData::Mob(m) if m.living.fall_flying);
                             let attr = matches!(
@@ -7948,7 +8057,7 @@ impl Server {
             // (`LivingEntity.setYHeadRot`); the base `Entity` field stays 0, so
             // arrows/projectiles/items carry 0 on the wire (`Projectile
             // .getAddEntityPacket` → `ClientboundAddEntityPacket(entity, …)`).
-            let y_head = if matches!(e.data, EntData::Mob(_)) { e.y_rot } else { 0.0 };
+            let y_head = crate::entity::head_yaw_of(&e.data);
             let type_id = self.0.players.tracker.tracked.get(&eid).map(|t| t.entity_type).unwrap_or(0);
             let add = encode_add_entity(
                 eid, e.uuid, type_id, beichen_player::entity::hanging::wire_pos_of(&e.data).unwrap_or_else(|| e.feet_pos()),
@@ -8281,6 +8390,9 @@ impl Server {
     /// sub-chunk movement ticks).
     pub fn check_move_tracking(&mut self, id: i32, old_pos: Vec3, new_pos: Vec3) {
         let _prof_chunk_cross = crate::movement_profile::Guard::new(crate::movement_profile::CHUNK_CROSS);
+        if old_pos == new_pos {
+            return;
+        }
         self.0.players.tracker.mark_dirty(id);
         let old_cx = old_pos.x.floor() as i32 >> 4;
         let old_cz = old_pos.z.floor() as i32 >> 4;

@@ -319,6 +319,31 @@ fn gated_root(srv: &mut TestServer, name: &str, perm: &str, out: &'static str) {
     srv.server.commands_mut().permission(n, perm);
 }
 
+/// A command handler that re-enters dispatch (the plugin pattern) must parse
+/// against the live tree checked out by its outer dispatch, while permissions
+/// still come from the nested source rather than inheriting the outer op level.
+#[test]
+fn reentrant_dispatch_uses_live_tree_with_nested_source_permissions() {
+    let (mut srv, c) = boot();
+    let eid = c.eid;
+    gated_root(&mut srv, "reentrantinner", "probe.reentrant.inner", "inner-ran");
+    let outer = srv.server.commands_mut().literal("reentrantouter");
+    srv.server.commands_mut().mark_executable(outer);
+    srv.server.commands_mut().on(outer, 0, move |ctx| {
+        let nested = ctx.server.run_command_as(ctx.player, NAME, "reentrantinner", 0);
+        ctx.output.push(nested);
+        Ok(())
+    });
+
+    let denied = srv.server.run_command(Some(eid), NAME, "reentrantouter", 4);
+    assert!(denied.contains("Unknown or incomplete command"), "nested op 0 must stay refused despite outer op 4: {denied}");
+    assert!(!denied.contains("inner-ran"), "{denied}");
+
+    grant(&mut srv, resolved(&[("probe.reentrant.inner", true)]));
+    let granted = srv.server.run_command(Some(eid), NAME, "reentrantouter", 4);
+    assert!(granted.contains("inner-ran"), "the nested source's own grant must open the live tree: {granted}");
+}
+
 /// A `*` grant (the usual owner/admin LuckPerms grant) answers every gated root its other nodes do not deny, in the
 /// tree and at dispatch, as LuckPerms' `WildcardProcessor` does on Paper with `apply-wildcards: true`.
 #[test]

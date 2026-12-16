@@ -5158,7 +5158,7 @@ impl World {
                 }
             }
 
-            let mut maps = std::mem::take(&mut chunk.heightmaps);
+            let sections = &chunk.sections;
             for (word_idx, &word_val) in dirty_cols.iter().enumerate() {
                 let mut w = word_val;
                 while w != 0 {
@@ -5169,7 +5169,7 @@ impl World {
                     let lz = col_idx >> 4;
                     let hi = col_hi[col_idx];
                     let lo = col_lo[col_idx];
-                    for (m, &kind) in maps.iter_mut().zip(mc_world::heightmap::HEIGHTMAP_KINDS.iter()) {
+                    for (m, &kind) in chunk.heightmaps.iter_mut().zip(mc_world::heightmap::HEIGHTMAP_KINDS.iter()) {
                         let fa = m.first_available(lx, lz);
                         if hi < fa - 1 {
                             continue;
@@ -5177,35 +5177,58 @@ impl World {
                         if hi >= fa {
                             let mut raised = false;
                             for sy in (fa..=hi).rev() {
-                                let st = chunk.get_block(BlockPos::new(lx as i32, sy, lz as i32));
+                                let st = mc_world::chunk::Chunk::get_block_in_sections(
+                                    sections,
+                                    range,
+                                    BlockPos::new(lx as i32, sy, lz as i32),
+                                );
                                 if kind.counts_block(st) {
                                     m.update(lx, sy, lz, st, kind, |x, y, z| {
-                                        chunk.get_block(BlockPos::new(x, y, z))
+                                        mc_world::chunk::Chunk::get_block_in_sections(
+                                            sections,
+                                            range,
+                                            BlockPos::new(x, y, z),
+                                        )
                                     });
                                     raised = true;
                                     break;
                                 }
                             }
                             if !raised && lo <= fa - 1 && fa > range.min_y {
-                                let st = chunk.get_block(BlockPos::new(lx as i32, fa - 1, lz as i32));
+                                let st = mc_world::chunk::Chunk::get_block_in_sections(
+                                    sections,
+                                    range,
+                                    BlockPos::new(lx as i32, fa - 1, lz as i32),
+                                );
                                 if !kind.counts_block(st) {
                                     m.update(lx, fa - 1, lz, st, kind, |x, y, z| {
-                                        chunk.get_block(BlockPos::new(x, y, z))
+                                        mc_world::chunk::Chunk::get_block_in_sections(
+                                            sections,
+                                            range,
+                                            BlockPos::new(x, y, z),
+                                        )
                                     });
                                 }
                             }
                         } else if lo <= fa - 1 && fa > range.min_y {
-                            let st = chunk.get_block(BlockPos::new(lx as i32, fa - 1, lz as i32));
+                            let st = mc_world::chunk::Chunk::get_block_in_sections(
+                                sections,
+                                range,
+                                BlockPos::new(lx as i32, fa - 1, lz as i32),
+                            );
                             if !kind.counts_block(st) {
                                 m.update(lx, fa - 1, lz, st, kind, |x, y, z| {
-                                    chunk.get_block(BlockPos::new(x, y, z))
+                                    mc_world::chunk::Chunk::get_block_in_sections(
+                                        sections,
+                                        range,
+                                        BlockPos::new(x, y, z),
+                                    )
                                 });
                             }
                         }
                     }
                 }
             }
-            chunk.heightmaps = maps;
             chunk.invalidate_cache();
 
             if !replay_active
@@ -6279,7 +6302,9 @@ impl World {
         let has_portal = !self.portal_tickets.is_empty();
         let has_pearl = !self.ender_pearl_tickets.is_empty();
         let mut max_unpinned_age = 0u32;
-        for (pos, lc) in self.chunks.iter_mut() {
+        // Dense slot walk: zero Vec<Option<&mut LoadedChunk>> allocation and sequential
+        // memory prefetching (order-independent max-age reduction).
+        for (pos, lc) in self.chunks.iter_mut_dense() {
             let pinned = (has_spawn_hold && self.spawn_hold.contains(pos))
                 || (has_force_loaded && self.force_loaded.contains(pos))
                 || (has_force_loaded_mode && self.force_loaded_mode.contains(pos))
@@ -6506,7 +6531,9 @@ impl World {
         let has_timed = !timed.is_empty();
         let has_saves_in_flight = !self.saves_in_flight.is_empty();
 
-        for (pos, lc) in self.chunks.iter_mut() {
+        // Dense slot walk: zero Vec<Option<&mut LoadedChunk>> allocation and sequential
+        // memory prefetching; `TopOldest` tie-breaks deterministically on `(age, is_hot, x, z)`.
+        for (pos, lc) in self.chunks.iter_mut_dense() {
             if (has_viewed && viewed.contains(pos))
                 || (has_force_loaded && self.force_loaded.contains(pos))
                 || (has_force_loaded_mode && self.force_loaded_mode.contains(pos))
