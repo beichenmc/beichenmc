@@ -174,6 +174,15 @@ pub fn tick_boat(server: &mut beichen_state::ServerState, eid: i32) {
         e.vel = Vec3::ZERO;
         if let EntData::Boat(boat) = &mut e.data {
             boat.delta_rotation = 0.0;
+            if e.vehicle.is_none()
+                && (e.on_ground
+                    || matches!(
+                        boat.status,
+                        BoatStatus::InWater | BoatStatus::UnderWater | BoatStatus::UnderFlowingWater
+                    ))
+            {
+                e.fall_distance = 0.0;
+            }
         }
     }
     // `Entity.baseTick` fire/lava/cactus half, with the fall-distance side

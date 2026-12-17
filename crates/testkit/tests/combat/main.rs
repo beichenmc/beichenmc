@@ -128,6 +128,8 @@ mod source_feet;
 mod spear_stab;
 #[path = "../spear_targets.rs"]
 mod spear_targets;
+#[path = "../sprint_knockback_vehicle.rs"]
+mod sprint_knockback_vehicle;
 #[path = "../sprint_weak_hit.rs"]
 mod sprint_weak_hit;
 #[path = "../team_rules.rs"]

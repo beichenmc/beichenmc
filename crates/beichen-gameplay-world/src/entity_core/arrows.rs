@@ -548,6 +548,36 @@ pub(super) fn arrow_entity_hits(
                 let bb = beichen_player::entity::hanging::box_of(&e.data);
                 (bb, beichen_player::entity::hanging::center_of(&bb))
             }
+            // `EndCrystal.isPickable` is true: the crystal is hit on its store box.
+            EntData::Crystal(_) if !excluded(e.eid) => {
+                (beichen_state::entity_util::store_box(e), e.feet_pos())
+            }
+            // The dragon is hit through its `EnderDragonPart` boxes (`EnderDragon.getSubEntities`),
+            // never the root box: clip every part and keep the nearest hit.
+            EntData::Dragon(d) if !d.dead && !excluded(e.eid) => {
+                let mut best: Option<(f64, Vec3)> = None;
+                for p in d.parts.iter() {
+                    let (hw, hh) = (p.half_width as f64, p.height as f64 / 2.0);
+                    let pb = Aabb::new(
+                        p.center.x - hw,
+                        p.center.y - hh,
+                        p.center.z - hw,
+                        p.center.x + hw,
+                        p.center.y + hh,
+                        p.center.z + hw,
+                    );
+                    if let Some(loc) = margin_hit_point(pb, margin, from, to, project_surface, &block_clip) {
+                        let dsq = arrow_dist_sq(from, loc);
+                        if best.is_none_or(|(b, _)| dsq < b) {
+                            best = Some((dsq, loc));
+                        }
+                    }
+                }
+                if let Some((_, loc)) = best {
+                    hits.push((arrow_dist_sq(from, e.feet_pos()), e.eid, loc));
+                }
+                continue;
+            }
             _ => continue,
         };
         if let Some(loc) = margin_hit_point(bb, margin, from, to, project_surface, &block_clip) {
@@ -1279,6 +1309,64 @@ pub fn deflect_reverse(server: &mut beichen_state::ServerState, eid: i32, factor
     true
 }
 
+/// Index of the dragon part whose box is nearest `pos` (0 when inside): a projectile hit on
+/// the HEAD/NECK keeps full damage, any other part is quartered by `hurt_dragon`.
+pub(crate) fn dragon_part_at(
+    parts: &[beichen_player::entity::dragon::DragonPartBox],
+    pos: Vec3,
+) -> u8 {
+    let mut best = (0u8, f64::INFINITY);
+    for (i, p) in parts.iter().enumerate() {
+        let hw = f64::from(p.half_width);
+        let h = f64::from(p.height);
+        let d = Aabb::new(
+            p.center.x - hw,
+            p.center.y - h / 2.0,
+            p.center.z - hw,
+            p.center.x + hw,
+            p.center.y + h / 2.0,
+            p.center.z + hw,
+        )
+        .distance_to_sqr(pos);
+        if d < best.1 {
+            best = (i as u8, d);
+        }
+    }
+    best.0
+}
+
+#[cfg(test)]
+mod dragon_part_tests {
+    use super::*;
+    use beichen_player::entity::dragon::DragonPartBox;
+
+    fn parts() -> [DragonPartBox; 8] {
+        let mut p = [DragonPartBox::default(); 8];
+        for (i, b) in p.iter_mut().enumerate() {
+            *b = DragonPartBox {
+                center: Vec3::new(i as f64 * 20.0, 70.0, 0.0),
+                half_width: 1.0,
+                height: 2.0,
+            };
+        }
+        p
+    }
+
+    #[test]
+    fn head_and_neck_resolve_to_full_damage_parts() {
+        let p = parts();
+        assert_eq!(dragon_part_at(&p, Vec3::new(0.0, 70.0, 0.0)), 0);
+        assert_eq!(dragon_part_at(&p, Vec3::new(20.5, 70.5, 0.0)), 1);
+    }
+
+    #[test]
+    fn body_and_wing_resolve_to_quartered_parts() {
+        let p = parts();
+        assert_eq!(dragon_part_at(&p, Vec3::new(40.0, 70.0, 0.0)), 2);
+        assert_eq!(dragon_part_at(&p, Vec3::new(100.0, 70.0, 1.0)), 5);
+    }
+}
+
 /// The projectile's hurt on one target (`hurtOrSimulate`, `AbstractArrow`,
 /// `ThrownTrident`): the End dragon and crystals take it through their own
 /// `hurtServer`, other mobs through `hurt_mob`, players through `hurt_player_full`. Returns the
@@ -1296,7 +1384,14 @@ pub fn hurt_projectile_victim(
         .map(|e| matches!(e.data, EntData::Mob(_)))
         .unwrap_or(false);
     if matches!(kind, Some(EntityKind::EnderDragon)) {
-        server.hurt_dragon( victim, None, source, damage, owner)
+        let part = server.entity_of(victim).and_then(|e| match &e.data {
+            EntData::Dragon(d) => source
+                .direct_position
+                .or(source.source_position)
+                .map(|(x, y, z)| dragon_part_at(&d.parts, Vec3::new(x, y, z))),
+            _ => None,
+        });
+        server.hurt_dragon(victim, part, source, damage, owner)
     } else if matches!(kind, Some(EntityKind::EndCrystal)) {
         server.hurt_crystal( victim, source, damage, owner)
     } else if victim_is_mob {

@@ -600,12 +600,65 @@ fn offer_view(offer: &Option<MerchantOffer>) -> Option<Vec<u8>> {
 /// offer, undecodable bytes leave it unchanged.
 fn apply_offer(dst: &mut Option<MerchantOffer>, guest: &Option<Vec<u8>>) {
     match guest {
-        Some(bytes) if !bytes.is_empty() => {
-            if let Ok(offer) = MerchantOffer::decode(&mut &bytes[..]) {
-                *dst = Some(offer);
+        Some(bytes) if !bytes.is_empty() => match MerchantOffer::decode(&mut &bytes[..]) {
+            Ok(offer) => *dst = Some(offer),
+            Err(e) => {
+                tracing::warn!(
+                    bytes_len = bytes.len(),
+                    "failed to decode guest merchant-offer bytes ({e}); leaving offer unchanged"
+                );
             }
-        }
+        },
         _ => *dst = None,
+    }
+}
+
+#[cfg(test)]
+mod apply_offer_tests {
+    use super::{apply_offer, offer_view};
+    use mc_data::item::Item;
+    use mc_protocol::item::{ItemCost, ItemStack, MerchantOffer};
+
+    fn sample_offer(xp: i32) -> MerchantOffer {
+        MerchantOffer::new(
+            ItemCost {
+                item: Item::from_name("minecraft:emerald").unwrap(),
+                count: 1,
+                components: Default::default(),
+            },
+            None,
+            ItemStack {
+                item: Item::from_name("minecraft:bread").unwrap(),
+                count: 3,
+                patch: Default::default(),
+            },
+            12,
+            xp,
+            0.05,
+        )
+    }
+
+    #[test]
+    fn apply_offer_preserves_on_decode_error_and_clears_on_empty() {
+        let initial = sample_offer(5);
+        let mut dst = Some(initial.clone());
+
+        // Undecodable bytes must leave `dst` unchanged (and log a warning).
+        apply_offer(&mut dst, &Some(vec![0xff, 0xff, 0xff]));
+        assert_eq!(dst, Some(initial));
+
+        // Valid encoded bytes replace `dst`.
+        let updated = sample_offer(10);
+        let encoded = offer_view(&Some(updated.clone())).unwrap();
+        apply_offer(&mut dst, &Some(encoded));
+        assert_eq!(dst, Some(updated));
+
+        // Empty or `None` clears `dst`.
+        apply_offer(&mut dst, &Some(Vec::new()));
+        assert_eq!(dst, None);
+        dst = Some(sample_offer(1));
+        apply_offer(&mut dst, &None);
+        assert_eq!(dst, None);
     }
 }
 

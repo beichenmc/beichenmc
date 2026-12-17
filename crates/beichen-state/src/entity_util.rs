@@ -842,6 +842,7 @@ pub fn can_be_hit_by_projectile(e: &NonPlayerEntity) -> bool {
         EntData::Mob(mob) => !mob.living.dead,
         EntData::ArmorStand { .. } => true,
         EntData::Crystal(_) => true,
+        EntData::Dragon(d) => !d.dead,
         EntData::Arrow { in_ground, .. } => !in_ground,
         EntData::Trident { in_ground, .. } => !in_ground,
         EntData::LargeFireball { .. } => true,

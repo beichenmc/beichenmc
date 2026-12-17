@@ -601,7 +601,7 @@ pub fn hurt_mob_dealt(
     if result.took_full_damage && !totem_saved {
         let sound = match server.entity_of(eid).map(|e| &e.data) {
             Some(EntData::Mob(m)) => {
-                let baby = m.variant.is_baby() || m.age < 0;
+                let baby = mob_is_baby_vanilla(m);
                 let in_water = m.ai.state.in_water;
                 if dying {
                     sounds::death_sound(m, in_water, baby)
@@ -826,6 +826,9 @@ pub fn mob_sound_volume(server: &beichen_state::ServerState, eid: i32) -> f32 {
 }
 
 pub fn voice_pitch(server: &mut beichen_state::ServerState, eid: i32) -> f32 {
+    if let Some(entity) = server.entity_of_mut(eid) {
+        return voice_pitch_of(entity);
+    }
     server
         .entity_random(eid)
         .map(|rng| (rng.next_f32() - rng.next_f32()) * 0.2 + 1.0)

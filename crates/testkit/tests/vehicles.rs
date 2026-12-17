@@ -553,3 +553,86 @@ fn exactly_one_player_passenger_counts_nested_riders() {
         "once the nested rider leaves only player A remains"
     );
 }
+
+/// Ridden boat `fall_distance` tracking (`AbstractBoat.checkFallDamage` via
+/// `handleMoveVehicle`): accumulates while descending in air, resets to 0 on
+/// ground landing without destroying the boat or hurting the rider, and resets
+/// to 0 when descending into/over water.
+#[test]
+fn ridden_boat_tracks_fall_distance_and_resets_on_land_and_water() {
+    let (mut srv, mut c) = boot();
+    // Stone floor at y=200, clear air above up to y=215.
+    srv.cmd("fill -4 200 -4 4 200 4 minecraft:stone");
+    srv.cmd("fill -4 201 -4 4 215 4 minecraft:air");
+    srv.tp(N, 0.5, 210.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    let boat = srv.summon_plain("minecraft:oak_boat", 0.5, 210.0, 0.5);
+    c.interact_entity(&mut srv, boat, 0);
+    assert_eq!(srv.player(N).vehicle, Some(boat), "player rides the boat");
+    c.sync(&mut srv, 2);
+
+    let start_hp = srv.player(N).health;
+    c.on_ground = false;
+
+    // Descend in air in 0.4-block steps (stays within move-vehicle tolerance).
+    let mut y = 210.0;
+    for _ in 0..5 {
+        y -= 0.4;
+        c.move_vehicle(&mut srv, 0.5, y, 0.5, c.y_rot, 0.0);
+    }
+    let fall_mid = srv.server.entity_of(boat).expect("boat").fall_distance;
+    assert!(
+        (fall_mid - 2.0).abs() < 1e-6,
+        "ridden boat accumulated fall_distance while airborne: {fall_mid}"
+    );
+    let last_yd = match &srv.server.entity_of(boat).expect("boat").data {
+        EntData::Boat(b) => b.last_yd,
+        _ => panic!("expected boat"),
+    };
+    assert!(
+        (last_yd - (-0.4)).abs() < 1e-6,
+        "last_yd tracks client_delta.y: {last_yd}"
+    );
+
+    // Land on the stone floor at y=201.0 (step down in chunks so moved-wrongly doesn't snap back).
+    while y > 201.4 {
+        y -= 0.4;
+        c.move_vehicle(&mut srv, 0.5, y, 0.5, c.y_rot, 0.0);
+    }
+    c.on_ground = true;
+    c.move_vehicle(&mut srv, 0.5, 201.0, 0.5, c.y_rot, 0.0);
+    c.sync(&mut srv, 2);
+
+    let boat_ent = srv.server.entity_of(boat).expect("boat still exists");
+    assert!(!boat_ent.removed, "boat must not break on fall landing");
+    assert_eq!(boat_ent.fall_distance, 0.0, "fall_distance resets on landing");
+    assert_eq!(srv.player(N).health, start_hp, "rider takes no fall damage in a boat");
+    assert_eq!(srv.player(N).vehicle, Some(boat), "rider stays in the boat");
+
+    // Now test water reset: teleport boat+rider up over a water pool and descend over water.
+    srv.cmd("fill -3 201 -3 3 201 3 minecraft:water");
+    c.sync(&mut srv, 1);
+    if let Some(e) = srv.server.entity_of_mut(boat) {
+        let half_y = e.kind.dims().1 as f64 / 2.0;
+        e.pos = Vec3::new(0.5, 205.0 + half_y, 0.5);
+        e.on_ground = false;
+        e.fall_distance = 0.0;
+    }
+    c.sync(&mut srv, 2);
+    c.on_ground = false;
+    c.move_vehicle(&mut srv, 0.5, 204.5, 0.5, c.y_rot, 0.0);
+    assert!(
+        (srv.server.entity_of(boat).expect("boat").fall_distance - 0.5).abs() < 1e-6,
+        "fall_distance accumulates in air above water"
+    );
+    // Move to y=202.0 where block below (y=201) is water -> below_water resets fall_distance.
+    for next_y in [204.0, 203.5, 203.0, 202.5, 202.0] {
+        c.move_vehicle(&mut srv, 0.5, next_y, 0.5, c.y_rot, 0.0);
+    }
+    assert_eq!(
+        srv.server.entity_of(boat).expect("boat").fall_distance,
+        0.0,
+        "fall_distance resets when water is below"
+    );
+}

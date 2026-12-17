@@ -623,7 +623,19 @@ pub fn handle_attack(server: &mut ServerState, player_id: i32, target: i32) {
     // `minReach - hitboxMargin - extraBuffer` .. `maxReach + hitboxMargin +
     // extraBuffer`.
     let max_range = att.range + ATTACK_HITBOX_MARGIN + ATTACK_RANGE_BUFFER;
-    if aabb_distance_to_sqr(eye, tgt_pos, half_w, height) > max_range * max_range {
+    let mut dist_sqr = aabb_distance_to_sqr(eye, tgt_pos, half_w, height);
+    // A struck dragon part (outstretched head/wing/tail) is gated on its own box: the
+    // root box alone falsely rejects hits that land on a far-reaching part.
+    if let Some(idx) = dragon_part {
+        if let Some(pb) = server.entity_of(target).and_then(|e| match &e.data {
+            EntData::Dragon(d) => d.parts.get(idx as usize).copied(),
+            _ => None,
+        }) {
+            let feet = Vec3::new(pb.center.x, pb.center.y - f64::from(pb.height) / 2.0, pb.center.z);
+            dist_sqr = dist_sqr.min(aabb_distance_to_sqr(eye, feet, f64::from(pb.half_width), f64::from(pb.height)));
+        }
+    }
+    if dist_sqr > max_range * max_range {
         return;
     }
     // Invalid targets (`handleAttack` disconnects).
@@ -1733,12 +1745,12 @@ fn melee_hit_mob(server: &mut ServerState, player_id: i32, target: i32, att: &At
                 p.delta = Vec3::new(ax, ay, az);
             }
         }
-    }
-    if att.sprinting {
-        // `Player.attack` → `this.setSprinting(false)` (`Player`),
-        // which also drops the movement_speed modifier (`Player`
-        // is `LivingEntity.setSprinting`).
-        crate::health::set_sprinting(server, player_id, false);
+        if att.sprinting {
+            // `Player.attack` → `this.setSprinting(false)` (`Player`),
+            // which also drops the movement_speed modifier (`Player`
+            // is `LivingEntity.setSprinting`).
+            crate::health::set_sprinting(server, player_id, false);
+        }
     }
 
     // `doSweepAttack` (`Player`): every living entity in the box around the target takes
@@ -1834,7 +1846,7 @@ fn melee_hit_dragon(
     server: &mut ServerState,
     player_id: i32,
     target: i32,
-    _part: Option<u8>,
+    part: Option<u8>,
     att: &Attacker,
     _tgt_feet: Vec3,
 ) {
@@ -1930,7 +1942,7 @@ fn melee_hit_dragon(
     // `Player.attack` → `hurtOrSimulate` (`Player`): the visuals below run only when the dragon took the hit.
     let landed = attack.hit
         && attack.total_damage > 0.0
-        && server.hurt_dragon(target, None, &source, attack.total_damage, Some(player_id));
+        && server.hurt_dragon(target, part, &source, attack.total_damage, Some(player_id));
     if landed {
         // `attackVisualEffects` (`Player`): the crit or strong/weak sound and the crit animations come
         // BEFORE `itemAttackInteraction`, so a mace smash's sound follows them.
@@ -2213,6 +2225,28 @@ fn melee_hit_vehicle(server: &mut ServerState, player_id: i32, target: i32, att:
                 1.0,
                 1.0,
             );
+        }
+    }
+    // `Player.attack` knockback tail on a landed hit (`causeExtraKnockback`): the non-living branch
+    // pushes `(-sin*kb, 0.1, cos*kb)`, damps the attacker's horizontal motion by 0.6 and drops sprint.
+    let mut kb = att.knockback_attr;
+    if knockback_attack {
+        kb += 0.5;
+    }
+    if hurt && kb > 0.0 && server.entity_of(target).is_some() {
+        let rad = att.yaw * 0.017_453_292_f32;
+        let sin = f64::from(mc_rules::mth::sin(f64::from(rad)));
+        let cos = f64::from(mc_rules::mth::cos(f64::from(rad)));
+        if let Some(e) = server.entity_of_mut(target) {
+            e.vel = Vec3::new(e.vel.x - sin * f64::from(kb), e.vel.y + 0.1, e.vel.z + cos * f64::from(kb));
+        }
+        server.players_mut().tracker.mark_dirty(target);
+        if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+            p.delta.x *= 0.6;
+            p.delta.z *= 0.6;
+        }
+        if att.sprinting {
+            crate::health::set_sprinting(server, player_id, false);
         }
     }
 }

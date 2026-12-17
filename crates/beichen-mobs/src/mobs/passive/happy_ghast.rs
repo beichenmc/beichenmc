@@ -51,6 +51,7 @@ use mc_data::math::{BlockPos, Vec3};
 use beichen_player::entity::living::{MobData, MobVariant, SLOT_BODY};
 use beichen_player::entity::store::EntData;
 use beichen_gameplay_world::passengers;
+use crate::mobs::interact;
 
 /// `HappyGhast.MAX_PASSANGERS` (`HappyGhast`).
 const MAX_PASSENGERS: usize = 4;
@@ -457,7 +458,41 @@ pub fn travel_rodden(server: &mut beichen_state::ServerState, eid: i32) -> bool 
 /// `HappyGhast.mobInteract`: a harnessed adult mounts the player
 /// who is not sneaking.
 pub fn mob_interact(server: &mut beichen_state::ServerState, player_id: i32, eid: i32, hand: u8) -> bool {
-    let _ = hand;
+    // Sneaking skips the whole item/ride flow? No: vanilla equips/feeds first
+    // (`Mob.interact` → `HappyGhast.mobInteract` → `Animal.mobInteract`).
+    let held = interact::held_stack(server, player_id, hand);
+    if !held.is_empty() {
+        let state = server.entity_of(eid).and_then(|e| match &e.data {
+            EntData::Mob(mob) => Some((is_baby(mob), wearing_body_armour(mob), mob.living.dead || mob.living.health <= 0.0)),
+            _ => None,
+        });
+        if let Some((baby, harnessed, dead)) = state {
+            // Adult + empty body slot + `equippable` BODY item (a harness):
+            // `Equippable.equipOnTarget` consumes exactly one item.
+            if !baby
+                && !harnessed
+                && !dead
+                && beichen_menu::equippable_slot_of(&held) == Some(mc_protocol::item::EquipmentSlot::Body)
+                && beichen_menu::equippable_allows_entity(&held, "minecraft:happy_ghast")
+            {
+                let sound = beichen_menu::equippable_equip_sound(&held)
+                    .unwrap_or_else(|| "minecraft:entity.happy_ghast.equip".to_string());
+                if let Some(m) = interact::mob_mut(server, eid) {
+                    interact::equip_slot_one(m, SLOT_BODY, held);
+                }
+                crate::mobs::broadcast_mob_equipment(server, eid);
+                interact::use_player_item(server, player_id, hand);
+                interact::play_mob_sound_default(server, eid, &sound);
+                return true;
+            }
+            // A ghastling fed `#happy_ghast_food` (snowball) ages up.
+            if baby && is_food(held.item) {
+                if interact::feed_animal(server, player_id, eid, hand, Some("minecraft:entity.generic.eat")).is_some() {
+                    return true;
+                }
+            }
+        }
+    }
     let Some((harnessed, riders)) = server.entity_of(eid).and_then(|e| match &e.data {
         EntData::Mob(mob) => Some((wearing_body_armour(mob) && !is_baby(mob), e.passengers.len())),
         _ => None,

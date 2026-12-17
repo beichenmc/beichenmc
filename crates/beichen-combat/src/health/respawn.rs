@@ -716,6 +716,7 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         server.detach_player_from_level(eid);
     }
     let keep_inv = gamerules::get_bool(&server.core().gamerules, gamerules::rules::KEEP_INVENTORY);
+    let hardcore_spectate;
     let (pos, gamemode) = {
         server.mob_ai_players_changed();
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
@@ -827,19 +828,22 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         // `isHardcore` is checked only on the death arm of `handleClientCommand`
         // (`ServerGamePacketListenerImpl`) — the end-credits
         // return keeps the player's gamemode.
-        if hardcore && !keep_all_player_data {
-            if p.gamemode != beichen_player::GAMEMODE_SPECTATOR {
-                p.previous_gamemode = Some(p.gamemode);
-                p.gamemode = beichen_player::GAMEMODE_SPECTATOR;
-            }
-        }
+        // The switch itself goes through `ServerState::set_gamemode` after the
+        // respawn packets (player-info broadcast, hook, spectator edges); the
+        // Respawn packet below already carries the spectator mode.
+        hardcore_spectate = hardcore
+            && !keep_all_player_data
+            && p.gamemode != beichen_player::GAMEMODE_SPECTATOR;
         // `player.setServerLevel(level)` — the respawn player object is
         // created in the destination level (`PlayerList.respawn`).
         p.level = target_level;
         p.pos = pos;
         p.delta = Vec3::default();
         p.on_ground = false;
-        (pos, p.gamemode)
+        (
+            pos,
+            if hardcore_spectate { beichen_player::GAMEMODE_SPECTATOR } else { p.gamemode },
+        )
     };
     // Even same-level respawn removes the old player and appends the replacement
     // (`PlayerList`).
@@ -864,7 +868,11 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
                 dimension_type: server.level(target_level).dimension_type,
                 dimension: server.level(target_level).dimension.clone(),
                 game_type: wp::GameType(gamemode),
-                previous_game_type: p.previous_gamemode.map(wp::GameType),
+                previous_game_type: if hardcore_spectate {
+                    Some(p.gamemode).map(wp::GameType)
+                } else {
+                    p.previous_gamemode.map(wp::GameType)
+                },
                 is_flat: target_level == beichen_state::level::LevelId::OVERWORLD
                     && server.core().config.is_flat_world(),
                 // `ClientboundRespawnPacket`'s `CommonPlayerSpawnInfo` carries
@@ -990,6 +998,12 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         // `entity_status 24` as missing on ours.
         server.send_permission_level(eid);
         server.send_level_info(eid, target_level, yr, xr);
+    }
+    if hardcore_spectate {
+        // Hardcore death arm: full `changeGameModeForPlayer` path so other
+        // clients get `PlayerInfoUpdate(UpdateGameMode)`, the
+        // `on_gamemode_change` hook fires and the spectator edges run.
+        server.set_gamemode(eid, beichen_player::GAMEMODE_SPECTATOR);
     }
     // `TeleportTransition.missingRespawnBlock` → the
     // `NO_RESPAWN_BLOCK_AVAILABLE` game event (`ServerPlayer.teleport`,

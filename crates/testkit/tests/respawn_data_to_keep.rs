@@ -201,3 +201,38 @@ fn hardcore_end_credits_return_stays_in_survival() {
         "no hardcore spectator swap on the credits return",
     );
 }
+
+/// Hardcore death respawn goes through the full game-mode change: other clients
+/// receive `PlayerInfoUpdate(UpdateGameMode = Spectator)` for the respawned player.
+#[test]
+fn hardcore_death_respawn_broadcasts_spectator_game_mode() {
+    let (mut srv, mut c) = boot();
+    let mut obs = FakeClient::connect(&mut srv, "Obs");
+    obs.sync(&mut srv, 4);
+    srv.server.core.config.hardcore = true;
+    srv.cmd(&format!("kill {N}"));
+    c.sync(&mut srv, 2);
+    obs.sync(&mut srv, 2);
+    let uuid = srv.player(N).identity.uuid;
+
+    obs.clear_journal();
+    c.clear_journal();
+    c.respawn(&mut srv);
+    srv.tick_n(3);
+    obs.sync(&mut srv, 2);
+    let mode = obs
+        .all::<wp::PlayerInfoUpdate>()
+        .into_iter()
+        .flat_map(|p| p.entries)
+        .filter(|e| e.profile_id == uuid)
+        .filter_map(|e| e.game_mode)
+        .map(|g| g.0)
+        .next_back();
+    assert_eq!(
+        mode,
+        Some(beichen_player::GAMEMODE_SPECTATOR),
+        "observers must see the hardcore spectator switch in the tab list",
+    );
+    assert_eq!(srv.player(N).gamemode, beichen_player::GAMEMODE_SPECTATOR);
+    assert_eq!(srv.player(N).previous_gamemode, Some(beichen_player::GAMEMODE_SURVIVAL));
+}

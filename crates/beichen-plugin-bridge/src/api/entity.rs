@@ -94,6 +94,7 @@ impl Api<'_> {
                         // waiting cloud, so the flag is set as `serverTick` would
                         // (`tickCount >= waitTime`, `AreaEffectCloud`).
                         waiting: false,
+                        custom_particle: None,
                     },
                     pos,
                     Vec3::default(),

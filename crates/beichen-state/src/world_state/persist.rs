@@ -205,13 +205,30 @@ impl Level {
             self.persistence.raw.insert(pos, raw);
         }
         let mut added = 0;
-        for (e, team, riders) in live {
-            let count = 1 + beichen_player::entity::nbt::rider_tree_len(&riders);
-            let mut eids = (0..count).map(|_| {
+        for (mut e, team, riders) in live {
+            let root_eid = *next_eid;
+            *next_eid += 1;
+            // Reserve the 8 consecutive part EIDs (`dragon_eid + 1 ..= + 8`)
+            // immediately after the dragon's EID so subsequent entities in the
+            // same chunk cannot claim them before `dragon::tick` runs.
+            let dragon_parts =
+                if let beichen_player::entity::store::EntData::Dragon(dragon) = &mut e.data {
+                    let mut part_ids = [0i32; 8];
+                    for slot in part_ids.iter_mut() {
+                        *slot = *next_eid;
+                        *next_eid += 1;
+                    }
+                    dragon.part_ids = part_ids;
+                    Some(part_ids)
+                } else {
+                    None
+                };
+            let rider_count = beichen_player::entity::nbt::rider_tree_len(&riders);
+            let mut eids = std::iter::once(root_eid).chain((0..rider_count).map(|_| {
                 let eid = *next_eid;
                 *next_eid += 1;
                 eid
-            });
+            }));
             let before = self.entities.len();
             let inserted = add_loaded_tree(
                 &mut self.entities,
@@ -225,9 +242,13 @@ impl Level {
                 self.world_ticks.game_seed(),
                 team_joins,
                 is_player_uuid,
-            )
-            .is_some();
-            if inserted {
+            );
+            if let Some(eid) = inserted {
+                if let Some(part_ids) = dragon_parts {
+                    for part in part_ids {
+                        self.dragon_parts.insert(part, eid);
+                    }
+                }
                 added += self.entities.len() - before;
             }
         }
@@ -1363,6 +1384,82 @@ mod checkpoint_tests {
         let retried = level.retry_deferred_unloads_with_eids();
         assert_eq!(retried, vec![deferred_eid]);
         assert!(!level.persistence.deferred_unloads.contains_key(&deferred_pos));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dragon_chunk_reload_reserves_consecutive_part_eids_before_subsequent_entities() {
+        let (mut level, dir) = level("dragon-eids");
+        let pos = ChunkPos::new(0, 0);
+        let (cx, cz) = chunk_center(pos);
+        let mut tracker = EntityTracker::default();
+        let knobs = beichen_paper::Knobs::base(beichen_paper::KnobBase::Vanilla);
+        let mut next_eid = 100i32;
+        let mut team_joins = Vec::new();
+
+        let make_tag = |id: &str, u: [i32; 4]| {
+            let mut tag = Compound::new();
+            tag.put_str("id", id);
+            tag.insert("UUID", mc_nbt::Tag::IntArray(u.to_vec()));
+            tag.insert(
+                "Pos",
+                mc_nbt::Tag::List(mc_nbt::List::from_vec(vec![
+                    mc_nbt::Tag::Double(cx as f64),
+                    mc_nbt::Tag::Double(64.0),
+                    mc_nbt::Tag::Double(cz as f64),
+                ])),
+            );
+            tag
+        };
+
+        let payload = vec![
+            make_tag("minecraft:ender_dragon", [1, 2, 3, 4]),
+            make_tag("minecraft:enderman", [5, 6, 7, 8]),
+            make_tag("minecraft:end_crystal", [9, 10, 11, 12]),
+        ];
+
+        let added = level.instantiate_entity_chunk_with(
+            &mut tracker,
+            &mut next_eid,
+            &knobs,
+            pos,
+            payload,
+            &mut team_joins,
+            &|_| false,
+            &mut |store, _tracker, eids, _lid, loaded, _team, _riders, _knobs, _seed, _joins, _is_player| {
+                let eid = eids.next().unwrap();
+                let mut ent = item_entity(eid, loaded.pos.x, loaded.pos.z);
+                ent.uuid = loaded.uuid;
+                ent.kind = loaded.data.kind();
+                ent.data = loaded.data;
+                store.insert(ent);
+                Some(eid)
+            },
+        );
+        assert_eq!(added, 3);
+        assert_eq!(next_eid, 111, "dragon (1) + 8 parts + enderman (1) + crystal (1) = 11 eids");
+
+        let dragon_eid = 100;
+        let expected_parts = [101, 102, 103, 104, 105, 106, 107, 108];
+        let dragon = level.entities.get(dragon_eid).expect("dragon inserted at 100");
+        let beichen_player::entity::store::EntData::Dragon(d) = &dragon.data else {
+            panic!("expected dragon at eid 100");
+        };
+        assert_eq!(d.part_ids, expected_parts);
+        for part in expected_parts {
+            assert_eq!(
+                level.dragon_parts.get(&part),
+                Some(&dragon_eid),
+                "part {part} must be registered in level.dragon_parts"
+            );
+            assert!(
+                level.entities.get(part).is_none(),
+                "part eid {part} must not be claimed by another entity"
+            );
+        }
+        assert!(level.entities.get(109).is_some(), "enderman must get eid 109");
+        assert!(level.entities.get(110).is_some(), "end_crystal must get eid 110");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

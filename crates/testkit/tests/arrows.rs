@@ -584,3 +584,74 @@ fn an_infinity_bow_shot_leaves_a_creative_only_arrow() {
         .expect("the shot's arrow");
     assert_eq!(pickup, 2, "an Infinity shot's arrow is CREATIVE_ONLY");
 }
+
+/// Charge a bow held by `a` for 25 ticks (does not release).
+fn start_charge(srv: &mut TestServer, a: &mut FakeClient) {
+    srv.give(N, "bow", 1);
+    srv.give(N, "arrow", 8);
+    a.hold(srv, "bow");
+    a.sync(srv, 2);
+    a.use_item(srv, 0);
+    srv.tick_n(25);
+}
+
+/// `AbstractArrow.findHitEntities` -> `EndCrystal.hurtServer`: an arrow breaks an
+/// End Crystal (it used to fly straight through).
+#[test]
+fn an_arrow_destroys_an_end_crystal() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut a = FakeClient::connect(&mut srv, N);
+    a.sync(&mut srv, 8);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    a.sync(&mut srv, 6);
+    let crystal = srv.summon_plain("minecraft:end_crystal", 0.5, 201.0, 6.5);
+    a.sync(&mut srv, 4);
+    start_charge(&mut srv, &mut a);
+    a.look_at(&mut srv, mc_data::math::Vec3 { x: 0.5, y: 202.0, z: 6.5 });
+    a.sync(&mut srv, 2);
+    a.release_use(&mut srv);
+    a.barrier(&mut srv);
+    srv.tick_n(20);
+    assert!(
+        srv.server.level(beichen_server::level::LevelId::OVERWORLD).entities.get(crystal).is_none(),
+        "an arrow must destroy the end crystal"
+    );
+}
+
+/// An arrow hits and damages the Ender Dragon through its part boxes.
+#[test]
+fn an_arrow_damages_the_ender_dragon() {
+    use beichen_player::entity::store::EntData;
+    use beichen_server::level::LevelId;
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut a = FakeClient::connect(&mut srv, N);
+    a.sync(&mut srv, 8);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    a.sync(&mut srv, 6);
+    start_charge(&mut srv, &mut a);
+    let dragon = beichen_server::gameplay::mobs::dragon::spawn_dragon_at(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        mc_data::math::Vec3 { x: 0.5, y: 199.0, z: 12.5 },
+        false,
+        0.0,
+    )
+    .expect("dragon");
+    srv.tick_n(1);
+    let health = |srv: &TestServer| match &srv.server.level(LevelId::OVERWORLD).entities.get(dragon).unwrap().data {
+        EntData::Dragon(d) => d.health,
+        _ => unreachable!(),
+    };
+    let (body, h0) = match &srv.server.level(LevelId::OVERWORLD).entities.get(dragon).unwrap().data {
+        EntData::Dragon(d) => (d.parts[2].center, d.health),
+        _ => unreachable!(),
+    };
+    a.look_at(&mut srv, body);
+    a.sync(&mut srv, 1);
+    a.release_use(&mut srv);
+    a.barrier(&mut srv);
+    srv.tick_n(6);
+    assert!(health(&srv) < h0, "an arrow must damage the ender dragon ({h0} -> {})", health(&srv));
+}

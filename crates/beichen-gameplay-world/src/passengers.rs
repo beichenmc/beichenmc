@@ -654,6 +654,13 @@ pub fn can_add_passenger(server: &beichen_state::ServerState, vehicle: i32, pass
             let max = if matches!(mob.type_name(), "minecraft:camel" | "minecraft:camel_husk") { 3 } else { 1 };
             (v.passengers.len() as i32) < max && mob.age >= 0
         }
+        // `HappyGhast`: up to four riders while harnessed and grown up.
+        EntData::Mob(mob) if mob.type_name() == "minecraft:happy_ghast" => {
+            v.passengers.len() < 4
+                && passenger != vehicle
+                && mob.age >= 0
+                && !mob.living.equipment[beichen_player::entity::living::SLOT_BODY].is_empty()
+        }
         // `Entity.canAddPassenger` default: one seat.
         _ => v.passengers.is_empty() && passenger != vehicle,
     }
@@ -1037,10 +1044,24 @@ pub fn broadcast_set_passengers(server: &beichen_state::ServerState, vehicle: i3
     .encode(&mut body);
     let bytes = Bytes::from(body);
     send_entity_packet_to_trackers(server, vehicle, wp::SetPassengers::ID, bytes.clone(), false);
+    // Only reach `self_eid` directly for a player vehicle (players are not in
+    // `tracker.tracked`; their viewers are separate). Entity vehicles are
+    // covered by `send_entity_packet_to_trackers` for every client that tracks
+    // them; an untracked one would make the client log `Received passengers
+    // for unknown entity`, and the tracker pairing re-sends the list instead.
     if let Some(eid) = self_eid
         && let Some(p) = server.players().players.get(&eid)
     {
-        p.conn.send_shared(wp::SetPassengers::ID, bytes);
+        let is_viewer = server
+            .players()
+            .tracker
+            .tracked
+            .get(&vehicle)
+            .is_some_and(|tr| tr.seen_by.contains(&eid));
+        let player_vehicle = server.players().players.contains_key(&vehicle);
+        if player_vehicle && !is_viewer {
+            p.conn.send_shared(wp::SetPassengers::ID, bytes);
+        }
     }
 }
 

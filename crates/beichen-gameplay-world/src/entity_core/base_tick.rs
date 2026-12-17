@@ -697,6 +697,7 @@ pub(super) fn lingering_cloud_data(
         // `DATA_WAITING` starts false and `serverTick` sets it from
         // `tickCount < waitTime` on the first tick (`AreaEffectCloud`).
         waiting: false,
+        custom_particle: None,
     }
 }
 

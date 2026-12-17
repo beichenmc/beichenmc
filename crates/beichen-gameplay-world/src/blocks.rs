@@ -612,6 +612,12 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
             opened_container: false,
         });
     }
+    // `BaseFireBlock.playerWillDestroy`: fire and soul fire emit level event
+    // `1009` (`SOUND_EXTINGUISH_FIRE`) with a `null` source so every nearby
+    // player, including the breaker, hears the extinguish sound.
+    if state.is_in_tag("minecraft:fire") {
+        server.broadcast_level_event_at(level, 1009, pos, 0);
+    }
     // `ShulkerBoxBlock`: survival's explicit loot unpack names
     // the player; the creative `isEmpty()` check unpacks without a player.
     // Other containers unpack lazily in the block entity's removal hook.

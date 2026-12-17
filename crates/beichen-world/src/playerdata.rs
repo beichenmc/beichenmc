@@ -177,12 +177,28 @@ fn old_path_for(world_dir: &Path, uuid: &Uuid) -> PathBuf {
     world_dir.join("players/data").join(format!("{uuid}.dat_old"))
 }
 
-/// `PlayerDataStorage.load` — read `EnderItems` + `Inventory`. A missing file is a new player; a `.dat` that does not decode is
-/// copied aside to `<uuid>_corrupted_<stamp>.dat` (vanilla `backup`, `PlayerDataStorage`) and the load falls back to
-/// `<uuid>.dat_old` (`PlayerDataStorage`). A file that EXISTS but cannot be read (EIO, EMFILE, ...) is an `Err`:
-/// vanilla would start that player fresh, and the logout save would then replace the only copy with an empty player, so the
-/// caller refuses the join and leaves the file alone.
-pub fn load_player_data(world_dir: &Path, uuid: &Uuid) -> std::io::Result<PlayerData> {
+/// In-memory live player state captured on the tick thread when a disconnect
+/// save misses the playerdata read cache and is offloaded to the fs-writer.
+#[derive(Clone, Debug)]
+pub struct QuitOverlay {
+    pub ender_items: Vec<Slot>,
+    pub inventory: Vec<Slot>,
+    pub view: Compound,
+    pub clear_keys: &'static [&'static str],
+}
+
+fn apply_overlay(data: &mut PlayerData, overlay: &QuitOverlay) {
+    data.ender_items = overlay.ender_items.clone();
+    data.inventory = overlay.inventory.clone();
+    for key in overlay.clear_keys {
+        data.root.remove(key);
+    }
+    for (key, tag) in overlay.view.iter() {
+        data.root.insert(key, tag.clone());
+    }
+}
+
+fn load_player_data_base(world_dir: &Path, uuid: &Uuid) -> std::io::Result<PlayerData> {
     let path = path_for(world_dir, uuid);
     if let Some(queued) = WRITTEN
         .lock()
@@ -199,6 +215,26 @@ pub fn load_player_data(world_dir: &Path, uuid: &Uuid) -> std::io::Result<Player
         },
     };
     Ok(finish_load(root, &path))
+}
+
+/// `PlayerDataStorage.load` — read `EnderItems` + `Inventory`. A missing file is a new player; a `.dat` that does not decode is
+/// copied aside to `<uuid>_corrupted_<stamp>.dat` (vanilla `backup`, `PlayerDataStorage`) and the load falls back to
+/// `<uuid>.dat_old` (`PlayerDataStorage`). A file that EXISTS but cannot be read (EIO, EMFILE, ...) is an `Err`:
+/// vanilla would start that player fresh, and the logout save would then replace the only copy with an empty player, so the
+/// caller refuses the join and leaves the file alone.
+pub fn load_player_data(world_dir: &Path, uuid: &Uuid) -> std::io::Result<PlayerData> {
+    let path = path_for(world_dir, uuid);
+    let mut data = load_player_data_base(world_dir, uuid)?;
+    let pending = WRITTEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pending_quit
+        .get(&path)
+        .map(|(_, overlay)| overlay.clone());
+    if let Some(overlay) = pending {
+        apply_overlay(&mut data, &overlay);
+    }
+    Ok(data)
 }
 
 /// [`load_player_data`] for a reader that never writes the file back: a file that cannot be read answers an empty
@@ -241,7 +277,10 @@ pub fn cached_player_data(world_dir: &Path, uuid: &Uuid) -> CachedPlayerData {
     let path = path_for(world_dir, uuid);
     let queue_prime = {
         let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(data) = cache.get_cloned(&path) {
+        if let Some(mut data) = cache.get_cloned(&path) {
+            if let Some((_, overlay)) = cache.pending_quit.get(&path) {
+                apply_overlay(&mut data, overlay);
+            }
             return CachedPlayerData::Ready(data);
         }
         if cache.prime_failed.remove(&path) {
@@ -405,6 +444,11 @@ struct PlayerDataCache {
     /// full, an arbitrary entry is forgotten and that player simply re-primes
     /// on a later visit.
     prime_failed: rustc_hash::FxHashSet<PathBuf>,
+    /// Deferred quit overlays waiting for the fs-writer to load-merge-write
+    /// after a cache miss in `remove_player`. Consulted by `load_player_data`
+    /// and `cached_player_data` so a quick rejoin before the writer runs still
+    /// sees the latest quit snapshot.
+    pending_quit: rustc_hash::FxHashMap<PathBuf, (u64, QuitOverlay)>,
 }
 
 impl PlayerDataCache {
@@ -456,6 +500,7 @@ impl PlayerDataCache {
     }
 
     fn insert_in_flight(&mut self, path: PathBuf, seq: u64, data: PlayerData) {
+        self.pending_quit.remove(&path);
         self.prime_failed.remove(&path);
         self.recent_reads.remove(&path);
         self.in_flight.insert(path, (seq, data));
@@ -528,6 +573,75 @@ pub fn write_player_data(world_dir: &Path, uuid: &Uuid, data: &PlayerData) -> st
         state: AtomicU8::new(PENDING_OPEN),
     });
     Ok(())
+}
+
+/// Offload a disconnect save's load-merge-write to the fs-writer when the
+/// player's base file was not in `WRITTEN` (`cached_player_data` returned
+/// `Priming`). Registers `overlay` in `pending_quit` and bumps `SAVE_GENERATION`
+/// synchronously so a quick rejoin before the writer runs still observes the
+/// quit snapshot, and performs `encode` + `land` directly on the fs-writer
+/// thread so a single `fswriter::drain()` guarantees durability on shutdown.
+pub fn queue_deferred_quit_save(world_dir: &Path, uuid: &Uuid, name: &str, overlay: QuitOverlay) {
+    let path = path_for(world_dir, uuid);
+    let old = old_path_for(world_dir, uuid);
+    let seq = crate::fswriter::next_seq();
+    {
+        let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        cache.pending_quit.insert(path.clone(), (seq, overlay.clone()));
+        cache.prime_failed.remove(&path);
+    }
+    note_save(uuid);
+    let dir = world_dir.to_path_buf();
+    let uuid = *uuid;
+    let name = name.to_owned();
+    crate::fswriter::submit(move || {
+        match load_player_data_base(&dir, &uuid) {
+            Ok(mut data) => {
+                apply_overlay(&mut data, &overlay);
+                put_items(&mut data.root, &data.ender_items, &data.inventory);
+                let written = PlayerData {
+                    ender_items: data.ender_items,
+                    inventory: data.inventory,
+                    root: data.root,
+                };
+                {
+                    let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if !cache.pending_quit.get(&path).is_some_and(|(s, _)| *s == seq) {
+                        return;
+                    }
+                    cache.pending_quit.remove(&path);
+                    cache.insert_in_flight(path.clone(), seq, written.clone());
+                }
+                let pending = PendingPlayer {
+                    path,
+                    old,
+                    uuid,
+                    seq,
+                    root: written.root,
+                    _in_flight: InFlight::new(),
+                    state: AtomicU8::new(PENDING_OPEN),
+                };
+                match pending.encode() {
+                    Ok(bytes) => {
+                        if let Err(e) = pending.land(&bytes) {
+                            tracing::warn!("playerdata {uuid}: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("playerdata {uuid}: {e}");
+                        pending.retain_failed();
+                    }
+                }
+            }
+            Err(e) => {
+                let mut cache = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+                if cache.pending_quit.get(&path).is_some_and(|(s, _)| *s == seq) {
+                    cache.pending_quit.remove(&path);
+                }
+                tracing::error!("playerdata save skipped for {name}: the file cannot be read: {e}");
+            }
+        }
+    });
 }
 
 /// Settlement states of a [`PendingPlayer`]. Landing and discarding are the
@@ -1181,6 +1295,60 @@ mod tests {
         assert!(matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Priming));
         crate::fswriter::drain();
         assert!(matches!(cached_player_data(&dir, &uuid), CachedPlayerData::Ready(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_quit_save_visible_on_immediate_rejoin_and_lands_on_drain() {
+        let dir = std::env::temp_dir().join(format!("beichen-playerdata-defquit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let uuid = Uuid::from_u128(0xdd00_0006_0000_0000_0000_0000_0000_0006);
+        let path = path_for(&dir, &uuid);
+
+        let mut on_disk = Compound::new();
+        on_disk.insert("SomeModKey", Tag::Int(42));
+        on_disk.insert("StaleKey", Tag::Int(1));
+        on_disk.insert("Health", Tag::Float(5.0));
+        write_raw(&path, &on_disk);
+
+        let mut inv = vec![Slot(None); INV_SLOTS];
+        inv[0] = Slot(Some(ItemStack {
+            item: Item::from_name("minecraft:emerald").unwrap(),
+            count: 7,
+            patch: Default::default(),
+        }));
+        let mut view = Compound::new();
+        view.insert("Health", Tag::Float(18.5));
+
+        let gen_before = save_generation(&uuid);
+        queue_deferred_quit_save(
+            &dir,
+            &uuid,
+            "QuickRejoiner",
+            QuitOverlay {
+                ender_items: vec![Slot(None); ENDER_SLOTS],
+                inventory: inv,
+                view,
+                clear_keys: &["StaleKey"],
+            },
+        );
+        assert!(save_generation(&uuid) > gen_before, "save_generation must bump immediately");
+
+        // Fast rejoin before fswriter::drain() runs must observe the quit overlay.
+        let rejoined = load_player_data(&dir, &uuid).unwrap();
+        assert_eq!(rejoined.root.get_int("SomeModKey"), Some(42));
+        assert_eq!(rejoined.root.get_int("StaleKey"), None);
+        assert_eq!(rejoined.root.get_float("Health"), Some(18.5));
+        assert_eq!(
+            rejoined.inventory[0].0.as_ref().map(|s| (s.item.name(), s.count)),
+            Some(("minecraft:emerald", 7))
+        );
+
+        assert!(crate::fswriter::drain());
+        let (_, disk_root) = mc_nbt::read_gzip_named(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk_root.get_int("SomeModKey"), Some(42));
+        assert_eq!(disk_root.get_int("StaleKey"), None);
+        assert_eq!(disk_root.get_float("Health"), Some(18.5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

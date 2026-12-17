@@ -173,6 +173,136 @@ fn happy_ghast_mounts_with_a_harness() {
         "the player rides the harnessed happy ghast"
     );
 }
+
+/// Survival: right-clicking an unharnessed adult with a harness equips it
+/// (consuming one item), and a second right-click mounts the player.
+#[test]
+fn happy_ghast_equips_harness_then_mounts() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let out = srv.cmd("summon minecraft:happy_ghast 4.5 201.0 0.5 {Tags:[\"t\"],NoAI:1b}");
+    assert!(out.contains("Summoned"), "happy ghast summon: {out}");
+    let ghast = find(&srv, "minecraft:happy_ghast", "t");
+    srv.give(N, "white_harness", 2);
+    c.sync(&mut srv, 2);
+    c.hold(&mut srv, "white_harness");
+    c.interact_entity(&mut srv, ghast, 0);
+    {
+        let e = srv.server.entity_of(ghast).expect("happy ghast");
+        let EntData::Mob(m) = &e.data else { panic!("not a mob") };
+        assert!(
+            !m.living.equipment[beichen_player::entity::living::SLOT_BODY].is_empty(),
+            "the harness equipped into the body slot"
+        );
+    }
+    assert_eq!(srv.player(N).vehicle, None, "equipping does not mount");
+    c.sync(&mut srv, 2);
+    c.interact_entity(&mut srv, ghast, 0);
+    assert_eq!(srv.player(N).vehicle, Some(ghast), "second click mounts");
+    // Harnesses do not stack: exactly one of the two given remains.
+    let left: i32 = srv
+        .player(N)
+        .inventory
+        .slots
+        .iter()
+        .filter_map(|s| s.0.as_ref())
+        .filter(|s| s.item.name() == "minecraft:white_harness")
+        .map(|s| s.count as i32)
+        .sum();
+    assert_eq!(left, 1, "one harness consumed in survival");
+}
+
+/// Feeding a snowball to a ghastling ages it up.
+#[test]
+fn happy_ghast_baby_ages_up_on_snowball() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let out = srv.cmd("summon minecraft:happy_ghast 4.5 201.0 0.5 {Tags:[\"t\"],NoAI:1b,Age:-24000}");
+    assert!(out.contains("Summoned"), "ghastling summon: {out}");
+    let ghast = find(&srv, "minecraft:happy_ghast", "t");
+    srv.give(N, "snowball", 2);
+    c.sync(&mut srv, 2);
+    c.hold(&mut srv, "snowball");
+    let age = |srv: &TestServer| match &srv.server.entity_of(ghast).unwrap().data {
+        EntData::Mob(m) => m.age,
+        _ => panic!("not a mob"),
+    };
+    let before = age(&srv);
+    assert!(before < 0, "starts as a baby: {before}");
+    c.interact_entity(&mut srv, ghast, 0);
+    assert!(age(&srv) > before, "snowball aged the ghastling up: {} -> {}", before, age(&srv));
+    let held = srv.player(N).inventory.slots[36].0.clone();
+    assert_eq!(held.map(|s| s.count), Some(1), "one snowball consumed");
+}
+
+/// A harnessed happy ghast seats four players; a fifth is refused, and a
+/// client that does not track the ghast never gets a `SetPassengers` for it.
+#[test]
+fn happy_ghast_seats_four_riders_and_skips_untracked_clients() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+    let (mut srv, mut c) = boot();
+    let names = ["WaveD2", "WaveD3", "WaveD4", "WaveD5"];
+    let mut clients: Vec<FakeClient> = names
+        .iter()
+        .map(|n| {
+            let cl = FakeClient::connect(&mut srv, n);
+            srv.tp(n, 0.5, 201.0, 0.5);
+            srv.player_mut(n).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+            cl
+        })
+        .collect();
+    let out = srv.cmd(
+        "summon minecraft:happy_ghast 4.5 201.0 0.5 \
+         {Tags:[\"t\"],NoAI:1b,equipment:{body:{id:\"minecraft:white_harness\",count:1}}}",
+    );
+    assert!(out.contains("Summoned"), "happy ghast summon: {out}");
+    let ghast = find(&srv, "minecraft:happy_ghast", "t");
+    c.sync(&mut srv, 4);
+    for cl in clients.iter_mut() {
+        cl.sync(&mut srv, 4);
+    }
+    c.interact_entity(&mut srv, ghast, 0);
+    assert_eq!(srv.player(N).vehicle, Some(ghast), "first rider");
+    for (n, cl) in names.iter().zip(clients.iter_mut()).take(3) {
+        cl.interact_entity(&mut srv, ghast, 0);
+        let p = srv.player(n);
+        assert_eq!(
+            p.vehicle,
+            Some(ghast),
+            "{n} rides (shift={}, boarding={}, pos={:?}, ghast={:?})",
+            p.input_shift,
+            p.boarding_cooldown,
+            p.pos,
+            srv.server.entity_of(ghast).map(|e| (e.pos, e.passengers.clone()))
+        );
+    }
+    assert_eq!(srv.player(N).vehicle, Some(ghast));
+    assert_eq!(srv.server.entity_of(ghast).unwrap().passengers.len(), 4);
+    clients[3].interact_entity(&mut srv, ghast, 0);
+    assert_eq!(srv.player(names[3]).vehicle, None, "fifth rider refused");
+    assert_eq!(srv.server.entity_of(ghast).unwrap().passengers.len(), 4);
+
+    // A client that never tracked the ghast must not get its passenger list.
+    let rider = srv.player(N).eid;
+    let ghast_eid = ghast;
+    srv.server
+        .players
+        .tracker
+        .tracked
+        .get_mut(&ghast_eid)
+        .expect("ghast tracked")
+        .seen_by
+        .remove(&rider);
+    c.sync(&mut srv, 4);
+    c.clear_journal();
+    beichen_server::gameplay::passengers::broadcast_set_passengers(&srv.server, ghast, Some(rider));
+    c.pump(&mut srv);
+    assert!(
+        !c.saw::<wp::SetPassengers>(),
+        "no SetPassengers for a client that does not track the vehicle"
+    );
+}
+
 /// The giant is a 3.6x12 monster with 100 HP and 50 attack damage, no goals.
 #[test]
 fn giant_has_the_registry_box_and_attributes() {

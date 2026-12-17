@@ -524,6 +524,7 @@ fn samples() -> Vec<(String, NonPlayerEntity)> {
         duration_on_use: 0,
         victims: Vec::new(),
         waiting: false,
+        custom_particle: None,
     });
     add("tnt_minecart", EntData::MinecartTnt {
         cart: Box::new(crate::entity::vehicle::MinecartData::tnt()),

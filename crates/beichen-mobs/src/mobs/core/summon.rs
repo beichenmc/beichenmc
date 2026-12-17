@@ -426,8 +426,7 @@ pub fn summon_from_nbt(
     if entities::loaded_tree_has_live_uuid(&server.level(level).entities, &is_player_uuid, &loaded, &riders) {
         return Err(SummonError::DuplicateUuid);
     }
-    let count = 1 + beichen_player::entity::nbt::rider_tree_len(&riders);
-    let mut eids: Vec<i32> = (0..count).map(|_| server.alloc_eid()).collect();
+    let (mut eids, dragon_parts) = alloc_loaded_tree_eids(server, &mut loaded, &riders);
     let mut eids = eids.drain(..);
     let rng_base = server.rng_base();
     let mut joins = Vec::new();
@@ -446,6 +445,11 @@ pub fn summon_from_nbt(
         &|uuid| entities::online_player_uuid_in_level(&players_dom.player_uuid_index, &players_dom.players, level, uuid),
     )
     .ok_or(SummonError::DuplicateUuid)?;
+    if let Some(part_ids) = dragon_parts {
+        for part in part_ids {
+            worlds.levels[level.0 as usize].dragon_parts.insert(part, eid);
+        }
+    }
     // `Entity.load`'s `Team` key (`Entity`), for each entity of the tree.
     for (entry, team) in joins {
         beichen_state::scoreboard::join_loaded_entity(server.players_mut(), &entry, &team);
@@ -862,6 +866,7 @@ pub fn spawn_mob_inner(
         init_spawn_body(mob, feet, yaw, 0.0);
     }
     let eid = server.alloc_eid();
+    let dragon_parts = reserve_dragon_part_eids(server, &mut loaded);
     let rng_base = server.rng_base();
     let entry = loaded.uuid.to_string();
     let (core, worlds, players_dom, _) = server.state_split_mut();
@@ -875,6 +880,11 @@ pub fn spawn_mob_inner(
         beichen_state::level::knobs_of_level(&core.level_knobs, &core.knobs, level),
         rng_base,
     )?;
+    if let Some(part_ids) = dragon_parts {
+        for part in part_ids {
+            worlds.levels[level.0 as usize].dragon_parts.insert(part, eid);
+        }
+    }
     // `Entity.load`'s `Team` key (`Entity`).
     if let Some(team) = tag.get_str("Team") {
         beichen_state::scoreboard::join_loaded_entity(server.players_mut(), &entry, team);
@@ -1013,8 +1023,7 @@ pub fn spawn_entity_from_nbt(
         init_spawn_body(mob, spawn_feet, spawn_yaw, spawn_pitch);
     }
     let riders = beichen_player::entity::nbt::riders_from_nbt(nbt);
-    let count = 1 + beichen_player::entity::nbt::rider_tree_len(&riders);
-    let mut eids: Vec<i32> = (0..count).map(|_| server.alloc_eid()).collect();
+    let (mut eids, dragon_parts) = alloc_loaded_tree_eids(server, &mut loaded, &riders);
     let mut eids = eids.drain(..);
     let rng_base = server.rng_base();
     let mut joins = Vec::new();
@@ -1032,11 +1041,47 @@ pub fn spawn_entity_from_nbt(
         &mut joins,
         &|uuid| entities::online_player_uuid_in_level(&players_dom.player_uuid_index, &players_dom.players, level, uuid),
     )?;
+    if let Some(part_ids) = dragon_parts {
+        for part in part_ids {
+            worlds.levels[level.0 as usize].dragon_parts.insert(part, eid);
+        }
+    }
     // `Entity.load`'s `Team` key (`Entity`), for each entity of the tree.
     for (entry, team) in joins {
         beichen_state::scoreboard::join_loaded_entity(server.players_mut(), &entry, &team);
     }
     Some(eid)
+}
+
+fn reserve_dragon_part_eids(
+    server: &mut beichen_state::ServerState,
+    loaded: &mut beichen_player::entity::nbt::LoadedEntity,
+) -> Option<[i32; 8]> {
+    let EntData::Dragon(dragon) = &mut loaded.data else {
+        return None;
+    };
+    let mut part_ids = [0i32; 8];
+    for slot in part_ids.iter_mut() {
+        *slot = server.alloc_eid();
+    }
+    dragon.part_ids = part_ids;
+    Some(part_ids)
+}
+
+fn alloc_loaded_tree_eids(
+    server: &mut beichen_state::ServerState,
+    loaded: &mut beichen_player::entity::nbt::LoadedEntity,
+    riders: &[beichen_player::entity::nbt::RiderLoad],
+) -> (Vec<i32>, Option<[i32; 8]>) {
+    let root_eid = server.alloc_eid();
+    let dragon_parts = reserve_dragon_part_eids(server, loaded);
+    let rider_count = beichen_player::entity::nbt::rider_tree_len(riders);
+    let mut eids = Vec::with_capacity(1 + rider_count);
+    eids.push(root_eid);
+    for _ in 0..rider_count {
+        eids.push(server.alloc_eid());
+    }
+    (eids, dragon_parts)
 }
 
 #[cfg(test)]

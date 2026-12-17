@@ -2881,7 +2881,7 @@ fn handle_move_vehicle(
     // `vehicle.setOnGroundWithMovement(packet.onGround(), clientDeltaMovement)`
     // (`AbstractBoat.checkFallDamage` sets `lastYd`; ridden living mounts accumulate
     // `fall_distance` while airborne and trigger `cause_fall_damage_mob` on landing).
-    let (in_water, in_lava) = server
+    let (in_water, in_lava, below_water) = server
         .entity_of(vehicle)
         .map(|e| {
             let feet_block = mc_data::math::BlockPos::new(
@@ -2892,26 +2892,37 @@ fn handle_move_vehicle(
             let st = server.level(e.level).world.block_state(feet_block);
             let kind = beichen_world::fluid::FluidKind::of(st);
             let water = kind.is_some_and(|f| f.is_water());
+            let below_st = server.level(e.level).world.block_state(mc_data::math::BlockPos::new(
+                feet_block.x,
+                feet_block.y - 1,
+                feet_block.z,
+            ));
+            let below_water = beichen_gameplay_world::vehicle::is_water(below_st);
             let lava = kind.is_some_and(|f| f.is_lava())
-                || beichen_world::fluid::FluidKind::of(
-                    server
-                        .level(e.level)
-                        .world
-                        .block_state(mc_data::math::BlockPos::new(feet_block.x, feet_block.y - 1, feet_block.z)),
-                )
-                .is_some_and(|f| f.is_lava());
-            (water, lava)
+                || beichen_world::fluid::FluidKind::of(below_st)
+                    .is_some_and(|f| f.is_lava());
+            (water, lava, below_water)
         })
-        .unwrap_or((false, false));
+        .unwrap_or((false, false, false));
     let mut mob_landing: Option<(f64, mc_data::math::BlockPos, beichen_world::LevelId)> = None;
     if let Some(e) = server.entity_of_mut(vehicle) {
         e.on_ground = p.on_ground;
         match &mut e.data {
             crate::entity::store::EntData::Boat(boat) => {
-                if p.on_ground {
-                    e.fall_distance = 0.0;
-                }
+                // `AbstractBoat.checkFallDamage`: `lastYd` is always updated;
+                // ground/water reset and non-water-below descent only when not riding.
                 boat.last_yd = client_delta.y;
+                if e.vehicle.is_none() {
+                    if p.on_ground || in_water {
+                        e.fall_distance = 0.0;
+                    } else {
+                        e.fall_distance = mc_rules::fall::accumulate_fall_distance(
+                            e.fall_distance,
+                            client_delta.y,
+                            below_water,
+                        );
+                    }
+                }
             }
             crate::entity::store::EntData::Mob(mob) => {
                 let is_happy_ghast = mob.type_name() == "minecraft:happy_ghast";

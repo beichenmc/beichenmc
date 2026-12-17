@@ -1903,7 +1903,96 @@ impl Server {
         // `note_pump`): route/dispatch vs the batched guest flush below.
         // Three reads per tick (the route-end read chains into the batch
         // start below); the loop body itself is untimed here.
+        const SLOW_NET_EVENT_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(10);
+
+        #[derive(Clone, Copy)]
+        enum PumpEventKind {
+            Connected(ConnId),
+            Disconnected(ConnId),
+            Command,
+            Packet { conn: ConnId, id: i32 },
+            SpawnPrepare(ConnId),
+            Join(ConnId),
+            BedrockAuthInput(ConnId),
+            BedrockItemStackRequest(ConnId),
+            BedrockModalFormResponse(ConnId),
+            BedrockChunkRadius(ConnId),
+            BedrockSubChunkRequest(ConnId),
+            BedrockHotbarDrop(ConnId),
+            BedrockSignUpdate(ConnId),
+            BedrockLeaveVehicle(ConnId),
+            BedrockEmote(ConnId),
+            BedrockLecternUpdate(ConnId),
+        }
+
+        impl PumpEventKind {
+            fn of(ev: &NetEvent) -> Self {
+                match ev {
+                    NetEvent::Connected(c) => Self::Connected(*c),
+                    NetEvent::Disconnected(c) => Self::Disconnected(*c),
+                    NetEvent::Command { .. } => Self::Command,
+                    NetEvent::Packet { conn, id, .. } => Self::Packet { conn: *conn, id: *id },
+                    NetEvent::SpawnPrepare { conn, .. } => Self::SpawnPrepare(*conn),
+                    NetEvent::Join(join) => Self::Join(join.conn),
+                    NetEvent::BedrockAuthInput { conn, .. } => Self::BedrockAuthInput(*conn),
+                    NetEvent::BedrockItemStackRequest { conn, .. } => Self::BedrockItemStackRequest(*conn),
+                    NetEvent::BedrockModalFormResponse { conn, .. } => Self::BedrockModalFormResponse(*conn),
+                    NetEvent::BedrockChunkRadius { conn, .. } => Self::BedrockChunkRadius(*conn),
+                    NetEvent::BedrockSubChunkRequest { conn, .. } => Self::BedrockSubChunkRequest(*conn),
+                    NetEvent::BedrockHotbarDrop { conn, .. } => Self::BedrockHotbarDrop(*conn),
+                    NetEvent::BedrockSignUpdate { conn, .. } => Self::BedrockSignUpdate(*conn),
+                    NetEvent::BedrockLeaveVehicle { conn } => Self::BedrockLeaveVehicle(*conn),
+                    NetEvent::BedrockEmote { conn, .. } => Self::BedrockEmote(*conn),
+                    NetEvent::BedrockLecternUpdate { conn, .. } => Self::BedrockLecternUpdate(*conn),
+                }
+            }
+
+            fn name(self) -> &'static str {
+                match self {
+                    Self::Connected(_) => "Connected",
+                    Self::Disconnected(_) => "Disconnected",
+                    Self::Command => "Command",
+                    Self::Packet { .. } => "Packet",
+                    Self::SpawnPrepare(_) => "SpawnPrepare",
+                    Self::Join(_) => "Join",
+                    Self::BedrockAuthInput(_) => "BedrockAuthInput",
+                    Self::BedrockItemStackRequest(_) => "BedrockItemStackRequest",
+                    Self::BedrockModalFormResponse(_) => "BedrockModalFormResponse",
+                    Self::BedrockChunkRadius(_) => "BedrockChunkRadius",
+                    Self::BedrockSubChunkRequest(_) => "BedrockSubChunkRequest",
+                    Self::BedrockHotbarDrop(_) => "BedrockHotbarDrop",
+                    Self::BedrockSignUpdate(_) => "BedrockSignUpdate",
+                    Self::BedrockLeaveVehicle(_) => "BedrockLeaveVehicle",
+                    Self::BedrockEmote(_) => "BedrockEmote",
+                    Self::BedrockLecternUpdate(_) => "BedrockLecternUpdate",
+                }
+            }
+
+            fn conn(self) -> Option<ConnId> {
+                match self {
+                    Self::Connected(c)
+                    | Self::Disconnected(c)
+                    | Self::Packet { conn: c, .. }
+                    | Self::SpawnPrepare(c)
+                    | Self::Join(c)
+                    | Self::BedrockAuthInput(c)
+                    | Self::BedrockItemStackRequest(c)
+                    | Self::BedrockModalFormResponse(c)
+                    | Self::BedrockChunkRadius(c)
+                    | Self::BedrockSubChunkRequest(c)
+                    | Self::BedrockHotbarDrop(c)
+                    | Self::BedrockSignUpdate(c)
+                    | Self::BedrockLeaveVehicle(c)
+                    | Self::BedrockEmote(c)
+                    | Self::BedrockLecternUpdate(c) => Some(c),
+                    Self::Command => None,
+                }
+            }
+        }
+
         let pump_t0 = std::time::Instant::now();
+        let mut ev_t0 = pump_t0;
+        let mut saw_event = false;
         // No `collect()` into a temp Vec: `try_recv` yields owned events one
         // at a time and its borrow ends with the call, so dispatch (`&mut
         // self`) runs free inside the loop (walk-50 move packets arrive at
@@ -1916,6 +2005,7 @@ impl Server {
                     Err(_) => break,
                 },
             };
+            let ev_kind = PumpEventKind::of(&ev);
             match ev {
                 NetEvent::Connected(_) => {}
                 NetEvent::Disconnected(conn) => {
@@ -1998,8 +2088,57 @@ impl Server {
                     }
                 }
             }
+            saw_event = true;
+            let now = std::time::Instant::now();
+            let ev_dur = now.saturating_duration_since(ev_t0);
+            ev_t0 = now;
+            if ev_dur > SLOW_NET_EVENT_THRESHOLD {
+                let ms = ev_dur.as_secs_f64() * 1000.0;
+                match ev_kind {
+                    PumpEventKind::Packet { conn, id } => {
+                        let player = self
+                            .0
+                            .players
+                            .conn_eid
+                            .get(&conn)
+                            .and_then(|eid| self.0.players.players.get(eid))
+                            .map(|p| p.identity.name.as_str())
+                            .unwrap_or("<unknown>");
+                        tracing::warn!(
+                            variant = "Packet",
+                            packet_id = id,
+                            packet_hex = format_args!("0x{id:02x}"),
+                            conn,
+                            player,
+                            elapsed_ms = format_args!("{ms:.2}"),
+                            "slow NetEvent in pump_events"
+                        );
+                    }
+                    other => {
+                        let player = other.conn().and_then(|c| {
+                            self.0
+                                .players
+                                .conn_eid
+                                .get(&c)
+                                .and_then(|eid| self.0.players.players.get(eid))
+                                .map(|p| p.identity.name.as_str())
+                        });
+                        tracing::warn!(
+                            variant = other.name(),
+                            conn = ?other.conn(),
+                            player = player.unwrap_or("<none>"),
+                            elapsed_ms = format_args!("{ms:.2}"),
+                            "slow NetEvent in pump_events"
+                        );
+                    }
+                }
+            }
         }
-        let pump_route_dur = pump_t0.elapsed();
+        let pump_route_dur = if saw_event {
+            ev_t0.saturating_duration_since(pump_t0)
+        } else {
+            pump_t0.elapsed()
+        };
         let pump_route_ns = pump_route_dur.as_nanos() as u64;
         // Deliver batched `PlayerMove` / `ClientTickEnd` events to opting-in
         // `beichenmc:tick-batch@0.1.0` guests in one host->guest crossing.
@@ -3985,6 +4124,36 @@ impl Server {
         }
     }
 
+    /// Cache-first quit save for [`Self::remove_player`]: uses the fast
+    /// in-memory `save_player_data_cached` path whenever the player's base
+    /// file is cached, and on a cache miss (`Deferred`) offloads the base
+    /// read-merge-write to the fs-writer while keeping the overlay visible in
+    /// `pending_quit` for quick rejoins and shutdown drains.
+    fn save_player_data_on_quit(&self, eid: i32) {
+        if self.save_player_data_cached(eid) {
+            return;
+        }
+        let Some(p) = self.0.players.players.get(&eid) else { return };
+        if p.is_bot {
+            return;
+        }
+        if let Some(view) = self.player_save_root(eid) {
+            let dir = &self.overworld().world.dir;
+            beichen_world::playerdata::queue_deferred_quit_save(
+                dir,
+                &p.identity.uuid,
+                &p.identity.name,
+                beichen_world::playerdata::QuitOverlay {
+                    ender_items: p.ender_items.to_vec(),
+                    inventory: crate::pd_slots::inventory_to_pd(&p.inventory),
+                    view,
+                    clear_keys: Self::PLAYER_VIEW_KEYS,
+                },
+            );
+        }
+        self.save_player_stats_and_advancements_for(eid);
+    }
+
     /// Build a live player's merged `PlayerData` root compound in memory (using the
     /// in-process `WRITTEN` cache so no disk read occurs) and encode it to named NBT
     /// bytes for Tier 2 `memfd` handoff.
@@ -4185,7 +4354,7 @@ impl Server {
             if let Some(p) = self.0.players.players.get_mut(&eid) {
                 p.stats.award_on_leave();
             }
-            self.save_player_data(eid);
+            self.save_player_data_on_quit(eid);
         }
         self.unload_quitter_entities(eid);
         if let Some(p) = self.0.players.players.get_mut(&eid) {

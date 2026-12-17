@@ -1157,42 +1157,9 @@ fn breath_cloud(server: &mut beichen_state::ServerState, eid: i32, owner: Option
     // `setRadiusPerTick((7.0F - radius) / duration)`,
     // `setPotionDurationScale(0.25F)`,
     // `addEffect(new MobEffectInstance(INSTANT_DAMAGE, 1, 1))`.
-    // The custom particle is client-only synched data (`DATA_PARTICLE`,
-    // index 10) the port's cloud metadata does not carry, and the duration
-    // scale only scales cloud effect durations (the sole effect is
-    // instantaneous), so neither changes the server-side outcome.
-    let effects = match mc_rules::effects::MobEffect::from_name("instant_damage") {
-        Some(effect) => vec![mc_rules::effects::MobEffectInstance::with_details(
-            effect, 1, 1, false, true, true,
-        )],
-        // The effect registry always carries `instant_damage`; a missing
-        // entry means unparsed data — the cloud still spawns (a cloud without
-        // effects) rather than panicking mid-tick.
-        None => Vec::new(),
-    };
-    let radius = 3.0f32;
-    let duration = 600i32;
-    let cloud_data = EntData::AreaCloud {
-        effects,
-        radius,
-        duration,
-        // `Entity.tickCount` starts at 0; the port's cloud `age` mirrors it.
-        age: 0,
-        // `if (owner instanceof LivingEntity) cloud.setOwner((LivingEntity)owner)`
-        //  — the dragon.
-        owner,
-        // Vanilla defaults (`AreaEffectCloud`); `DragonFireball`
-        // overrides neither.
-        wait_time: mc_rules::consumables::cloud::WAIT_TIME,
-        // `DATA_WAITING` starts false; `serverTick` sets it to
-        // `tickCount < waitTime` on the first tick (`AreaEffectCloud`).
-        waiting: false,
-        reapplication_delay: mc_rules::consumables::cloud::REAPPLICATION_DELAY,
-        radius_on_use: 0.0,
-        radius_per_tick: (7.0 - radius) / duration as f32,
-        duration_on_use: 0,
-        victims: Vec::new(),
-    };
+    // `custom_particle` carries `DATA_PARTICLE` (index 10) as `minecraft:dragon_breath`
+    // (`Power(1.0)`) so clients render purple dragon breath instead of `entity_effect`.
+    let cloud_data = dragon_breath_cloud_data(owner);
     // `cloud.setPos(...)` — the cloud's FEET at the fireball's feet (or the
     // recentered victim's); the store keeps centers.
     let cloud_feet = recenter.unwrap_or(feet);
@@ -1215,5 +1182,66 @@ fn breath_cloud(server: &mut beichen_state::ServerState, eid: i32, owner: Option
     // `this.discard()`.
     if let Some(e) = server.entity_of_mut(eid) {
         e.removed = true;
+    }
+}
+
+/// Builds the `EntData::AreaCloud` payload for a dragon fireball's breath cloud.
+fn dragon_breath_cloud_data(owner: Option<i32>) -> EntData {
+    let effects = match mc_rules::effects::MobEffect::from_name("instant_damage") {
+        Some(effect) => vec![mc_rules::effects::MobEffectInstance::with_details(
+            effect, 1, 1, false, true, true,
+        )],
+        // The effect registry always carries `instant_damage`; a missing
+        // entry means unparsed data — the cloud still spawns (a cloud without
+        // effects) rather than panicking mid-tick.
+        None => Vec::new(),
+    };
+    let radius = 3.0f32;
+    let duration = 600i32;
+    EntData::AreaCloud {
+        effects,
+        radius,
+        duration,
+        age: 0,
+        owner,
+        wait_time: mc_rules::consumables::cloud::WAIT_TIME,
+        waiting: false,
+        reapplication_delay: mc_rules::consumables::cloud::REAPPLICATION_DELAY,
+        radius_on_use: 0.0,
+        radius_per_tick: (7.0 - radius) / duration as f32,
+        duration_on_use: 0,
+        victims: Vec::new(),
+        custom_particle: Some(Box::new(mc_protocol::metadata::ParticleOptions::named(
+            "minecraft:dragon_breath",
+            mc_protocol::metadata::ParticleData::Power(1.0),
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod dragon_breath_cloud_tests {
+    use super::dragon_breath_cloud_data;
+    use beichen_player::entity::store::EntData;
+    use mc_protocol::metadata::{ParticleData, ParticleOptions};
+
+    #[test]
+    fn breath_cloud_uses_dragon_breath_custom_particle() {
+        let cloud_data = dragon_breath_cloud_data(Some(42));
+        let expected = ParticleOptions::named("minecraft:dragon_breath", ParticleData::Power(1.0));
+        match cloud_data {
+            EntData::AreaCloud {
+                owner,
+                custom_particle,
+                radius,
+                duration,
+                ..
+            } => {
+                assert_eq!(owner, Some(42));
+                assert_eq!(radius, 3.0);
+                assert_eq!(duration, 600);
+                assert_eq!(custom_particle.as_deref(), Some(&expected));
+            }
+            _ => panic!("expected EntData::AreaCloud"),
+        }
     }
 }

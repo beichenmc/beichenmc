@@ -116,6 +116,8 @@ mod execute_if_block;
 mod eyeblossom_block;
 #[path = "../farmland_trample.rs"]
 mod farmland_trample;
+#[path = "../fire_extinguish_sound.rs"]
+mod fire_extinguish_sound;
 #[path = "../flower_block.rs"]
 mod flower_block;
 #[path = "../flower_pot_block.rs"]

@@ -542,6 +542,12 @@ pub enum EntData {
         /// which `serverTick` keeps equal to `tickCount < waitTime`
         /// . Not saved (it is derived from `Age`/`WaitTime`).
         waiting: bool,
+        /// Optional `DATA_PARTICLE` (10) override (e.g. `minecraft:dragon_breath`
+        /// with `ParticleData::Power(1.0)` for Ender Dragon breath clouds).
+        /// Boxed so `EntData` stays within its 112 B inline budget.
+        /// When `None`, `metadata()` emits `minecraft:entity_effect` tinted
+        /// from `effects` (standard lingering potion clouds).
+        custom_particle: Option<Box<mc_protocol::metadata::ParticleOptions>>,
     },
     /// `MinecartTNT` (`MinecartTNT`): the shared `AbstractMinecart`
     /// state plus the fuse, which is all the subclass adds. `cart` is what
@@ -1538,21 +1544,28 @@ impl NonPlayerEntity {
                 ));
                 out.push(EntityDataItem::new(10, EntityDataValue::Boolean(*shot_at_angle)));
             }
-            EntData::AreaCloud { radius, waiting, effects, .. } => {
+            EntData::AreaCloud { radius, waiting, effects, custom_particle, .. } => {
                 // `AreaEffectCloud`: RADIUS(8:float), WAITING(9:bool),
                 // PARTICLE(10:particle) (`AreaEffectCloud`).
-                // `updateParticle` (`AreaEffectCloud`) sets PARTICLE to the `entity_effect` particle tinted
+                // `updateParticle` (`AreaEffectCloud`) sets PARTICLE to `custom_particle` when set
+                // (e.g. `minecraft:dragon_breath` for dragon breath clouds), or `entity_effect` tinted
                 // with `ARGB.opaque(potionContents.getColor())`: the visible effects' colour (`PotionContents`),
-                // water when there are none. The cloud's effects are its potion's, so the tint follows them.
-                let colour = mc_rules::effects::color_optional(effects.iter()).unwrap_or(mc_rules::consumables::WATER_COLOR);
+                // water when there are none.
                 out.push(EntityDataItem::new(8, EntityDataValue::Float(*radius)));
                 out.push(EntityDataItem::new(9, EntityDataValue::Boolean(*waiting)));
+                let particle = match custom_particle {
+                    Some(particle) => (**particle).clone(),
+                    None => {
+                        let colour = mc_rules::effects::color_optional(effects.iter()).unwrap_or(mc_rules::consumables::WATER_COLOR);
+                        mc_protocol::metadata::ParticleOptions::named(
+                            "minecraft:entity_effect",
+                            mc_protocol::metadata::ParticleData::Color((colour as u32 | 0xFF00_0000) as i32),
+                        )
+                    }
+                };
                 out.push(EntityDataItem::new(
                     10,
-                    EntityDataValue::Particle(mc_protocol::metadata::ParticleOptions::named(
-                        "minecraft:entity_effect",
-                        mc_protocol::metadata::ParticleData::Color((colour as u32 | 0xFF00_0000) as i32),
-                    )),
+                    EntityDataValue::Particle(particle),
                 ));
             }
             EntData::MinecartTnt { cart, .. } => {
@@ -4111,5 +4124,71 @@ mod spatial_tile_compaction_tests {
         assert!(islands.update([(0, 0, 10), (15, 0, 10), (-100, 50, 10)].into_iter()));
         assert_eq!(islands.island_count(), 2);
         assert_eq!(islands.island_of_chunk(0, 0), islands.island_of_chunk(15, 0));
+    }
+
+    #[test]
+    fn area_cloud_custom_particle_overrides_entity_effect() {
+        let instant_damage = mc_rules::effects::MobEffect::from_name("instant_damage")
+            .expect("instant_damage registered");
+        let effects = vec![mc_rules::effects::MobEffectInstance::with_details(
+            instant_damage, 1, 1, false, true, true,
+        )];
+        let expected_dragon = mc_protocol::metadata::ParticleOptions::named(
+            "minecraft:dragon_breath",
+            mc_protocol::metadata::ParticleData::Power(1.0),
+        );
+        let dragon_cloud = EntData::AreaCloud {
+            effects: effects.clone(),
+            radius: 3.0,
+            duration: 600,
+            age: 0,
+            owner: None,
+            wait_time: 20,
+            reapplication_delay: 20,
+            radius_on_use: 0.0,
+            radius_per_tick: 0.0,
+            duration_on_use: 0,
+            victims: Vec::new(),
+            waiting: false,
+            custom_particle: Some(Box::new(expected_dragon.clone())),
+        };
+        let dragon_entity = NonPlayerEntity {
+            kind: EntityKind::AreaEffectCloud,
+            data: dragon_cloud,
+            ..test_item(1, 0.0, 0.0)
+        };
+        match dragon_entity.meta_value_at(10).expect("index 10 particle") {
+            mc_protocol::metadata::EntityDataValue::Particle(p) => assert_eq!(p, expected_dragon),
+            other => panic!("expected Particle metadata, got {other:?}"),
+        }
+
+        let potion_cloud = EntData::AreaCloud {
+            effects,
+            radius: 3.0,
+            duration: 600,
+            age: 0,
+            owner: None,
+            wait_time: 20,
+            reapplication_delay: 20,
+            radius_on_use: 0.0,
+            radius_per_tick: 0.0,
+            duration_on_use: 0,
+            victims: Vec::new(),
+            waiting: false,
+            custom_particle: None,
+        };
+        let potion_entity = NonPlayerEntity {
+            kind: EntityKind::AreaEffectCloud,
+            data: potion_cloud,
+            ..test_item(2, 0.0, 0.0)
+        };
+        let expected_potion_id = mc_data::registry::protocol_id("minecraft:particle_type", "minecraft:entity_effect").unwrap();
+        match potion_entity.meta_value_at(10).expect("index 10 particle") {
+            mc_protocol::metadata::EntityDataValue::Particle(p) => {
+                assert_eq!(p.particle_type, expected_potion_id);
+                assert!(matches!(p.data, mc_protocol::metadata::ParticleData::Color(_)));
+            }
+            other => panic!("expected Particle metadata, got {other:?}"),
+        }
     }
 }

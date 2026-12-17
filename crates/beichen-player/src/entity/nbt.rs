@@ -471,6 +471,7 @@ pub fn entity_from_nbt(tag: &Compound) -> EntityLoad {
             // `DATA_WAITING` is not saved; the first `serverTick` sets it from
             // `tickCount < waitTime` (`AreaEffectCloud`).
             waiting: false,
+            custom_particle: None,
         },
         // `Cushion.readAdditionalSaveData` (`Cushion`): `color`
         // (`DyeColor.CODEC`, an unknown name reads as the default WHITE) and
