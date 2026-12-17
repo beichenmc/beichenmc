@@ -847,24 +847,6 @@ pub fn complete_use(server: &mut beichen_state::ServerState, eid: i32) {
         let Some(s) = p.use_item_stack.clone() else { return };
         (s, p.use_item_hand, hand_slot(p, p.use_item_hand))
     };
-    // `ServerPlayer.completeUsingItem` (`ServerPlayer`) sends
-    // `ClientboundEntityEventPacket(this, 9)` over the player's OWN connection
-    // only (`connection.send`, not a tracker broadcast — vanilla
-    // `LivingEntity.completeUsingItem` sends no event 9 at all, and the
-    // nearby-players path never emits one). A tracker broadcast would leak
-    // the finisher's status byte to every viewer (e.g. attacker A finishing
-    // beef mid-duel completes victim V's concurrent golden-apple `consume()`
-    // the moment V's client relays that foreign entity-9). Send to self only.
-    // Mineflayer's `consume()` resolves on its own entity-status 9, so this
-    // ordering (event 9 BEFORE the consume applies) matches vanilla's
-    // `connection.send(9)`-then-`super.completeUsingItem` order.
-    if let Some(p) = server.players().players.get(&eid) {
-        use mc_protocol::packets::play_clientbound_world as wp;
-        p.conn.send(wp::EntityEvent::ID, &wp::EntityEvent {
-            entity_id: eid,
-            event_id: mc_data::entity_event::USE_ITEM_COMPLETE,
-        });
-    }
     let item_def = consumables_parse(&stack);
     let creative = server
         .players().players
@@ -894,6 +876,27 @@ pub fn complete_use(server: &mut beichen_state::ServerState, eid: i32) {
             }
             return;
         }
+    }
+
+    // `ServerPlayer.completeUsingItem` (`ServerPlayer`) sends
+    // `ClientboundEntityEventPacket(this, 9)` over the player's OWN connection
+    // only (`connection.send`, not a tracker broadcast — vanilla
+    // `LivingEntity.completeUsingItem` sends no event 9 at all, and the
+    // nearby-players path never emits one). A tracker broadcast would leak
+    // the finisher's status byte to every viewer (e.g. attacker A finishing
+    // beef mid-duel completes victim V's concurrent golden-apple `consume()`
+    // the moment V's client relays that foreign entity-9). Send to self only.
+    // It goes AFTER the `PlayerItemConsumeEvent` cancellation gate: a
+    // cancelled consume must not end the client's use animation. Mineflayer's
+    // `consume()` resolves on its own entity-status 9, so the ordering (event
+    // 9 BEFORE the consume applies) matches vanilla's
+    // `connection.send(9)`-then-`super.completeUsingItem` order.
+    if let Some(p) = server.players().players.get(&eid) {
+        use mc_protocol::packets::play_clientbound_world as wp;
+        p.conn.send(wp::EntityEvent::ID, &wp::EntityEvent {
+            entity_id: eid,
+            event_id: mc_data::entity_event::USE_ITEM_COMPLETE,
+        });
     }
 
     // `BrushItem` keeps `Item.finishUsingItem` (`Item`, returns the stack as it
@@ -1963,6 +1966,27 @@ fn write_bundle_contents(
 /// `BundleItem.toggleSelectedItem`.
 pub fn handle_select_bundle_item(server: &mut beichen_state::ServerState, player_id: i32, slot_id: i32, selected: i32) {
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
+    // Menu-local selection keys name one open menu's local slot (the key
+    // mixes the container identity), so a local entry left over from a closed
+    // menu can never be read again. Prune those before a fresh selection could
+    // collide with a recycled container id.
+    let current_local_keys: Vec<usize> = match p.open_menu.as_ref() {
+        Some(menu) => menu
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.backing, beichen_menu::Backing::Local(_)))
+            .filter_map(|(idx, _)| beichen_menu::click::bundle_key(menu, idx))
+            .collect(),
+        // Container 0's `InventoryMenu`: result + 2x2 craft grid are locals.
+        None => (0..5).map(beichen_menu::click::player_local_bundle_key).collect(),
+    };
+    p.inventory.bundle_selected.retain(|k, _| {
+        !beichen_menu::click::is_local_bundle_key(*k) || current_local_keys.contains(k)
+    });
+    p.inventory.bundle_pending.retain(|k, _| {
+        !beichen_menu::click::is_local_bundle_key(*k) || current_local_keys.contains(k)
+    });
     let (key, stack) = if slot_id < 0 {
         (
             beichen_menu::click::CARRIED_KEY,
@@ -1974,13 +1998,27 @@ pub fn handle_select_bundle_item(server: &mut beichen_state::ServerState, player
     } else {
         let idx = slot_id as usize;
         if let Some(menu) = p.open_menu.as_ref() {
-            match menu.slots.get(idx).map(|s| s.backing) {
-                Some(beichen_menu::Backing::Inv(flat)) => (
-                    flat,
-                    p.inventory.slots.get(flat).and_then(|s| s.0.clone()),
-                ),
-                Some(beichen_menu::Backing::Local(_)) | None => return,
-            }
+            let Some(key) = beichen_menu::click::bundle_key(menu, idx) else { return };
+            let stack = match menu.slots[idx].backing {
+                beichen_menu::Backing::Inv(flat) => {
+                    p.inventory.slots.get(flat).and_then(|s| s.0.clone())
+                }
+                beichen_menu::Backing::Local(local) => {
+                    menu.locals.get(local).and_then(|s| s.0.clone())
+                }
+            };
+            (key, stack)
+        } else if idx < 5 {
+            // Container 0's `InventoryMenu`: wire slots 0..5 are the result
+            // and 2x2 craft grid (`player_menu_with_grid` copies them from
+            // `craft_result`/`craft_grid` into the menu's locals).
+            let key = beichen_menu::click::player_local_bundle_key(idx);
+            let stack = if idx == 0 {
+                p.craft_result.0.clone()
+            } else {
+                p.craft_grid.get(idx - 1).and_then(|s| s.0.clone())
+            };
+            (key, stack)
         } else {
             (idx, p.inventory.slots.get(idx).and_then(|s| s.0.clone()))
         }
@@ -3159,11 +3197,14 @@ fn boat_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: 
     );
     // `!level.noCollision(boat, boat.getBoundingBox())` → FAIL. `Level.noCollision`
     // covers block shapes, then entity collisions (`getEntityCollisions(boat, box)`:
-    // `NO_SPECTATORS` + `boat.canCollideWith` = `canVehicleCollide`).
+    // `NO_SPECTATORS` + `boat.canCollideWith` = `canVehicleCollide`), and the world
+    // border's collision shape (`CollisionGetter.noBorderCollision`).
     {
         let world = &server.level(level).world;
         let getter = beichen_player::entity::store::PhysicsWorld { world };
-        if mc_physics::box_collides(box_, &getter, &[], None) {
+        if mc_physics::box_collides(box_, &getter, &[], None)
+            || mc_physics::collide::box_hits_border(box_, &getter)
+        {
             return false; // `InteractionResult.FAIL` (`BoatItem`): not consumed, no swing.
         }
     }

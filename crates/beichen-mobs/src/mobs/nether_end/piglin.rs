@@ -1063,7 +1063,14 @@ pub fn custom_server_ai_step(
     }
     if convert {
         // `AbstractPiglin.finishConversion` (`AbstractPiglin`):
-        // convert to a zombified piglin (keep equipment), then nausea 200.
+        // the conversion sound is played before converting, then the
+        // zombified piglin keeps the equipment and gets nausea 200. The
+        // server drains the actions in order, so the sound lands first.
+        actions.push(AiAction::MobSound {
+            name: "minecraft:entity.piglin.converted_to_zombified",
+            volume: 1.0,
+            pitch: 1.0,
+        });
         actions.push(AiAction::ConvertTo {
             name: "minecraft:zombified_piglin",
             keep_equipment: true,

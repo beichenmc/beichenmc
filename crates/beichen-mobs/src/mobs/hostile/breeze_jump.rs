@@ -364,9 +364,17 @@ fn can_start_slide(j: &BreezeJump, on_ground: bool, in_water: bool, navigation_d
     on_ground && !in_water && j.pose == BreezePose::Standing && navigation_done && j.cooldown == 0 && j.shoot == 0
 }
 
-/// `Slide.start` (`Slide`): a walk target `0.6` speed to the
-/// behind-the-target or middle-circle point (the inner-ring arm is not ported).
-fn start_slide(server: &mut beichen_state::ServerState, eid: i32, body: &mc_ai::PathMob, feet: Vec3, target: Target) {
+/// `Slide.start` (`Slide`): the `SLIDING` pose and a walk target `0.6`
+/// speed to the behind-the-target or middle-circle point (the inner-ring arm
+/// is not ported).
+fn start_slide(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    j: &mut BreezeJump,
+    body: &mc_ai::PathMob,
+    feet: Vec3,
+    target: Target,
+) {
     let point = {
         let Some(rng) = server.entity_random(eid) else { return };
         if rng.next_boolean() {
@@ -377,6 +385,7 @@ fn start_slide(server: &mut beichen_state::ServerState, eid: i32, body: &mc_ai::
     };
     let cell = BlockPos::new(point.x.floor() as i32, point.y.floor() as i32, point.z.floor() as i32);
     let goal = Vec3::new(cell.x as f64 + 0.5, cell.y as f64, cell.z as f64 + 0.5);
+    set_breeze_pose(server, eid, j, BreezePose::Sliding);
     goat::walk_to(server, eid, body, goal, SPEED_WHEN_SLIDING);
 }
 
@@ -428,32 +437,49 @@ pub fn tick(server: &mut beichen_state::ServerState, eid: i32) {
     j.shoot = (j.shoot - 1).max(0);
 
     let target = attack_target(server, eid);
-    match target {
-        // FIGHT needs ATTACK_TARGET present and WALK_TARGET absent.
-        Some(target) if navigation_done => {
-            if j.pose != BreezePose::Standing {
-                // `Behavior.tickOrStop`: `LongJump.canStillUse` = pose != STANDING
-                // and no JUMP_COOLDOWN.
-                if j.cooldown > 0 {
-                    stop_long_jump(server, eid, &mut j);
-                } else {
-                    tick_long_jump(server, eid, &mut j, &body, feet, on_ground, in_water, follow_range);
-                }
-            } else {
-                // `tryStart` in priority order: LongJump (2), then Slide (4).
-                // `LongJump`'s entry memories: `BREEZE_JUMP_COOLDOWN` and `BREEZE_SHOOT` must be absent (`LongJump`,
-                // the constructor's `Map.of`). The stale-target shortcut in `can_run_long_jump` runs only after this gate.
-                if j.cooldown == 0 && j.shoot == 0 && can_run_long_jump(server, eid, &mut j, level, feet, on_ground, in_water, target, follow_range) {
-                    start_long_jump(server, eid, &mut j, feet);
-                } else if can_start_slide(&j, on_ground, in_water, navigation_done) {
-                    start_slide(server, eid, &body, feet, target);
+    if j.pose == BreezePose::Sliding {
+        // `Slide` holds `Pose.SLIDING` while the walk is in progress
+        // (`Slide.canStillUse`: pose SLIDING && navigation not done) and
+        // returns to standing (or the shoot window's SHOOTING, via
+        // `set_breeze_pose`) when the path completes or the target is lost.
+        if navigation_done || target.is_none() {
+            if target.is_none() {
+                if let Some(e) = server.entity_of_mut(eid) {
+                    if let EntData::Mob(mob) = &mut e.data {
+                        mob.ai.navigation.stop();
+                    }
                 }
             }
+            set_breeze_pose(server, eid, &mut j, BreezePose::Standing);
         }
-        // The activity moved to IDLE (or no target): running jump behaviours stop.
-        _ => {
-            if j.pose != BreezePose::Standing {
-                stop_long_jump(server, eid, &mut j);
+    } else {
+        match target {
+            // FIGHT needs ATTACK_TARGET present and WALK_TARGET absent.
+            Some(target) if navigation_done => {
+                if j.pose != BreezePose::Standing {
+                    // `Behavior.tickOrStop`: `LongJump.canStillUse` = pose != STANDING
+                    // and no JUMP_COOLDOWN.
+                    if j.cooldown > 0 {
+                        stop_long_jump(server, eid, &mut j);
+                    } else {
+                        tick_long_jump(server, eid, &mut j, &body, feet, on_ground, in_water, follow_range);
+                    }
+                } else {
+                    // `tryStart` in priority order: LongJump (2), then Slide (4).
+                    // `LongJump`'s entry memories: `BREEZE_JUMP_COOLDOWN` and `BREEZE_SHOOT` must be absent (`LongJump`,
+                    // the constructor's `Map.of`). The stale-target shortcut in `can_run_long_jump` runs only after this gate.
+                    if j.cooldown == 0 && j.shoot == 0 && can_run_long_jump(server, eid, &mut j, level, feet, on_ground, in_water, target, follow_range) {
+                        start_long_jump(server, eid, &mut j, feet);
+                    } else if can_start_slide(&j, on_ground, in_water, navigation_done) {
+                        start_slide(server, eid, &mut j, &body, feet, target);
+                    }
+                }
+            }
+            // The activity moved to IDLE (or no target): running jump behaviours stop.
+            _ => {
+                if j.pose != BreezePose::Standing {
+                    stop_long_jump(server, eid, &mut j);
+                }
             }
         }
     }

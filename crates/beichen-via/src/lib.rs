@@ -2886,7 +2886,8 @@ mod security_tests {
         assert_eq!(out[0].0, maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::TeleportEntity).unwrap());
         assert_eq!(out[1].0, maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::RotateHead).unwrap());
 
-        // Equal head/body yaw needs no extra RotateHead.
+        // Equal head/body yaw still needs RotateHead from a 26.4 source: pre-26.4
+        // clients cannot consume the sync packet's yHeadRot field at all.
         let mut eps_same = Vec::new();
         write_varint(&mut eps_same, 42);
         write_varint(&mut eps_same, 0);
@@ -2898,7 +2899,11 @@ mod security_tests {
         30.0f32.encode(&mut eps_same);
         write_bool(&mut eps_same, true);
         let out_same = d263.translate_clientbound(Phase::Play, id_eps_264, &eps_same).unwrap();
-        assert_eq!(out_same.len(), 1, "equal body/head yaw must not emit RotateHead");
+        assert_eq!(out_same.len(), 2, "equal body/head yaw must still emit RotateHead for a 26.4 source");
+        assert_eq!(
+            out_same[1].0,
+            maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::RotateHead).unwrap()
+        );
 
         // Serverbound UseItem rotation participates in the tracked player look
         // used by older clients' relative teleports / synthesized teleport ACKs.
@@ -4167,7 +4172,8 @@ mod security_tests {
         for start_immediately in [true, false] {
             let body = build_stepped(start_immediately, 30.0, -70.0);
 
-            // 26.4 -> 26.3: EntityPositionSync (linear last step, no yHeadRot) + RotateHead.
+            // 26.4 -> 26.3: EntityPositionSync keeps the stepped path (without
+            // yHeadRot or start_immediately) and appends RotateHead.
             let mut d263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
             let out = d263
                 .translate_clientbound(Phase::Play, id_eps_264, &body)
@@ -4180,10 +4186,17 @@ mod security_tests {
             );
             let mut r = out[0].1.as_slice();
             assert_eq!(read_varint(&mut r).unwrap(), 42);
-            assert_eq!(read_varint(&mut r).unwrap(), 0, "flattened PositionPath::Linear");
-            assert_eq!(read_f64(&mut r).unwrap(), 3.5);
-            assert_eq!(read_f64(&mut r).unwrap(), 65.0);
-            assert_eq!(read_f64(&mut r).unwrap(), 4.5);
+            assert_eq!(read_varint(&mut r).unwrap(), 1, "preserved PositionPath::Stepped");
+            assert_eq!(read_varint(&mut r).unwrap(), 2, "both steps must survive");
+            for (x, y, z, tick) in [
+                (1.0f64, 64.0f64, -2.0f64, 0i32),
+                (3.5f64, 65.0f64, 4.5f64, 2i32),
+            ] {
+                assert_eq!(read_f64(&mut r).unwrap(), x);
+                assert_eq!(read_f64(&mut r).unwrap(), y);
+                assert_eq!(read_f64(&mut r).unwrap(), z);
+                assert_eq!(read_varint(&mut r).unwrap(), tick);
+            }
             assert_eq!(read_f32(&mut r).unwrap(), 30.0, "yaw must not be shifted");
             assert_eq!(read_f32(&mut r).unwrap(), 15.0, "pitch must not be shifted");
             assert!(read_bool(&mut r).unwrap(), "on_ground must not be shifted");
@@ -4275,7 +4288,14 @@ mod security_tests {
         let out = d121
             .translate_clientbound(Phase::Play, id_eps_264, &wrap)
             .unwrap();
-        assert_eq!(out.len(), 1, "equal body/head yaw emits no extra RotateHead");
+        assert_eq!(out.len(), 2, "26.4 equal body/head yaw still forces RotateHead for legacy clients");
+        assert_eq!(
+            out[1].0,
+            maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::RotateHead).unwrap()
+        );
+        let mut rh = out[1].1.as_slice();
+        assert_eq!(read_varint(&mut rh).unwrap(), 42);
+        assert_eq!(read_i8(&mut rh).unwrap(), -128);
         let mut r = out[0].1.as_slice();
         assert_eq!(read_varint(&mut r).unwrap(), 42);
         let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
@@ -4331,13 +4351,16 @@ mod security_tests {
         );
         let mut r = out[0].1.as_slice();
         assert_eq!(read_varint(&mut r).unwrap(), 7);
-        assert_eq!(read_varint(&mut r).unwrap(), 1, "linear properties: on_ground only");
-        assert_eq!(read_i16(&mut r).unwrap(), 150);
-        assert_eq!(read_i16(&mut r).unwrap(), -20);
-        assert_eq!(read_i16(&mut r).unwrap(), 0);
+        assert_eq!(read_varint(&mut r).unwrap(), 5, "26.3 preserves both stepped VecDelta entries");
+        for (ticks, xa, ya, za) in [(1i32, 100i16, -20i16, 10i16), (2, 50, 0, -10)] {
+            assert_eq!(read_varint(&mut r).unwrap(), ticks);
+            assert_eq!(read_i16(&mut r).unwrap(), xa);
+            assert_eq!(read_i16(&mut r).unwrap(), ya);
+            assert_eq!(read_i16(&mut r).unwrap(), za);
+        }
         assert_eq!(read_i8(&mut r).unwrap(), 64);
         assert_eq!(read_i8(&mut r).unwrap(), -64);
-        assert!(r.is_empty());
+        assert!(r.is_empty(), "26.3 VecDelta must not carry start_immediately");
     }
 
     /// 26.3 explorer maps -> filled_map, colored cushions/wool stairs/wool slabs

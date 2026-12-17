@@ -222,13 +222,6 @@ impl WorldBorderState {
         self.lerp_ticks_left as i64
     }
 
-    /// The border packets encode the lerp duration in milliseconds, while the simulation keeps
-    /// `lerp_ticks_left` in ticks: one tick is 50 ms. Saturate at the VarLong domain instead of
-    /// overflowing an extreme duration.
-    pub fn lerp_time_wire_ms(&self) -> i64 {
-        self.lerp_ticks_left.saturating_mul(50).min(i64::MAX as u64) as i64
-    }
-
     /// `WorldBorder.isWithinBounds(double, double, double)` (`WorldBorder`):
     /// `x >= minX - margin && x < maxX + margin && z >= minZ - margin && z < maxZ + margin`.
     pub fn is_within_margin(&self, x: f64, z: f64, margin: f64) -> bool {
@@ -388,7 +381,7 @@ impl WorldBorderState {
             new_center_z: self.center_z,
             old_size: self.size,
             new_size: self.lerp_target,
-            lerp_time: self.lerp_time_wire_ms(),
+            lerp_time: self.lerp_time(),
             new_absolute_max_size: self.absolute_max_size,
             warning_blocks: self.warn_blocks,
             warning_time: self.warn_ticks,
@@ -445,9 +438,9 @@ impl WorldBorderState {
     }
 
     /// `ClientboundSetBorderLerpSizePacket(border)`: the size now, the lerp target and the remaining
-    /// lerp time in the wire protocol's milliseconds.
+    /// lerp time in ticks on the 1.21.11+ wire protocol.
     pub fn lerp_packet(&self) -> cbui::SetBorderLerpSize {
-        cbui::SetBorderLerpSize { old_size: self.size, new_size: self.lerp_target, lerp_time: self.lerp_time_wire_ms() }
+        cbui::SetBorderLerpSize { old_size: self.size, new_size: self.lerp_target, lerp_time: self.lerp_time() }
     }
 
     /// `ClientboundSetBorderSizePacket(border)`.
@@ -475,15 +468,15 @@ impl WorldBorderState {
 mod tests {
     use super::WorldBorderState;
 
-    /// `WorldBorder.lerpSizeBetween` keeps its duration in ticks, but both border packets encode it
-    /// in milliseconds: 40 ticks are 2 seconds, and a 600-second shrink is 600,000 ms on the wire.
+    /// `WorldBorder.lerpSizeBetween` and the 1.21.11+ border packets both keep the lerp
+    /// duration in ticks; translation to milliseconds for older clients is a Via concern.
     #[test]
-    fn move_size_lerp_packet_reports_milliseconds() {
+    fn move_size_lerp_packet_reports_ticks() {
         let mut b = WorldBorderState { size: 100.0, lerp_target: 100.0, previous_size: 100.0, ..Default::default() };
         b.move_size(50.0, 40);
         let p = b.lerp_packet();
-        assert_eq!((p.old_size, p.new_size, p.lerp_time), (100.0, 50.0, 2_000));
-        assert_eq!(b.initialize_packet().lerp_time, 2_000);
+        assert_eq!((p.old_size, p.new_size, p.lerp_time), (100.0, 50.0, 40));
+        assert_eq!(b.initialize_packet().lerp_time, 40);
         assert_eq!(b.lerp_time(), 40, "the simulation itself stays in ticks");
         for _ in 0..40 {
             b.tick();
@@ -493,12 +486,9 @@ mod tests {
 
         let mut slow = WorldBorderState { size: 1_000.0, lerp_target: 1_000.0, previous_size: 1_000.0, ..Default::default() };
         slow.move_size(100.0, 12_000);
-        assert_eq!(slow.lerp_packet().lerp_time, 600_000);
-        assert_eq!(slow.initialize_packet().lerp_time, 600_000);
+        assert_eq!(slow.lerp_packet().lerp_time, 12_000);
+        assert_eq!(slow.initialize_packet().lerp_time, 12_000);
         assert_eq!(slow.lerp_time(), 12_000, "the simulation itself stays in ticks");
-
-        slow.move_size(500.0, u64::MAX);
-        assert_eq!(slow.lerp_packet().lerp_time, i64::MAX, "the wire conversion saturates");
     }
 
     /// Checked clamp edge: a border narrower than the epsilon margin inverts

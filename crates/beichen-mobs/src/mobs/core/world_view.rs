@@ -1949,6 +1949,10 @@ pub(crate) fn sync_mob_body(
     difficulty: AiDifficulty,
     raid: crate::raids::RaidSnapshot,
 ) {
+    // `Entity.xo`/`zo`: the previous tick's position feeds
+    // `BodyRotationControl`'s moving check (`pos - xo`/`pos - zo`).
+    state.xo = state.pos.x;
+    state.zo = state.pos.z;
     state.pos = feet;
     // `Slime.getSize()` and the magma-cube kind the cube goals read (`PathMob.slime_size`,
     // `slime_is_magma`); other mobs keep the defaults.
@@ -1962,7 +1966,9 @@ pub(crate) fn sync_mob_body(
     state.on_ground = e.on_ground;
     state.y_rot = e.y_rot;
     state.x_rot = e.x_rot;
-    state.y_body_rot = e.y_rot;
+    // `y_head_rot` and `y_body_rot` are persistent body state: `LookControl`
+    // turns the head and `BodyRotationControl` drives the body toward it.
+    // Re-seeding the body yaw from `e.y_rot` each tick wiped that progress.
     state.eid = e.eid;
     state.tick_count = e.tick_count;
     state.type_id = mob.type_id();

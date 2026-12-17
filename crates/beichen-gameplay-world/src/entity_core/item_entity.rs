@@ -621,9 +621,9 @@ pub fn try_item_player_pickup(server: &mut beichen_state::ServerState, eid: i32,
         };
         // The query box must cover a riding player's vehicle box, which reaches
         // past the player's own position by the widest rideable half-width
-        // (happy ghast 4.0 wide -> 2.0) plus the 1.0 pickup inflate; 4.0 has
-        // slack for the seat offset.
-        const PLAYER_TOUCH_QUERY_PAD: f64 = 4.0;
+        // (happy ghast 4.0 wide -> 2.0) plus the 1.0 pickup inflate and the
+        // opposite-seat offset (reach up to 4.475); 5.5 has slack for it.
+        const PLAYER_TOUCH_QUERY_PAD: f64 = 5.5;
         let picked_by = crate::host::find_nearby_player_position(
             server,
             level,

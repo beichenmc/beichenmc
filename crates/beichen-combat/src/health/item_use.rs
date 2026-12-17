@@ -136,6 +136,25 @@ pub fn start_using_item(server: &mut ServerState, eid: i32, hand: u8) -> bool {
         let dur = use_duration_ticks(&s);
         (s, dur)
     };
+    // `Consumable.startConsuming` (`Consumable`): a consumable whose
+    // `consume_seconds` rounds to zero ticks (`!consumesOverTime`) is consumed
+    // at once. Starting a use with `use_item_remaining = 0` would decrement
+    // to -1 on the first tick (`updateUsingItem` completes only at exactly 0)
+    // and never finish.
+    if beichen_state::entity_util::consumables_parse(&stack)
+        .consumable
+        .is_some_and(|c| !mc_rules::consumables::consumes_over_time(&c))
+    {
+        {
+            let Some(p) = server.players_mut().players.get_mut(&eid) else { return false };
+            p.use_item_stack = Some(stack);
+            p.use_item_hand = hand;
+            p.use_item_remaining = 0;
+            p.use_item_duration = 0;
+        }
+        crate::host::with_acting(server, eid, |server| server.complete_item_use(eid));
+        return true;
+    }
     {
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return false };
         // `LivingEntity.startUsingItem` (`LivingEntity`): a

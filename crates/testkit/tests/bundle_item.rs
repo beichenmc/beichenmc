@@ -13,7 +13,7 @@
 //!   bundle (`BundleItem`).
 
 use beichen_testkit::{FakeClient, TestServer};
-use mc_data::math::Vec3;
+use mc_data::math::{BlockPos, Vec3};
 use mc_protocol::item::{DataComponent, ItemStack};
 use mc_protocol::packets::play_serverbound::BundleItemSelected;
 use mc_protocol::{Encode, VarInt};
@@ -572,4 +572,151 @@ fn potion_swap_with_mismatching_claims_is_resynced() {
     c.assert_inventory_synced(&srv);
     assert_eq!(potion_of(&srv.player(N).inventory.slots[swift as usize].0).as_deref(), Some("minecraft:strength"));
     assert_eq!(potion_of(&srv.player(N).inventory.slots[strength as usize].0).as_deref(), Some("minecraft:swiftness"));
+}
+
+// ---------------------------------------------------------------------------
+// Bundle selection inside opened containers (`Backing::Local` slots)
+// ---------------------------------------------------------------------------
+
+fn place_chest(srv: &mut TestServer, pos: BlockPos) {
+    let out = srv.cmd(&format!(
+        "setblock {} {} {} minecraft:chest[facing=north,type=single,waterlogged=false]",
+        pos.x, pos.y, pos.z
+    ));
+    assert!(!out.contains("rror"), "setblock chest at {pos:?}: {out}");
+}
+
+/// Right-click the chest at `pos` with an empty hand, move the bundle at
+/// `bundle_flat` into the chest's first local slot, and leave the menu open.
+fn open_chest_with_bundle(srv: &mut TestServer, c: &mut FakeClient, pos: BlockPos, bundle_flat: i16) {
+    place_chest(srv, pos);
+    c.sync(srv, 4);
+    c.set_held(srv, 8); // empty hotbar slot, so the use opens the chest
+    c.sync(srv, 2);
+    c.place(srv, pos, 1);
+    c.sync(srv, 4);
+    assert_ne!(c.open_id, 0, "the chest window opens");
+    assert_eq!(c.open_items.len(), 27 + 36, "3x9 chest + 36 player slots");
+    // Player inventory wire slot of the bundle (`add_player_slots` starts at 27
+    // with flat 9): pick it up and place it into chest slot 0.
+    let wire = (27 + (bundle_flat as usize - 9)) as i16;
+    c.click_open(srv, wire);
+    assert_eq!(c.carried_name(), Some("minecraft:bundle"), "picked the bundle out of the inventory");
+    c.click_open(srv, 0);
+    assert!(c.carried_name().is_none(), "placed the bundle into the chest");
+    assert_eq!(c.open_slot_name(0), Some("minecraft:bundle"), "chest slot 0 holds the bundle");
+}
+
+/// The chest-local selection path end to end: scroll index 1 inside the open
+/// chest (wire slot 0, `Backing::Local`), then the extraction gesture's
+/// deselect (`-1`) plus right-click ejects the dirt (index 1), not the stone.
+#[test]
+fn chest_bundle_extraction_takes_the_scrolled_entry() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let bundle = give_three_entry_bundle(&mut srv, &mut c);
+    open_chest_with_bundle(&mut srv, &mut c, BlockPos::new(2, 201, 0), bundle);
+
+    select_bundle(&c, 0, 1);
+    c.barrier(&mut srv);
+    let local_key = {
+        let p = srv.player(N);
+        let menu = p.open_menu.as_ref().expect("chest menu open");
+        let key = beichen_menu::click::bundle_key(menu, 0).expect("a local slot has a key");
+        assert_eq!(p.inventory.bundle_selected.get(&key).copied(), Some(1), "the selection keyed the chest-local slot");
+        key
+    };
+
+    // The extraction gesture: the deselect (-1) immediately followed by the
+    // right-click that takes the selected entry.
+    select_bundle(&c, 0, -1);
+    c.click_raw_open_single(&mut srv, 0);
+    let carried = cursor(&srv).expect("the extracted entry rides the cursor");
+    assert_eq!(carried.item.name(), "minecraft:dirt", "index 1 from the chest bundle, not stone");
+    assert_eq!(carried.count, 5);
+    let left = {
+        let p = srv.player(N);
+        let menu = p.open_menu.as_ref().expect("chest menu still open");
+        assert!(p.inventory.bundle_selected.get(&local_key).is_none(), "the extraction cleared the local selection");
+        contents_of(&menu.locals[0].0)
+    };
+    assert_eq!(
+        left,
+        vec![("minecraft:stone".to_string(), 5), ("minecraft:sand".to_string(), 5)],
+        "the dirt entry left the chest bundle"
+    );
+}
+
+/// A selection remembered for one chest's local slot must not leak into a
+/// different chest: both chests are stocked first, then chest A selects index
+/// 1 and is closed; chest B's immediate extraction (no intervening click)
+/// still takes its first entry (stone).
+#[test]
+fn chest_bundle_selection_does_not_leak_to_another_chest() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    // Two distinct bundles, each carrying [stone×5, dirt×5, sand×5].
+    srv.give(N, "bundle", 1);
+    c.sync(&mut srv, 4);
+    let a_flat = c.wait_inv_slot(&mut srv, "bundle");
+    srv.give(N, "bundle", 1);
+    c.sync(&mut srv, 4);
+    let b_flat = (5..46)
+        .find(|&f| {
+            f as i16 != a_flat
+                && srv.player(N).inventory.slots[f]
+                    .0
+                    .as_ref()
+                    .is_some_and(|s| s.item.name() == "minecraft:bundle")
+        })
+        .expect("the second bundle landed in another slot") as i16;
+    for flat in [a_flat, b_flat] {
+        srv.set_bundle_contents(N, flat as usize, &[("minecraft:stone", 5), ("minecraft:dirt", 5), ("minecraft:sand", 5)]);
+    }
+    c.sync(&mut srv, 2);
+    let pos_a = BlockPos::new(2, 201, 0);
+    let pos_b = BlockPos::new(4, 201, 0);
+
+    // Stock chest A.
+    open_chest_with_bundle(&mut srv, &mut c, pos_a, a_flat);
+    c.close_menu(&mut srv);
+    c.sync(&mut srv, 2);
+    // Stock chest B.
+    open_chest_with_bundle(&mut srv, &mut c, pos_b, b_flat);
+    c.close_menu(&mut srv);
+    c.sync(&mut srv, 2);
+
+    // Reopen chest A and scroll to index 1, then close it.
+    c.set_held(&mut srv, 8);
+    c.place(&mut srv, pos_a, 1);
+    c.sync(&mut srv, 4);
+    assert_ne!(c.open_id, 0, "chest A reopens");
+    select_bundle(&c, 0, 1);
+    c.barrier(&mut srv);
+    let key_a = {
+        let p = srv.player(N);
+        let menu = p.open_menu.as_ref().expect("chest A open");
+        let key = beichen_menu::click::bundle_key(menu, 0).expect("local key");
+        assert_eq!(p.inventory.bundle_selected.get(&key).copied(), Some(1));
+        key
+    };
+    c.close_menu(&mut srv);
+    c.sync(&mut srv, 2);
+
+    // Open chest B and extract immediately: B's bundle still starts at index 0.
+    c.set_held(&mut srv, 8);
+    c.place(&mut srv, pos_b, 1);
+    c.sync(&mut srv, 4);
+    assert_ne!(c.open_id, 0, "chest B reopens");
+    c.click_raw_open_single(&mut srv, 0);
+    let carried = cursor(&srv).expect("the extracted entry rides the cursor");
+    assert_eq!(
+        carried.item.name(),
+        "minecraft:stone",
+        "chest B takes its first entry (index 0), not chest A's selection"
+    );
+    assert!(
+        srv.player(N).inventory.bundle_selected.get(&key_a).is_none(),
+        "chest A's stale local key is pruned"
+    );
 }

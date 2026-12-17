@@ -529,6 +529,7 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                                     | "minecraft:llama"
                                     | "minecraft:trader_llama"
                                     | "minecraft:camel"
+                                    | "minecraft:camel_husk"
                                 ) {
                                     // `AbstractHorse.openCustomInventoryScreen` (`AbstractHorse`):
                                     // only a TAMED mount opens its menu (`&& this.isTamed()`).

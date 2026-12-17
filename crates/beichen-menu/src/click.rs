@@ -182,6 +182,22 @@ fn bundle_positions(menu: &Menu, inv: &Inventory) -> rustc_hash::FxHashMap<usize
             out.insert(flat, stack.clone());
         }
     }
+    // Menu-local slots (chest/shulker/barrel contents, crafting grids, mount
+    // storage): keyed like [`bundle_key`] so a bundle moving between a local
+    // slot and the inventory carries its selection along, and stale local keys
+    // from a closed menu are cleaned as stale.
+    for slot in &menu.slots {
+        if let Backing::Local(local) = slot.backing {
+            if let Some(stack) = menu
+                .locals
+                .get(local)
+                .and_then(|s| s.0.as_ref())
+                .filter(|s| crate::bundle::contents_of(s).is_some())
+            {
+                out.insert(local_bundle_key(menu, local), stack.clone());
+            }
+        }
+    }
     if let Some(carried) = menu.carried.0.as_ref().filter(|s| crate::bundle::contents_of(s).is_some()) {
         out.insert(CARRIED_KEY, carried.clone());
     }
@@ -602,17 +618,94 @@ fn do_click(ctx: &mut MenuCtx, menu: &mut Menu, slot_index: i32, button: i32, co
 /// `BundleContents` object, which for the cursor is not a slot.
 pub const CARRIED_KEY: usize = usize::MAX;
 
+/// Top bit tag of a menu-local bundle-selection key (flat inventory slots are
+/// `0..46`; [`CARRIED_KEY`] is `usize::MAX`). A local key names one
+/// [`Backing::Local`] slot of one open menu, so selections never leak between
+/// containers.
+const LOCAL_KEY_TAG: usize = 1 << (usize::BITS - 1);
+
+/// Selection key for a menu-local (`Backing::Local`) bundle slot: a mix of the
+/// open menu's container identity (`id` + kind/position/entity) and the local
+/// slot index, tagged with [`LOCAL_KEY_TAG`]. Including the identity keeps a
+/// closed menu's selection from leaking into another container (or into a
+/// later open that recycles the container id).
+pub fn local_bundle_key(menu: &Menu, local_index: usize) -> usize {
+    local_bundle_key_parts(menu.id, &menu.kind, local_index)
+}
+
+/// [`local_bundle_key`] for the container-0 player inventory menu
+/// (`MenuKind::Player`, id 0), rebuilt per click, whose menu-local slots are
+/// the 2x2 craft grid.
+pub fn player_local_bundle_key(local_index: usize) -> usize {
+    local_bundle_key_parts(0, &crate::MenuKind::Player, local_index)
+}
+
+fn local_bundle_key_parts(container_id: i32, kind: &crate::MenuKind, local_index: usize) -> usize {
+    use std::hash::{Hash, Hasher};
+    use crate::MenuKind;
+    let mut h = rustc_hash::FxHasher::default();
+    container_id.hash(&mut h);
+    std::mem::discriminant(kind).hash(&mut h);
+    match kind {
+        MenuKind::Crafting { pos }
+        | MenuKind::Enchant { pos }
+        | MenuKind::Anvil { pos }
+        | MenuKind::Smithing { pos }
+        | MenuKind::Grindstone { pos }
+        | MenuKind::Brewing { pos }
+        | MenuKind::Furnace { pos, .. }
+        | MenuKind::Shulker { pos }
+        | MenuKind::EnderChest { pos }
+        | MenuKind::Stonecutter { pos }
+        | MenuKind::Loom { pos }
+        | MenuKind::Cartography { pos }
+        | MenuKind::Beacon { pos }
+        | MenuKind::Lectern { pos }
+        | MenuKind::Hopper { pos }
+        | MenuKind::Dispenser { pos }
+        | MenuKind::Crafter { pos } => pos.hash(&mut h),
+        MenuKind::Chest { pos, pos2, rows } => {
+            pos.hash(&mut h);
+            pos2.hash(&mut h);
+            rows.hash(&mut h);
+        }
+        MenuKind::EntityChest { entity, rows } => {
+            entity.hash(&mut h);
+            rows.hash(&mut h);
+        }
+        MenuKind::EntityHopper { entity } | MenuKind::Merchant { entity_id: entity } => entity.hash(&mut h),
+        MenuKind::MountInventory { entity, mount_type } => {
+            entity.hash(&mut h);
+            mount_type.hash(&mut h);
+        }
+        MenuKind::TeamInventory { team, rows } => {
+            team.hash(&mut h);
+            rows.hash(&mut h);
+        }
+        MenuKind::Gui { rows } | MenuKind::FreeGui { rows } => rows.hash(&mut h),
+        MenuKind::Player => {}
+    }
+    local_index.hash(&mut h);
+    let key = (h.finish() as usize) | LOCAL_KEY_TAG;
+    if key == CARRIED_KEY { key ^ 0x5555_5555 } else { key }
+}
+
+/// Whether `key` names a menu-local (`Backing::Local`) bundle slot rather
+/// than a flat inventory slot or [`CARRIED_KEY`].
+pub fn is_local_bundle_key(key: usize) -> bool {
+    key != CARRIED_KEY && key & LOCAL_KEY_TAG != 0
+}
+
 /// Selection key for a menu slot: the flat inventory slot for inv-backed
-/// slots (`container-0` and every menu's player slots), the cursor key for
-/// the carried stack. Menu-local slots (chest copies, craft grids) get `None`:
-/// their selection has nowhere to live between two clicks because the port
-/// snapshots their contents into the menu (`Menu.locals`) instead of keeping
-/// the block entity's `BundleContents` object alive, so the selection resets —
-/// documented divergence, vanilla keeps it on the stack's server object.
-fn bundle_key(menu: &Menu, index: usize) -> Option<usize> {
+/// slots (`container-0` and every menu's player slots), a [`local_bundle_key`]
+/// for menu-local slots (chest/shulker/barrel copies, crafting grids, mount
+/// storage), and [`CARRIED_KEY`] for the cursor. Vanilla keeps the selection
+/// on the `BundleContents` object itself; the port keeps it per slot, with
+/// local keys carrying the menu identity.
+pub fn bundle_key(menu: &Menu, index: usize) -> Option<usize> {
     match menu.slots.get(index)?.backing {
         Backing::Inv(i) => Some(i),
-        Backing::Local(_) => None,
+        Backing::Local(local) => Some(local_bundle_key(menu, local)),
     }
 }
 
@@ -1328,6 +1421,107 @@ mod bundle_click_tests {
         }
         assert!(inv.slots[9].0.is_none(), "the bundle was thrown");
         assert!(inv.bundle_selected.get(&9).is_none(), "no stale selection key survives the throw");
+    }
+
+    /// A bundle in a menu-local slot (chest) uses the same selection map,
+    /// keyed by the menu's container identity + local index: the scrolled
+    /// entry leaves the chest slot, not the first one.
+    #[test]
+    fn local_slot_bundle_selection_extracts_the_scrolled_entry() {
+        let world = temp_world("local-chest");
+        let mut inv = Inventory::default();
+        let pos = mc_data::math::BlockPos::new(2, 201, 0);
+        let mut menu = crate::menus::chest_menu(pos, None, 7, 3, vec![three_entry_bundle()]);
+        let key = local_bundle_key(&menu, 0);
+        assert!(is_local_bundle_key(key), "local keys are tagged");
+        assert_ne!(key, CARRIED_KEY, "a local key is not the carried key");
+        inv.bundle_selected.insert(key, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 0, 1, input::PICKUP);
+        }
+        let carried = menu.carried.0.clone().expect("extracted entry on the cursor");
+        assert_eq!(carried.item.name(), "minecraft:dirt", "index 1 from the chest-local bundle");
+        assert_eq!(carried.count, 4);
+        let left =
+            crate::bundle::contents_of(&menu.locals[0].0.clone().expect("bundle")).expect("contents");
+        assert_eq!(left.len(), 2, "the dirt entry left the bundle: {left:?}");
+        assert!(inv.bundle_selected.get(&key).is_none(), "extraction clears the local selection");
+    }
+
+    /// A selection remembered for one chest's local slot never applies to a
+    /// different chest (even at the same local index): the keys differ and the
+    /// stale entry is pruned by the next click.
+    #[test]
+    fn local_bundle_selection_does_not_leak_to_another_container() {
+        let world = temp_world("local-leak");
+        let mut inv = Inventory::default();
+        let menu_a = crate::menus::chest_menu(
+            mc_data::math::BlockPos::new(2, 201, 0),
+            None,
+            7,
+            3,
+            vec![three_entry_bundle()],
+        );
+        let key_a = local_bundle_key(&menu_a, 0);
+        inv.bundle_selected.insert(key_a, 1);
+        let mut menu_b = crate::menus::chest_menu(
+            mc_data::math::BlockPos::new(4, 201, 0),
+            None,
+            8,
+            3,
+            vec![three_entry_bundle()],
+        );
+        let key_b = local_bundle_key(&menu_b, 0);
+        assert_ne!(key_a, key_b, "different containers get different local keys");
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu_b, 0, 1, input::PICKUP);
+        }
+        let carried = menu_b.carried.0.clone().expect("extracted entry on the cursor");
+        assert_eq!(
+            carried.item.name(),
+            "minecraft:stone",
+            "chest B extracts its first entry, not chest A's selection"
+        );
+        assert!(inv.bundle_selected.get(&key_a).is_none(), "the stale local key from chest A is pruned");
+    }
+
+    /// Moving a bundle out of a chest-local slot into the player inventory
+    /// migrates its selection from the local key to the flat slot key.
+    #[test]
+    fn moving_a_bundle_out_of_a_chest_migrates_its_selection() {
+        let world = temp_world("local-move");
+        let mut inv = Inventory::default();
+        let mut menu = crate::menus::chest_menu(
+            mc_data::math::BlockPos::new(2, 201, 0),
+            None,
+            7,
+            3,
+            vec![three_entry_bundle()],
+        );
+        let key = local_bundle_key(&menu, 0);
+        inv.bundle_selected.insert(key, 2);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            // QUICK_MOVE from the chest slot into the player inventory.
+            clicked(&mut ctx, &mut menu, 0, 0, input::QUICK_MOVE);
+        }
+        assert!(menu.locals[0].0.is_none(), "the chest slot emptied");
+        let moved_flat = (0..46)
+            .find(|&f| {
+                inv.slots[f]
+                    .0
+                    .as_ref()
+                    .is_some_and(|s| s.item.name() == "minecraft:bundle")
+            })
+            .expect("the bundle quick-moved into the player inventory");
+        assert!(inv.bundle_selected.get(&key).is_none(), "the local key migrated away");
+        assert_eq!(
+            inv.bundle_selected.get(&moved_flat).copied(),
+            Some(2),
+            "the selection followed the bundle into flat slot {moved_flat}"
+        );
     }
 }
 

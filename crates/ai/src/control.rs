@@ -227,6 +227,9 @@ impl Controls {
         }
         self.look_control.tick(mob, nav_done);
         self.jump_control.tick(mob);
+        // `Mob.tick` → `bodyRotationControl.clientTick()`: runs after the AI
+        // step's look control so the persistent body yaw follows the head.
+        self.body_control.tick(mob, false);
     }
 
     /// The move control the goals should steer — the vanilla
@@ -597,6 +600,13 @@ pub struct BodyRotationControl {
 }
 
 impl BodyRotationControl {
+    /// `BodyRotationControl.tick` — `BodyRotationControl`: the per-tick entry
+    /// point `Controls::tick` calls. `mob_ai_step` skips dying mobs before the
+    /// controls run, which is where vanilla's `mob.isAlive()` gate lives.
+    pub fn tick(&mut self, mob: &mut PathMob, carrying_mob_passenger: bool) {
+        self.client_tick(mob, carrying_mob_passenger);
+    }
+
     /// `BodyRotationControl.clientTick` — `BodyRotationControl`.
     pub fn client_tick(&mut self, mob: &mut PathMob, carrying_mob_passenger: bool) {
         let xd = mob.pos.x - mob.xo;

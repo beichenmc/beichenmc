@@ -166,6 +166,20 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
             // tick and 4 recovery ticks; `Pose.SHOOTING` covers the window.
             charge = SHOOT_DURATION_TICKS;
             sync_shoot_pose(server, eid, true);
+            // `Shoot.start`: `breeze.playSound(BREEZE_INHALE, 1.0F, 1.0F)`.
+            if server.entity_of(eid).is_some_and(|e| !e.silent) {
+                let level = server.entity_level(eid);
+                let feet = server.entity_of(eid).map(|e| e.feet_pos()).unwrap_or_default();
+                broadcast_sound(
+                    server,
+                    level,
+                    "minecraft:entity.breeze.inhale",
+                    feet,
+                    SoundSource::Hostile,
+                    1.0,
+                    1.0,
+                );
+            }
             charge -= 1;
         }
     } else {
@@ -229,7 +243,13 @@ pub fn attack_target(server: &beichen_state::ServerState, eid: i32) -> Option<At
     // (distance², eye point of the target, the target)
     let mut candidates: Vec<(f64, Vec3, AttackTarget)> = Vec::new();
     for p in server.players().players.values() {
-        if p.dead || p.level != level || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+        if p.dead
+            || p.level != level
+            || matches!(
+                p.gamemode,
+                beichen_player::GAMEMODE_SPECTATOR | beichen_player::GAMEMODE_CREATIVE
+            )
+        {
             continue;
         }
         let d = dist_sqr(p.pos, feet);

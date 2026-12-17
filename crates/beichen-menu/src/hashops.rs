@@ -70,50 +70,56 @@ fn hash(v: &H) -> u32 {
 }
 
 /// Serialize `v` in HashOps framing into `out` (used inside maps/lists —
-/// sub-hashes append their raw `asBytes()`, i.e. the 4-byte big-endian CRC).
+/// Guava primitive writes and 32-bit `HashCode.asBytes()` child hashes are
+/// both little-endian).
 fn write_hashed(v: &H, out: &mut Vec<u8>) {
     match v {
         H::Byte(x) => {
             out.push(TAG_BYTE);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Short(x) => {
             out.push(TAG_SHORT);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Int(x) => {
             out.push(TAG_INT);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Long(x) => {
             out.push(TAG_LONG);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Float(x) => {
             out.push(TAG_FLOAT);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Double(x) => {
             out.push(TAG_DOUBLE);
-            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&x.to_le_bytes());
         }
         H::Str(s) => {
             out.push(TAG_STRING);
-            out.extend_from_slice(&(s.chars().count() as i32).to_be_bytes());
+            // Java `String.length()` counts UTF-16 code units, matching the
+            // little-endian UTF-16 payload below (`HashOps.putString`).
+            let utf16_len = s.encode_utf16().count() as i32;
+            out.extend_from_slice(&utf16_len.to_le_bytes());
             for u in s.encode_utf16() {
-                out.extend_from_slice(&u.to_be_bytes());
+                out.extend_from_slice(&u.to_le_bytes());
             }
         }
         H::Bool(b) => {
-            // Constants: `{13,0}`/`{13,1}` hashed whole.
-            let bytes = if *b { [TAG_BOOLEAN, 1] } else { [TAG_BOOLEAN, 0] };
-            out.extend_from_slice(&crc32c(&bytes).to_be_bytes());
-            return;
+            // `HashOps.createBoolean` hashes `{TAG_BOOLEAN, 0|1}` as one
+            // value: `hash`/`hash_value` (or a parent list/map through
+            // `hash`) runs the single CRC-32C pass. Hashing here too would
+            // double-hash every boolean component.
+            out.push(TAG_BOOLEAN);
+            out.push(u8::from(*b));
         }
         H::List(items) => {
             out.push(TAG_LIST_START);
             for i in items {
-                out.extend_from_slice(&hash(i).to_be_bytes());
+                out.extend_from_slice(&hash(i).to_le_bytes());
             }
             out.push(TAG_LIST_END);
         }
@@ -126,8 +132,8 @@ fn write_hashed(v: &H, out: &mut Vec<u8>) {
                 .collect();
             hashed.sort_by(|a, b| (a.0 as u64).cmp(&(b.0 as u64)).then((a.1 as u64).cmp(&(b.1 as u64))));
             for (k, v) in hashed {
-                out.extend_from_slice(&k.to_be_bytes());
-                out.extend_from_slice(&v.to_be_bytes());
+                out.extend_from_slice(&k.to_le_bytes());
+                out.extend_from_slice(&v.to_le_bytes());
             }
             out.push(TAG_MAP_END);
         }
@@ -139,14 +145,14 @@ fn write_hashed(v: &H, out: &mut Vec<u8>) {
         H::IntArray(a) => {
             out.push(TAG_INT_ARRAY_START);
             for i in a {
-                out.extend_from_slice(&i.to_be_bytes());
+                out.extend_from_slice(&i.to_le_bytes());
             }
             out.push(TAG_INT_ARRAY_END);
         }
         H::LongArray(a) => {
             out.push(TAG_LONG_ARRAY_START);
             for i in a {
-                out.extend_from_slice(&i.to_be_bytes());
+                out.extend_from_slice(&i.to_le_bytes());
             }
             out.push(TAG_LONG_ARRAY_END);
         }
@@ -585,6 +591,84 @@ mod tests {
         assert!(!crate::same_item_same_components(&a, &b), "swiftness == strength?");
         assert!(!crate::stacks_match(&a, &b), "swiftness matches strength?");
         assert!(crate::same_item_same_components(&a, &a.clone()));
+    }
+
+    /// `HashOps.createBoolean` emits `crc32c([TAG_BOOLEAN, 0|1])` directly
+    /// (one CRC-32C pass). A second pass over the 4-byte value would desync
+    /// every slot swap of a stack carrying a boolean component (potions,
+    /// food, ...). The expected values are the Castagnoli CRC-32C constants.
+    #[test]
+    fn boolean_hashes_are_single_pass_crc32c_constants() {
+        assert_eq!(hash(&H::Bool(false)), 0x315d_4dc1);
+        assert_eq!(hash(&H::Bool(true)), 0xc336_cec2);
+        assert_eq!(hash_value(&H::Bool(false)), 0x315d_4dc1_u32 as i32);
+        assert_eq!(hash_value(&H::Bool(true)), 0xc336_cec2_u32 as i32);
+        assert_eq!(hash(&H::Bool(false)), crc32c(&[TAG_BOOLEAN, 0]));
+        assert_eq!(hash(&H::Bool(true)), crc32c(&[TAG_BOOLEAN, 1]));
+
+        // Guava little-endian primitive/string golden vectors (shared with beichen-via).
+        assert_eq!(hash_value(&H::Int(42)), 0x1E13_2948u32 as i32);
+        assert_eq!(hash_value(&H::Map(Vec::new())), 0xC574_B4C8u32 as i32);
+        assert_eq!(
+            hash_value(&H::Str("minecraft:swiftness".to_string())),
+            0xBCA8_2B14u32 as i32
+        );
+
+        // Inside a list each element is the same single-pass hash (4 bytes LE).
+        let mut want = vec![TAG_LIST_START];
+        want.extend_from_slice(&0xc336_cec2_u32.to_le_bytes());
+        want.extend_from_slice(&0x315d_4dc1_u32.to_le_bytes());
+        want.push(TAG_LIST_END);
+        assert_eq!(
+            hash_value(&H::List(vec![H::Bool(true), H::Bool(false)])),
+            crc32c(&want) as i32
+        );
+    }
+
+    /// Golden potion with `custom_effects` carrying `ambient`,
+    /// `show_particles` and `show_icon`: each boolean leaf is the single-pass
+    /// CRC-32C above and child hashes are little-endian, matching vanilla Guava
+    /// `HashOps.CRC32C_INSTANCE` and `beichen-via`.
+    #[test]
+    fn potion_with_custom_effects_hashes_its_boolean_fields_single_pass() {
+        use mc_protocol::item::{MobEffectInstance, PotionContents};
+        let pc = |ambient: bool| {
+            DataComponent::PotionContents(PotionContents {
+                potion: mc_data::registry::protocol_id("minecraft:potion", "minecraft:swiftness"),
+                custom_color: None,
+                custom_effects: vec![MobEffectInstance {
+                    effect: mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:speed").unwrap(),
+                    amplifier: 1,
+                    duration: 200,
+                    ambient,
+                    show_particles: false,
+                    show_icon: true,
+                    hidden_effect: None,
+                }],
+                custom_name: None,
+            })
+        };
+        let expected_true = H::Map(vec![
+            ("potion".to_string(), H::Str("minecraft:swiftness".to_string())),
+            (
+                "custom_effects".to_string(),
+                H::List(vec![H::Map(vec![
+                    ("id".to_string(), H::Str("minecraft:speed".to_string())),
+                    ("amplifier".to_string(), H::Int(1)),
+                    ("duration".to_string(), H::Int(200)),
+                    ("ambient".to_string(), H::Bool(true)),
+                    ("show_particles".to_string(), H::Bool(false)),
+                    ("show_icon".to_string(), H::Bool(true)),
+                ])]),
+            ),
+        ]);
+        let h_true = hash_value(&expected_true);
+        assert_eq!(hash_component(id("potion_contents"), &pc(true)), Some(h_true));
+        assert_ne!(
+            hash_component(id("potion_contents"), &pc(false)),
+            Some(h_true),
+            "the ambient boolean must change the component hash"
+        );
     }
 
     /// Round 3: a `Codec.BOOL`-looking key inside a raw-NBT component (`custom_data`) is user data and stays a byte.

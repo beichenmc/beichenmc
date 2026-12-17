@@ -19,6 +19,7 @@
 
 use beichen_testkit::{FakeClient, TestServer};
 use mc_data::math::Vec3;
+use mc_protocol::packets::play_clientbound_world as wp;
 use mc_protocol::packets::play_serverbound as sb;
 
 /// A survival player on the platform.
@@ -280,4 +281,103 @@ fn a_one_tick_fire_graze_never_ignites_but_sustained_contact_does() {
         "sustained contact ignites once the immunity window closes, got {}",
         srv.player("Grazing").fire_ticks
     );
+}
+
+/// Powder snow is scanned over the whole player box (`PowderSnowBlock.entityInside`
+/// runs for every block the box overlaps), not only the feet/above-feet centre
+/// columns: a box whose side alone clips the cell registers as in powder snow.
+#[test]
+fn powder_snow_touching_the_edge_of_the_hitbox_freezes() {
+    const NAME: &str = "EdgeSnow1216";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    // Powder snow at x 7..8, y 201..202, z 8..9. A player at x = 8.2 has box
+    // x 7.9..8.5: only the western 0.1 clips the cell (feet block is x = 8).
+    srv.cmd("setblock 7 201 8 minecraft:powder_snow");
+    let _c = joined(&mut srv, NAME);
+    srv.player_mut(NAME).pos = Vec3::new(8.2, 201.0, 8.5);
+    srv.tick_n(2);
+    assert!(
+        srv.player(NAME).ticks_frozen > 0,
+        "side overlap with powder snow must register as inside powder snow, ticks_frozen={}",
+        srv.player(NAME).ticks_frozen
+    );
+}
+
+/// Landing on powder snow from >= 7 blocks plays `PowderSnowBlock.fallOn`'s
+/// big fall sound and deals no damage: `last_fall_distance` must survive
+/// `tick_env`'s inside-block pass so `tick_fall` observes the banked landing.
+#[test]
+fn landing_on_powder_snow_plays_the_fall_sound() {
+    const NAME: &str = "SnowFall1216";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    // Powder snow at (8,201,8); once fallDistance > 2.5 its collision shape is
+    // the 0.9-high box with its top at 201.9 (`PowderSnowBlock`).
+    srv.cmd("setblock 8 201 8 minecraft:powder_snow");
+    let mut c = joined(&mut srv, NAME);
+    srv.tp(NAME, 8.5, 211.9, 8.5);
+    c.pos = Vec3::new(8.5, 211.9, 8.5);
+    c.sync(&mut srv, 8);
+    c.clear_journal();
+    // Free-fall like `tests/fall.rs`: gravity 0.08, drag 0.98 per tick, land
+    // on the powder snow collision top at y = 201.9.
+    const LAND_Y: f64 = 201.9;
+    let mut vy = 0.0_f64;
+    let mut y = 211.9_f64;
+    while y > LAND_Y {
+        vy = (vy - 0.08) * 0.98;
+        let next = y + vy;
+        let (y_next, ground) = if next <= LAND_Y { (LAND_Y, true) } else { (next, false) };
+        c.send(
+            sb::MovePlayerPos::ID,
+            &sb::MovePlayerPos {
+                x: 8.5,
+                y: y_next,
+                z: 8.5,
+                on_ground: ground,
+                horizontal_collision: false,
+            },
+        );
+        c.send(sb::ClientTickEnd::ID, &sb::ClientTickEnd);
+        srv.tick();
+        c.pump(&mut srv);
+        y = y_next;
+    }
+    c.pos = Vec3::new(8.5, LAND_Y, 8.5);
+    c.sync(&mut srv, 4);
+    let sounds: Vec<mc_protocol::item::SoundEvent> = c
+        .all::<wp::Sound>()
+        .into_iter()
+        .map(|s| s.sound)
+        .collect();
+    let big = mc_protocol::item::SoundEvent::named("minecraft:entity.player.big_fall");
+    assert!(
+        sounds.contains(&big),
+        "a >=7 block landing in powder snow must play PowderSnowBlock.fallOn's fall sound, got {sounds:?}"
+    );
+    assert_eq!(srv.health(NAME), 20.0, "PowderSnowBlock.fallOn deals no fall damage");
+}
+
+/// A box bottom exactly tangent to the lava surface (`surface == box.min_y`)
+/// is above the fluid: lava contact requires the surface to reach past the
+/// box bottom (`surface > min_y`), not `>=`.
+#[test]
+fn a_box_tangent_above_the_lava_surface_does_not_burn() {
+    const NAME: &str = "LavaTangent1216";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.cmd("setblock 8 200 8 minecraft:lava[level=0]");
+    let _c = joined(&mut srv, NAME);
+    // `FlowingFluid.getOwnHeight`: a lava source is `8.0f / 9.0f` above the
+    // block floor; `200 + 8/9` is the exact surface height.
+    let surface = 200.0 + (8.0_f32 / 9.0_f32) as f64;
+    srv.player_mut(NAME).pos = Vec3::new(8.5, surface, 8.5);
+    srv.tick_n(2);
+    assert!(
+        srv.player(NAME).fire_ticks <= 0,
+        "exact tangent contact above the lava surface must not ignite, fire_ticks={}",
+        srv.player(NAME).fire_ticks
+    );
+    assert_eq!(srv.health(NAME), 20.0, "exact tangent contact above the lava surface must not burn");
 }

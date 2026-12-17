@@ -515,13 +515,9 @@ fn scan_air(server: &beichen_state::ServerState, level: usize, aabb: mc_data::ma
 }
 
 /// `ServerGamePacketListenerImpl.isEntityCollidingWithAnythingNew`
-/// : the target box collides with a block the old (deflated) box
-/// does not.
-///
-/// The port approximates vanilla's per-shape loop with a whole-box test:
-/// reject when the target box collides while the pre-move box did not (a
-/// shape the old box already overlapped cannot be told apart from a new one
-/// without exposing the raw shape list from `collide`).
+/// : the target box collides with a block or the world border that the old
+/// (deflated) box does not (`Entity.collectColliders` includes the border
+/// collision shape, `CollisionGetter`).
 pub fn colliding_with_anything_new(
     server: &beichen_state::ServerState,
     eid: i32,
@@ -542,12 +538,7 @@ pub fn colliding_with_anything_new(
         target.y + h as f64 / 2.0,
         target.z + w as f64 / 2.0,
     );
-    let new_blocked = mc_physics::box_collides(target_box.deflated(1.0e-5, 1.0e-5, 1.0e-5), &getter, &[], None);
-    if !new_blocked {
-        return false;
-    }
-    let old_blocked = mc_physics::box_collides(old_box.deflated(1.0e-5, 1.0e-5, 1.0e-5), &getter, &[], None);
-    !old_blocked
+    mc_physics::collides_with_anything_new(old_box, target_box, &getter, &[], None)
 }
 
 /// `Vec3.lengthSqr()`.

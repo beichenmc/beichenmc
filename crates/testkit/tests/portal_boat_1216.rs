@@ -17,7 +17,8 @@
 use beichen_player::{PortalKind, PortalProcess};
 use beichen_server::level::LevelId;
 use beichen_testkit::{FakeClient, TestServer, IO_WAIT_TICKS};
-use mc_data::math::{BlockPos, ChunkPos, Vec3};
+use beichen_world::portal::shape::{self, Axis};
+use mc_data::math::{Aabb, BlockPos, ChunkPos, Vec3};
 use mc_protocol::item::SoundEvent;
 use mc_protocol::packets::play_clientbound_world as wp;
 
@@ -424,4 +425,156 @@ fn deferred_nether_exit_square_holds_loaded_chunks_until_the_last_one_lands() {
         "each deferred pass must restart the unload grace: {ages:?}"
     );
     assert!(world.loading.contains(&missing), "the test's slow corner load remains in flight");
+}
+
+/// A Z-axis 4x5 portal frame at `base`: the 2x3 opening spans z 1..=2 at `x = base.x`.
+fn place_portal_z(srv: &mut TestServer, level: LevelId, base: BlockPos) {
+    let obsidian = mc_data::block::Block::from_name("minecraft:obsidian")
+        .expect("obsidian")
+        .default_state();
+    let portal = shape::portal_state(Axis::Z);
+    for dz in 0..4 {
+        for dy in 0..5 {
+            let edge = dz == 0 || dz == 3 || dy == 0 || dy == 4;
+            if edge {
+                srv.server
+                    .set_block(level, BlockPos::new(base.x, base.y + dy, base.z + dz), obsidian, 3);
+            }
+        }
+    }
+    for dz in 1..3 {
+        for dy in 1..4 {
+            srv.server
+                .set_block(level, BlockPos::new(base.x, base.y + dy, base.z + dz), portal, 3);
+        }
+    }
+}
+
+/// A player exiting a portal keeps its velocity: the server applies the
+/// transition's rotated delta (`Relative.DELTA | Relative.ROTATE_DELTA`, the
+/// packet carries delta 0 and the relative rotation so the client rotates its
+/// own movement the same way) instead of zeroing `p.delta` while the client
+/// keeps its old motion.
+#[test]
+fn a_portal_exit_carries_the_rotated_player_velocity() {
+    const NAME: &str = "PortalVel1216";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    // Overworld X-axis frame at (4,201,0); Nether Z-axis frame at (10,101,10):
+    // the axes differ, so the arrival output rotation is 90 degrees.
+    place_portal(&mut srv, LevelId::OVERWORLD, BlockPos::new(4, 201, 0));
+    nether_pocket(&mut srv, BlockPos::new(0, 101, 0), 20);
+    place_portal_z(&mut srv, NETHER, BlockPos::new(10, 101, 10));
+    srv.tick_n(4);
+    let mut c = FakeClient::connect(&mut srv, NAME);
+    srv.cmd(&format!("gamemode creative {NAME}"));
+    srv.cmd("gamerule players_nether_portal_creative_delay 0");
+    c.sync(&mut srv, 4);
+    // `srv.tp` applies the position without ticking, so the portal process
+    // arms and fires only after the pre-portal velocity below is set.
+    let before_yaw = 37.0_f32;
+    srv.player_mut(NAME).y_rot = before_yaw;
+    srv.tp(NAME, 5.5, 202.0, 0.5);
+    c.clear_journal();
+    // The teleport zeroes `delta`; give the traveller a pre-portal velocity.
+    // Creative flight skips the per-tick air friction/gravity so the velocity
+    // survives any deferred destination pass unchanged until the transition.
+    srv.player_mut(NAME).is_flying = true;
+    let start_velocity = Vec3::new(0.3, 0.0, 0.0);
+    srv.player_mut(NAME).delta = start_velocity;
+    c.until_server(&mut srv, "the player arrives in the nether", 400, |s| {
+        player(s, NAME).level == NETHER
+    });
+    let p = srv.player(NAME);
+    let turned = (p.y_rot - before_yaw).rem_euclid(360.0);
+    assert!(
+        (turned - 90.0).abs() < 1.0e-3,
+        "the Z-axis exit portal must turn the look by the 90 degree output rotation, turned {turned}"
+    );
+    // `rotate_delta((0.3, 0, 0), -90)` = (0, 0, 0.3).
+    assert!(
+        p.delta.x.abs() < 1.0e-5 && p.delta.y.abs() < 1.0e-12 && (p.delta.z - 0.3).abs() < 1.0e-5,
+        "the server must keep the portal-rotated velocity, got {:?}",
+        p.delta
+    );
+    let last = c
+        .all::<wp::PlayerPosition>()
+        .into_iter()
+        .last()
+        .expect("the portal exit sends PlayerPosition");
+    let delta_bits = wp::Relatives::DELTA_X
+        | wp::Relatives::DELTA_Y
+        | wp::Relatives::DELTA_Z
+        | wp::Relatives::ROTATE_DELTA;
+    assert_eq!(
+        last.relatives.0 & delta_bits,
+        delta_bits,
+        "the exit packet keeps Relative.DELTA + Relative.ROTATE_DELTA so the client rotates too"
+    );
+}
+
+/// `ServerGamePacketListenerImpl.isEntityCollidingWithAnythingNew` on a
+/// vehicle includes the world border collision shape: a vehicle inside the
+/// wall moving past the edge is a new collision, while a vehicle already
+/// outside moving inward is not falsely rejected.
+#[test]
+fn vehicle_move_colliding_with_anything_new_respects_the_world_border() {
+    use beichen_server::gameplay::vehicle;
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let boat = srv.summon("minecraft:oak_boat", 9.0, 201.0, 5.0, "{}");
+    srv.server.level_mut(LevelId::OVERWORLD).world.collision_border = Some(mc_physics::BorderBox {
+        min_x: 0.0,
+        min_z: -100.0,
+        max_x: 10.0,
+        max_z: 100.0,
+    });
+    let kind = srv.server.entity_of(boat).expect("boat").kind;
+    let (_, h) = kind.dims();
+    let center_y = 201.0 + h as f64 / 2.0;
+    // Oak boat width: the old box ends at 9.15 + w/2 < 10; the target crosses 10.
+    let old = vehicle::entity_aabb_of(kind, Vec3::new(9.15, center_y, 5.0));
+    let into_wall = Vec3::new(9.5, center_y, 5.0);
+    assert!(
+        vehicle::colliding_with_anything_new(&srv.server, boat, old, into_wall),
+        "moving the vehicle into the border wall must count as a new collision"
+    );
+    let inside = Vec3::new(8.9, center_y, 5.0);
+    assert!(
+        !vehicle::colliding_with_anything_new(&srv.server, boat, old, inside),
+        "a vehicle move staying inside the footprint is not a new collision"
+    );
+    // Already outside the west wall: moving inward into the footprint is not
+    // a new collision (the border shape already touched the old box).
+    let outside = vehicle::entity_aabb_of(kind, Vec3::new(-0.9, center_y, 5.0));
+    let inward = Vec3::new(-0.2, center_y, 5.0);
+    assert!(
+        !vehicle::colliding_with_anything_new(&srv.server, boat, outside, inward),
+        "a vehicle already outside the border walking inward must not be falsely rejected"
+    );
+}
+
+/// `DismountHelper.canDismountTo` rejects safe-exit boxes overlapping the
+/// world border collision shape.
+#[test]
+fn dismount_positions_outside_the_world_border_are_rejected() {
+    use beichen_server::gameplay::vehicle::dismount;
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.server.level_mut(LevelId::OVERWORLD).world.collision_border = Some(mc_physics::BorderBox {
+        min_x: 0.0,
+        min_z: 0.0,
+        max_x: 10.0,
+        max_z: 10.0,
+    });
+    let inside = Aabb::new(5.0, 201.0, 5.0, 5.6, 202.8, 5.6);
+    assert!(
+        dismount::can_dismount_to(&srv.server, LevelId::OVERWORLD, inside),
+        "a clear box inside the border is a valid dismount position"
+    );
+    let straddle = Aabb::new(9.8, 201.0, 5.0, 10.4, 202.8, 5.6);
+    assert!(
+        !dismount::can_dismount_to(&srv.server, LevelId::OVERWORLD, straddle),
+        "a dismount box overlapping the border wall must be rejected"
+    );
 }

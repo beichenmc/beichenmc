@@ -423,10 +423,14 @@ fn poi_competitor_scan(server: &mut beichen_state::ServerState, eid: i32) {
         return;
     }
     let (_, losers) = competition(Claimant { eid, xp: snap.xp }, &rivals);
+    let site_pos = BlockPos::new(site.0, site.1, site.2);
     for loser in losers {
-        // `loser.getBrain().eraseMemory(MemoryModuleType.JOB_SITE)` (`PoiCompetitorScan`).
+        // `loser.getBrain().eraseMemory(MemoryModuleType.JOB_SITE)` (`PoiCompetitorScan`):
+        // the losing claim's POI ticket must go back to the manager too, or
+        // the site stays taken with no holder.
         with_villager_mut(server, loser.eid, |v| *v.job_site = None);
         with_brain_mut(server, loser.eid, |brain| brain.erase(MemoryModuleType::JobSite));
+        server.level_mut(level).poi.release(site_pos);
     }
 }
 

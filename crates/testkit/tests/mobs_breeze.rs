@@ -406,6 +406,7 @@ fn breeze_slides_to_a_point_when_too_close_to_jump() {
     let breeze = breeze_eid(&srv);
 
     let mut slid = false;
+    let mut returned_standing = false;
     for _ in 0..600 {
         srv.tick();
         let j = jump_of(&srv, breeze);
@@ -413,12 +414,15 @@ fn breeze_slides_to_a_point_when_too_close_to_jump() {
             EntData::Mob(m) => !m.ai.navigation.is_done(),
             _ => false,
         };
-        if walking && j.pose == beichen_player::entity::living::BreezePose::Standing {
+        if walking && j.pose == beichen_player::entity::living::BreezePose::Sliding {
             slid = true;
+        } else if slid && j.pose == beichen_player::entity::living::BreezePose::Standing {
+            returned_standing = true;
             break;
         }
     }
     assert!(slid, "the breeze never started a slide walk");
+    assert!(returned_standing, "the breeze never returned to Standing after the slide finished");
 }
 
 /// `LongJump.stop` erases `BREEZE_JUMP_TARGET` once the jump ends (`LongJump`), and the landing's cooldown

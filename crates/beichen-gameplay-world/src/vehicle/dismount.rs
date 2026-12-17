@@ -88,12 +88,13 @@ pub fn block_floor_height(server: &beichen_state::ServerState, level: LevelId, p
     if below >= 1.0 { below - 1.0 } else { f64::NEG_INFINITY }
 }
 
-/// `DismountHelper.canDismountTo`: no block collision in `box`
-/// (the world-border half is trivially true for the UHC arena).
+/// `DismountHelper.canDismountTo`: no block collision in `box` and the box
+/// does not overlap the world border's collision shape (`CollisionGetter.borderCollision`).
 pub fn can_dismount_to(server: &beichen_state::ServerState, level: LevelId, box_: Aabb) -> bool {
     let world = &server.level(level).world;
     let getter = beichen_player::entity::store::PhysicsWorld { world };
     !mc_physics::box_collides(box_, &getter, &[], None)
+        && !mc_physics::collide::box_hits_border(box_, &getter)
 }
 
 /// Dimensions `(width, height)` of a non-player passenger (or fallback `0.6 × 1.8`).

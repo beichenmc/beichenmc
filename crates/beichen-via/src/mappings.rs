@@ -392,6 +392,12 @@ impl ViaMappings {
                 repair_registry_fallbacks(kind, &mut reg_down, names, ids);
             }
         }
+        if let (Some(names), Some(ids)) = (
+            named_id_to_name.get(&RegistryKind::EntityType),
+            named_name_to_id.get(&RegistryKind::EntityType),
+        ) {
+            repair_entity_fallbacks(&mut reg_down, names, ids);
+        }
         if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
             if let Some(block_ids) = named_name_to_id.get(&RegistryKind::Block) {
                 repair_block_state_fallbacks(&mut block_down, block_ids);
@@ -1281,6 +1287,97 @@ fn semantic_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<
     None
 }
 
+/// Entity-type downgrade fallbacks mirrored from `tools/via-gen/gen_mappings.py`.
+/// Boats keep their chest/passenger shape where the destination has a generic boat type;
+/// version-specific mobs/projectiles use semantic stand-ins, with a final pig fallback
+/// so a spawn packet never makes the entity vanish outright.
+const ENTITY_DOWNGRADE_FALLBACKS: &[(&str, &str)] = &[
+    ("minecraft:breeze", "minecraft:blaze"),
+    ("minecraft:breeze_wind_charge", "minecraft:snowball"),
+    ("minecraft:wind_charge", "minecraft:snowball"),
+    ("minecraft:bogged", "minecraft:stray"),
+    ("minecraft:armadillo", "minecraft:pig"),
+    ("minecraft:ominous_item_spawner", "minecraft:armor_stand"),
+    ("minecraft:creaking", "minecraft:iron_golem"),
+    ("minecraft:creaking_transient", "minecraft:iron_golem"),
+    ("minecraft:happy_ghast", "minecraft:ghast"),
+    ("minecraft:copper_golem", "minecraft:iron_golem"),
+    ("minecraft:mannequin", "minecraft:armor_stand"),
+    ("minecraft:nautilus", "minecraft:squid"),
+    ("minecraft:zombie_nautilus", "minecraft:squid"),
+    ("minecraft:camel_husk", "minecraft:camel"),
+    ("minecraft:parched", "minecraft:skeleton"),
+    ("minecraft:sulfur_cube", "minecraft:slime"),
+    ("minecraft:cushion", "minecraft:armor_stand"),
+    ("minecraft:frostbite", "minecraft:stray"),
+    ("minecraft:ice_ball", "minecraft:snowball"),
+];
+
+fn entity_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<String> {
+    let try_c = |cand: &str| -> Option<String> { dst_has(cand).then(|| cand.to_string()) };
+    if name.ends_with("_chest_boat") || name.ends_with("_chest_raft") {
+        if let Some(hit) = try_c("minecraft:chest_boat") {
+            return Some(hit);
+        }
+        if let Some(hit) = try_c("minecraft:oak_chest_boat") {
+            return Some(hit);
+        }
+    }
+    if name.ends_with("_boat") || name.ends_with("_raft") {
+        if let Some(hit) = try_c("minecraft:boat") {
+            return Some(hit);
+        }
+        if let Some(hit) = try_c("minecraft:oak_boat") {
+            return Some(hit);
+        }
+    }
+    for &(from, to) in ENTITY_DOWNGRADE_FALLBACKS {
+        if name == from && let Some(hit) = try_c(to) {
+            return Some(hit);
+        }
+    }
+    try_c("minecraft:pig")
+}
+
+/// Patch `reg_down` transitions for entity-type IDs whose name is absent in the
+/// destination version, matching the generator's entity downgrade table at load time
+/// for archives generated before that table existed.
+fn repair_entity_fallbacks(
+    reg_down: &mut [Vec<Vec<i16>>],
+    named_id_to_name: &[Vec<String>],
+    named_name_to_id: &[FxHashMap<String, i32>],
+) {
+    let ridx = RegistryKind::EntityType as usize;
+    if reg_down.len() <= ridx || named_name_to_id.len() != named_id_to_name.len() {
+        return;
+    }
+    for hop in 0..named_name_to_id.len().saturating_sub(1) {
+        let src_names = &named_id_to_name[hop + 1];
+        let dst_map = &named_name_to_id[hop];
+        if dst_map.is_empty() {
+            continue;
+        }
+        let dst_has = |name: &str| dst_map.contains_key(name);
+        for (src_id, name) in src_names.iter().enumerate() {
+            if name.is_empty() || dst_map.contains_key(name.as_str()) {
+                continue;
+            }
+            let Some(target) = entity_fallback_name(name, &dst_has) else {
+                continue;
+            };
+            let Some(&dst_id) = dst_map.get(target.as_str()) else {
+                continue;
+            };
+            if let Some(slot) = reg_down[ridx]
+                .get_mut(hop)
+                .and_then(|table| table.get_mut(src_id))
+            {
+                *slot = dst_id as i16;
+            }
+        }
+    }
+}
+
 /// Patch `reg_down` transitions for Item/Block registry IDs whose name is absent in the
 /// destination version, using [`semantic_fallback_name`].
 fn repair_registry_fallbacks(
@@ -1539,6 +1636,47 @@ fn json_to_registry_nbt_inner(
 #[cfg(test)]
 mod fallback_tests {
     use super::*;
+
+    #[test]
+    fn runtime_entity_repair_maps_new_entities_to_semantic_fallbacks() {
+        let n_vers = ProtocolVersion::COUNT;
+        let mut names: Vec<Vec<String>> = vec![Vec::new(); n_vers];
+        let mut ids: Vec<FxHashMap<String, i32>> = vec![FxHashMap::default(); n_vers];
+        let v263 = ProtocolVersion::V26_3.idx();
+        let v264 = ProtocolVersion::V26_4.idx();
+        names[v263] = vec![
+            "minecraft:pig".to_string(),
+            "minecraft:stray".to_string(),
+            "minecraft:armor_stand".to_string(),
+            "minecraft:snowball".to_string(),
+        ];
+        ids[v263] = names[v263]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as i32))
+            .collect();
+        names[v264] = vec![
+            "minecraft:pig".to_string(),
+            "minecraft:stray".to_string(),
+            "minecraft:armor_stand".to_string(),
+            "minecraft:snowball".to_string(),
+            "minecraft:frostbite".to_string(),
+            "minecraft:mannequin".to_string(),
+            "minecraft:ice_ball".to_string(),
+        ];
+        ids[v264] = names[v264]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.clone(), i as i32))
+            .collect();
+
+        let mut reg_down = vec![vec![vec![-1i16; 8]; n_vers - 1]; RegistryKind::COUNT];
+        repair_entity_fallbacks(&mut reg_down, &names, &ids);
+        let table = &reg_down[RegistryKind::EntityType as usize][v263];
+        assert_eq!(table[4], 1, "frostbite -> stray");
+        assert_eq!(table[5], 2, "mannequin -> armor_stand");
+        assert_eq!(table[6], 3, "ice_ball -> snowball");
+    }
 
     #[test]
     fn native_26_3_fallback_populates_v26_3_packets() {

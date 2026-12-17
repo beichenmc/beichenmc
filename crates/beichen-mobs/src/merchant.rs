@@ -348,9 +348,34 @@ pub fn open_trade_menu(server: &mut beichen_state::ServerState, player_id: i32, 
         info.show_progress,
         info.can_restock,
     );
-    let title = match mc_data::entity::EntityType::from_name("minecraft:villager") {
-        Some(_) => mc_protocol::text::Text::translatable("entity.minecraft.villager"),
-        None => mc_protocol::text::Text::literal("Villager"),
+    // `AbstractVillager.getDisplayName()`: the entity's custom name
+    // (`Entity.getDisplayName`) when set, else the type's translated name —
+    // `entity.minecraft.wandering_trader` for a wandering trader.
+    let wandering = matches!(
+        server.entity_of(entity_id).map(|e| &e.data),
+        Some(EntData::Mob(mob))
+            if matches!(
+                mob.variant,
+                beichen_player::entity::living::MobVariant::WanderingTrader { .. }
+            )
+    );
+    let title = match server.entity_of(entity_id).and_then(|e| e.custom_name.as_deref().cloned()) {
+        Some(name) => name,
+        None => {
+            let (type_name, key, fallback) = if wandering {
+                (
+                    "minecraft:wandering_trader",
+                    "entity.minecraft.wandering_trader",
+                    "Wandering Trader",
+                )
+            } else {
+                ("minecraft:villager", "entity.minecraft.villager", "Villager")
+            };
+            match mc_data::entity::EntityType::from_name(type_name) {
+                Some(_) => mc_protocol::text::Text::translatable(key),
+                None => mc_protocol::text::Text::literal(fallback),
+            }
+        }
     };
     beichen_gameplay_world::inventory::send_bedrock_open_container(server, player_id, &menu, menu_type, "");
     let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };

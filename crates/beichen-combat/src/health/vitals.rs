@@ -380,7 +380,7 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
     tick_effects(server, player_id);
 
     // --- `Entity.baseTick` air supply / drowning / fire / lava ---
-    tick_env(server, player_id, pos, on_ground, creative, freezing);
+    let powder_snow_contact = tick_env(server, player_id, pos, on_ground, creative, freezing);
 
     // `ServerPlayer.doTick` (`ServerPlayer`): `super.tick()` (which
     // runs `Entity.baseTick` → `lavaHurt` and the fire block) runs FIRST, and
@@ -479,7 +479,27 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
     // --- `Entity.checkFallDamage` — accumulate on descents, land fires
     //    `causeFallDamage` (`Entity-`, Player.checkMovement path
     //    in `handleMovePlayer` lands the same fields).
-    tick_fall(server, player_id, delta_y, on_ground, creative);
+    // Powder snow's collision shape is the 0.9-high falling box only while
+    // `fallDistance > 2.5`; the landing packet zeroes `fall_distance`, so the
+    // same tick's server travel drops the box through the now-empty shape and
+    // clears `on_ground` before this pass. The banked landing distance and the
+    // powder snow inside-block contact still mean the tick landed.
+    let landed_in_powder = powder_snow_contact
+        && server
+            .players()
+            .players
+            .get(&player_id)
+            .is_some_and(|p| p.last_fall_distance > 0.0);
+    tick_fall(server, player_id, delta_y, on_ground || landed_in_powder, creative);
+    // `PowderSnowBlock.entityInside`'s `makeStuckInBlock` resets the fall
+    // distance, but `PowderSnowBlock.fallOn` must observe the banked landing
+    // distance first: clear it only once `tick_fall` has run.
+    if powder_snow_contact
+        && let Some(p) = server.players_mut().players.get_mut(&player_id)
+    {
+        p.fall_distance = 0.0;
+        p.last_fall_distance = 0.0;
+    }
 
     // --- `Entity.lavaHurt` / void damage (`Player.tick` → `belowY` < -64
     //    in 26.1: `Entity.onBelowWorld` at `minY - 64`, per level).
@@ -962,7 +982,7 @@ fn tick_turtle_helmet(server: &mut ServerState, eid: i32) {
 
 /// `LivingEntity.aiStep` — drowning (`airSupply` decays underwater),
 /// fire in lava/fire blocks.
-fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, creative: bool, freezing: bool) {
+fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, creative: bool, freezing: bool) -> bool {
     // `Entity.applyEffectsFromBlocks` (`Entity`): `wasOnFire` is read
     // BEFORE the inside-block collector runs (powder snow, fire, lava — and a
     // death the lava causes, whose `clearFire` puts it out). The extinguish
@@ -976,7 +996,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
             p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
             p.pose,
         ),
-        None => return,
+        None => return false,
     };
     let head = Vec3 { x: pos.x, y: pos.y + beichen_player::pose_eye_height(pose), z: pos.z };
     let head_block = block_pos_of(head);
@@ -1008,6 +1028,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         mut honey_cells,
         mut plate_cells,
         mut wire_cells,
+        powder_cells,
         mut cactus,
         mut campfire_damage,
         fire_hitbox,
@@ -1040,6 +1061,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         let mut honey_cells: Vec<(BlockPos, mc_data::block::BlockState)> = Vec::new();
         let mut plate_cells: Vec<BlockPos> = Vec::new();
         let mut wire_cells: Vec<BlockPos> = Vec::new();
+        let mut powder_cells: Vec<BlockPos> = Vec::new();
         let mut cactus = false;
         let mut campfire_damage = 0.0_f32;
         let mut fire_hitbox = false;
@@ -1066,11 +1088,14 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
                             if fc.kind.is_lava() {
                                 let surface = cell.y as f64
                                     + beichen_world::fluid::fluid_surface_height(&|bp| cached.block_state(bp), cell, fc) as f64;
-                                if surface >= hitbox.min_y {
+                                if surface > hitbox.min_y {
                                     lava_hitbox = true;
                                 }
                             }
                         }
+                    }
+                    if (f & ENV_POWDER_SNOW) != 0 {
+                        powder_cells.push(cell);
                     }
                     if (f & ENV_HITBOX_ANY) == 0 {
                         continue;
@@ -1111,12 +1136,14 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
             honey_cells,
             plate_cells,
             wire_cells,
+            powder_cells,
             cactus,
             campfire_damage,
             fire_hitbox,
             lava_hitbox,
         )
     };
+    let powder_snow_contact = !powder_cells.is_empty();
     let _ = (&mut cobweb_state, &mut honey_cells, &mut plate_cells, &mut wire_cells, &mut cactus, &mut campfire_damage);
 
     let in_water = head_in_water;
@@ -1155,34 +1182,31 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         }
     }
 
-    // `PowderSnowBlock.entityInside` (`PowderSnowBlock`) on feet + above_feet.
-    if ((feet_flags | above_flags) & ENV_POWDER_SNOW) != 0 {
-        let feet_is_powder = (feet_flags & ENV_POWDER_SNOW) != 0;
-        let above_is_powder = (above_flags & ENV_POWDER_SNOW) != 0;
+    // `PowderSnowBlock.entityInside` (`PowderSnowBlock`) over the whole player
+    // box (`Entity.checkInsideBlocks` visits every block the box overlaps): any
+    // overlapped powder snow cell sets `isInPowderSnow`, applies the powder
+    // `makeStuckInBlock` modifier and, for a burning entity, is destroyed.
+    // The fall distance reset from `makeStuckInBlock` is applied after
+    // `tick_fall` so `PowderSnowBlock.fallOn` sees the banked landing distance.
+    if powder_snow_contact {
         let can_freeze = player_can_freeze(server, eid);
         let burning_now = server.players().players.get(&eid).is_some_and(|p| p.fire_ticks > 0);
         if burning_now {
-            if feet_is_powder {
-                server.destroy_block_in_level(level, feet_block, false, None);
-            }
-            if above_is_powder {
-                server.destroy_block_in_level(level, above_feet, false, None);
+            for &cell in &powder_cells {
+                server.destroy_block_in_level(level, cell, false, None);
             }
         }
-        if feet_is_powder {
-            let mult = mc_physics::stuck_modifiers(
-                server.level(level).world.block_state(feet_block),
-                false,
-                true,
-            )
-            .unwrap_or_default();
-            if let Some(p) = server.players_mut().players.get_mut(&eid) {
-                p.fall_distance = 0.0;
-                p.last_fall_distance = 0.0;
-                p.stuck_speed_multiplier = mult;
+        let mut mult = None;
+        for &cell in &powder_cells {
+            let state = server.level(level).world.block_state(cell);
+            if let Some(m) = mc_physics::stuck_modifiers(state, false, true) {
+                mult = Some(m);
+                break;
             }
         }
+        let mult = mult.unwrap_or_default();
         if let Some(p) = server.players_mut().players.get_mut(&eid) {
+            p.stuck_speed_multiplier = mult;
             p.is_in_powder_snow = true;
             if can_freeze {
                 p.ticks_frozen = (p.ticks_frozen + 1)
@@ -1312,7 +1336,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
     // Only check armor on a cold player. Expiry still contributes one
     // frozen tick but no longer suppresses thawing.
     {
-        let Some(p) = server.players().players.get(&eid) else { return };
+        let Some(p) = server.players().players.get(&eid) else { return powder_snow_contact };
         let ticks = p.ticks_frozen;
         if ticks > 0 || p.is_in_powder_snow || freezing {
             let can_freeze = player_can_freeze(server, eid);
@@ -1527,6 +1551,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
             p.meta_dirty = true;
         }
     }
+    powder_snow_contact
 }
 
 /// `Entity.isInRain` (`Entity`) for a player: `isRainingAt` at

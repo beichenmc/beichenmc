@@ -850,3 +850,196 @@ fn horse_tamed_flag_reaches_the_client_at_spawn_and_on_taming() {
         "tameWithName pushes DATA_ID_FLAGS bit 0x02 to the client"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice 3 edge cases: camel husk seats/screen, happy-ghast pickup reach,
+// boat world-border placement, zero-second consumables
+// ---------------------------------------------------------------------------
+
+/// `CamelHusk` extends `Camel`, so its rider attachment is the camel's
+/// (`mob_seat_offset`: `Camel.getPassengerAttachmentPoint`): facing north
+/// (yRot 180) a standing adult seats the driver 2.0 above the feet and 0.5
+/// towards -z.
+#[test]
+fn a_standing_camel_husk_seats_its_driver_at_the_camel_offset() {
+    let (mut srv, _c) = boot();
+    srv.cmd("fill -6 200 -6 6 200 6 minecraft:stone");
+    srv.cmd("fill -6 201 -6 6 206 6 minecraft:air");
+    let out = srv.cmd("summon minecraft:camel_husk 0.5 201.0 0.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon camel husk: {out}");
+    let husk = find(&srv, "minecraft:camel_husk");
+    srv.server.entity_of_mut(husk).expect("camel_husk").y_rot = 180.0;
+    // Past the 52-tick stand transition so the seat is the steady one.
+    srv.tick_n(60);
+    let pid = srv.eid(N);
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, husk),
+        "the player mounts the camel husk"
+    );
+    srv.tick_n(1);
+    assert_eq!(srv.player(N).vehicle, Some(husk), "the player is seated");
+    let p = srv.player(N).pos;
+    let c0 = srv.server.entity_of(husk).expect("camel_husk").feet_pos();
+    assert!(
+        (p.x - c0.x).abs() < 1e-5
+            && (p.z - (c0.z - 0.5)).abs() < 1e-5
+            && (p.y - (c0.y + 2.0)).abs() < 1e-5,
+        "the camel husk seat is 2.0 up and 0.5 forward: feet {c0:?}, rider {p:?}"
+    );
+}
+
+/// `CamelHusk` is always tamed (`Camel.isTamed` true), so the rider's E
+/// (`OPEN_INVENTORY`) opens the mount screen like the other horse-family
+/// mounts.
+#[test]
+fn camel_husk_open_inventory_opens_the_mount_screen() {
+    let (mut srv, mut c) = boot();
+    srv.cmd("fill -6 200 -6 6 200 6 minecraft:stone");
+    srv.cmd("fill -6 201 -6 6 206 6 minecraft:air");
+    let out = srv.cmd("summon minecraft:camel_husk 0.5 201.0 0.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon camel husk: {out}");
+    let husk = find(&srv, "minecraft:camel_husk");
+    srv.tick_n(4);
+    c.sync(&mut srv, 4);
+    let pid = srv.eid(N);
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, husk),
+        "the player mounts the camel husk"
+    );
+    c.sync(&mut srv, 4);
+    c.player_command(&mut srv, 5, 0);
+    c.until(&mut srv, "the camel husk mount screen opens", 50, |c| c.open_id != 0);
+    let (cid, cols, entity) = c.mount_open.expect("MountScreenOpen arrives for the camel husk");
+    assert_eq!(entity, husk, "MountScreenOpen names the ridden camel husk");
+    assert_eq!(cols, 0, "a camel has no storage columns");
+    assert_eq!(
+        srv.player(N).open_menu.as_ref().map(|m| m.id),
+        Some(cid),
+        "the server holds the camel husk mount inventory menu"
+    );
+}
+
+/// `ItemEntity.playerTouch`'s player query covers a happy-ghast rider across
+/// the whole vehicle union: the rider sits in the forward seat 4.6 blocks from
+/// an item under the far edge of the 4-wide ghast box (beyond the old 4.0
+/// query pad) and still takes it.
+#[test]
+fn a_happy_ghast_far_seat_rider_picks_up_an_item_under_the_vehicle() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let out = srv.cmd("summon minecraft:happy_ghast 0.5 201.0 0.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon happy ghast: {out}");
+    let ghast = find(&srv, "minecraft:happy_ghast");
+    srv.server.entity_of_mut(ghast).expect("happy_ghast").y_rot = 0.0;
+    srv.tick_n(2);
+    let pid = srv.eid(N);
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, ghast),
+        "the player mounts the happy ghast"
+    );
+    srv.tick_n(2);
+    assert_eq!(srv.player(N).vehicle, Some(ghast), "the player is seated");
+    let seat = srv.player(N).pos;
+    let g = srv.server.entity_of(ghast).expect("happy_ghast").feet_pos();
+    assert!(
+        (seat.x - g.x).abs() < 1e-5 && (seat.z - (g.z + 1.7)).abs() < 1e-5,
+        "the first player takes the forward seat (0, 4, 1.7): ghast {g:?}, rider {seat:?}"
+    );
+
+    // Item on the ground at the far edge of the ghast's inflated pickup box
+    // (ghast box z -2.0..2.0 inflated 1.0 -> -2.5; item at z - 2.9 is inside
+    // the -2.5 edge by its 0.125 half-width) while 4.6 blocks from the
+    // seated player (old query pad 4.0 missed it; the fixed 5.5 finds it).
+    let ix = g.x;
+    let iz = g.z - 2.9;
+    let out = srv.cmd(&format!(
+        "summon minecraft:item {ix:.3} 201.0 {iz:.3} {{Item:{{id:\"minecraft:diamond\",count:1}},PickupDelay:0s}}"
+    ));
+    assert!(out.contains("Summoned"), "summon item: {out}");
+    srv.tick_n(4);
+    c.sync(&mut srv, 4);
+    assert_eq!(
+        srv.count_item(N, "diamond"),
+        1,
+        "the far-seat happy ghast rider picks up the item under the vehicle"
+    );
+}
+
+/// `BoatItem.use`'s collision check includes the world border
+/// (`CollisionGetter.noBorderCollision` via `box_hits_border`): a boat box
+/// overlapping the border wall is refused and the item is not consumed.
+#[test]
+fn boat_placement_is_refused_when_the_box_hits_the_world_border() {
+    let (mut srv, mut c) = boot();
+    // Border centred at (0.5, 0.5), size 21 -> east wall at x = 11.0.
+    let out = srv.cmd("worldborder center 0 0");
+    assert!(out.contains("0.50"), "worldborder center: {out}");
+    let out = srv.cmd("worldborder set 21");
+    assert!(out.contains("Set the world border"), "worldborder set: {out}");
+    srv.tp(N, 9.0, 201.0, 5.0);
+    c.sync(&mut srv, 4);
+    srv.give(N, "oak_boat", 1);
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "oak_boat");
+    // Aim at the top of (10, 200, 5): boat box x 9.8125..11.1875 crosses the
+    // border wall at 11.0 while clear of blocks and the placing player.
+    c.look_at(&mut srv, Vec3 { x: 10.5, y: 201.0, z: 5.5 });
+    c.sync(&mut srv, 2);
+    c.use_item(&mut srv, 0);
+    c.sync(&mut srv, 2);
+    assert!(
+        srv.server
+            .overworld()
+            .entities
+            .iter()
+            .all(|e| e.removed || e.kind.type_name() != "minecraft:oak_boat"),
+        "a boat box overlapping the world border is refused"
+    );
+    assert_eq!(srv.count_item(N, "oak_boat"), 1, "the refused boat is not consumed");
+
+    // Widening the border removes the wall: the same click spawns the boat.
+    srv.cmd("worldborder set 1000");
+    c.look_at(&mut srv, Vec3 { x: 10.5, y: 201.0, z: 5.5 });
+    c.sync(&mut srv, 1);
+    c.use_item(&mut srv, 0);
+    c.sync(&mut srv, 2);
+    assert!(
+        srv.server
+            .overworld()
+            .entities
+            .iter()
+            .any(|e| !e.removed && e.kind.type_name() == "minecraft:oak_boat"),
+        "with the border moved away the boat places"
+    );
+    assert_eq!(srv.count_item(N, "oak_boat"), 0, "the placed boat is consumed");
+}
+
+/// `Consumable.startConsuming` (`Consumable`): a consumable whose
+/// `consume_seconds` rounds to zero ticks is eaten immediately instead of
+/// holding a use with `use_item_remaining = 0` that decrements to -1.
+#[test]
+fn a_zero_second_consumable_is_eaten_immediately() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.player_mut(N).food_data.food_level = 10;
+    srv.player_mut(N).food_data.saturation_level = 0.0;
+    let out = srv.cmd(&format!("give {N} minecraft:apple[consumable={{consume_seconds:0.0f}}] 1"));
+    assert!(!out.contains("rror"), "give zero-second apple: {out}");
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "apple");
+    c.sync(&mut srv, 2);
+    assert_eq!(srv.count_item(N, "apple"), 1, "the apple is in hand");
+
+    c.use_item(&mut srv, 0);
+    c.sync(&mut srv, 2);
+    assert_eq!(srv.count_item(N, "apple"), 0, "the zero-second consumable is consumed at once");
+    assert!(
+        srv.player(N).use_item_stack.is_none(),
+        "no zero-remaining use is left running"
+    );
+    assert_eq!(
+        srv.player(N).food_data.food_level,
+        14,
+        "the apple's nutrition applied (10 -> 14)"
+    );
+}

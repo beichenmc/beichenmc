@@ -276,17 +276,35 @@ pub(crate) fn door_walker_view(
     walkers
 }
 
+/// Seeds a freshly spawned mob's persistent AI body with its spawn position
+/// and rotation (`Entity.snapTo`). The first pairing `AddEntity` reads
+/// `head_yaw_of` (`PathMob.y_head_rot`) and the entity's `y_rot`, and the
+/// first tick's `BodyRotationControl` movement check compares `pos` with
+/// `xo`/`zo`; leaving both at the `PathMob` default sent south-facing head
+/// yaw 0 on a mob spawned facing any other way.
+fn init_spawn_body(mob: &mut MobData, feet: Vec3, y_rot: f32, x_rot: f32) {
+    let state = &mut *mob.ai.state;
+    state.pos = feet;
+    state.xo = feet.x;
+    state.zo = feet.z;
+    state.y_rot = y_rot;
+    state.x_rot = x_rot;
+    state.y_head_rot = y_rot;
+    state.y_body_rot = y_rot;
+}
+
 /// `Level.addFreshEntity` for a mob built by [`create_mob`]: `feet` is the
 /// vanilla `snapTo` position (`Entity.setPos` — the entity's feet), the
 /// store keeps the physics centre.
 pub fn add_mob(
     server: &mut beichen_state::ServerState,
     level: LevelId,
-    mob: MobData,
+    mut mob: MobData,
     feet: Vec3,
     y_rot: f32,
     x_rot: f32,
 ) -> i32 {
+    init_spawn_body(&mut mob, feet, y_rot, x_rot);
     let (_, h) = mob.dims();
     entities::spawn_entity(
         server,
@@ -372,6 +390,12 @@ pub fn summon_from_nbt(
     // the size/baby rolls that decide it).
     let half_y = loaded_half_y(&loaded);
     loaded.pos = Vec3::new(pos.x, pos.y + half_y, pos.z);
+    // Seed the loaded mob's AI body from its spawn rotation and position so
+    // the initial `AddEntity` carries the spawn yaw as head yaw.
+    let (spawn_yaw, spawn_pitch) = (loaded.y_rot, loaded.x_rot);
+    if let EntData::Mob(mob) = &mut loaded.data {
+        init_spawn_body(mob, pos, spawn_yaw, spawn_pitch);
+    }
     // `snapTo` on a block-attached entity: `BlockAttachedEntity.setPos` (`BlockAttachedEntity`) sets the
     // attached cell to `BlockPos.containing(x, y, z)`, and `HangingEntity.recalculateBoundingBox` then moves the
     // store position to the box centre. The NBT load ran before this, so `block_pos` from the tag is replaced here.
@@ -834,6 +858,9 @@ pub fn spawn_mob_inner(
     loaded.pos = Vec3::new(feet.x, feet.y + half_y, feet.z);
     loaded.y_rot = yaw;
     loaded.x_rot = 0.0;
+    if let EntData::Mob(mob) = &mut loaded.data {
+        init_spawn_body(mob, feet, yaw, 0.0);
+    }
     let eid = server.alloc_eid();
     let rng_base = server.rng_base();
     let entry = loaded.uuid.to_string();
@@ -972,9 +999,19 @@ pub fn spawn_entity_from_nbt(
     level: LevelId,
     nbt: &mc_nbt::Compound,
 ) -> Option<i32> {
-    let EntityLoad::Live(loaded) = entity_from_nbt(nbt) else {
+    let EntityLoad::Live(mut loaded) = entity_from_nbt(nbt) else {
         return None;
     };
+    // `LoadedEntity.pos` is the physics centre; the AI body stores the feet.
+    let half_y = loaded_half_y(&loaded);
+    let (spawn_feet, spawn_yaw, spawn_pitch) = (
+        Vec3::new(loaded.pos.x, loaded.pos.y - half_y, loaded.pos.z),
+        loaded.y_rot,
+        loaded.x_rot,
+    );
+    if let EntData::Mob(mob) = &mut loaded.data {
+        init_spawn_body(mob, spawn_feet, spawn_yaw, spawn_pitch);
+    }
     let riders = beichen_player::entity::nbt::riders_from_nbt(nbt);
     let count = 1 + beichen_player::entity::nbt::rider_tree_len(&riders);
     let mut eids: Vec<i32> = (0..count).map(|_| server.alloc_eid()).collect();

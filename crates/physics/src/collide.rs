@@ -488,6 +488,25 @@ pub fn collides_with_anything_new_dyn(
     if extra.iter().any(|b| new_d.intersects(b) && !old_d.intersects(b)) {
         return true;
     }
+    // `CollisionGetter.borderCollision` (`CollisionGetter`): the world border's
+    // collision shape joins the block colliders for the new position. The border
+    // is one joined shape of the eight cells around the footprint, so a box that
+    // already intersected it (outside the border, or touching the wall) is not a
+    // new collision — only a box moving into the wall from the inside/free side.
+    if let Some(border) = getter.collision_border() {
+        let swept = Vec3::new(
+            new_box.min_x - old_box.min_x,
+            0.0,
+            new_box.min_z - old_box.min_z,
+        );
+        if let Some(cells) = border_solids(border, old_box, swept) {
+            let hits_new = cells.iter().any(|cell| new_d.intersects(cell));
+            let hits_old = cells.iter().any(|cell| old_d.intersects(cell));
+            if hits_new && !hits_old {
+                return true;
+            }
+        }
+    }
     let mut found = false;
     // Iterate whole per-block collision shapes (`VoxelShape` groups) over the
     // deflated new box so moving between sub-boxes of the same multi-box block
@@ -1367,6 +1386,61 @@ mod unit_tests {
         assert!(
             collides_with_anything_new(old_box, into_stone, &getter, &[], None),
             "entering a different solid block must still count as a new collision"
+        );
+    }
+
+    /// Empty world with only a world border collision shape around `(0..10, -100..100)`.
+    struct BorderOnly(BorderBox);
+
+    impl BlockGetter for BorderOnly {
+        fn block_state(&self, _pos: BlockPos) -> BlockState {
+            BlockState::AIR
+        }
+
+        fn collision_border(&self) -> Option<BorderBox> {
+            Some(self.0)
+        }
+    }
+
+    #[test]
+    fn collides_with_anything_new_includes_the_world_border() {
+        let getter = BorderOnly(BorderBox {
+            min_x: 0.0,
+            min_z: -100.0,
+            max_x: 10.0,
+            max_z: 100.0,
+        });
+        // A player box (0.6 wide) inside the footprint crossing the east wall at x = 10.
+        let inside = Aabb::new(9.3, 64.0, -0.3, 9.9, 65.8, 0.3);
+        let into_wall = Aabb::new(9.6, 64.0, -0.3, 10.2, 65.8, 0.3);
+        assert!(
+            collides_with_anything_new(inside, into_wall, &getter, &[], None),
+            "a slow move from inside into the border wall is a new collision"
+        );
+        // Moving away from the wall stays clear of the border shape.
+        let away = Aabb::new(9.0, 64.0, -0.3, 9.6, 65.8, 0.3);
+        assert!(
+            !collides_with_anything_new(inside, away, &getter, &[], None),
+            "moving inside away from the wall must stay allowed"
+        );
+        // A box already outside the border is already colliding with the border
+        // shape: walking outside (even into a neighbouring wall cell) or inward
+        // into the footprint is never a new collision.
+        let outside = Aabb::new(-0.8, 64.0, -0.3, -0.2, 65.8, 0.3);
+        let outside_along = Aabb::new(-0.8, 64.0, 0.2, -0.2, 65.8, 0.8);
+        assert!(
+            !collides_with_anything_new(outside, outside_along, &getter, &[], None),
+            "walking outside the border must not be falsely blocked"
+        );
+        let inward = Aabb::new(0.0, 64.0, -0.3, 0.6, 65.8, 0.3);
+        assert!(
+            !collides_with_anything_new(outside, inward, &getter, &[], None),
+            "walking inward from outside the border must be allowed"
+        );
+        let inside_from_outside = Aabb::new(0.5, 64.0, -0.3, 1.1, 65.8, 0.3);
+        assert!(
+            !collides_with_anything_new(outside, inside_from_outside, &getter, &[], None),
+            "crossing from outside into the footprint must be allowed"
         );
     }
 }

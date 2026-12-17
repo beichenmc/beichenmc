@@ -524,23 +524,8 @@ pub fn translate_play_clientbound(
             let mut r = body;
             let eid = read_varint(&mut r)?;
             let (x, y, z, yaw, pitch, head_yaw, on_ground) = if src >= ProtocolVersion::V26_3 {
-                let kind = read_varint(&mut r)?;
-                let (x, y, z) = if kind == 1 {
-                    let n = read_count(&mut r, 4096)?;
-                    let mut last = (0.0, 0.0, 0.0);
-                    for _ in 0..n {
-                        last = (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?);
-                        let _t = read_varint(&mut r)?;
-                    }
-                    // 26.4 `PositionPath.Stepped` writes `startImmediately` AFTER the steps
-                    // (unlike `VecDelta.Stepped`, which writes it before them).
-                    if src >= ProtocolVersion::V26_4 {
-                        let _start_immediately = read_bool(&mut r)?;
-                    }
-                    last
-                } else {
-                    (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?)
-                };
+                let path = read_position_path_wire(&mut r, src)?;
+                let (x, y, z) = path.end_position();
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
                 let head_yaw = if src >= ProtocolVersion::V26_4 {
@@ -569,7 +554,15 @@ pub fn translate_play_clientbound(
             pack_angle_byte(pitch).encode(&mut out);
             write_bool(&mut out, on_ground);
             let mut packets = vec![(tp_id, out)];
-            push_translated_rotate_head(&mut packets, maps, dst, eid, yaw, head_yaw);
+            push_translated_rotate_head(
+                &mut packets,
+                maps,
+                dst,
+                eid,
+                yaw,
+                head_yaw,
+                src >= ProtocolVersion::V26_4 && dst < ProtocolVersion::V26_4,
+            );
             return Ok(packets);
         }
         // 1.21.2+ MoveMinecartAlongTrack -> <=1.21.1 TeleportEntity + SetEntityMotion
@@ -726,6 +719,42 @@ pub fn translate_play_clientbound(
     let mut out = Vec::with_capacity(body.len() + 32);
 
     match canon {
+        PlayClientbound::SetBorderLerpSize => {
+            if (src >= ProtocolVersion::V1_21_11) == (dst >= ProtocolVersion::V1_21_11) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let old_size = read_f64(&mut r)?;
+            let new_size = read_f64(&mut r)?;
+            let lerp_time = read_varlong(&mut r)?;
+            old_size.encode(&mut out);
+            new_size.encode(&mut out);
+            write_varlong(&mut out, translate_border_lerp_time(src, dst, lerp_time));
+            Ok(vec![(dst_id, out)])
+        }
+
+        PlayClientbound::InitializeBorder => {
+            if (src >= ProtocolVersion::V1_21_11) == (dst >= ProtocolVersion::V1_21_11) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let center_x = read_f64(&mut r)?;
+            let center_z = read_f64(&mut r)?;
+            let old_size = read_f64(&mut r)?;
+            let new_size = read_f64(&mut r)?;
+            let lerp_time = read_varlong(&mut r)?;
+            let absolute_max_size = read_varint(&mut r)?;
+            let warning_blocks = read_varint(&mut r)?;
+            let warning_time = read_varint(&mut r)?;
+            center_x.encode(&mut out);
+            center_z.encode(&mut out);
+            old_size.encode(&mut out);
+            new_size.encode(&mut out);
+            write_varlong(&mut out, translate_border_lerp_time(src, dst, lerp_time));
+            write_varint(&mut out, absolute_max_size);
+            write_varint(&mut out, warning_blocks);
+            write_varint(&mut out, warning_time);
+            Ok(vec![(dst_id, out)])
+        }
+
         PlayClientbound::Login => {
             let player_eid = read_i32(&mut r)?;
             play.player_entity_id = player_eid;
@@ -1213,9 +1242,9 @@ pub fn translate_play_clientbound(
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
-            let (xa, ya, za, on_ground) = read_move_delta(&mut r, src)?;
+            let (delta, on_ground) = read_move_delta(&mut r, src)?;
             write_varint(&mut out, eid);
-            write_move_delta(&mut out, dst, xa, ya, za, on_ground);
+            write_move_delta(&mut out, dst, &delta, on_ground);
             Ok(vec![(dst_id, out)])
         }
 
@@ -1226,11 +1255,11 @@ pub fn translate_play_clientbound(
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
-            let (xa, ya, za, yaw, pitch, on_ground) = if src >= ProtocolVersion::V26_3 {
-                let (xa, ya, za, og) = read_move_delta(&mut r, src)?;
+            let (delta, yaw, pitch, on_ground) = if src >= ProtocolVersion::V26_3 {
+                let (delta, og) = read_move_delta(&mut r, src)?;
                 let yaw = read_i8(&mut r)?;
                 let pitch = read_i8(&mut r)?;
-                (xa, ya, za, yaw, pitch, og)
+                (delta, yaw, pitch, og)
             } else {
                 let xa = read_i16(&mut r)?;
                 let ya = read_i16(&mut r)?;
@@ -1238,14 +1267,15 @@ pub fn translate_play_clientbound(
                 let yaw = read_i8(&mut r)?;
                 let pitch = read_i8(&mut r)?;
                 let og = read_bool(&mut r)?;
-                (xa, ya, za, yaw, pitch, og)
+                (VecDeltaWire::Linear { xa, ya, za }, yaw, pitch, og)
             };
             write_varint(&mut out, eid);
             if dst >= ProtocolVersion::V26_3 {
-                write_move_delta(&mut out, dst, xa, ya, za, on_ground);
+                write_move_delta(&mut out, dst, &delta, on_ground);
                 yaw.encode(&mut out);
                 pitch.encode(&mut out);
             } else {
+                let (xa, ya, za) = delta.total_delta();
                 xa.encode(&mut out);
                 ya.encode(&mut out);
                 za.encode(&mut out);
@@ -1292,24 +1322,8 @@ pub fn translate_play_clientbound(
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
             let eid = read_varint(&mut r)?;
-            let (x, y, z, dx, dy, dz, yaw, pitch, head_yaw, on_ground) = if src >= ProtocolVersion::V26_3 {
-                let kind = read_varint(&mut r)?;
-                let (x, y, z) = if kind == 1 {
-                    let n = read_count(&mut r, 4096)?;
-                    let mut last = (0.0, 0.0, 0.0);
-                    for _ in 0..n {
-                        last = (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?);
-                        let _t = read_varint(&mut r)?;
-                    }
-                    // 26.4 `PositionPath.Stepped` writes `startImmediately` AFTER the steps
-                    // (unlike `VecDelta.Stepped`, which writes it before them).
-                    if src >= ProtocolVersion::V26_4 {
-                        let _start_immediately = read_bool(&mut r)?;
-                    }
-                    last
-                } else {
-                    (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?)
-                };
+            let (path, dx, dy, dz, yaw, pitch, head_yaw, on_ground) = if src >= ProtocolVersion::V26_3 {
+                let path = read_position_path_wire(&mut r, src)?;
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
                 let head_yaw = if src >= ProtocolVersion::V26_4 {
@@ -1318,7 +1332,7 @@ pub fn translate_play_clientbound(
                     yaw
                 };
                 let og = read_bool(&mut r)?;
-                (x, y, z, 0.0, 0.0, 0.0, yaw, pitch, head_yaw, og)
+                (path, 0.0, 0.0, 0.0, yaw, pitch, head_yaw, og)
             } else {
                 let x = read_f64(&mut r)?;
                 let y = read_f64(&mut r)?;
@@ -1329,14 +1343,12 @@ pub fn translate_play_clientbound(
                 let yaw = read_f32(&mut r)?;
                 let pitch = read_f32(&mut r)?;
                 let og = read_bool(&mut r)?;
-                (x, y, z, dx, dy, dz, yaw, pitch, yaw, og)
+                (PositionPathWire::Linear { x, y, z }, dx, dy, dz, yaw, pitch, yaw, og)
             };
+            let (x, y, z) = path.end_position();
             write_varint(&mut out, eid);
             if dst >= ProtocolVersion::V26_3 {
-                write_varint(&mut out, 0); // Linear PositionPath
-                x.encode(&mut out);
-                y.encode(&mut out);
-                z.encode(&mut out);
+                write_position_path_wire(&mut out, dst, &path);
                 yaw.encode(&mut out);
                 pitch.encode(&mut out);
                 if dst >= ProtocolVersion::V26_4 {
@@ -1355,7 +1367,15 @@ pub fn translate_play_clientbound(
                 write_bool(&mut out, on_ground);
             }
             let mut packets = vec![(dst_id, out)];
-            push_translated_rotate_head(&mut packets, maps, dst, eid, yaw, head_yaw);
+            push_translated_rotate_head(
+                &mut packets,
+                maps,
+                dst,
+                eid,
+                yaw,
+                head_yaw,
+                src >= ProtocolVersion::V26_4 && dst < ProtocolVersion::V26_4,
+            );
             Ok(packets)
         }
 
@@ -4097,48 +4117,170 @@ fn translate_opt_number_format(
     Ok(())
 }
 
-fn read_move_delta(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<(i16, i16, i16, bool)> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PositionStepWire {
+    x: f64,
+    y: f64,
+    z: f64,
+    ticks: i32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PositionPathWire {
+    Linear { x: f64, y: f64, z: f64 },
+    Stepped { steps: Vec<PositionStepWire>, start_immediately: bool },
+}
+
+impl PositionPathWire {
+    fn end_position(&self) -> (f64, f64, f64) {
+        match self {
+            Self::Linear { x, y, z } => (*x, *y, *z),
+            Self::Stepped { steps, .. } => steps
+                .last()
+                .map_or((0.0, 0.0, 0.0), |s| (s.x, s.y, s.z)),
+        }
+    }
+}
+
+/// Convert world-border lerp durations across the 1.21.11 wire-unit boundary:
+/// 1.21.10 and older use milliseconds, while 1.21.11 through 26.x use ticks.
+fn translate_border_lerp_time(src: ProtocolVersion, dst: ProtocolVersion, lerp_time: i64) -> i64 {
+    let src_ticks = src >= ProtocolVersion::V1_21_11;
+    let dst_ticks = dst >= ProtocolVersion::V1_21_11;
+    if src_ticks == dst_ticks {
+        lerp_time
+    } else if src_ticks {
+        lerp_time.saturating_mul(50).min(i64::MAX)
+    } else {
+        lerp_time / 50
+    }
+}
+
+fn read_position_path_wire(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<PositionPathWire> {
+    let kind = read_varint(r)?;
+    if kind != 1 {
+        return Ok(PositionPathWire::Linear {
+            x: read_f64(r)?,
+            y: read_f64(r)?,
+            z: read_f64(r)?,
+        });
+    }
+    let n = read_count(r, 4096)?;
+    if n > r.len() / 25 {
+        return Err(DecodeError::TooManyElements(n, r.len() / 25));
+    }
+    let mut steps = Vec::with_capacity(n);
+    for _ in 0..n {
+        steps.push(PositionStepWire {
+            x: read_f64(r)?,
+            y: read_f64(r)?,
+            z: read_f64(r)?,
+            ticks: read_varint(r)?,
+        });
+    }
+    // 26.4 `PositionPath.Stepped` writes `startImmediately` after the steps.
+    let start_immediately = ver >= ProtocolVersion::V26_4 && read_bool(r)?;
+    Ok(PositionPathWire::Stepped { steps, start_immediately })
+}
+
+fn write_position_path_wire(out: &mut Vec<u8>, ver: ProtocolVersion, path: &PositionPathWire) {
+    match path {
+        PositionPathWire::Linear { x, y, z } => {
+            write_varint(out, 0);
+            x.encode(out);
+            y.encode(out);
+            z.encode(out);
+        }
+        PositionPathWire::Stepped { steps, start_immediately } => {
+            write_varint(out, 1);
+            write_varint(out, steps.len() as i32);
+            for step in steps {
+                step.x.encode(out);
+                step.y.encode(out);
+                step.z.encode(out);
+                write_varint(out, step.ticks);
+            }
+            if ver >= ProtocolVersion::V26_4 {
+                write_bool(out, *start_immediately);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VecDeltaStepWire {
+    ticks: i32,
+    xa: i16,
+    ya: i16,
+    za: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VecDeltaWire {
+    Linear { xa: i16, ya: i16, za: i16 },
+    Stepped { steps: Vec<VecDeltaStepWire>, start_immediately: bool },
+}
+
+impl VecDeltaWire {
+    fn total_delta(&self) -> (i16, i16, i16) {
+        match self {
+            Self::Linear { xa, ya, za } => (*xa, *ya, *za),
+            Self::Stepped { steps, .. } => {
+                let mut sx: i32 = 0;
+                let mut sy: i32 = 0;
+                let mut sz: i32 = 0;
+                for step in steps {
+                    sx = sx.saturating_add(step.xa as i32);
+                    sy = sy.saturating_add(step.ya as i32);
+                    sz = sz.saturating_add(step.za as i32);
+                }
+                (
+                    sx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    sy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    sz.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                )
+            }
+        }
+    }
+}
+
+fn read_move_delta(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<(VecDeltaWire, bool)> {
     if ver >= ProtocolVersion::V26_3 {
         let props = read_varint(r)?;
         let on_ground = (props & 1) != 0;
         let step_count = props >> 1;
-        if step_count < 0 {
+        if step_count < 0 || step_count > 1024 {
             return Err(DecodeError::InvalidLength { len: step_count, max: 1024 });
         }
         if step_count == 0 {
             let xa = read_i16(r)?;
             let ya = read_i16(r)?;
             let za = read_i16(r)?;
-            Ok((xa, ya, za, on_ground))
+            Ok((VecDeltaWire::Linear { xa, ya, za }, on_ground))
         } else {
-            if ver >= ProtocolVersion::V26_4 {
-                let _start_immediately = read_bool(r)?;
+            // 26.4 `VecDelta.Stepped` writes `startImmediately` before the steps;
+            // 26.3 has the same stepped entries without that flag.
+            let start_immediately = ver >= ProtocolVersion::V26_4 && read_bool(r)?;
+            if (step_count as usize) > r.len() / 7 {
+                return Err(DecodeError::TooManyElements(step_count as usize, r.len() / 7));
             }
-            if step_count > 1024 || (step_count as usize) > r.len() / 7 {
-                return Err(DecodeError::InvalidLength { len: step_count, max: 1024 });
-            }
-            let mut sx: i32 = 0;
-            let mut sy: i32 = 0;
-            let mut sz: i32 = 0;
+            let mut steps = Vec::with_capacity(step_count as usize);
             for _ in 0..step_count {
-                let _ticks = read_varint(r)?;
-                sx = sx.saturating_add(read_i16(r)? as i32);
-                sy = sy.saturating_add(read_i16(r)? as i32);
-                sz = sz.saturating_add(read_i16(r)? as i32);
+                steps.push(VecDeltaStepWire {
+                    ticks: read_varint(r)?,
+                    xa: read_i16(r)?,
+                    ya: read_i16(r)?,
+                    za: read_i16(r)?,
+                });
             }
-            Ok((
-                sx.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                sy.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                sz.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                on_ground,
-            ))
+            Ok((VecDeltaWire::Stepped { steps, start_immediately }, on_ground))
         }
     } else {
         let xa = read_i16(r)?;
         let ya = read_i16(r)?;
         let za = read_i16(r)?;
         let og = read_bool(r)?;
-        Ok((xa, ya, za, og))
+        Ok((VecDeltaWire::Linear { xa, ya, za }, og))
     }
 }
 
@@ -4148,10 +4290,11 @@ fn pack_angle_byte(angle: f32) -> i8 {
     ((angle * 256.0 / 360.0).floor() as i32) as i8
 }
 
-/// Emit `RotateHead` after a translated sync/teleport packet when the source
-/// carried a head yaw distinct from the body yaw and the target protocol has no
-/// `yHeadRot` field in that packet (pre-26.4 clients would otherwise reset the
-/// head to the body yaw).
+/// Emit `RotateHead` after a translated sync/teleport packet when the target
+/// protocol has no `yHeadRot` field in that packet. A 26.4 source forces the
+/// packet even when body and head yaw currently agree: the backend regards the
+/// sync as having delivered the head rotation, while pre-26.4 clients cannot
+/// see that field and otherwise keep a stale head yaw.
 fn push_translated_rotate_head(
     packets: &mut Vec<(i32, Vec<u8>)>,
     maps: &ViaMappings,
@@ -4159,9 +4302,10 @@ fn push_translated_rotate_head(
     eid: i32,
     yaw: f32,
     head_yaw: f32,
+    force: bool,
 ) {
     let head = pack_angle_byte(head_yaw);
-    if head == pack_angle_byte(yaw) {
+    if !force && head == pack_angle_byte(yaw) {
         return;
     }
     let Some(id) = maps.play_s2c(dst, PlayClientbound::RotateHead) else {
@@ -4173,13 +4317,30 @@ fn push_translated_rotate_head(
     packets.push((id, body));
 }
 
-fn write_move_delta(out: &mut Vec<u8>, ver: ProtocolVersion, xa: i16, ya: i16, za: i16, on_ground: bool) {
+fn write_move_delta(out: &mut Vec<u8>, ver: ProtocolVersion, delta: &VecDeltaWire, on_ground: bool) {
     if ver >= ProtocolVersion::V26_3 {
+        if let VecDeltaWire::Stepped { steps, start_immediately } = delta
+            && !steps.is_empty()
+        {
+            write_varint(out, i32::from(on_ground) | ((steps.len() as i32) << 1));
+            if ver >= ProtocolVersion::V26_4 {
+                write_bool(out, *start_immediately);
+            }
+            for step in steps {
+                write_varint(out, step.ticks);
+                step.xa.encode(out);
+                step.ya.encode(out);
+                step.za.encode(out);
+            }
+            return;
+        }
+        let (xa, ya, za) = delta.total_delta();
         write_varint(out, i32::from(on_ground)); // step_count = 0 (Linear)
         xa.encode(out);
         ya.encode(out);
         za.encode(out);
     } else {
+        let (xa, ya, za) = delta.total_delta();
         xa.encode(out);
         ya.encode(out);
         za.encode(out);
@@ -4452,4 +4613,221 @@ fn build_neg_jump_boost_attr_pkt(
         }
     }
     Some((pkt_id, out))
+}
+
+#[cfg(test)]
+mod play_translation_tests {
+    use super::*;
+
+    fn translate_s2c(
+        canon: PlayClientbound,
+        body: &[u8],
+        src: ProtocolVersion,
+        dst: ProtocolVersion,
+    ) -> Vec<(i32, Vec<u8>)> {
+        let maps = ViaMappings::global();
+        let raw_id = maps.play_s2c(src, canon).expect("source packet id");
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState::default();
+        translate_play_clientbound(raw_id, body, src, dst, &mut cfg, &mut play)
+            .expect("packet translation")
+    }
+
+    fn linear_position_sync(eid: i32, yaw: f32, head_yaw: f32) -> Vec<u8> {
+        let mut body = Vec::new();
+        write_varint(&mut body, eid);
+        write_varint(&mut body, 0); // Linear PositionPath
+        1.0f64.encode(&mut body);
+        64.0f64.encode(&mut body);
+        (-2.0f64).encode(&mut body);
+        yaw.encode(&mut body);
+        15.0f32.encode(&mut body);
+        head_yaw.encode(&mut body);
+        write_bool(&mut body, true);
+        body
+    }
+
+    #[test]
+    fn rotate_head_is_forced_for_26_4_position_sync_on_pre_26_4_clients() {
+        let maps = ViaMappings::global();
+        let body = linear_position_sync(42, 30.0, 30.0);
+        for dst in [ProtocolVersion::V1_21_11, ProtocolVersion::V26_3] {
+            let out = translate_s2c(
+                PlayClientbound::EntityPositionSync,
+                &body,
+                ProtocolVersion::V26_4,
+                dst,
+            );
+            assert_eq!(out.len(), 2, "26.4 -> {dst} must append RotateHead even when yaw == head_yaw");
+            assert_eq!(
+                out[1].0,
+                maps.play_s2c(dst, PlayClientbound::RotateHead).expect("RotateHead id")
+            );
+            let mut r = out[1].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 42);
+            assert_eq!(read_i8(&mut r).unwrap(), pack_angle_byte(30.0));
+            assert!(r.is_empty());
+        }
+    }
+
+    fn border_lerp_body(lerp_time: i64) -> Vec<u8> {
+        let mut body = Vec::new();
+        100.0f64.encode(&mut body);
+        50.0f64.encode(&mut body);
+        write_varlong(&mut body, lerp_time);
+        body
+    }
+
+    fn initialize_border_body(lerp_time: i64) -> Vec<u8> {
+        let mut body = Vec::new();
+        8.0f64.encode(&mut body);
+        (-4.0f64).encode(&mut body);
+        100.0f64.encode(&mut body);
+        50.0f64.encode(&mut body);
+        write_varlong(&mut body, lerp_time);
+        write_varint(&mut body, 60_000_000);
+        write_varint(&mut body, 5);
+        write_varint(&mut body, 300);
+        body
+    }
+
+    #[test]
+    fn border_lerp_time_translates_ticks_across_1_21_11_boundary() {
+        for canon in [PlayClientbound::SetBorderLerpSize, PlayClientbound::InitializeBorder] {
+            let make = if canon == PlayClientbound::SetBorderLerpSize {
+                border_lerp_body
+            } else {
+                initialize_border_body
+            };
+
+            let same_units = translate_s2c(canon, &make(40), ProtocolVersion::V26_4, ProtocolVersion::V1_21_11);
+            let mut r = same_units[0].1.as_slice();
+            if canon == PlayClientbound::InitializeBorder {
+                let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            }
+            let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            assert_eq!(read_varlong(&mut r).unwrap(), 40, "1.21.11 already uses ticks");
+
+            let older = translate_s2c(canon, &make(40), ProtocolVersion::V26_4, ProtocolVersion::V1_21_7);
+            let mut r = older[0].1.as_slice();
+            if canon == PlayClientbound::InitializeBorder {
+                let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            }
+            let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            assert_eq!(read_varlong(&mut r).unwrap(), 2_000, "1.21.8 uses milliseconds");
+
+            let reverse = translate_s2c(canon, &make(2_000), ProtocolVersion::V1_21_7, ProtocolVersion::V26_4);
+            let mut r = reverse[0].1.as_slice();
+            if canon == PlayClientbound::InitializeBorder {
+                let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            }
+            let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+            assert_eq!(read_varlong(&mut r).unwrap(), 40, "milliseconds convert back to ticks");
+        }
+    }
+
+    #[test]
+    fn stepped_movement_is_preserved_for_26_3_clients() {
+        let mut sync = Vec::new();
+        write_varint(&mut sync, 42);
+        write_varint(&mut sync, 1); // PositionPath::Stepped
+        write_varint(&mut sync, 2);
+        for (x, y, z, ticks) in [
+            (1.0f64, 64.0f64, -2.0f64, 0i32),
+            (3.5f64, 65.0f64, 4.5f64, 2i32),
+        ] {
+            x.encode(&mut sync);
+            y.encode(&mut sync);
+            z.encode(&mut sync);
+            write_varint(&mut sync, ticks);
+        }
+        write_bool(&mut sync, true); // 26.4-only trailing start_immediately
+        30.0f32.encode(&mut sync);
+        15.0f32.encode(&mut sync);
+        30.0f32.encode(&mut sync);
+        write_bool(&mut sync, true);
+
+        let out = translate_s2c(
+            PlayClientbound::EntityPositionSync,
+            &sync,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_3,
+        );
+        assert_eq!(out.len(), 2, "position sync plus forced RotateHead");
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        assert_eq!(read_varint(&mut r).unwrap(), 1, "26.3 keeps PositionPath::Stepped");
+        assert_eq!(read_varint(&mut r).unwrap(), 2);
+        for (x, y, z, ticks) in [
+            (1.0f64, 64.0f64, -2.0f64, 0i32),
+            (3.5f64, 65.0f64, 4.5f64, 2i32),
+        ] {
+            assert_eq!(read_f64(&mut r).unwrap(), x);
+            assert_eq!(read_f64(&mut r).unwrap(), y);
+            assert_eq!(read_f64(&mut r).unwrap(), z);
+            assert_eq!(read_varint(&mut r).unwrap(), ticks);
+        }
+        assert_eq!(read_f32(&mut r).unwrap(), 30.0);
+        assert_eq!(read_f32(&mut r).unwrap(), 15.0);
+        assert!(read_bool(&mut r).unwrap());
+        assert!(r.is_empty(), "26.3 PositionPath must not carry start_immediately");
+
+        let mut mv = Vec::new();
+        write_varint(&mut mv, 7);
+        write_varint(&mut mv, 5); // on_ground=true | 2 steps << 1
+        write_bool(&mut mv, true); // 26.4-only leading start_immediately
+        for (ticks, xa, ya, za) in [(1i32, 100i16, -20i16, 10i16), (2, 50, 0, -10)] {
+            write_varint(&mut mv, ticks);
+            xa.encode(&mut mv);
+            ya.encode(&mut mv);
+            za.encode(&mut mv);
+        }
+        64i8.encode(&mut mv);
+        (-64i8).encode(&mut mv);
+
+        let out = translate_s2c(
+            PlayClientbound::MoveEntityPosRot,
+            &mv,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V26_3,
+        );
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 7);
+        assert_eq!(read_varint(&mut r).unwrap(), 5, "26.3 keeps both stepped VecDelta entries");
+        for (ticks, xa, ya, za) in [(1i32, 100i16, -20i16, 10i16), (2, 50, 0, -10)] {
+            assert_eq!(read_varint(&mut r).unwrap(), ticks);
+            assert_eq!(read_i16(&mut r).unwrap(), xa);
+            assert_eq!(read_i16(&mut r).unwrap(), ya);
+            assert_eq!(read_i16(&mut r).unwrap(), za);
+        }
+        assert_eq!(read_i8(&mut r).unwrap(), 64);
+        assert_eq!(read_i8(&mut r).unwrap(), -64);
+        assert!(r.is_empty(), "26.3 VecDelta must not carry start_immediately");
+
+        // Older destinations still receive the flattened forms: the final absolute
+        // PositionPath endpoint and the sum of the relative VecDelta steps.
+        let flat = translate_s2c(
+            PlayClientbound::EntityPositionSync,
+            &sync,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+        );
+        let mut r = flat[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        assert_eq!(read_f64(&mut r).unwrap(), 3.5);
+        assert_eq!(read_f64(&mut r).unwrap(), 65.0);
+        assert_eq!(read_f64(&mut r).unwrap(), 4.5);
+
+        let flat_move = translate_s2c(
+            PlayClientbound::MoveEntityPosRot,
+            &mv,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+        );
+        let mut r = flat_move[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 7);
+        assert_eq!(read_i16(&mut r).unwrap(), 150);
+        assert_eq!(read_i16(&mut r).unwrap(), -20);
+        assert_eq!(read_i16(&mut r).unwrap(), 0);
+    }
 }

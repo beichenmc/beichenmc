@@ -242,7 +242,7 @@ pub fn portal_tick(server: &mut beichen_state::ServerState, eid: i32) {
         }
         let Some(actor) = player_actor(server, eid) else { return };
         match portal_destination(server, &actor) {
-            Destination::Ready { to, pos, yaw, pitch, ticket, relatives, .. } => {
+            Destination::Ready { to, pos, yaw, pitch, ticket, delta_rot, zero_delta, relatives, .. } => {
                 let kind = process.kind;
                 // `setPortalCooldown()` — `Entity.getDimensionChangingDelay()`
                 // (players: 10, `Player`). The process itself is
@@ -277,10 +277,21 @@ pub fn portal_tick(server: &mut beichen_state::ServerState, eid: i32) {
                 });
                 let cp = ChunkPos::new(ticket.x >> 4, ticket.z >> 4);
                 server.level_mut(to).world.place_portal_ticket(cp);
+                // `Entity.teleportSetPosition` (`Entity`) writes the transition's
+                // calculated delta on the server too. The packet carries a zero
+                // delta: `Relative.DELTA` + `Relative.ROTATE_DELTA` make the client
+                // keep and rotate its current movement by the transition's yRot,
+                // while an absent delta (or a zeroed transition) must be absolute so
+                // the client zeroes too instead of keeping its old motion.
+                let (velocity, wire_relatives) =
+                    player_portal_delta(actor_velocity(server, &actor), delta_rot, zero_delta, relatives);
                 // `Entity.changeDimension` → `newLevel.resetEmptyTime()`
                 // (`Entity`) already runs inside `change_level`;
                 // the ticket is what keeps it active past that.
-                super::change_level_with(server, eid, to, pos, yaw, pitch, relatives);
+                super::change_level_with(server, eid, to, pos, yaw, pitch, wire_relatives);
+                if let Some(p) = server.players_mut().players.get_mut(&eid) {
+                    p.delta = velocity;
+                }
                 // `TeleportTransition.PLAY_PORTAL_SOUND` (`TeleportTransition`): the
                 // Nether and End entries and the End exit post it (`NetherPortalBlock`,
                 // `EndPortalBlock`), so the traveller gets `SOUND_PORTAL_TRAVEL` (1032)
@@ -1176,6 +1187,23 @@ fn actor_velocity(server: &beichen_state::ServerState, actor: &PortalActor) -> V
     server.entity_of(actor.eid).map(|e| e.vel).unwrap_or_default()
 }
 
+/// `PositionMoveRotation.calculateAbsolute`'s delta for a player portal exit
+/// (`Entity.teleportSetPosition`): the portal transitions carry a zero delta,
+/// so `Relative.DELTA` keeps (and `Relative.ROTATE_DELTA` rotates) the current
+/// movement while its absence zeroes the movement. The packet always carries
+/// a zero delta, hence a relative delta mask would keep the client's old motion
+/// in place; when the transition zeroes the movement the delta bits are dropped
+/// from the wire mask so the client zeroes as well.
+fn player_portal_delta(old_velocity: Vec3, delta_rot: f32, zero_delta: bool, relatives: i32) -> (Vec3, i32) {
+    let delta_bits = wp::Relatives::DELTA_X | wp::Relatives::DELTA_Y | wp::Relatives::DELTA_Z;
+    if zero_delta || relatives & delta_bits == 0 {
+        let wire = if zero_delta { relatives & !RELATIVE_DELTA } else { relatives };
+        (Vec3::ZERO, wire)
+    } else {
+        (rotate_delta(old_velocity, delta_rot), relatives)
+    }
+}
+
 /// `Vec3.yRot(radians)` (`Vec3`) — the `ROTATE_DELTA` term of
 /// `PositionMoveRotation.calculateAbsolute`.
 fn rotate_delta(v: Vec3, degrees: f32) -> Vec3 {
@@ -1285,5 +1313,29 @@ mod relative_tests {
         // Nether arrival: both rotations relative.
         assert_eq!(absolute_rotation(10.0, 20.0, 90.0, 0.0, RELATIVE_DELTA | RELATIVE_ROTATION), (100.0, 20.0));
         assert_eq!(absolute_rotation(0.0, 80.0, 0.0, 30.0, RELATIVE_ROTATION).1, 90.0);
+    }
+
+    /// A player exiting a portal carries the transition's delta: an absent/zeroed
+    /// delta drops the relative delta bits (the packet's delta is zero, so an
+    /// absolute zero zeroes the client too), while a rotated delta keeps the
+    /// current movement rotated by the transition's yRot.
+    #[test]
+    fn player_portal_exit_delta_matches_the_relative_mask() {
+        let v = Vec3::new(0.3, 0.2, 0.0);
+        // zero_delta: velocity zeroed and RELATIVE_DELTA (incl. ROTATE_DELTA) cleared.
+        let (vel, wire) = player_portal_delta(v, 0.0, true, RELATIVE_DELTA | RELATIVE_ROTATION);
+        assert_eq!((vel.x, vel.y, vel.z), (0.0, 0.0, 0.0));
+        assert_eq!(wire & RELATIVE_DELTA, 0);
+        assert_eq!(wire & RELATIVE_ROTATION, RELATIVE_ROTATION);
+        // Rotated delta: velocity rotated by -90° (`yRot(-90)`), mask preserved.
+        let (vel, wire) = player_portal_delta(v, -90.0, false, RELATIVE_DELTA | RELATIVE_ROTATION);
+        assert!(vel.x.abs() < 1e-5, "x={}", vel.x);
+        assert!((vel.y - 0.2).abs() < 1e-12, "y={}", vel.y);
+        assert!((vel.z - 0.3).abs() < 1e-5, "z={}", vel.z);
+        assert_eq!(wire, RELATIVE_DELTA | RELATIVE_ROTATION);
+        // No delta relative bit (a respawn transition): absolute zero, mask untouched.
+        let (vel, wire) = player_portal_delta(v, 0.0, false, 0);
+        assert_eq!((vel.x, vel.y, vel.z), (0.0, 0.0, 0.0));
+        assert_eq!(wire, 0);
     }
 }

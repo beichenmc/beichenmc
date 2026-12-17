@@ -542,7 +542,7 @@ impl McConn {
     pub fn enqueue_raw_wire_frame(&mut self, wire_frame: &[u8]) {
         let start = self.write_buf.len();
         self.write_buf.extend_from_slice(wire_frame);
-        if let Some(ref mut c) = self.cipher {
+        if let Some(c) = &mut self.cipher {
             c.encrypt(&mut self.write_buf[start..]);
         }
     }
@@ -558,7 +558,7 @@ impl McConn {
             self.compression_level,
             &mut self.write_scratch,
         );
-        if let Some(ref mut c) = self.cipher {
+        if let Some(c) = &mut self.cipher {
             c.encrypt(&mut self.write_scratch);
         }
         self.write_buf.extend_from_slice(&self.write_scratch);
@@ -581,7 +581,7 @@ impl McConn {
                 &mut self.write_scratch,
             );
         }
-        if let Some(ref mut c) = self.cipher {
+        if let Some(c) = &mut self.cipher {
             c.encrypt(&mut self.write_scratch);
         }
         self.write_buf.extend_from_slice(&self.write_scratch);
@@ -678,7 +678,11 @@ impl McConn {
                 self.read_buf.reserve(8192);
             }
             let ev = std::future::poll_fn(|cx| {
-                // 1. Always try to drain pending outbound writes first so the kernel TX queue stays fed.
+                // Always poll both directions in one step. Returning immediately after a
+                // successful write would starve C2S movement/combat frames for the whole
+                // duration of an S2C chunk burst, so write progress only becomes `Flushed`
+                // after the read side has had its chance to report input.
+                let mut write_progress = false;
                 if !self.write_buf.is_empty() {
                     match Pin::new(&mut self.stream).poll_write(cx, &self.write_buf) {
                         Poll::Ready(Ok(0)) => {
@@ -690,7 +694,7 @@ impl McConn {
                             if self.write_buf.is_empty() && self.write_buf.capacity() > 65_536 {
                                 self.write_buf = BytesMut::with_capacity(4096);
                             }
-                            return Poll::Ready(Ok(Some(0usize)));
+                            write_progress = true;
                         }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                         Poll::Pending => {
@@ -707,7 +711,6 @@ impl McConn {
                         }
                     }
                 }
-                // 2. Simultaneously poll inbound reads whenever peer write buffer isn't backpressured.
                 if allow_read {
                     let prev_len = self.read_buf.len();
                     let spare = self.read_buf.spare_capacity_mut();
@@ -724,9 +727,11 @@ impl McConn {
                             unsafe {
                                 self.read_buf.set_len(prev_len + n);
                             }
-                            if let Some(ref mut c) = self.cipher {
+                            if let Some(c) = &mut self.cipher {
                                 c.decrypt(&mut self.read_buf[prev_len..]);
                             }
+                            // Inbound progress wins over `Flushed`: deliver the C2S frame now
+                            // even though this same poll also drained outbound bytes.
                             return Poll::Ready(Ok(Some(n)));
                         }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
@@ -742,6 +747,9 @@ impl McConn {
                             }
                         }
                     }
+                }
+                if write_progress {
+                    return Poll::Ready(Ok(Some(0usize)));
                 }
                 Poll::Pending
             })
@@ -862,7 +870,7 @@ impl McConn {
                 return Ok(None);
             }
             self.last_read_at = Instant::now();
-            if let Some(ref mut c) = self.cipher {
+            if let Some(c) = &mut self.cipher {
                 c.decrypt(&mut self.read_buf[prev_len..]);
             }
         }
@@ -988,7 +996,7 @@ impl McConn {
                 return Ok(None);
             }
             self.last_read_at = Instant::now();
-            if let Some(ref mut c) = self.cipher {
+            if let Some(c) = &mut self.cipher {
                 c.decrypt(&mut self.read_buf[prev_len..]);
             }
         }
@@ -1090,6 +1098,47 @@ mod tests {
 
         // Stream expanding past declared expected_len must be rejected
         assert!(inflate_frame(cur, data_len - 10).is_err());
+    }
+
+    #[tokio::test]
+    async fn poll_io_read_progress_wins_during_continuous_outbound_flush() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accept_res, connect_res) =
+            tokio::join!(listener.accept(), tokio::net::TcpStream::connect(addr));
+        let (server_sock, _) = accept_res.unwrap();
+        let mut client_sock = connect_res.unwrap();
+
+        // Put a complete inbound frame in the socket and wait until the reactor has
+        // observed it readable before moving the stream into `McConn`; otherwise this
+        // test would race epoll delivery rather than exercising the polling order.
+        let mut inbound = Vec::new();
+        encode_frame_with_level(21, &[1, 2, 3, 4], None, -1, &mut inbound);
+        client_sock.write_all(&inbound).await.unwrap();
+        server_sock.readable().await.unwrap();
+
+        let mut conn = McConn::new(
+            server_sock,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        // Keep outbound bytes queued while the complete inbound frame is already
+        // readable. A write-first implementation used to report `Flushed` here forever
+        // under sustained S2C traffic, starving C2S movement until the burst ended.
+        conn.enqueue_packet(9, &[0xAA; 8192]);
+
+        match conn.poll_io(true).await.unwrap() {
+            ConnIoEvent::Frame(Some(frame)) => {
+                assert_eq!(frame.id, Some(21));
+                let pkt = frame.into_raw_packet().unwrap();
+                assert_eq!(pkt.id, 21);
+                assert_eq!(pkt.body.as_ref(), &[1, 2, 3, 4]);
+            }
+            other => panic!("inbound frame must win over outbound flush progress: {other:?}"),
+        }
     }
 
     #[tokio::test]

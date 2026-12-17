@@ -1115,7 +1115,8 @@ fn rotate_attachment(point: Vec3, y_rot: f32) -> Vec3 {
 /// - Donkey and mule, `AbstractChestedHorse` (`h + 0.03125`, `z -0.3125`); skeleton and zombie horse,
 ///   `SkeletonHorse`, `ZombieHorse` (`h - 0.25`).
 /// - Llama, `EntityTypes` `(0, 1.37, -0.3)`; `Llama.getPassengerAttachmentPoint` is the default.
-/// - Camel, `Camel.getPassengerAttachmentPoint` (`Camel`), see [`camel_anchor_height`].
+/// - Camel and camel husk, `Camel.getPassengerAttachmentPoint` (`Camel` /
+///   `CamelHusk` extending `Camel`), see [`camel_anchor_height`].
 /// - Happy ghast, four points at `(0, 4, 1.7)`, `(-1.7, 4, 0)`, `(0, 4, -1.7)`, `(1.7, 4, 0)` (`EntityTypes`).
 fn mob_seat_offset(server: &beichen_state::ServerState, v: &NonPlayerEntity, passenger: i32) -> Option<Vec3> {
     let EntData::Mob(mob) = &v.data else { return None };
@@ -1137,7 +1138,7 @@ fn mob_seat_offset(server: &beichen_state::ServerState, v: &NonPlayerEntity, pas
             ];
             points[index.min(points.len() - 1)]
         }
-        "minecraft:camel" => {
+        "minecraft:camel" | "minecraft:camel_husk" => {
             let (_, tick, _) = beichen_state::entity_util::camel_state_of(v)?;
             let game_time = server.core().tick_count as i64;
             let sitting = beichen_state::entity_util::camel_is_sitting(tick);

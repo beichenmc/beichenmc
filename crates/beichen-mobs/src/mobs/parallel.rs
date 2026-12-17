@@ -4688,6 +4688,8 @@ fn sync_mob_body_cached(
     difficulty_effective: f32,
     raid: crate::raids::RaidSnapshot,
 ) {
+    state.xo = state.pos.x;
+    state.zo = state.pos.z;
     state.pos = feet;
     (state.slime_size, state.slime_is_magma) = match &mob.variant {
         MobVariant::Slime { size, .. } => (*size, false),
@@ -4699,7 +4701,6 @@ fn sync_mob_body_cached(
     state.on_ground = e.on_ground;
     state.y_rot = e.y_rot;
     state.x_rot = e.x_rot;
-    state.y_body_rot = e.y_rot;
     state.eid = e.eid;
     state.tick_count = e.tick_count;
     state.type_id = mob.type_id();
