@@ -380,10 +380,19 @@ fn start_slide(server: &mut beichen_state::ServerState, eid: i32, body: &mc_ai::
     goat::walk_to(server, eid, body, goal, SPEED_WHEN_SLIDING);
 }
 
-/// Writes `pose` and mirrors it to the synched pose (`Breeze.setPose`).
+/// Writes `pose` and mirrors it to the synched pose (`Breeze.setPose`). A
+/// landing or jump stop that returns the machine to `Standing` keeps the
+/// shoot window's `Pose.SHOOTING` while the shoot cycle is still charging or
+/// recovering (`Shoot`).
 fn set_breeze_pose(server: &mut beichen_state::ServerState, eid: i32, j: &mut BreezeJump, pose: BreezePose) {
     j.pose = pose;
+    let shooting = matches!(
+        server.entity_of(eid).map(|e| &e.data),
+        Some(EntData::Mob(mob))
+            if matches!(mob.variant, MobVariant::Breeze { charge_ticks, .. } if charge_ticks > 0)
+    );
     let id = match pose {
+        BreezePose::Standing if shooting => beichen_player::pose::SHOOTING,
         BreezePose::Standing => beichen_player::pose::STANDING,
         BreezePose::Inhaling => beichen_player::pose::INHALING,
         BreezePose::LongJumping => beichen_player::pose::LONG_JUMPING,

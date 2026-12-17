@@ -671,10 +671,12 @@ pub fn explode_at_owned_fx(
         // `ServerPlayer.onExplosionHit` (`ServerPlayer`) runs after `hurtServer`,
         // the push and `hitPlayers` (`ServerExplosion`): a wind-charge blast arms the
         // post-impulse grace and records this position as the impact point; any other blast clears
-        // the grace (`setIgnoreFallDamageFromCurrentImpulse`, `LivingEntity`).
+        // the grace (`setIgnoreFallDamageFromCurrentImpulse`, `LivingEntity`). The breeze's own
+        // charge is the same impulse explosion (`WindCharge`, `BreezeWindCharge`) — both arm the
+        // protection.
         let wind_charge = source
             .and_then(|s| server.entity_of(s))
-            .is_some_and(|e| e.kind == EntityKind::WindCharge);
+            .is_some_and(|e| matches!(e.kind, EntityKind::WindCharge | EntityKind::BreezeWindCharge));
         beichen_combat::health::set_ignore_fall_damage_from_current_impulse(
             server,
             pid,

@@ -1049,7 +1049,13 @@ impl PortalProcess {
             return false;
         }
         self.inside_this_tick = false;
-        let fire = allowed_to_teleport && self.time >= transition_time;
+        if !allowed_to_teleport {
+            return false;
+        }
+        // Vanilla compares the pre-increment `portalTime` with the transition
+        // time and then advances it (so a 0-tick portal fires on the first
+        // inside tick and a survival portal fires on its 81st inside tick).
+        let fire = self.time >= transition_time;
         self.time += 1;
         fire
     }
@@ -1127,8 +1133,12 @@ impl Player {
     }
 
     /// `Entity.setAsInsidePortal` (`Entity`): on cooldown →
-    /// refresh the cooldown; otherwise (re)start or update the portal
-    /// process. Returns the process for the caller's `handlePortal`.
+    /// `setPortalCooldown()` (refresh the cooldown and return, arming
+    /// nothing); otherwise (re)start or update the portal process.
+    ///
+    /// The cooldown refresh while the box still touches a portal cell is
+    /// vanilla: a traveller on cooldown must step out of the portal for the
+    /// cooldown to decay, it is not a stuck process.
     pub fn set_as_inside_portal(&mut self, kind: PortalKind, pos: BlockPos) {
         if self.portal_cooldown > 0 {
             self.portal_cooldown = dimension_changing_delay(true);

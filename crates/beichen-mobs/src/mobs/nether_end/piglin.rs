@@ -41,6 +41,7 @@ use mc_data::tags;
 
 use beichen_player::entity::living::{MobData, MobVariant, SLOT_MAINHAND, SLOT_OFFHAND};
 use beichen_state::level::LevelId;
+use beichen_world::list_container::ListBackedContainer as _;
 
 // ---- PiglinAi constants (`PiglinAi`) ---------------------------
 
@@ -593,10 +594,19 @@ fn piglin_is_dancing(brain: &Brain, _mob: &mc_ai::world::PathMob, _world: &dyn m
     brain.has_memory(MemoryModuleType::Dancing)
 }
 
-/// Sensor-side `wantsToPickUp` (`PiglinAi.wantsToPickup`, `PiglinAi`).
+/// Sensor-side `wantsToPickUp` (`PiglinAi.wantsToPickup`, `PiglinAi`). The
+/// sensor's body view carries no inventory, so it assumes space (the server
+/// loot pass below checks the real 8-slot inventory).
 fn item_wanted(brain: &Brain, mob: &mc_ai::world::PathMob, e: &mc_ai::EntityRef) -> bool {
     let Some(item) = e.item else { return false };
-    wants_to_pickup(brain, mob.is_baby, mob.off_hand, item, || sensor_can_replace_current_item(mob, item))
+    wants_to_pickup(
+        brain,
+        mob.is_baby,
+        mob.off_hand,
+        item,
+        || sensor_can_replace_current_item(mob, item),
+        || true,
+    )
 }
 
 /// The equipment slot `LivingEntity.getEquipmentSlotForItem` picks for a bare item:
@@ -644,6 +654,7 @@ pub fn wants_to_pickup(
     off_hand: Item,
     item: Item,
     can_replace_current: impl FnOnce() -> bool,
+    has_space: impl FnOnce() -> bool,
 ) -> bool {
     if is_baby && item.0 != 0 && tags::item_contains("ignored_by_piglin_babies", item.0) {
         return false;
@@ -657,23 +668,21 @@ pub fn wants_to_pickup(
     if is_barter_currency(item) {
         return off_hand.0 == 0 || !is_loved_item(off_hand);
     }
-    // `body.canAddToInventory(stack)` — the 8-slot piglin inventory is not
-    // modelled; the port treats it as having space (the off-hand / equip
-    // paths keep the acceptance flows intact).
-    let has_space = true;
+    // `body.canAddToInventory(stack)`: the piglin's 8-slot inventory has a
+    // fitting slot (so dropped overflow is not picked up again).
     if item == Item::from_name("minecraft:gold_nugget").unwrap_or(Item::AIR) {
-        return has_space;
+        return has_space();
     }
     if is_food(item) {
-        return !brain.has_memory(MemoryModuleType::AteRecently) && has_space;
+        return !brain.has_memory(MemoryModuleType::AteRecently) && has_space();
     }
     if !is_loved_item(item) {
         // `body.canReplaceCurrentItem(stack)`: only an empty slot, or a piece the
         // piglin's equipment rules rank above the current one, is picked up. Random
         // blocks and junk never beat a held crossbow / golden sword.
-        return can_replace_current();
+        return can_replace_current() && has_space();
     }
-    (off_hand.0 == 0 || !is_loved_item(off_hand)) && has_space
+    (off_hand.0 == 0 || !is_loved_item(off_hand)) && has_space()
 }
 
 // ---- piglin-specific behaviors (entity/monster/piglin/* Java) --------------
@@ -1629,10 +1638,32 @@ pub fn wants_to_pick_up_mob(mob: &MobData, item: Item) -> bool {
         Some(b) => b,
         None => return false,
     };
-    wants_to_pickup(brain, is_baby, off, item, || {
-        let stack = mc_protocol::item::ItemStack { item, count: 1, patch: Default::default() };
-        crate::mobs::equipment::can_replace_current_item(mob, &stack)
-    })
+    let stack = mc_protocol::item::ItemStack { item, count: 1, patch: Default::default() };
+    let has_space = match &mob.variant {
+        MobVariant::Piglin { inventory, .. } => inventory.can_add_item(&stack),
+        _ => return false,
+    };
+    wants_to_pickup(
+        brain,
+        is_baby,
+        off,
+        item,
+        || crate::mobs::equipment::can_replace_current_item(mob, &stack),
+        || has_space,
+    )
+}
+
+/// `PiglinAi.putInInventory` (`PiglinAi`): add `stack` to the piglin's 8-slot
+/// inventory and return the remainder (empty when everything fit).
+fn put_in_inventory(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    stack: mc_protocol::item::ItemStack,
+) -> mc_protocol::item::ItemStack {
+    let Some(e) = server.entity_of_mut(eid) else { return stack };
+    let beichen_player::entity::store::EntData::Mob(mob) = &mut e.data else { return stack };
+    let MobVariant::Piglin { inventory, .. } = &mut mob.variant else { return stack };
+    inventory.add_item(&stack)
 }
 
 /// `PiglinAi.pickUpItem` (`PiglinAi`) — server side. The item
@@ -1739,10 +1770,12 @@ pub fn pick_up_item(server: &mut beichen_state::ServerState, eid: i32, item_eid:
         if equipped {
             crate::mobs::broadcast_mob_equipment(server, eid);
         } else {
-            // `putInInventory(body, taken)` (`PiglinAi`): the
-            // 8-slot piglin inventory is not modelled, so `addToInventory`
-            // returns the whole stack and `throwItemsTowardRandomPos` throws it.
-            throw_items_toward_random_pos(server, eid, vec![taken]);
+            // `putInInventory(body, taken)` (`PiglinAi`): store in the 8-slot
+            // inventory and throw only what does not fit.
+            let overflow = put_in_inventory(server, eid, taken);
+            if !overflow.is_empty() {
+                throw_items_toward_random_pos(server, eid, vec![overflow]);
+            }
         }
     }
 }
@@ -1779,13 +1812,15 @@ pub fn stop_holding_off_hand(server: &mut beichen_state::ServerState, eid: i32, 
         } else if !barter_currency {
             // `equipItemIfPossible` / `putInInventory` (`PiglinAi`):
             // the admired stack goes back into gear when a slot takes it,
-            // else through the (unmodelled) inventory and out via
-            // `throwItemsTowardRandomPos`.
+            // else into the 8-slot inventory (overflow thrown).
             let equipped = crate::mobs::equipment::equip_taken_stack(server, eid, &item) > 0;
             if equipped {
                 crate::mobs::broadcast_mob_equipment(server, eid);
             } else {
-                throw_items_toward_random_pos(server, eid, vec![item]);
+                let overflow = put_in_inventory(server, eid, item);
+                if !overflow.is_empty() {
+                    throw_items_toward_random_pos(server, eid, vec![overflow]);
+                }
             }
         }
     } else {
@@ -1800,9 +1835,12 @@ pub fn stop_holding_off_hand(server: &mut beichen_state::ServerState, eid: i32, 
                 _ => mc_loot::EMPTY_STACK,
             };
             if is_loved_item(main.item) {
-                // `putInInventory`: the unmodelled inventory is always full,
-                // so `addToInventory` hands the whole stack back out.
-                throw_items_toward_random_pos(server, eid, vec![main]);
+                // `putInInventory`: store in the 8-slot inventory; only the
+                // overflow is thrown.
+                let overflow = put_in_inventory(server, eid, main);
+                if !overflow.is_empty() {
+                    throw_items_toward_random_pos(server, eid, vec![overflow]);
+                }
             } else {
                 throw_items(server, eid, vec![main]);
             }
@@ -2098,7 +2136,14 @@ mod pickup_rule_tests {
             for junk in ["minecraft:dirt", "minecraft:cobblestone", "minecraft:rotten_flesh", "minecraft:stone_sword"] {
                 let junk = item(junk);
                 assert!(
-                    !wants_to_pickup(&brain, false, Item::AIR, junk, || sensor_can_replace_current_item(&mob, junk)),
+                    !wants_to_pickup(
+                        &brain,
+                        false,
+                        Item::AIR,
+                        junk,
+                        || sensor_can_replace_current_item(&mob, junk),
+                        || true
+                    ),
                     "a piglin holding {held} must not hoard {junk:?}"
                 );
             }
@@ -2110,13 +2155,31 @@ mod pickup_rule_tests {
         let brain = Brain::default();
         let mob = adult_with("minecraft:crossbow");
         let never = || panic!("canReplaceCurrentItem is not asked for gold or food");
-        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_ingot"), never));
-        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_nugget"), never));
-        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:golden_helmet"), never));
-        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:porkchop"), never));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_ingot"), never, || true));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_nugget"), never, || true));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:golden_helmet"), never, || true));
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:porkchop"), never, || true));
         // Holding a loved item in the off hand blocks more currency.
-        assert!(!wants_to_pickup(&brain, false, item("minecraft:gold_ingot"), item("minecraft:gold_ingot"), never));
+        assert!(!wants_to_pickup(
+            &brain,
+            false,
+            item("minecraft:gold_ingot"),
+            item("minecraft:gold_ingot"),
+            never,
+            || true
+        ));
         let _ = mob;
+    }
+
+    #[test]
+    fn a_full_inventory_blocks_non_currency_pickups() {
+        let brain = Brain::default();
+        let never = || panic!("canReplaceCurrentItem is not asked for gold or food");
+        assert!(!wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_nugget"), never, || false));
+        assert!(!wants_to_pickup(&brain, false, Item::AIR, item("minecraft:porkchop"), never, || false));
+        assert!(!wants_to_pickup(&brain, false, Item::AIR, item("minecraft:golden_helmet"), never, || false));
+        // The bartering currency still goes to the off hand with a full inventory.
+        assert!(wants_to_pickup(&brain, false, Item::AIR, item("minecraft:gold_ingot"), never, || false));
     }
 
     #[test]
@@ -2124,7 +2187,14 @@ mod pickup_rule_tests {
         let brain = Brain::default();
         let bare = adult_with("");
         let crossbow = item("minecraft:crossbow");
-        assert!(wants_to_pickup(&brain, false, Item::AIR, crossbow, || sensor_can_replace_current_item(&bare, crossbow)));
+        assert!(wants_to_pickup(
+            &brain,
+            false,
+            Item::AIR,
+            crossbow,
+            || sensor_can_replace_current_item(&bare, crossbow),
+            || true
+        ));
         // A wanted crossbow beats a held non-wanted stone sword.
         let armed = adult_with("minecraft:stone_sword");
         assert!(sensor_can_replace_current_item(&armed, crossbow));
@@ -2138,6 +2208,13 @@ mod pickup_rule_tests {
         let brain = Brain::default();
         let bare = adult_with("");
         let torch = item("minecraft:soul_torch");
-        assert!(!wants_to_pickup(&brain, false, Item::AIR, torch, || sensor_can_replace_current_item(&bare, torch)));
+        assert!(!wants_to_pickup(
+            &brain,
+            false,
+            Item::AIR,
+            torch,
+            || sensor_can_replace_current_item(&bare, torch),
+            || true
+        ));
     }
 }

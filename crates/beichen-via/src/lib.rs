@@ -4126,4 +4126,463 @@ mod security_tests {
             assert!(saw_skyblock, "RegistryData must include sanitized myserver:skyblock");
         }
     }
+
+    fn protocol_angle_byte(deg: f32) -> i8 {
+        ((deg * 256.0 / 360.0).floor() as i32) as i8
+    }
+
+    /// 26.4 `EntityPositionSync` with a stepped `PositionPath` carries a trailing
+    /// `startImmediately` bool after the steps. Downgrades to 26.3 / 1.21.11 /
+    /// 1.21.1 must consume it so yaw, pitch, head yaw and on-ground are not shifted,
+    /// and legacy byte angles must wrap (not saturate) at +-180 degrees.
+    #[test]
+    fn entity_position_sync_stepped_26_4_downgrades_and_angles_wrap() {
+        let maps = require_via_mappings!();
+        let id_eps_264 = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::EntityPositionSync)
+            .unwrap();
+
+        let build_stepped = |start_immediately: bool, yaw: f32, head_yaw: f32| -> Vec<u8> {
+            let mut body = Vec::new();
+            write_varint(&mut body, 42);
+            write_varint(&mut body, 1); // PositionPath::Stepped
+            write_varint(&mut body, 2); // 2 steps
+            for (x, y, z, tick) in [
+                (1.0f64, 64.0f64, -2.0f64, 0i32),
+                (3.5f64, 65.0f64, 4.5f64, 2i32),
+            ] {
+                x.encode(&mut body);
+                y.encode(&mut body);
+                z.encode(&mut body);
+                write_varint(&mut body, tick);
+            }
+            write_bool(&mut body, start_immediately);
+            yaw.encode(&mut body);
+            15.0f32.encode(&mut body);
+            head_yaw.encode(&mut body);
+            write_bool(&mut body, true);
+            body
+        };
+
+        for start_immediately in [true, false] {
+            let body = build_stepped(start_immediately, 30.0, -70.0);
+
+            // 26.4 -> 26.3: EntityPositionSync (linear last step, no yHeadRot) + RotateHead.
+            let mut d263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
+            let out = d263
+                .translate_clientbound(Phase::Play, id_eps_264, &body)
+                .unwrap();
+            assert_eq!(out.len(), 2, "start_immediately={start_immediately}");
+            assert_eq!(
+                out[0].0,
+                maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::EntityPositionSync)
+                    .unwrap()
+            );
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 42);
+            assert_eq!(read_varint(&mut r).unwrap(), 0, "flattened PositionPath::Linear");
+            assert_eq!(read_f64(&mut r).unwrap(), 3.5);
+            assert_eq!(read_f64(&mut r).unwrap(), 65.0);
+            assert_eq!(read_f64(&mut r).unwrap(), 4.5);
+            assert_eq!(read_f32(&mut r).unwrap(), 30.0, "yaw must not be shifted");
+            assert_eq!(read_f32(&mut r).unwrap(), 15.0, "pitch must not be shifted");
+            assert!(read_bool(&mut r).unwrap(), "on_ground must not be shifted");
+            assert!(r.is_empty(), "26.3 EntityPositionSync trailing bytes: {}", r.len());
+            assert_eq!(
+                out[1].0,
+                maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::RotateHead)
+                    .unwrap()
+            );
+            let mut rh = out[1].1.as_slice();
+            assert_eq!(read_varint(&mut rh).unwrap(), 42);
+            assert_eq!(read_i8(&mut rh).unwrap(), protocol_angle_byte(-70.0));
+            assert!(rh.is_empty());
+
+            // 26.4 -> 1.21.11: pre-26.3 EntityPositionSync (pos + zero delta + float rots) + RotateHead.
+            let mut d12111 = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+            let out = d12111
+                .translate_clientbound(Phase::Play, id_eps_264, &body)
+                .unwrap();
+            assert_eq!(out.len(), 2, "start_immediately={start_immediately}");
+            assert_eq!(
+                out[0].0,
+                maps.play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::EntityPositionSync)
+                    .unwrap()
+            );
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 42);
+            assert_eq!(read_f64(&mut r).unwrap(), 3.5);
+            assert_eq!(read_f64(&mut r).unwrap(), 65.0);
+            assert_eq!(read_f64(&mut r).unwrap(), 4.5);
+            assert_eq!(read_f64(&mut r).unwrap(), 0.0);
+            assert_eq!(read_f64(&mut r).unwrap(), 0.0);
+            assert_eq!(read_f64(&mut r).unwrap(), 0.0);
+            assert_eq!(read_f32(&mut r).unwrap(), 30.0, "yaw must not be shifted");
+            assert_eq!(read_f32(&mut r).unwrap(), 15.0, "pitch must not be shifted");
+            assert!(read_bool(&mut r).unwrap());
+            assert!(r.is_empty(), "1.21.11 EntityPositionSync trailing bytes: {}", r.len());
+            assert_eq!(
+                out[1].0,
+                maps.play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::RotateHead)
+                    .unwrap()
+            );
+            let mut rh = out[1].1.as_slice();
+            assert_eq!(read_varint(&mut rh).unwrap(), 42);
+            assert_eq!(read_i8(&mut rh).unwrap(), protocol_angle_byte(-70.0));
+
+            // 26.4 -> 1.21.1: legacy TeleportEntity + RotateHead.
+            let mut d121 = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_4);
+            let out = d121
+                .translate_clientbound(Phase::Play, id_eps_264, &body)
+                .unwrap();
+            assert_eq!(out.len(), 2, "start_immediately={start_immediately}");
+            assert_eq!(
+                out[0].0,
+                maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::TeleportEntity)
+                    .unwrap()
+            );
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_varint(&mut r).unwrap(), 42);
+            assert_eq!(read_f64(&mut r).unwrap(), 3.5);
+            assert_eq!(read_f64(&mut r).unwrap(), 65.0);
+            assert_eq!(read_f64(&mut r).unwrap(), 4.5);
+            assert_eq!(read_i8(&mut r).unwrap(), protocol_angle_byte(30.0));
+            assert_eq!(read_i8(&mut r).unwrap(), protocol_angle_byte(15.0));
+            assert!(read_bool(&mut r).unwrap());
+            assert!(r.is_empty(), "legacy TeleportEntity trailing bytes: {}", r.len());
+            assert_eq!(
+                out[1].0,
+                maps.play_s2c(ProtocolVersion::V1_21, PlayClientbound::RotateHead)
+                    .unwrap()
+            );
+            let mut rh = out[1].1.as_slice();
+            assert_eq!(read_varint(&mut rh).unwrap(), 42);
+            assert_eq!(read_i8(&mut rh).unwrap(), protocol_angle_byte(-70.0));
+        }
+
+        // Legacy byte angles wrap at +-180 (180 deg -> byte -128, not saturating to 127).
+        let mut wrap = Vec::new();
+        write_varint(&mut wrap, 42);
+        write_varint(&mut wrap, 0); // Linear
+        0.0f64.encode(&mut wrap);
+        64.0f64.encode(&mut wrap);
+        0.0f64.encode(&mut wrap);
+        180.0f32.encode(&mut wrap);
+        0.0f32.encode(&mut wrap);
+        180.0f32.encode(&mut wrap);
+        write_bool(&mut wrap, true);
+        let mut d121 = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_4);
+        let out = d121
+            .translate_clientbound(Phase::Play, id_eps_264, &wrap)
+            .unwrap();
+        assert_eq!(out.len(), 1, "equal body/head yaw emits no extra RotateHead");
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        let _ = (read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap(), read_f64(&mut r).unwrap());
+        assert_eq!(read_i8(&mut r).unwrap(), -128, "180 degrees must wrap to -128, not saturate to 127");
+        assert_eq!(read_i8(&mut r).unwrap(), 0);
+        assert!(read_bool(&mut r).unwrap());
+
+        // 26.4 stepped MoveEntityPosRot -> 1.21.11 / 26.3: the VecDelta
+        // `startImmediately` bool sits BEFORE the steps (unlike PositionPath).
+        let id_mv264 = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::MoveEntityPosRot)
+            .unwrap();
+        let mut mv = Vec::new();
+        write_varint(&mut mv, 7);
+        write_varint(&mut mv, 5); // on_ground=true | (2 steps << 1)
+        write_bool(&mut mv, true); // start_immediately before the steps
+        for (ticks, xa, ya, za) in [(1i32, 100i16, -20i16, 10i16), (2, 50, 0, -10)] {
+            write_varint(&mut mv, ticks);
+            xa.encode(&mut mv);
+            ya.encode(&mut mv);
+            za.encode(&mut mv);
+        }
+        64i8.encode(&mut mv); // yaw byte
+        (-64i8).encode(&mut mv); // pitch byte
+
+        let mut m12111 = ViaSession::new(ProtocolVersion::V1_21_11, ProtocolVersion::V26_4);
+        let out = m12111
+            .translate_clientbound(Phase::Play, id_mv264, &mv)
+            .unwrap();
+        assert_eq!(
+            out[0].0,
+            maps.play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::MoveEntityPosRot)
+                .unwrap()
+        );
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 7);
+        assert_eq!(read_i16(&mut r).unwrap(), 150);
+        assert_eq!(read_i16(&mut r).unwrap(), -20);
+        assert_eq!(read_i16(&mut r).unwrap(), 0);
+        assert_eq!(read_i8(&mut r).unwrap(), 64);
+        assert_eq!(read_i8(&mut r).unwrap(), -64);
+        assert!(read_bool(&mut r).unwrap());
+        assert!(r.is_empty());
+
+        let mut m263 = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4);
+        let out = m263
+            .translate_clientbound(Phase::Play, id_mv264, &mv)
+            .unwrap();
+        assert_eq!(
+            out[0].0,
+            maps.play_s2c(ProtocolVersion::V26_3, PlayClientbound::MoveEntityPosRot)
+                .unwrap()
+        );
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 7);
+        assert_eq!(read_varint(&mut r).unwrap(), 1, "linear properties: on_ground only");
+        assert_eq!(read_i16(&mut r).unwrap(), 150);
+        assert_eq!(read_i16(&mut r).unwrap(), -20);
+        assert_eq!(read_i16(&mut r).unwrap(), 0);
+        assert_eq!(read_i8(&mut r).unwrap(), 64);
+        assert_eq!(read_i8(&mut r).unwrap(), -64);
+        assert!(r.is_empty());
+    }
+
+    /// 26.3 explorer maps -> filled_map, colored cushions/wool stairs/wool slabs
+    /// and the other 26.x additions downgrade to semantic targets in 1.21.11
+    /// (never stone / stone_stairs / stone_slab).
+    #[test]
+    fn v26_x_item_fallbacks_are_semantic_not_stone() {
+        let maps = require_via_mappings!();
+        let item = |ver: ProtocolVersion, name: &str| {
+            maps.registry_id_by_name(RegistryKind::Item, ver, name)
+                .unwrap_or_else(|| panic!("missing item {name} in {ver}"))
+        };
+        let map_to_12111 = |src: ProtocolVersion, name: &str| {
+            let id = item(src, name);
+            maps.map_registry(RegistryKind::Item, src, ProtocolVersion::V1_21_11, id)
+        };
+
+        for src in [ProtocolVersion::V26_3, ProtocolVersion::V26_4] {
+            for name in [
+                "minecraft:abandoned_camp_map",
+                "minecraft:ocean_monument_map",
+                "minecraft:woodland_mansion_map",
+                "minecraft:buried_treasure_map",
+                "minecraft:plains_village_map",
+                "minecraft:warm_ocean_ruins_map",
+                "minecraft:desert_pyramid_map",
+                "minecraft:swamp_hut_map",
+                "minecraft:buried_ancient_city_map",
+            ] {
+                assert_eq!(
+                    map_to_12111(src, name),
+                    Some(item(ProtocolVersion::V1_21_11, "minecraft:filled_map")),
+                    "{name} {src} -> 1.21.11 must be filled_map"
+                );
+            }
+        }
+        // The plain empty map item stays `map` (never rewritten to filled_map).
+        assert_eq!(
+            map_to_12111(ProtocolVersion::V26_4, "minecraft:map"),
+            Some(item(ProtocolVersion::V1_21_11, "minecraft:map"))
+        );
+
+        for (name, want) in [
+            ("minecraft:white_wool_stairs", "minecraft:white_wool"),
+            ("minecraft:black_wool_slab", "minecraft:black_wool"),
+            ("minecraft:red_wool_stairs", "minecraft:red_wool"),
+            ("minecraft:light_blue_wool_stairs", "minecraft:light_blue_wool"),
+            ("minecraft:red_concrete_stairs", "minecraft:red_concrete"),
+            ("minecraft:light_blue_concrete_slab", "minecraft:light_blue_concrete"),
+            ("minecraft:white_cushion", "minecraft:white_wool"),
+            ("minecraft:black_cushion", "minecraft:black_wool"),
+            ("minecraft:sulfur_cube_bucket", "minecraft:bucket"),
+            ("minecraft:sulfur_cube_spawn_egg", "minecraft:pig_spawn_egg"),
+            ("minecraft:cinnabar_stairs", "minecraft:red_sandstone_stairs"),
+            ("minecraft:cinnabar_wall", "minecraft:red_sandstone_wall"),
+            ("minecraft:polished_cinnabar_slab", "minecraft:smooth_red_sandstone_slab"),
+            ("minecraft:chiseled_cinnabar", "minecraft:chiseled_red_sandstone"),
+            ("minecraft:sulfur_slab", "minecraft:sandstone_slab"),
+            ("minecraft:sulfur_stairs", "minecraft:sandstone_stairs"),
+            ("minecraft:sulfur_spike", "minecraft:pointed_dripstone"),
+            ("minecraft:poplar_stairs", "minecraft:oak_stairs"),
+            ("minecraft:poplar_shelf", "minecraft:oak_shelf"),
+            ("minecraft:orange_poplar_leaves", "minecraft:oak_leaves"),
+            ("minecraft:red_shrub", "minecraft:crimson_roots"),
+            ("minecraft:shelf_mushroom", "minecraft:brown_mushroom"),
+            ("minecraft:straw_bed", "minecraft:yellow_bed"),
+            ("minecraft:brittle_ice", "minecraft:packed_ice"),
+            ("minecraft:ice_ball", "minecraft:snowball"),
+            ("minecraft:frostbite_spawn_egg", "minecraft:stray_spawn_egg"),
+            ("minecraft:music_disc_flurry", "minecraft:music_disc_13"),
+        ] {
+            assert_eq!(
+                map_to_12111(ProtocolVersion::V26_4, name),
+                Some(item(ProtocolVersion::V1_21_11, want)),
+                "{name} 26.4 -> 1.21.11"
+            );
+        }
+    }
+
+    /// 26.3/26.4 block states (camps built from colored wool stairs/slabs,
+    /// cinnabar/sulfur/poplar blocks) map to the semantic block state on 1.21.11,
+    /// preserving matching properties where the target block has them. 26.3
+    /// clients keep the real 26.3 wool stairs (only the older hop is repaired).
+    #[test]
+    fn v26_x_block_state_fallbacks_are_semantic() {
+        let maps = require_via_mappings!();
+        if !mc_data::is_initialized() && mc_data::init_from_env().is_err() {
+            eprintln!("skipping block-state fallback assertions: mc-data not available");
+            return;
+        }
+        let state26 = |name: &str, props: &[(&str, &str)]| -> i32 {
+            mc_data::block::state_from_name_and_props(name, props)
+                .unwrap_or_else(|| {
+                    mc_data::block::Block::from_name(name)
+                        .map(|b| b.default_state())
+                        .unwrap_or_else(|| panic!("missing 26.4 block {name}"))
+                })
+                .0 as i32
+        };
+        let mapped_12111 = |name: &str, props: &[(&str, &str)]| -> i32 {
+            maps.map_block_state(
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_11,
+                state26(name, props),
+            )
+        };
+        let target_12111 = |name: &str, props: &[(&str, &str)]| -> i32 {
+            maps.map_block_state(
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V1_21_11,
+                state26(name, props),
+            )
+        };
+
+        let stair_props = [
+            ("facing", "west"),
+            ("half", "top"),
+            ("shape", "outer_left"),
+            ("waterlogged", "true"),
+        ];
+        let slab_props = [("type", "top"), ("waterlogged", "true")];
+        let wall_props = [
+            ("up", "false"),
+            ("north", "low"),
+            ("east", "tall"),
+            ("south", "none"),
+            ("west", "low"),
+            ("waterlogged", "true"),
+        ];
+
+        let stone_stairs = target_12111("minecraft:stone_stairs", &[]);
+        let stone_slab = target_12111("minecraft:stone_slab", &[]);
+        for color in ["white", "black", "red", "light_blue", "yellow"] {
+            let wool = format!("minecraft:{color}_wool");
+            let concrete = format!("minecraft:{color}_concrete");
+            let wool_state = target_12111(&wool, &[]);
+            let concrete_state = target_12111(&concrete, &[]);
+            let wool_stairs_state =
+                mapped_12111(&format!("minecraft:{color}_wool_stairs"), &stair_props);
+            let wool_slab_state =
+                mapped_12111(&format!("minecraft:{color}_wool_slab"), &slab_props);
+            let wool_stairs_263 = maps.map_block_state(
+                ProtocolVersion::V26_4,
+                ProtocolVersion::V26_3,
+                state26(&format!("minecraft:{color}_wool_stairs"), &[]),
+            );
+            assert_eq!(
+                wool_stairs_state, wool_state,
+                "{color}_wool_stairs must fall back to {color}_wool on 1.21.11"
+            );
+            assert_eq!(
+                wool_slab_state, wool_state,
+                "{color}_wool_slab must fall back to {color}_wool on 1.21.11"
+            );
+            assert_ne!(wool_stairs_state, stone_stairs);
+            assert_ne!(wool_slab_state, stone_slab);
+            assert_ne!(
+                wool_stairs_263,
+                maps.map_block_state(
+                    ProtocolVersion::V26_4,
+                    ProtocolVersion::V26_3,
+                    state26(&wool, &[]),
+                ),
+                "26.3 keeps its own {color}_wool_stairs state"
+            );
+            assert_eq!(
+                mapped_12111(&format!("minecraft:{color}_concrete_stairs"), &stair_props),
+                concrete_state
+            );
+            assert_eq!(
+                mapped_12111(&format!("minecraft:{color}_concrete_slab"), &slab_props),
+                concrete_state
+            );
+        }
+
+        // Property-preserving shape fallbacks.
+        assert_eq!(
+            mapped_12111("minecraft:cinnabar_stairs", &stair_props),
+            target_12111("minecraft:red_sandstone_stairs", &stair_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:cinnabar_slab", &slab_props),
+            target_12111("minecraft:red_sandstone_slab", &slab_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:cinnabar_wall", &wall_props),
+            target_12111("minecraft:red_sandstone_wall", &wall_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:polished_cinnabar_stairs", &stair_props),
+            target_12111("minecraft:smooth_red_sandstone_stairs", &stair_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:sulfur_slab", &slab_props),
+            target_12111("minecraft:sandstone_slab", &slab_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:sulfur_wall", &wall_props),
+            target_12111("minecraft:sandstone_wall", &wall_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:poplar_stairs", &stair_props),
+            target_12111("minecraft:oak_stairs", &stair_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:poplar_slab", &slab_props),
+            target_12111("minecraft:oak_slab", &slab_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:poplar_log", &[("axis", "x")]),
+            target_12111("minecraft:oak_log", &[("axis", "x")])
+        );
+        assert_eq!(
+            mapped_12111(
+                "minecraft:red_poplar_leaves",
+                &[("distance", "3"), ("persistent", "true"), ("waterlogged", "false")]
+            ),
+            target_12111(
+                "minecraft:oak_leaves",
+                &[("distance", "3"), ("persistent", "true"), ("waterlogged", "false")]
+            )
+        );
+        assert_eq!(
+            mapped_12111("minecraft:potted_poplar_sapling", &[]),
+            target_12111("minecraft:potted_oak_sapling", &[])
+        );
+        assert_eq!(
+            mapped_12111("minecraft:snow_brick_stairs", &stair_props),
+            target_12111("minecraft:quartz_stairs", &stair_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:calcite_wall", &wall_props),
+            target_12111("minecraft:diorite_wall", &wall_props)
+        );
+        assert_eq!(
+            mapped_12111("minecraft:red_shrub", &[]),
+            target_12111("minecraft:crimson_roots", &[])
+        );
+        assert_eq!(
+            mapped_12111("minecraft:shelf_mushroom", &[]),
+            target_12111("minecraft:brown_mushroom", &[])
+        );
+        assert_eq!(
+            mapped_12111("minecraft:straw_bed", &[]),
+            target_12111("minecraft:yellow_bed", &[])
+        );
+    }
 }

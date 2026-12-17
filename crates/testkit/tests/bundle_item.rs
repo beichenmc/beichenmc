@@ -15,8 +15,22 @@
 use beichen_testkit::{FakeClient, TestServer};
 use mc_data::math::Vec3;
 use mc_protocol::item::{DataComponent, ItemStack};
+use mc_protocol::packets::play_serverbound::BundleItemSelected;
+use mc_protocol::{Encode, VarInt};
 
 const N: &str = "BundleBot";
+
+struct SelectBundleWire(i32, i32);
+impl Encode for SelectBundleWire {
+    fn encode(&self, out: &mut Vec<u8>) {
+        VarInt(self.0).encode(out);
+        VarInt(self.1).encode(out);
+    }
+}
+
+fn select_bundle(c: &FakeClient, slot_id: i32, selected_item_index: i32) {
+    c.send(BundleItemSelected::ID, &SelectBundleWire(slot_id, selected_item_index));
+}
 
 fn boot() -> (TestServer, FakeClient) {
     let mut srv = TestServer::new().expect("boot");
@@ -139,6 +153,121 @@ fn use_drops_the_contents_over_the_use() {
     );
 }
 
+/// Give a bundle carrying `[stone×5, dirt×5, sand×5]` (extraction index 1 is
+/// the dirt, index 0 the stone) and return its flat inventory slot.
+fn give_three_entry_bundle(srv: &mut TestServer, c: &mut FakeClient) -> i16 {
+    srv.give(N, "bundle", 1);
+    let bundle = c.wait_inv_slot(srv, "bundle");
+    srv.set_bundle_contents(
+        N,
+        bundle as usize,
+        &[("minecraft:stone", 5), ("minecraft:dirt", 5), ("minecraft:sand", 5)],
+    );
+    c.barrier(srv);
+    bundle
+}
+
+/// A bundle held in the hand ejects the scrolled-to entry first, not the
+/// topmost one: select index 1 (dirt) through the wire packet, start the use,
+/// and the first thrown item entity is the dirt.
+#[test]
+fn hand_use_ejects_the_scrolled_entry_first() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    give_three_entry_bundle(&mut srv, &mut c);
+    let flat = c.hold(&mut srv, "bundle");
+    select_bundle(&c, flat as i32, 1);
+    c.barrier(&mut srv);
+    assert_eq!(
+        srv.player(N).inventory.bundle_selected.get(&(flat as usize)).copied(),
+        Some(1),
+        "the selection packet keyed the hotbar slot"
+    );
+
+    // Snapshot existing item entities BEFORE `use_item`, because `use_item`
+    // ticks through the first use tick where the selected entry already drops.
+    let mut known: std::collections::HashSet<i32> = srv.item_entities().iter().map(|&(eid, _)| eid).collect();
+    c.use_item(&mut srv, 0);
+    let mut first: Option<String> = None;
+    for _ in 0..12 {
+        for (eid, _) in srv.item_entities() {
+            if known.insert(eid) {
+                first = srv.item_entity_name(eid);
+                break;
+            }
+        }
+        if first.is_some() {
+            break;
+        }
+        c.sync(&mut srv, 1);
+    }
+    c.release_use(&mut srv);
+    assert_eq!(first.as_deref(), Some("minecraft:dirt"), "index 1 (dirt) drops first, not the stone");
+    // The extraction consumed the selection: the remaining drops start again
+    // at the first entry.
+    assert!(
+        srv.player(N).inventory.bundle_selected.get(&(flat as usize)).is_none(),
+        "removeOne cleared the selection"
+    );
+}
+
+/// The inventory extraction gesture end to end: scroll to index 1, then the
+/// deselect (`-1`) the client emits ahead of the right-click must not lose
+/// it — the click ejects the dirt (index 1), never the stone (index 0).
+#[test]
+fn inventory_extraction_after_the_deselect_takes_the_scrolled_entry() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let bundle = give_three_entry_bundle(&mut srv, &mut c);
+    select_bundle(&c, bundle as i32, 1);
+    c.barrier(&mut srv);
+    select_bundle(&c, bundle as i32, -1);
+    // The extraction click follows the deselect immediately, as the client
+    // sends it — no barrier in between would change the ordering either way.
+    c.click_raw_right(&mut srv, bundle);
+    let carried = cursor(&srv).expect("the extracted entry rides the cursor");
+    assert_eq!(carried.item.name(), "minecraft:dirt", "the scrolled-to entry is extracted, not the first");
+    assert_eq!(carried.count, 5);
+    let left = contents_of(&slot(&srv, bundle));
+    assert_eq!(
+        left,
+        vec![("minecraft:stone".to_string(), 5), ("minecraft:sand".to_string(), 5)],
+        "the dirt entry left the bundle"
+    );
+    assert!(
+        srv.player(N).inventory.bundle_pending.is_empty(),
+        "the deselect bridge was spent by the extraction"
+    );
+}
+
+/// Moving a bundle between inventory slots carries its scrolled selection
+/// along: select index 2, hotbar-swap the bundle into the hotbar, and the
+/// server-side selection key follows it to the destination slot.
+#[test]
+fn moving_a_bundle_between_slots_preserves_its_selection() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let bundle = give_three_entry_bundle(&mut srv, &mut c);
+    assert!(bundle != 44, "the bundle starts outside hotbar slot 8");
+    select_bundle(&c, bundle as i32, 2);
+    c.barrier(&mut srv);
+    assert_eq!(
+        srv.player(N).inventory.bundle_selected.get(&(bundle as usize)).copied(),
+        Some(2)
+    );
+    // SWAP input with hotbar button 8 (flat 44, empty): the bundle moves there.
+    c.swap_click(&mut srv, bundle, 8);
+    assert!(slot(&srv, bundle).is_none(), "the source slot emptied");
+    assert!(slot(&srv, 44).is_some(), "the bundle landed in the hotbar slot");
+    let selected = &srv.player(N).inventory.bundle_selected;
+    assert_eq!(selected.get(&(bundle as usize)), None, "no stale key at the source slot");
+    assert_eq!(selected.get(&44).copied(), Some(2), "the selection migrated with the bundle");
+    // And it still drives extraction: scrolling is not needed again.
+    c.click_raw_right(&mut srv, 44);
+    let carried = cursor(&srv).expect("the extracted entry rides the cursor");
+    assert_eq!(carried.item.name(), "minecraft:sand", "index 2 survived the move");
+}
+
 /// `BundleItem.dropContent` throws each item with `player.drop(removed, true,
 /// PREDICTED)` (`BundleItem`): `thrownFromHand` keeps the aimed
 /// velocity (`createItemStackToDrop(stack, false, true)`), so the stone flies
@@ -179,4 +308,268 @@ fn dropped_contents_are_thrown_along_the_look_direction() {
     }
     c.release_use(&mut srv);
     assert!(checked > 0, "some dropped stone was thrown with horizontal velocity");
+}
+
+// ---------------------------------------------------------------------------
+// Potion slot swaps (`hash_component(POTION_CONTENTS)` + remote claims)
+// ---------------------------------------------------------------------------
+
+use mc_protocol::item::{ActualHashedStack, HashedPatchMap, HashedStack, Slot};
+use mc_protocol::packets::play_serverbound as sb;
+
+/// The `HashedStack` a real client computes for `stack` (`HashedStack.create`):
+/// the item, count, and every network-synced added component's HashOps CRC-32C.
+fn hashed_stack(stack: &ItemStack) -> HashedStack {
+    if stack.is_empty() {
+        return HashedStack::Empty;
+    }
+    HashedStack::Item(ActualHashedStack {
+        item: stack.item.0 as i32,
+        count: stack.count,
+        patch: HashedPatchMap {
+            added: stack
+                .patch
+                .added()
+                .iter()
+                .filter(|(_, v)| v.is_network_synced())
+                .map(|(id, v)| (*id, beichen_menu::hashops::hash_component(*id, v).expect("hashable component")))
+                .collect(),
+            removed: stack.patch.removed().to_vec(),
+        },
+    })
+}
+
+fn potion_of(stack: &Option<ItemStack>) -> Option<String> {
+    let stack = stack.as_ref()?;
+    let DataComponent::PotionContents(pc) = stack.patch.get_named("potion_contents")? else { return None };
+    pc.potion.and_then(|id| mc_data::registry::entry_name("minecraft:potion", id)).map(str::to_string)
+}
+
+fn find_potion_flat(srv: &TestServer, potion: &str) -> usize {
+    let want = format!("minecraft:{potion}");
+    let p = srv.player(N);
+    (5..46)
+        .find(|&flat| potion_of(&p.inventory.slots[flat].0).as_deref() == Some(want.as_str()))
+        .unwrap_or_else(|| panic!("no {want} in inventory"))
+}
+
+fn send_predicted_click(
+    c: &mut FakeClient,
+    srv: &mut TestServer,
+    slot: i16,
+    button: i8,
+    input: i32,
+    changed: &[(i32, Slot)],
+    carried: Slot,
+) {
+    let pkt = sb::ContainerClick {
+        container_id: 0,
+        state_id: c.inv_state_id,
+        slot_num: slot,
+        button_num: button,
+        container_input: input,
+        changed_slots: changed
+            .iter()
+            .map(|(i, s)| (*i, s.0.as_ref().map(hashed_stack).unwrap_or(HashedStack::Empty)))
+            .collect(),
+        carried_item: carried.0.as_ref().map(hashed_stack).unwrap_or(HashedStack::Empty),
+    };
+    c.send(sb::ContainerClick::ID, &pkt);
+    for (i, s) in changed {
+        c.inv[*i as usize] = s.clone();
+    }
+    c.carried = carried;
+    c.barrier(srv);
+    c.assert_inventory_synced(srv);
+}
+
+fn give_two_potions(srv: &mut TestServer, c: &mut FakeClient) {
+    srv.cmd(&format!("give {N} minecraft:potion[potion_contents={{potion:\"minecraft:swiftness\"}}] 1"));
+    srv.cmd(&format!("give {N} minecraft:potion[potion_contents={{potion:\"minecraft:strength\"}}] 1"));
+    srv.cmd(&format!("give {N} minecraft:potion[potion_contents={{potion:\"minecraft:healing\"}}] 1"));
+    srv.cmd(&format!("give {N} minecraft:potion[potion_contents={{potion:\"minecraft:harming\"}}] 1"));
+    srv.cmd(&format!("give {N} minecraft:splash_potion[potion_contents={{potion:\"minecraft:swiftness\"}}] 1"));
+    srv.cmd(&format!("give {N} minecraft:lingering_potion[potion_contents={{potion:\"minecraft:strength\"}}] 1"));
+    c.sync(srv, 4);
+}
+
+/// Pick up and place distinct potions over each other with the real client's
+/// hashed claims: the server must accept the swap (not merge, not revert)
+/// and the client's predicted slot/cursor must equal the server's state.
+#[test]
+fn potion_pickup_swaps_are_not_reverted() {
+    let (mut srv, mut c) = boot();
+    give_two_potions(&mut srv, &mut c);
+    let swift = find_potion_flat(&srv, "swiftness") as i16;
+    let strength = find_potion_flat(&srv, "strength") as i16;
+    let swift_stack = srv.player(N).inventory.slots[swift as usize].clone();
+    let strength_stack = srv.player(N).inventory.slots[strength as usize].clone();
+
+    // Pick swiftness up.
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        swift,
+        0,
+        0,
+        &[(swift as i32, Slot(None))],
+        swift_stack.clone(),
+    );
+    assert_eq!(potion_of(&c.carried.0).as_deref(), Some("minecraft:swiftness"));
+    assert!(srv.player(N).inventory.slots[swift as usize].0.is_none());
+
+    // Place swiftness onto strength: swap.
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        strength,
+        0,
+        0,
+        &[(strength as i32, swift_stack.clone())],
+        strength_stack.clone(),
+    );
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[strength as usize].0).as_deref(), Some("minecraft:swiftness"));
+    assert_eq!(potion_of(&srv.player(N).inventory.carried.0).as_deref(), Some("minecraft:strength"));
+
+    // Put strength into swiftness's old slot.
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        swift,
+        0,
+        0,
+        &[(swift as i32, strength_stack.clone())],
+        Slot(None),
+    );
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[swift as usize].0).as_deref(), Some("minecraft:strength"));
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[strength as usize].0).as_deref(), Some("minecraft:swiftness"));
+}
+
+/// Hotbar swap key (SWAP input) between two distinct potions: the clicked
+/// main-inventory slot and the hotbar slot exchange their potion stacks.
+#[test]
+fn potion_hotbar_swap_key_exchanges_distinct_potions() {
+    let (mut srv, mut c) = boot();
+    give_two_potions(&mut srv, &mut c);
+    // Move the healing potion from the hotbar into main-inventory flat 9
+    // with a predicted pickup/place so the two slots are in different rows.
+    let healing = find_potion_flat(&srv, "healing") as i16;
+    let healing_stack = srv.player(N).inventory.slots[healing as usize].clone();
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        healing,
+        0,
+        0,
+        &[(healing as i32, Slot(None))],
+        healing_stack.clone(),
+    );
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        9,
+        0,
+        0,
+        &[(9, healing_stack.clone())],
+        Slot(None),
+    );
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[9].0), potion_of(&healing_stack.0));
+
+    // Swap main slot 9 with hotbar slot 0 (flat 36, the first given potion).
+    let hot_stack = srv.player(N).inventory.slots[36].clone();
+    assert!(hot_stack.0.is_some());
+    assert_ne!(
+        potion_of(&healing_stack.0),
+        potion_of(&hot_stack.0),
+        "the hotbar potion must be distinct from the healing potion"
+    );
+    let carried = c.carried.clone();
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        9,
+        0,
+        2,
+        &[(9, hot_stack.clone()), (36, healing_stack.clone())],
+        carried,
+    );
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[9].0), potion_of(&hot_stack.0));
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[36].0), potion_of(&healing_stack.0));
+    assert_eq!(c.inv[9], srv.player(N).inventory.slots[9]);
+    assert_eq!(c.inv[36], srv.player(N).inventory.slots[36]);
+}
+
+/// Shift-click (`QUICK_MOVE`) a potion from the main inventory into an empty
+/// hotbar slot with the client's predicted claims: the server moves the whole
+/// stack and both slots stay in sync.
+#[test]
+fn potion_quick_move_moves_the_distinct_potion() {
+    let (mut srv, mut c) = boot();
+    give_two_potions(&mut srv, &mut c);
+    // Free hotbar slot 8 (flat 44) is empty when 6 potions landed in the first
+    // hotbar slots; move the healing potion to main slot 9 with pickup/place.
+    let healing = find_potion_flat(&srv, "healing") as i16;
+    let healing_stack = srv.player(N).inventory.slots[healing as usize].clone();
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        healing,
+        0,
+        0,
+        &[(healing as i32, Slot(None))],
+        healing_stack.clone(),
+    );
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        9,
+        0,
+        0,
+        &[(9, healing_stack.clone())],
+        Slot(None),
+    );
+    // Find an empty hotbar slot.
+    let empty_hot = (36..45).find(|&f| srv.player(N).inventory.slots[f].0.is_none()).expect("empty hotbar slot");
+    let carried = c.carried.clone();
+    send_predicted_click(
+        &mut c,
+        &mut srv,
+        9,
+        0,
+        1, // QUICK_MOVE
+        &[(9, Slot(None)), (empty_hot as i32, healing_stack.clone())],
+        carried,
+    );
+    assert!(srv.player(N).inventory.slots[9].0.is_none(), "source slot emptied");
+    assert_eq!(
+        potion_of(&srv.player(N).inventory.slots[empty_hot].0),
+        potion_of(&healing_stack.0),
+        "healing potion moved to the hotbar slot"
+    );
+}
+
+/// The same pickup/place swap when the client's changed-slot claims omit the
+/// `potion_contents` component (a hash mismatch): the server must resend the
+/// true post-click stacks so the client mirror still ends up swapped.
+#[test]
+fn potion_swap_with_mismatching_claims_is_resynced() {
+    let (mut srv, mut c) = boot();
+    give_two_potions(&mut srv, &mut c);
+    let swift = find_potion_flat(&srv, "swiftness") as i16;
+    let strength = find_potion_flat(&srv, "strength") as i16;
+    assert_ne!(swift, strength);
+
+    c.click_honest(&mut srv, swift);
+    c.assert_inventory_synced(&srv);
+    assert_eq!(potion_of(&srv.player(N).inventory.carried.0).as_deref(), Some("minecraft:swiftness"));
+
+    c.click_honest(&mut srv, strength);
+    c.assert_inventory_synced(&srv);
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[strength as usize].0).as_deref(), Some("minecraft:swiftness"));
+    assert_eq!(potion_of(&srv.player(N).inventory.carried.0).as_deref(), Some("minecraft:strength"));
+
+    c.click_honest(&mut srv, swift);
+    c.assert_inventory_synced(&srv);
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[swift as usize].0).as_deref(), Some("minecraft:strength"));
+    assert_eq!(potion_of(&srv.player(N).inventory.slots[strength as usize].0).as_deref(), Some("minecraft:swiftness"));
 }

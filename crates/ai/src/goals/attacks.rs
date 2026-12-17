@@ -70,7 +70,11 @@ impl MeleeAttackGoal {
             return false;
         }
         if !self.following_target_even_if_not_seen {
-            return !ctx.nav.is_done();
+            // Keep the goal running in melee range when the path has ended:
+            // dropping it there resets the attack cooldown and lets
+            // `LookControl` level the head between restarts (the zombie nod).
+            return !ctx.nav.is_done()
+                || (ctx.mob.is_within_melee_attack_range(&target) && ctx.has_line_of_sight(&target));
         }
         if !ctx.mob.is_within_home_block(target.block_pos()) {
             return false;

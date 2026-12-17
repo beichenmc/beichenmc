@@ -519,6 +519,74 @@ mod tests {
         assert_eq!(hash_component(id("container"), &container), Some(hash_value(&expected)));
     }
 
+    /// `PotionContents.CODEC` hashes the persistent `{potion, custom_color?,
+    /// custom_effects?, custom_name?}` tree, so distinct potions never share
+    /// a component hash (a false match would hide a slot resync after a swap).
+    #[test]
+    fn potion_contents_hash_matches_the_vanilla_codec_and_distinguishes_potions() {
+        use mc_protocol::item::{MobEffectInstance, PotionContents};
+        let pc = |potion: &str| {
+            DataComponent::PotionContents(PotionContents {
+                potion: mc_data::registry::protocol_id("minecraft:potion", potion),
+                custom_color: None,
+                custom_effects: Vec::new(),
+                custom_name: None,
+            })
+        };
+        let swiftness = hash_component(id("potion_contents"), &pc("minecraft:swiftness")).expect("hashable");
+        let expected = H::Map(vec![("potion".to_string(), H::Str("minecraft:swiftness".to_string()))]);
+        assert_eq!(Some(swiftness), Some(hash_value(&expected)));
+        let mut seen = std::collections::HashMap::new();
+        for potion in [
+            "minecraft:water",
+            "minecraft:awkward",
+            "minecraft:swiftness",
+            "minecraft:long_swiftness",
+            "minecraft:strong_swiftness",
+            "minecraft:strength",
+            "minecraft:healing",
+            "minecraft:strong_healing",
+            "minecraft:harming",
+            "minecraft:poison",
+            "minecraft:regeneration",
+            "minecraft:leaping",
+            "minecraft:slowness",
+        ] {
+            let h = hash_component(id("potion_contents"), &pc(potion)).expect("hashable");
+            if let Some(prev) = seen.insert(h, potion) {
+                panic!("potion_contents hash collision between {potion} and {prev}");
+            }
+        }
+        // `custom_color`, `custom_effects` and `custom_name` are part of the codec tree.
+        let tinted = DataComponent::PotionContents(PotionContents {
+            potion: mc_data::registry::protocol_id("minecraft:potion", "minecraft:swiftness"),
+            custom_color: Some(0x112233),
+            custom_effects: vec![MobEffectInstance {
+                effect: mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:speed").unwrap_or(1),
+                amplifier: 1,
+                duration: 200,
+                ambient: false,
+                show_particles: true,
+                show_icon: true,
+                hidden_effect: None,
+            }],
+            custom_name: Some("Rush".to_string()),
+        });
+        let tinted_hash = hash_component(id("potion_contents"), &tinted).expect("hashable");
+        assert_ne!(tinted_hash, swiftness, "custom_color/effects/name must not collide with the plain potion");
+
+        // Distinct potions must never be treated as the same stack: a swap
+        // collapsing into a no-op merge leaves the old potion in the slot.
+        let item = mc_data::item::Item::from_name("minecraft:potion").expect("potion");
+        let mut a = ItemStack { item, count: 1, patch: Default::default() };
+        a.patch.set(id("potion_contents"), pc("minecraft:swiftness"));
+        let mut b = ItemStack { item, count: 1, patch: Default::default() };
+        b.patch.set(id("potion_contents"), pc("minecraft:strength"));
+        assert!(!crate::same_item_same_components(&a, &b), "swiftness == strength?");
+        assert!(!crate::stacks_match(&a, &b), "swiftness matches strength?");
+        assert!(crate::same_item_same_components(&a, &a.clone()));
+    }
+
     /// Round 3: a `Codec.BOOL`-looking key inside a raw-NBT component (`custom_data`) is user data and stays a byte.
     #[test]
     fn bool_keys_are_not_applied_under_raw_nbt_components() {

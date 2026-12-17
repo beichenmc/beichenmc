@@ -115,6 +115,10 @@ pub fn mount(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i
             // `Entity.rideTick` zeroes the rider's own movement
             // (`Entity`); the vehicle owns the motion.
             p.delta = Vec3::default();
+            // A rider never counts as standing on the ground itself: the
+            // vehicle owns ground contact (`MoveVehicle` updates the mount's
+            // `on_ground`; projectile/item-use reads the rider's as false).
+            p.on_ground = false;
             // `startRiding` → `setPose(Pose.STANDING)` (`Entity`).
             p.pose = beichen_player::pose::STANDING;
             p.meta_dirty = true;
@@ -271,6 +275,7 @@ pub fn mount_on_player(server: &mut beichen_state::ServerState, passenger: i32, 
         if let Some(p) = server.players_mut().players.get_mut(&passenger) {
             p.vehicle = Some(vehicle);
             p.delta = Vec3::default();
+            p.on_ground = false;
             // `startRiding` → `setPose(Pose.STANDING)` (`Entity`).
             p.pose = beichen_player::pose::STANDING;
             p.meta_dirty = true;
@@ -302,11 +307,12 @@ pub fn detach(server: &mut beichen_state::ServerState, passenger: i32) {
     let Some(vehicle) = vehicle_of(server, passenger) else {
         return;
     };
-    // `Entity.removePassenger` sets `passenger.boardingCooldown = 60`
-    // (`Entity`).
+    // Players are never armed with the mob `boardingCooldown` (`Entity`'s
+    // `removePassenger` cooldown only gates mob passengers): a bucked-off or
+    // freshly dismounted player may get straight back on.
     if let Some(p) = server.players_mut().players.get_mut(&passenger) {
         p.vehicle = None;
-        p.boarding_cooldown = 60;
+        p.boarding_cooldown = 0;
     } else if let Some(e) = server.entity_of_mut(passenger) {
         e.vehicle = None;
     }
@@ -391,6 +397,7 @@ pub fn remount_forced(server: &mut beichen_state::ServerState, passenger: i32, v
     if passenger_is_player {
         if let Some(p) = server.players_mut().players.get_mut(&passenger) {
             p.vehicle = Some(vehicle);
+            p.on_ground = false;
             p.pose = beichen_player::pose::STANDING;
             p.meta_dirty = true;
         }
@@ -476,16 +483,39 @@ fn seat_player_on_mount(server: &mut beichen_state::ServerState, passenger: i32,
     );
 }
 
+/// `Entity.positionRider` for a player rider right after the
+/// client-authoritative `MoveVehicle` accepted a move: the rider sits at
+/// the vehicle's new attachment point before any following packet in the
+/// same tick reads its position (projectile spawn, entity reach, menu
+/// validity). Does not send a teleport — the client predicted the seat.
+pub fn position_player_rider(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i32) {
+    let Some(at) = server
+        .entity_of(vehicle)
+        .filter(|v| !v.removed)
+        .map(|v| seat_pos_of(server, v, passenger))
+    else {
+        return;
+    };
+    if let Some(p) = server.players_mut().players.get_mut(&passenger) {
+        if p.vehicle == Some(vehicle) {
+            p.pos = at;
+            p.delta = Vec3::default();
+            p.on_ground = false;
+        }
+    }
+}
+
 /// [`dismount`] with the vehicle already resolved (used by the eject paths).
 pub fn dismount_from(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i32) {
     if vehicle_of(server, passenger) != Some(vehicle) {
         return;
     }
-    // `Entity.removePassenger` sets `passenger.boardingCooldown = 60`
-    // (`Entity`).
+    // Players are never armed with the mob `boardingCooldown` (`Entity`'s
+    // `removePassenger` cooldown only gates mob passengers): a dismounted or
+    // bucked-off player may remount on the next click.
     if let Some(p) = server.players_mut().players.get_mut(&passenger) {
         p.vehicle = None;
-        p.boarding_cooldown = 60;
+        p.boarding_cooldown = 0;
     } else if let Some(e) = server.entity_of_mut(passenger) {
         e.vehicle = None;
     }
@@ -847,6 +877,8 @@ pub fn tick_riders(server: &mut beichen_state::ServerState) {
             // `Entity.rideTick` zeroes the rider's own movement
             // (`Entity`); the vehicle owns the motion.
             p.delta = Vec3::default();
+            // The rider rests on the vehicle, never on the ground itself.
+            p.on_ground = false;
             if let Some(b) = boat {
                 clamp_player_rider_yaw(&mut p.y_rot, b.y_rot);
             }

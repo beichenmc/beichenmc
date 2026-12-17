@@ -462,6 +462,9 @@ BLOCK_FALLBACK_RULES: List[Tuple[str, str]] = [
     ("potted_open_eyeblossom", "potted_orange_tulip"),
     ("potted_closed_eyeblossom", "potted_oxeye_daisy"),
     ("potted_pale_oak_sapling", "potted_birch_sapling"),
+    # 26.3 poplar wood set -> oak (before the generic `_shelf` fallback so
+    # `poplar_shelf` becomes `oak_shelf` where 1.21.10+ has shelves)
+    ("poplar_", "oak_"),
     # Resin -> orange/red terracotta / bricks
     ("resin_clump", "glow_lichen"),
     ("resin_brick_stairs", "brick_stairs"),
@@ -511,11 +514,51 @@ BLOCK_FALLBACK_RULES: List[Tuple[str, str]] = [
     ("copper_golem_statue", "copper_block"),
     ("lightning_rod", "lightning_rod"),
     ("_shelf", "oak_planks"),
-    ("sulfur_", "sandstone"),
     ("golden_dandelion", "dandelion"),
+    ("potted_golden_dandelion", "potted_dandelion"),
     ("straw_bed", "yellow_bed"),
     ("test_block", "structure_block"),
     ("test_instance_block", "structure_block"),
+    # 26.2 cinnabar -> red sandstone family (every target exists in 1.20.1..=26.4)
+    ("chiseled_cinnabar", "chiseled_red_sandstone"),
+    ("cinnabar_brick_slab", "red_sandstone_slab"),
+    ("cinnabar_brick_stairs", "red_sandstone_stairs"),
+    ("cinnabar_brick_wall", "red_sandstone_wall"),
+    ("cinnabar_bricks", "red_sandstone"),
+    ("polished_cinnabar_slab", "smooth_red_sandstone_slab"),
+    ("polished_cinnabar_stairs", "smooth_red_sandstone_stairs"),
+    ("polished_cinnabar_wall", "red_sandstone_wall"),
+    ("polished_cinnabar", "smooth_red_sandstone"),
+    ("cinnabar_slab", "red_sandstone_slab"),
+    ("cinnabar_stairs", "red_sandstone_stairs"),
+    ("cinnabar_wall", "red_sandstone_wall"),
+    ("cinnabar", "red_sandstone"),
+    # 26.2 sulfur -> sandstone family (explicit shape rules before the generic fallback)
+    ("potent_sulfur", "sandstone"),
+    ("chiseled_sulfur", "chiseled_sandstone"),
+    ("polished_sulfur_slab", "smooth_sandstone_slab"),
+    ("polished_sulfur_stairs", "smooth_sandstone_stairs"),
+    ("polished_sulfur_wall", "sandstone_wall"),
+    ("polished_sulfur", "smooth_sandstone"),
+    ("sulfur_brick_slab", "sandstone_slab"),
+    ("sulfur_brick_stairs", "sandstone_stairs"),
+    ("sulfur_brick_wall", "sandstone_wall"),
+    ("sulfur_bricks", "sandstone"),
+    ("sulfur_spike", "pointed_dripstone"),
+    ("sulfur_slab", "sandstone_slab"),
+    ("sulfur_stairs", "sandstone_stairs"),
+    ("sulfur_wall", "sandstone_wall"),
+    ("sulfur", "sandstone"),
+    ("sulfur_", "sandstone"),
+    # 26.3 wool/concrete stairs & slabs -> their colored wool/concrete block
+    ("_wool_stairs", "_wool"),
+    ("_wool_slab", "_wool"),
+    ("_concrete_stairs", "_concrete"),
+    ("_concrete_slab", "_concrete"),
+    # 26.3 flora / cushion item / camp bedding
+    ("red_shrub", "crimson_roots"),
+    ("shelf_mushroom", "brown_mushroom"),
+    ("_cushion", "_wool"),
     # 26.4 ice/calcite/snow/soulshale blocks (shape-preserving variants before full-cube fallbacks)
     ("snow_brick_slab", "quartz_slab"),
     ("snow_brick_stairs", "quartz_stairs"),
@@ -825,11 +868,28 @@ def resolve_registry_entry(
 
     # Blocks & Items: reuse block semantic fallbacks + common item fallbacks
     if reg_name in ("minecraft:block", "minecraft:item"):
+        short = entry_name.removeprefix("minecraft:")
+        if reg_name == "minecraft:item":
+            # 26.3 explorer maps -> filled_map (never stone). `map` / `empty_map` /
+            # `filled_map` already exist in every version and hit the early return above.
+            if short.endswith("_map") and short not in ("map", "empty_map", "filled_map") \
+                    and "minecraft:filled_map" in dst_map:
+                return dst_map["minecraft:filled_map"]
+            # 26.3 colored cushions are items only -> matching colored wool.
+            if short.endswith("_cushion"):
+                color = short[: -len("_cushion")]
+                wool = f"minecraft:{color}_wool"
+                if wool in dst_map:
+                    return dst_map[wool]
+            # 26.2 sulfur cube bucket / spawn egg are items, not sandstone blocks.
+            if short == "sulfur_cube_bucket" and "minecraft:bucket" in dst_map:
+                return dst_map["minecraft:bucket"]
+            if short == "sulfur_cube_spawn_egg" and "minecraft:pig_spawn_egg" in dst_map:
+                return dst_map["minecraft:pig_spawn_egg"]
         target = resolve_block_name(entry_name, dst_map, direction)
         if target in dst_map and target != "minecraft:stone":
             return dst_map[target]
         if reg_name == "minecraft:item":
-            short = entry_name.removeprefix("minecraft:")
             item_fallbacks = {
                 "mace": "minecraft:iron_axe",
                 "breeze_rod": "minecraft:blaze_rod",

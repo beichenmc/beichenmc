@@ -1863,7 +1863,7 @@ pub fn arrow_try_pickup(server: &mut beichen_state::ServerState, eid: i32, is_tr
         if is_trident && owner.is_some_and(|o| o != *pid) {
             continue;
         }
-        if aabb.intersects(&inflate(&player_aabb(p.pos), 1.0, 0.5, 1.0)) {
+        if aabb.intersects(&player_touch_box(server, p)) {
             candidates.push(*pid);
         }
     }

@@ -163,6 +163,14 @@ pub struct Inventory {
     /// it and `Mutable.toImmutable` copies it, so a stack alone cannot carry
     /// it. Keyed by flat inventory slot; a cleared selection removes the entry.
     pub bundle_selected: FxHashMap<usize, i32>,
+    /// Bridge for the inventory extraction gesture: a client right-clicking a
+    /// bundle slot to extract the scrolled-to entry sends its deselect
+    /// (`ServerboundSelectBundleItem` with `-1`) immediately before the
+    /// extraction click, so wiping the selection at the deselect would make
+    /// every extraction take the first entry. The deselect moves the index
+    /// here instead; the one click that follows either consumes it (the
+    /// extraction) or drops it — see `click::clicked`.
+    pub bundle_pending: FxHashMap<usize, i32>,
 }
 
 impl Default for Inventory {
@@ -179,6 +187,7 @@ impl Default for Inventory {
             qc_type: 0,
             qc_slots: Vec::new(),
             bundle_selected: FxHashMap::default(),
+            bundle_pending: FxHashMap::default(),
         }
     }
 }

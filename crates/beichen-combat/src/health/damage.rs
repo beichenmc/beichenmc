@@ -120,15 +120,30 @@ pub fn hurt_player_with_attacker(
     hurt_player_full(server, eid, source, amount, extra_knockback, attacker).is_some_and(|r| r.success)
 }
 
+/// Whether `source` is a player melee attack whose held weapon supplies
+/// armor-effectiveness / Breach components (`CombatRules.getDamageAfterAbsorb`).
+#[inline]
+pub fn is_melee_weapon_source(source: &DamageSource<'_>) -> bool {
+    source.ty.is_type("minecraft:player_attack")
+        || source.ty.is_type("minecraft:mace_smash")
+        || source.ty.is_type("minecraft:spear")
+}
+
+/// Whether `amount` is a valid positive finite damage value for `hurt_player_full`.
+#[inline]
+pub fn is_valid_player_damage(amount: f32) -> bool {
+    amount.is_finite() && amount > 0.0
+}
+
 /// `source.getWeaponItem()` for a melee hit (`Player.getWeaponItem`, `Player`): the attacker's selected
 /// stack, whose components `CombatRules.getDamageAfterAbsorb` reads for Breach (`CombatRules`). Only the
-/// melee sources (`player_attack`, `mace_smash`) take the attacker's own weapon here.
+/// melee sources (`player_attack`, `mace_smash`, `spear`) take the attacker's own weapon here.
 pub fn melee_weapon_components(
     server: &ServerState,
     source: &DamageSource<'_>,
     attacker: Option<i32>,
 ) -> Option<mc_nbt::Compound> {
-    if !(source.ty.is_type("minecraft:player_attack") || source.ty.is_type("minecraft:mace_smash")) {
+    if !is_melee_weapon_source(source) {
         return None;
     }
     let p = server.players().players.get(&attacker?)?;
@@ -174,7 +189,7 @@ pub fn hurt_player_full(
     // `Player.hurtServer` (Player): the difficulty scaling of a source that scales (mob melee, mob
     // projectiles), then `damage == 0 ? false : super.hurtServer` (Player). `hurt` itself does not scale.
     let amount = damage::scale_player_damage(amount, &source, difficulty_damage(server));
-    if amount == 0.0 {
+    if !is_valid_player_damage(amount) {
         return None;
     }
     let abilities_invulnerable = gamemode == beichen_player::GAMEMODE_CREATIVE
@@ -1450,5 +1465,34 @@ pub fn write_worn_piece(
     if out.broke {
         server.broadcast_entity_event(eid, durability::equipment_break_event(slot));
         server.award_item_broken(eid, &item_name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn player_damage_rejects_zero_negative_and_non_finite() {
+        assert!(!is_valid_player_damage(0.0));
+        assert!(!is_valid_player_damage(-0.0));
+        assert!(!is_valid_player_damage(-4.0));
+        assert!(!is_valid_player_damage(f32::NAN));
+        assert!(!is_valid_player_damage(f32::INFINITY));
+        assert!(!is_valid_player_damage(f32::NEG_INFINITY));
+        assert!(is_valid_player_damage(0.5));
+        assert!(is_valid_player_damage(20.0));
+    }
+
+    #[test]
+    fn melee_weapon_source_includes_spear() {
+        let sword = mk_simple_source("minecraft:player_attack");
+        let mace = mk_simple_source("minecraft:mace_smash");
+        let spear = mk_simple_source("minecraft:spear");
+        let arrow = mk_simple_source("minecraft:arrow");
+        assert!(is_melee_weapon_source(&sword));
+        assert!(is_melee_weapon_source(&mace));
+        assert!(is_melee_weapon_source(&spear));
+        assert!(!is_melee_weapon_source(&arrow));
     }
 }

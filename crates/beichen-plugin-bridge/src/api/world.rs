@@ -282,23 +282,56 @@ impl Api<'_> {
     // ------------------------------------------------------------ world
 
     /// `Skull.setPlayerProfile` — `player_head` block + `BlockEntityData`
-    /// with the `profile` compound (name-only `ResolvableProfile`; the
-    /// client resolves the skin like vanilla partial profiles), in the named
+    /// with the `profile` compound (a `ResolvableProfile` carrying the
+    /// player's UUID and skin `textures` property when known), in the named
     /// level. An unknown world is a no-op.
     pub fn set_player_head(&mut self, world: &str, pos: BlockPos, name: &str) {
         let Some(level) = level_id_for(self.server, world) else {
             return;
         };
-        let Some(state) =
+        let Some(mut state) =
             mc_data::block::Block::from_name("minecraft:player_head").map(|b| b.default_state())
         else {
             return;
         };
+        // Prefer the online player's identity (UUID + `textures` property) so
+        // the head renders the real skin; fall back to `usercache.json` for the
+        // UUID and let the client resolve the rest from the partial profile.
+        let online = super::super::ctx::player_by_any(&*self.server, name).map(|(_, p)| {
+            (p.identity.uuid, p.identity.properties.clone(), p.y_rot)
+        });
+        let (uuid, properties, yaw) = match online {
+            Some((uuid, properties, yaw)) => (Some(uuid), properties, Some(yaw)),
+            None => (
+                self.server.core().usercache.get_by_name(name).map(|(uuid, _)| uuid),
+                Vec::new(),
+                None,
+            ),
+        };
+        // Face an online player's head using vanilla's 16-step skull rotation
+        // grid (`rotation * 22.5` degrees).
+        if let Some(yaw) = yaw {
+            let rotation = ((yaw.rem_euclid(360.0) / 22.5).round() as i32) & 15;
+            if let Some(rotated) = state.with_property("rotation", &rotation.to_string()) {
+                state = rotated;
+            }
+        }
         self.set_block(world, pos, state);
         // `Skull.setPlayerProfile` — the chunk packet + late-joiner sync both
         // read the stored BE, not the transient broadcast.
-        let mut profile = mc_nbt::Compound::new();
-        profile.insert("name".to_string(), mc_nbt::Tag::String(name.to_string()));
+        let profile = mc_protocol::item::ResolvableProfile {
+            profile: mc_protocol::item::ProfileOrPartial::Partial(
+                mc_protocol::item::PartialProfile {
+                    name: (!name.is_empty()).then(|| name.to_string()),
+                    id: uuid,
+                    properties: properties
+                        .into_iter()
+                        .take(mc_protocol::item::MAX_PROFILE_PROPERTIES)
+                        .collect(),
+                },
+            ),
+            skin_patch: mc_protocol::item::PlayerSkinPatch::default(),
+        };
         let mut tag = mc_nbt::Compound::new();
         tag.insert(
             "id".to_string(),
@@ -307,7 +340,7 @@ impl Api<'_> {
         tag.insert("x".to_string(), mc_nbt::Tag::Int(pos.x));
         tag.insert("y".to_string(), mc_nbt::Tag::Int(pos.y));
         tag.insert("z".to_string(), mc_nbt::Tag::Int(pos.z));
-        tag.insert("profile".to_string(), mc_nbt::Tag::Compound(profile));
+        tag.insert("profile".to_string(), profile.to_nbt());
         self.server
             .level_mut(level)
             .world

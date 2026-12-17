@@ -525,16 +525,20 @@ impl LookControl {
             mob.y_head_rot = mob.y_rot;
             return;
         }
-        mob.x_rot = 0.0;
         if self.look_at_cooldown > 0 {
             self.look_at_cooldown -= 1;
             if let Some(y) = self.y_rot_d(mob) {
                 mob.y_head_rot = mth::rotate_towards(mob.y_head_rot, y, self.y_max_rot_speed);
             }
+            // Rotate from the current pitch toward the target at no more than
+            // `xMaxRotAngle` per tick (the previous pitch carries over).
             if let Some(x) = self.x_rot_d(mob) {
                 mob.x_rot = mth::rotate_towards(mob.x_rot, x, self.x_max_rot_angle);
             }
         } else {
+            // Idle: `resetXRotOnTick()` levels the pitch and the head returns
+            // to the body yaw.
+            mob.x_rot = 0.0;
             mob.y_head_rot = mth::rotate_towards(mob.y_head_rot, mob.y_body_rot, 10.0);
         }
         if !nav_done {

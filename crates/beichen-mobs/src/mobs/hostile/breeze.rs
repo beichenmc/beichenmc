@@ -5,8 +5,9 @@
 //! Vanilla drives the breeze with a brain (`BreezeAi`: `Shoot`, `LongJump`,
 //! `Slide`); the port keeps the shoot cycle and documents the rest:
 //! - `Shoot` (`Shoot`): attack range 16 blocks (`ATTACK_RANGE_MAX_SQRT`
-//!   256), a 15-tick initial delay + 1 + 4 recover, `PROJECTILE_MOVEMENT_SCALE`
-//!   0.7 and a 10-tick `BREEZE_SHOOT_COOLDOWN`.
+//!   256), a 30-tick cycle (15 charge ticks + 1 fire tick + 4 recovery ticks,
+//!   then 10 ticks of cooldown), `PROJECTILE_MOVEMENT_SCALE` 0.7 and
+//!   `Pose.SHOOTING` synced while the shooting window runs.
 //! - `LongJump`/`Slide` (`LongJump`, `Slide`): [`super::breeze_jump`],
 //!   run after the shoot cycle. Documented gaps: the `Shoot` gate on
 //!   `BREEZE_SHOOT` (`Shoot`) is not applied, because the IDLE
@@ -25,18 +26,21 @@
 use mc_ai::goals::{LookAtPlayerGoal, RandomLookAroundGoal};
 use mc_data::math::Vec3;
 
-use beichen_player::entity::living::MobData;
+use beichen_player::entity::living::{BreezePose, MobData, MobVariant};
 use beichen_player::entity::store::{EntData, ThrowableKind};
-use crate::entities::{broadcast_sound, deflect_reverse};
+use crate::entities::{broadcast_sound, deflect_reverse, set_pose};
 use beichen_state::level::LevelId;
 use beichen_state::misc_state::SoundSource;
 
 /// `Shoot.ATTACK_RANGE_MAX_SQRT` (`Shoot`) — squared.
 const ATTACK_RANGE_SQR: f64 = 256.0;
-/// `Shoot.SHOOT_INITIAL_DELAY_TICKS` + `SHOOT_RECOVER_DELAY_TICKS`
-/// (`Shoot`).
-const CHARGE_TICKS: i32 = 16;
-/// `Shoot.SHOOT_COOLDOWN_TICKS` (`Shoot`).
+/// `Shoot.SHOOT_INITIAL_DELAY_TICKS` (`Shoot`): the charge lasts 15 ticks.
+const SHOOT_INITIAL_DELAY_TICKS: i32 = 15;
+/// `Shoot.SHOOT_RECOVER_DELAY_TICKS` (`Shoot`): 4 ticks of recovery after the fire tick.
+const SHOOT_RECOVER_DELAY_TICKS: i32 = 4;
+/// The full shooting window: 15 charge ticks + the fire tick + 4 recovery ticks = 20 ticks.
+const SHOOT_DURATION_TICKS: i32 = SHOOT_INITIAL_DELAY_TICKS + 1 + SHOOT_RECOVER_DELAY_TICKS;
+/// `Shoot.SHOOT_COOLDOWN_TICKS` (`Shoot`): 10 ticks after the recovery.
 const SHOOT_COOLDOWN: i32 = 10;
 /// `Shoot.PROJECTILE_MOVEMENT_SCALE` (`Shoot`).
 const PROJECTILE_MOVEMENT_SCALE: f64 = 0.7;
@@ -106,11 +110,33 @@ pub fn register_goals(mob: &mut MobData) {
     goals.add_goal(6, Box::new(RandomLookAroundGoal::new()));
 }
 
-/// The shoot cycle: nearest player in range → charge → `BreezeWindCharge`.
+/// `Breeze.setPose` for the shoot behaviour: only while the jump machine is
+/// standing (a jump pose owns the synched pose while active).
+fn sync_shoot_pose(server: &mut beichen_state::ServerState, eid: i32, shooting: bool) {
+    let jump_standing = server.entity_of(eid).is_some_and(|e| match &e.data {
+        EntData::Mob(mob) => matches!(
+            mob.variant,
+            MobVariant::Breeze { jump, .. } if jump.pose == BreezePose::Standing
+        ),
+        _ => false,
+    });
+    if jump_standing {
+        let pose = if shooting {
+            beichen_player::pose::SHOOTING
+        } else {
+            beichen_player::pose::STANDING
+        };
+        set_pose(server, eid, pose);
+    }
+}
+
+/// The shoot cycle: nearest player in range → 15 charge ticks + 1 fire tick +
+/// 4 recovery ticks → 10-tick cooldown (`Shoot`). `charge_ticks` counts the
+/// remaining ticks of the 20-tick shooting window while it runs (0 = idle).
 pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     let Some((mut charge, mut cooldown)) = server.entity_of(eid).and_then(|e| match &e.data {
         EntData::Mob(mob) => match mob.variant {
-            beichen_player::entity::living::MobVariant::Breeze { charge_ticks, cooldown, .. } => Some((charge_ticks, cooldown)),
+            MobVariant::Breeze { charge_ticks, cooldown, .. } => Some((charge_ticks, cooldown)),
             _ => None,
         },
         _ => None,
@@ -119,27 +145,38 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     };
     // `Shoot`'s target is `ATTACK_TARGET`, the nearest attackable player (`attack_target`), aimed at `getY(0.3)`.
     let target: Option<(i32, Vec3)> = attack_target(server, eid).map(|t| (t.eid, t.aim()));
-    if cooldown > 0 {
+    let was_shooting = charge > 0;
+    let was_cooling = cooldown > 0;
+    if was_cooling {
         cooldown -= 1;
     }
-    if let Some((tid, tpos)) = target {
-        if cooldown <= 0 {
-            if charge <= 0 {
-                charge = CHARGE_TICKS + 1;
-            }
+    if let Some((_tid, tpos)) = target {
+        if charge > 0 {
             charge -= 1;
-            if charge == 0 {
+            // The fire tick: 15 charge ticks have elapsed; 4 recovery ticks remain.
+            if charge == SHOOT_RECOVER_DELAY_TICKS {
                 shoot(server, eid, tpos);
-                cooldown = SHOOT_COOLDOWN;
-                let _ = tid;
             }
+            if charge == 0 {
+                cooldown = SHOOT_COOLDOWN;
+                sync_shoot_pose(server, eid, false);
+            }
+        } else if cooldown == 0 && !was_cooling {
+            // Start the 20-tick shooting window: 15 charge ticks, the fire
+            // tick and 4 recovery ticks; `Pose.SHOOTING` covers the window.
+            charge = SHOOT_DURATION_TICKS;
+            sync_shoot_pose(server, eid, true);
+            charge -= 1;
         }
     } else {
         charge = 0;
+        if was_shooting {
+            sync_shoot_pose(server, eid, false);
+        }
     }
     if let Some(e) = server.entity_of_mut(eid) {
         if let EntData::Mob(mob) = &mut e.data {
-            if let beichen_player::entity::living::MobVariant::Breeze { charge_ticks, cooldown: cd, .. } =
+            if let MobVariant::Breeze { charge_ticks, cooldown: cd, .. } =
                 &mut mob.variant
             {
                 *charge_ticks = charge;

@@ -28,13 +28,13 @@ use crate::proto::inventory::{
 };
 use crate::proto::io::{BedrockBlockPos, Vec3f};
 use crate::proto::packets::{
-    decode_command_request, decode_container_close, decode_request_chunk_radius,
+    decode_command_request, decode_container_close, decode_request_chunk_radius, decode_rider_jump,
     encode_chunk_radius_updated, input_flags, BedrockInventoryTx, PKT_ANIMATE,
     PKT_BLOCK_ENTITY_DATA, PKT_CHAT, PKT_COMMAND_REQUEST, PKT_CONTAINER_CLOSE, PKT_EMOTE,
     PKT_INTERACT, PKT_INVENTORY_TRANSACTION, PKT_ITEM_STACK_REQUEST, PKT_LECTERN_UPDATE,
     PKT_MOB_EQUIPMENT, PKT_NETWORK_STACK_LATENCY, PKT_PACKET_VIOLATION_WARNING, PKT_PLAYER_ACTION,
     PKT_PLAYER_AUTH_INPUT, PKT_POSITION_TRACKING_DB_CLIENT_REQUEST, PKT_REQUEST_CHUNK_RADIUS,
-    PKT_RESPAWN, PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
+    PKT_RESPAWN, PKT_RIDER_JUMP, PKT_SET_LOCAL_PLAYER_AS_INITIALIZED, PKT_TEXT,
 };
 use crate::proto::world_ui::{
     decode_network_stack_latency, decode_packet_violation_warning, encode_network_stack_latency,
@@ -69,6 +69,7 @@ pub struct SessionTranslator {
     pub encoder: JavaToBedrockEncoder,
     pub sprinting: bool,
     pub sneaking: bool,
+    pub flying: bool,
     pub action_sequence: i32,
     disable_aim_assist: bool,
     emote_offhand_swap: bool,
@@ -103,6 +104,7 @@ impl SessionTranslator {
             encoder,
             sprinting: false,
             sneaking: false,
+            flying: false,
             action_sequence: 1,
             disable_aim_assist: cfg.disable_aim_assist,
             emote_offhand_swap: cfg.emote_offhand_swap,
@@ -157,6 +159,11 @@ impl SessionTranslator {
         }
 
         let mut res = self.encoder.on_java_packet(packet_id, body);
+        if packet_id == jc::PLAYER_ABILITIES
+            && let Some(&flags) = body.first()
+        {
+            self.flying = (flags & 0x02) != 0;
+        }
         if packet_id == jc::LOGIN && self.disable_aim_assist {
             res.to_bedrock.push(
                 self.encoder
@@ -211,9 +218,13 @@ impl SessionTranslator {
                         },
                     ));
 
+                    let start_swim = (inp.input_flags & input_flags::START_SWIMMING) != 0;
+                    let stop_swim = (inp.input_flags & input_flags::STOP_SWIMMING) != 0;
                     let want_sprint = (inp.input_flags & input_flags::START_SPRINTING) != 0
+                        || start_swim
                         || ((inp.input_flags & input_flags::SPRINTING) != 0
-                            && (inp.input_flags & input_flags::STOP_SPRINTING) == 0);
+                            && (inp.input_flags & input_flags::STOP_SPRINTING) == 0
+                            && !stop_swim);
                     if want_sprint != self.sprinting {
                         self.sprinting = want_sprint;
                         out.to_java.push(JavaOutbound::from_packet(
@@ -228,6 +239,22 @@ impl SessionTranslator {
                     self.sneaking = (inp.input_flags & input_flags::START_SNEAKING) != 0
                         || ((inp.input_flags & input_flags::SNEAKING) != 0
                             && (inp.input_flags & input_flags::STOP_SNEAKING) == 0);
+
+                    let start_fly = (inp.input_flags & input_flags::START_FLYING) != 0;
+                    let stop_fly = (inp.input_flags & input_flags::STOP_FLYING) != 0;
+                    if start_fly && !self.flying {
+                        self.flying = true;
+                        out.to_java.push(JavaOutbound::from_packet(
+                            js::PLAYER_ABILITIES,
+                            &jsb::PlayerAbilities { is_flying: true },
+                        ));
+                    } else if stop_fly && self.flying {
+                        self.flying = false;
+                        out.to_java.push(JavaOutbound::from_packet(
+                            js::PLAYER_ABILITIES,
+                            &jsb::PlayerAbilities { is_flying: false },
+                        ));
+                    }
 
                     let next_input = jsb::PlayerInput {
                         forward: inp.move_vec.y > 0.05,
@@ -332,6 +359,14 @@ impl SessionTranslator {
                         0 | 1 | 2 | 13 | 26 => {
                             self.translate_block_action(action, pos, face, &mut out);
                         }
+                        6 => out.to_java.push(JavaOutbound::from_packet(
+                            js::PLAYER_COMMAND,
+                            &jsb::PlayerCommand {
+                                id: self.encoder.player_entity_id,
+                                action: 0, // STOP_SLEEPING
+                                data: 0,
+                            },
+                        )),
                         7 => out.to_java.push(JavaOutbound::from_packet(
                             js::CLIENT_COMMAND,
                             &jsb::ClientCommand { action: 0 },
@@ -368,6 +403,20 @@ impl SessionTranslator {
                                 data: 0,
                             },
                         )),
+                        21 | 22 => {
+                            let want = action == 21;
+                            if want != self.sprinting {
+                                self.sprinting = want;
+                                out.to_java.push(JavaOutbound::from_packet(
+                                    js::PLAYER_COMMAND,
+                                    &jsb::PlayerCommand {
+                                        id: self.encoder.player_entity_id,
+                                        action: if want { 1 } else { 2 },
+                                        data: 0,
+                                    },
+                                ));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -497,6 +546,19 @@ impl SessionTranslator {
                     out.to_java.push(JavaOutbound::from_packet(
                         js::CLIENT_COMMAND,
                         &jsb::ClientCommand { action: 0 },
+                    ));
+                }
+            }
+            PKT_RIDER_JUMP => {
+                if let Ok(strength) = decode_rider_jump(&pkt.body) {
+                    let clamped = strength.clamp(0, 100);
+                    out.to_java.push(JavaOutbound::from_packet(
+                        js::PLAYER_COMMAND,
+                        &jsb::PlayerCommand {
+                            id: self.encoder.player_entity_id,
+                            action: if clamped > 0 { 3 } else { 4 }, // START_RIDING_JUMP / STOP_RIDING_JUMP
+                            data: clamped,
+                        },
                     ));
                 }
             }

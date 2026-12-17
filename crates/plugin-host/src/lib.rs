@@ -1475,6 +1475,17 @@ pub mod world_nbt {
     });
 }
 
+/// Optional host import (`beichenmc:biome-blocks@0.1.0`) for capability-gated
+/// per-block (1x1x1) biome painting in MC 26.4+ without modifying the frozen
+/// `beichenmc:world-nbt@0.1.0` WIT surface.
+pub mod biome_blocks {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-biome-blocks",
+        imports: { default: trappable },
+    });
+}
+
 /// Optional guest export (`beichenmc:tick-batch@0.1.0`) for batched high-frequency
 /// `PlayerMove` + `ClientTickEnd` crossings (one WASM call per tick per opting-in
 /// guest; zero breaking change for legacy guests that omit the export).
@@ -1595,6 +1606,7 @@ pub mod bot_ext {
 use arena::beichenmc::arena::arena as arena_wit;
 use bedrock::beichenmc::bedrock::host as bedrock_wit;
 use bedrock::beichenmc::bedrock::types as bedrock_types_wit;
+use biome_blocks::beichenmc::biome_blocks::biome_blocks as biome_blocks_wit;
 use bot_ext::beichenmc::bot::bot as bot_wit;
 use db_write::beichenmc::db_write::db_write as db_write_wit;
 use fast_batch::beichenmc::fast_batch::fast_host as fast_host_wit;
@@ -1904,6 +1916,7 @@ pub trait PluginCtx:
     + skin_mask_wit::Host
     + udp_wit::Host
     + world_nbt_wit::Host
+    + biome_blocks_wit::Host
     + wit::bossbar::Host
     + wit::clock::Host
     + wit::commands::Host
@@ -1944,6 +1957,7 @@ impl<T> PluginCtx for T where
         + skin_mask_wit::Host
         + udp_wit::Host
         + world_nbt_wit::Host
+        + biome_blocks_wit::Host
         + wit::bossbar::Host
         + wit::clock::Host
         + wit::commands::Host
@@ -2649,6 +2663,7 @@ impl<C: PluginCtx> PluginHost<C> {
         skin_mask_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        biome_blocks_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::server::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::commands::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::spectator::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;

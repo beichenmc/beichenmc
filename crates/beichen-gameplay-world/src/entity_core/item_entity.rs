@@ -619,19 +619,36 @@ pub fn try_item_player_pickup(server: &mut beichen_state::ServerState, eid: i32,
             EntData::Item { target, .. } => *target,
             _ => None,
         };
-        let picked_by = crate::host::find_nearby_player(
-            server, level,
-            (item_aabb.min_x - 2.0, item_aabb.min_z - 2.0),
-            (item_aabb.max_x + 2.0, item_aabb.max_z + 2.0),
-            |p, _| {
-                if p.gamemode == beichen_player::GAMEMODE_SPECTATOR || !p.has_client_loaded() || p.dead {
+        // The query box must cover a riding player's vehicle box, which reaches
+        // past the player's own position by the widest rideable half-width
+        // (happy ghast 4.0 wide -> 2.0) plus the 1.0 pickup inflate; 4.0 has
+        // slack for the seat offset.
+        const PLAYER_TOUCH_QUERY_PAD: f64 = 4.0;
+        let picked_by = crate::host::find_nearby_player_position(
+            server,
+            level,
+            (
+                item_aabb.min_x - PLAYER_TOUCH_QUERY_PAD,
+                item_aabb.min_z - PLAYER_TOUCH_QUERY_PAD,
+            ),
+            (
+                item_aabb.max_x + PLAYER_TOUCH_QUERY_PAD,
+                item_aabb.max_z + PLAYER_TOUCH_QUERY_PAD,
+            ),
+            |pid, _, _, server| {
+                let p = server.players().players.get(&pid)?;
+                if p.level != level
+                    || p.gamemode == beichen_player::GAMEMODE_SPECTATOR
+                    || !p.has_client_loaded()
+                    || p.dead
+                {
                     return None;
                 }
                 // `ItemEntity.playerTouch` (`ItemEntity`): pickup iff
                 // `pickupDelay == 0 && (target == null || target == player)`.
-                let paabb = player_aabb(p.pos);
-                (inflate(&paabb, 1.0, 0.5, 1.0).intersects(&item_aabb)
-                    && target.is_none_or(|id| id == p.identity.uuid)).then_some(p.eid)
+                (player_touch_box(server, p).intersects(&item_aabb)
+                    && target.is_none_or(|id| id == p.identity.uuid))
+                    .then_some(pid)
             },
         );
         if let Some(pid) = picked_by {
@@ -864,6 +881,47 @@ pub(super) fn player_aabb(pos: Vec3) -> Aabb {
         pos.y + 1.8,
         pos.z + 0.3,
     )
+}
+
+/// `Player` touch box for cosmetic pickups (`ItemEntity.playerTouch`,
+/// `AbstractArrow.playerTouch`, `ExperienceOrb`): the player's pose box inflated
+/// `(1.0, 0.5, 1.0)`, or, while riding a live vehicle, the union of the player
+/// pose box and the vehicle box inflated `(1.0, 0.0, 1.0)` (`Player` passenger
+/// pickup box, matching `xp_orb::orb_pickup_scan`).
+pub fn player_touch_box(server: &beichen_state::ServerState, p: &beichen_player::Player) -> Aabb {
+    let scale = p.attributes.value_of_now(&mc_rules::attributes::SCALE);
+    let (w, h) = match p.pose {
+        beichen_player::pose::SLEEPING | beichen_player::pose::DYING => (0.2, 0.2),
+        beichen_player::pose::CROUCHING => (0.6 * scale, 1.5 * scale),
+        beichen_player::pose::SWIMMING
+        | beichen_player::pose::SPIN_ATTACK
+        | beichen_player::pose::FALL_FLYING => (0.6 * scale, 0.6 * scale),
+        _ => (0.6 * scale, 1.8 * scale),
+    };
+    let mut box_ = Aabb::new(
+        p.pos.x - w / 2.0,
+        p.pos.y,
+        p.pos.z - w / 2.0,
+        p.pos.x + w / 2.0,
+        p.pos.y + h,
+        p.pos.z + w / 2.0,
+    );
+    let mut inflate_y = 0.5;
+    if let Some(vid) = p.vehicle
+        && let Some(v) = server.entity_of(vid).filter(|v| !v.removed)
+    {
+        let vehicle_box = crate::vehicle::entity_aabb_of(v.kind, v.pos);
+        box_ = Aabb::new(
+            box_.min_x.min(vehicle_box.min_x),
+            box_.min_y.min(vehicle_box.min_y),
+            box_.min_z.min(vehicle_box.min_z),
+            box_.max_x.max(vehicle_box.max_x),
+            box_.max_y.max(vehicle_box.max_y),
+            box_.max_z.max(vehicle_box.max_z),
+        );
+        inflate_y = 0.0;
+    }
+    inflate(&box_, 1.0, inflate_y, 1.0)
 }
 
 

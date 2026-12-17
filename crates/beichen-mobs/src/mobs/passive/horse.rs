@@ -354,7 +354,11 @@ fn item_interact(
     // `AbstractHorse.getEquipSound` = `HORSE_SADDLE`
     // (`AbstractHorse`); `Camel.getSaddleSound` =
     // `CAMEL_SADDLE` (`Camel`).
+    // `AbstractHorse.isTamed()` also gates the saddle slot: an untamed horse
+    // refuses the saddle and its `mobInteract` takes the `makeMad` arm
+    // (`Horse.mobInteract`), so nothing is silently equipped.
     if stack.item.name() == "minecraft:saddle"
+        && is_tamed(server, eid)
         && !is_saddled(server, eid)
         && equip_saddle(server, player_id, eid, hand, name)
     {
@@ -429,6 +433,9 @@ fn equip_saddle(
     hand: u8,
     name: &str,
 ) -> bool {
+    if !is_tamed(server, eid) {
+        return false;
+    }
     let stack = interact::held_stack(server, player_id, hand);
     let Some(m) = interact::mob_mut(server, eid) else { return false };
     if !m.living.equipment[SLOT_SADDLE].is_empty() {

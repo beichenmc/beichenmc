@@ -560,10 +560,21 @@ pub fn handle_attack(server: &mut ServerState, player_id: i32, target: i32) {
     // (`ServerGamePacketListenerImpl`): a spear never runs
     // `Player.attack` from the attack packet — its damage comes from STAB
     // (`PiercingWeapon.attack`) and the charge (`KineticWeapon.damageEntities`).
-    if let Some(weapon) = &att.weapon
-        && crate::spear::is_piercing_weapon(weapon)
-    {
-        return;
+    // Also honor `Player.cannotAttackWithItem(mainHandItem, 5)` for any weapon
+    // with `minecraft:minimum_attack_charge`.
+    if let Some(weapon) = &att.weapon {
+        if crate::spear::is_piercing_weapon(weapon) {
+            return;
+        }
+        let min_charge = crate::spear::minimum_attack_charge(weapon);
+        if mc_rules::spear::cannot_attack_with_item(
+            min_charge,
+            att.strength_ticks,
+            5,
+            mc_rules::spear::attack_strength_delay(att.speed),
+        ) {
+            return;
+        }
     }
 
     // `EnderDragonPart` hit ids are not in the entity store; resolve them to
@@ -2163,23 +2174,46 @@ fn melee_hit_vehicle(server: &mut ServerState, player_id: i32, target: i32, att:
     // `0.2 + scale^2 * 0.8` over the weapon's recharge delay.
     let scale = mc_rules::attack::attack_strength_scale(att.strength_ticks, att.speed);
     let damage = att.damage * (0.2 + scale * scale * 0.8);
+    // `Player.attack` sounds (`Player.attack` / `attackVisualEffects`): a
+    // vehicle is not a `LivingEntity`, so it can never crit (`canCriticalAttack`),
+    // but the sprint knockback cue still plays before `hurtServer` and a landed
+    // hit plays `attack.strong` at full charge or `attack.weak` otherwise.
+    let full_strength = scale > 0.9;
+    let knockback_attack = att.sprinting && full_strength;
     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
         p.attack_strength_ticks = 0;
+    }
+    if att.damage > 0.0 {
+        play_knockback_cue(server, att.level, att.pos, knockback_attack);
     }
     let creative = att.gamemode == beichen_player::GAMEMODE_CREATIVE;
     let is_boat = server
         .entity_of(target)
         .map(|e| matches!(e.data, EntData::Boat(_)))
         .unwrap_or(false);
-    if is_boat {
-        server.hurt_boat(target, damage, creative);
+    let hurt = if is_boat {
+        server.hurt_boat(target, damage, creative)
     } else {
         server.hurt_minecart(
             target,
             damage,
             creative,
             Some(player_id),
-        );
+        )
+    };
+    if att.damage > 0.0 {
+        if hurt {
+            attack_visual_effects(server, att.level, target, att.pos, false, false, full_strength, 0.0);
+        } else {
+            server.broadcast_sound(
+                att.level,
+                "minecraft:entity.player.attack.nodamage",
+                att.pos,
+                SoundSource::Players,
+                1.0,
+                1.0,
+            );
+        }
     }
 }
 

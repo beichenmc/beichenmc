@@ -3443,3 +3443,185 @@ fn translate_item_cost(
     write_varint(out, count);
     translate_exact_component_matcher_inner(r, out, src, dst, false, 0, cfg)
 }
+
+#[cfg(test)]
+mod potion_contents_tests {
+    use super::*;
+    use crate::mappings::ViaMappings;
+    use mc_protocol::Encode;
+
+    fn potion_slot(
+        maps: &ViaMappings,
+        ver: ProtocolVersion,
+        potion: &str,
+        color: Option<i32>,
+        custom_name: Option<&str>,
+    ) -> Vec<u8> {
+        let item = maps
+            .registry_id_by_name(RegistryKind::Item, ver, "minecraft:potion")
+            .expect("potion item");
+        let pc = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ver, "minecraft:potion_contents")
+            .expect("potion_contents component");
+        let pid = maps
+            .registry_id_by_name(RegistryKind::Potion, ver, potion)
+            .expect("potion registry entry");
+        let mut payload = Vec::new();
+        write_bool(&mut payload, true);
+        write_varint(&mut payload, pid);
+        write_bool(&mut payload, color.is_some());
+        if let Some(c) = color {
+            c.encode(&mut payload);
+        }
+        write_varint(&mut payload, 0); // no custom effects
+        write_bool(&mut payload, custom_name.is_some());
+        if let Some(n) = custom_name {
+            write_str(&mut payload, n);
+        }
+        let mut slot = Vec::new();
+        write_varint(&mut slot, 1); // count
+        write_varint(&mut slot, item);
+        write_varint(&mut slot, 1); // 1 added
+        write_varint(&mut slot, 0); // 0 removed
+        write_varint(&mut slot, pc);
+        slot.extend_from_slice(&payload);
+        slot
+    }
+
+    fn read_potion_of(maps: &ViaMappings, ver: ProtocolVersion, slot: &[u8]) -> (String, Option<i32>, Option<String>) {
+        let mut r = slot;
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        let item = read_varint(&mut r).unwrap();
+        assert_eq!(
+            maps.registry_name(RegistryKind::Item, ver, item),
+            Some("minecraft:potion")
+        );
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        let cid = read_varint(&mut r).unwrap();
+        assert_eq!(
+            maps.registry_name(RegistryKind::DataComponentType, ver, cid),
+            Some("minecraft:potion_contents")
+        );
+        assert!(read_bool(&mut r).unwrap());
+        let pid = read_varint(&mut r).unwrap();
+        let name = maps
+            .registry_name(RegistryKind::Potion, ver, pid)
+            .expect("potion name")
+            .to_string();
+        let color = if read_bool(&mut r).unwrap() { Some(read_i32(&mut r).unwrap()) } else { None };
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        let custom_name = if read_bool(&mut r).unwrap() { Some(read_str(&mut r).unwrap()) } else { None };
+        assert!(r.is_empty(), "all slot bytes consumed");
+        (name, color, custom_name)
+    }
+
+    /// Every potion registry entry maps by name from 26.4 to older clients; only
+    /// the 26.4-only potions have no equivalent and fall back to water.
+    #[test]
+    fn potion_registry_ids_map_by_name_across_versions() {
+        let maps = ViaMappings::global();
+        for dst in [ProtocolVersion::V26_3, ProtocolVersion::V1_21_11] {
+            for id in 0..maps.registry_len(RegistryKind::Potion, ProtocolVersion::V26_4) as i32 {
+                let src_name = maps
+                    .registry_name(RegistryKind::Potion, ProtocolVersion::V26_4, id)
+                    .expect("26.4 potion name")
+                    .to_string();
+                let mapped = maps
+                    .map_registry(RegistryKind::Potion, ProtocolVersion::V26_4, dst, id)
+                    .expect("potion mapping");
+                let dst_name = maps
+                    .registry_name(RegistryKind::Potion, dst, mapped)
+                    .expect("dst potion name");
+                if src_name == "minecraft:freezing" || src_name == "minecraft:long_freezing" {
+                    assert_eq!(dst_name, "minecraft:water", "{src_name} has no <=26.3 equivalent");
+                } else {
+                    assert_eq!(dst_name, src_name, "potion {src_name} (id {id}) changed name");
+                    assert_eq!(mapped, id, "potion {src_name} (id {id}) moved on {dst}");
+                }
+            }
+        }
+    }
+
+    /// `potion_contents` keeps its potion identity, color, and custom name across
+    /// 26.4 -> 26.3/1.21.11 and back: distinct potions never collapse to water.
+    #[test]
+    fn potion_contents_roundtrip_26_4_to_older_clients() {
+        let maps = ViaMappings::global();
+        for dst in [ProtocolVersion::V26_3, ProtocolVersion::V1_21_11, ProtocolVersion::V26_1, ProtocolVersion::V1_21_4] {
+            for potion in [
+                "minecraft:water",
+                "minecraft:swiftness",
+                "minecraft:long_swiftness",
+                "minecraft:strength",
+                "minecraft:strong_healing",
+                "minecraft:harming",
+                "minecraft:slowness",
+                "minecraft:turtle_master",
+            ] {
+                let slot_264 = potion_slot(&maps, ProtocolVersion::V26_4, potion, Some(0x123456), Some("Test"));
+                let mut out = Vec::new();
+                let mut r = slot_264.as_slice();
+                translate_slot(&mut r, &mut out, ProtocolVersion::V26_4, dst).unwrap();
+                assert!(r.is_empty());
+                let (name, color, custom_name) = read_potion_of(&maps, dst, &out);
+                assert_eq!(name, potion, "26.4 -> {dst} changed the potion");
+                assert_eq!(color, Some(0x123456));
+                assert_eq!(custom_name.as_deref(), Some("Test"));
+                let mut back = Vec::new();
+                let mut rb = out.as_slice();
+                translate_slot(&mut rb, &mut back, dst, ProtocolVersion::V26_4).unwrap();
+                assert!(rb.is_empty());
+                let (name2, color2, custom_name2) = read_potion_of(&maps, ProtocolVersion::V26_4, &back);
+                assert_eq!(name2, potion, "{dst} -> 26.4 changed the potion");
+                assert_eq!(color2, Some(0x123456));
+                assert_eq!(custom_name2.as_deref(), Some("Test"));
+            }
+        }
+    }
+
+    /// A 26.3/1.21.11 `ContainerClick` changed-slot hash for a potion stays
+    /// intact (and its component id is remapped) on the way to 26.4.
+    #[test]
+    fn hashed_potion_slot_keeps_hash_and_remaps_component_ids() {
+        let maps = ViaMappings::global();
+        for src in [ProtocolVersion::V1_21_11, ProtocolVersion::V26_3] {
+            let item = maps
+                .registry_id_by_name(RegistryKind::Item, src, "minecraft:splash_potion")
+                .expect("splash potion");
+            let pc = maps
+                .registry_id_by_name(RegistryKind::DataComponentType, src, "minecraft:potion_contents")
+                .expect("potion_contents component");
+            let mut hashed = Vec::new();
+            write_bool(&mut hashed, true);
+            write_varint(&mut hashed, item);
+            write_varint(&mut hashed, 1); // count
+            write_varint(&mut hashed, 1); // 1 added
+            write_varint(&mut hashed, pc);
+            0x0BAD_F00Di32.encode(&mut hashed);
+            write_varint(&mut hashed, 0); // 0 removed
+
+            let mut out = Vec::new();
+            let mut r = hashed.as_slice();
+            translate_hashed_slot(&mut r, &mut out, src, ProtocolVersion::V26_4).unwrap();
+            assert!(r.is_empty());
+            let mut rr = out.as_slice();
+            assert!(read_bool(&mut rr).unwrap());
+            let dst_item = read_varint(&mut rr).unwrap();
+            assert_eq!(
+                maps.registry_name(RegistryKind::Item, ProtocolVersion::V26_4, dst_item),
+                Some("minecraft:splash_potion")
+            );
+            assert_eq!(read_varint(&mut rr).unwrap(), 1);
+            assert_eq!(read_varint(&mut rr).unwrap(), 1);
+            let dst_cid = read_varint(&mut rr).unwrap();
+            assert_eq!(
+                maps.registry_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4, dst_cid),
+                Some("minecraft:potion_contents")
+            );
+            assert_eq!(read_i32(&mut rr).unwrap(), 0x0BAD_F00Du32 as i32, "hash must be preserved");
+            assert_eq!(read_varint(&mut rr).unwrap(), 0);
+            assert!(rr.is_empty());
+        }
+    }
+}

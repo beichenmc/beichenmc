@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use beichen_plugin_host::biome_blocks::beichenmc::biome_blocks::biome_blocks as bb;
 use beichen_plugin_host::world_nbt::beichenmc::world_nbt::world_nbt as wn;
 use beichen_world::state::BlockEntityLoad;
 use mc_data::math::{BlockPos, ChunkPos, Vec3};
@@ -617,6 +618,49 @@ impl wn::Host for ServerCtx {
             api.server.players_mut().movement_bypass_players.remove(&uuid);
         }
         Ok(())
+    }
+}
+
+impl bb::Host for ServerCtx {
+    fn set_biome_blocks(
+        &mut self,
+        world: String,
+        entries: Vec<(bb::BlockPos, String)>,
+    ) -> R<u32> {
+        beichen_plugin_host::stats::name_host_call("biome_blocks.set_biome_blocks");
+        if !check_cap(self) {
+            return Ok(0);
+        }
+        let api = self.api()?;
+        let Some(level) = level_id_for(api.server, &world) else {
+            return Ok(0);
+        };
+        let mut changed = 0u32;
+        let mut dirty_chunks: HashSet<ChunkPos> = HashSet::new();
+        for (pos, biome_name) in entries.into_iter().take(MAX_BIOME_BATCH) {
+            let ns = if biome_name.contains(':') {
+                biome_name
+            } else {
+                format!("minecraft:{biome_name}")
+            };
+            let Some(bid) = mc_data::synced::biome_id(&ns) else {
+                continue;
+            };
+            if api
+                .server
+                .level_mut(level)
+                .world
+                .set_biome(BlockPos::new(pos.x, pos.y, pos.z), bid)
+            {
+                changed += 1;
+                dirty_chunks.insert(ChunkPos::new(pos.x >> 4, pos.z >> 4));
+            }
+        }
+        if !dirty_chunks.is_empty() {
+            let list: Vec<ChunkPos> = dirty_chunks.into_iter().collect();
+            resend_biomes_for_chunks(api.server, level, &list);
+        }
+        Ok(changed)
     }
 }
 

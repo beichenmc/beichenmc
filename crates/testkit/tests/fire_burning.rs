@@ -42,10 +42,13 @@ fn joined(srv: &mut TestServer, name: &str) -> FakeClient {
     c
 }
 
-/// A creative player steps into a fire on stone: vanilla ignites it for
-/// `igniteForSeconds(8)` (160 ticks) and the fire counts down after the
-/// player leaves, one tick at a time, with no damage. The fire must not
-/// go out on entry, and it must not be left running after the count.
+/// A creative player steps into a fire on stone: the ignition ramp of
+/// `BaseFireBlock.fireIgnite` climbs the `-getFireImmuneTicks()` window by one
+/// per contact tick, so the first ticks inside the flame only wear the window
+/// down and standing inside ignites for `igniteForSeconds(8)` (160 ticks) once
+/// it closes; the fire then counts down after the player leaves, one tick at a
+/// time, with no damage. The fire must not go out on entry, and it must not be
+/// left running after the count.
 #[test]
 fn a_creative_player_who_walks_through_fire_burns_for_the_vanilla_ticks() {
     let mut srv = TestServer::new().expect("boot");
@@ -57,10 +60,13 @@ fn a_creative_player_who_walks_through_fire_burns_for_the_vanilla_ticks() {
     srv.tick_n(1);
     srv.tp("CreativeFire", 8.5, 201.0, 8.5);
     srv.tick_n(1);
+    let graze = srv.player("CreativeFire").fire_ticks;
+    assert!(graze <= 0, "one tick of fire contact never ignites (the fireIgnite ramp), got {graze}");
+    srv.tick_n(20);
     let entered = srv.player("CreativeFire").fire_ticks;
     assert!(
         (150..=200).contains(&entered),
-        "a creative player in fire is set alight for 8 s (fireIgnite, BaseFireBlock), got {entered}"
+        "a creative player standing in fire is set alight for 8 s once the immunity window closes (fireIgnite, BaseFireBlock), got {entered}"
     );
 
     srv.tp("CreativeFire", 20.5, 201.0, 20.5);
@@ -109,7 +115,9 @@ fn a_fire_resistant_player_who_walks_into_fire_is_set_alight_and_shows_flames() 
     srv.cmd("setblock 8 201 8 minecraft:fire");
     srv.tick_n(1);
     srv.tp("FireRes", 8.5, 201.0, 8.5);
-    c.sync(&mut srv, 8);
+    // The `fireIgnite` immunity window closes after 20 contact ticks before
+    // `igniteForSeconds(8)` lands.
+    c.sync(&mut srv, 24);
     obs.sync(&mut srv, 4);
     let eid = srv.eid("FireRes");
     assert!(srv.player("FireRes").fire_ticks > 0, "fire resistance does not stop the ignition");
@@ -128,7 +136,7 @@ fn a_burning_player_in_a_water_cauldron_puts_the_fire_out_and_lowers_it() {
     c.sync(&mut srv, 8);
     srv.player_mut("CauldronWater").fire_ticks = 200;
     srv.tick_n(1);
-    assert_eq!(srv.player("CauldronWater").fire_ticks, 0, "the water cauldron puts the burning player out");
+    assert!(srv.player("CauldronWater").fire_ticks <= 0, "the water cauldron puts the burning player out");
     let pos = mc_data::math::BlockPos::new(8, 201, 8);
     assert_eq!(srv.block_name(pos), "minecraft:water_cauldron", "the cauldron stays a water cauldron at level 2");
     assert_eq!(
@@ -150,7 +158,7 @@ fn a_burning_player_in_a_powder_snow_cauldron_converts_it_to_water() {
     c.sync(&mut srv, 8);
     srv.player_mut("CauldronSnow").fire_ticks = 200;
     srv.tick_n(1);
-    assert_eq!(srv.player("CauldronSnow").fire_ticks, 0, "the powder-snow cauldron puts the burning player out");
+    assert!(srv.player("CauldronSnow").fire_ticks <= 0, "the powder-snow cauldron puts the burning player out");
     let pos = mc_data::math::BlockPos::new(8, 201, 8);
     assert_eq!(srv.block_name(pos), "minecraft:water_cauldron", "a snow cauldron that is lit lowers into a water cauldron");
     assert_eq!(srv.server.overworld().world.block_state(pos).property("level"), Some("2"));

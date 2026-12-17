@@ -1881,10 +1881,10 @@ pub fn bundle_use_tick(server: &mut beichen_state::ServerState, eid: i32, ticks_
 /// hand-held bundle, thrown (`player.drop(stack, true)`), with the bundle
 /// drop sound and the `ITEM_USED` stat.
 fn drop_bundle_content(server: &mut beichen_state::ServerState, eid: i32) -> bool {
-    let (hand, stack) = {
+    let (hand, stack, hand_flat) = {
         let Some(p) = server.players().players.get(&eid) else { return false };
         let Some(stack) = p.use_item_stack.clone() else { return false };
-        (p.use_item_hand, stack)
+        (p.use_item_hand, stack, hand_slot(p, p.use_item_hand))
     };
     let Some(contents) = beichen_menu::bundle::contents_of(&stack) else { return false };
     if contents.is_empty() {
@@ -1893,6 +1893,17 @@ fn drop_bundle_content(server: &mut beichen_state::ServerState, eid: i32) -> boo
     // `BundleItem.removeOneItemFromBundle`: remove one, play the
     // remove sound, write the contents back.
     let mut mutable = beichen_menu::bundle::Mutable::new(&contents);
+    // `Mutable(contents)` copies the contents' selected index; the port keeps
+    // it per flat slot, so seed it here — otherwise the throw always ejects
+    // the first entry no matter which one the user scrolled to.
+    if let Some(sel) = server
+        .players()
+        .players
+        .get(&eid)
+        .and_then(|p| p.inventory.bundle_selected.get(&hand_flat).copied())
+    {
+        mutable.selected_item = sel;
+    }
     let Some(removed) = mutable.remove_one() else { return false };
     play_bundle_sound(server, eid, beichen_menu::bundle::Sound::RemoveOne);
     write_bundle_contents(server, eid, hand, &stack, &mutable);
@@ -1981,9 +1992,21 @@ pub fn handle_select_bundle_item(server: &mut beichen_state::ServerState, player
     match next {
         Some(sel) => {
             p.inventory.bundle_selected.insert(key, sel);
+            p.inventory.bundle_pending.remove(&key);
+        }
+        None if selected < 0 => {
+            // The extraction gesture's deselect: the client sends this `-1`
+            // immediately before the extraction click, so the index bridges
+            // into `bundle_pending` for that one click instead of being wiped
+            // (which made every extraction take the first entry). A deselect
+            // no click follows is spent unused at the next click.
+            if let Some(sel) = p.inventory.bundle_selected.remove(&key) {
+                p.inventory.bundle_pending.insert(key, sel);
+            }
         }
         None => {
             p.inventory.bundle_selected.remove(&key);
+            p.inventory.bundle_pending.remove(&key);
         }
     }
 }
@@ -3130,17 +3153,22 @@ fn boat_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: 
     // entity spawn point either way.
     let half = mc_physics::Kinematics::default_half_extents(name).y;
     let center = Vec3::new(hit.location.x, hit.location.y + half, hit.location.z);
-    // `!level.noCollision(boat, boat.getBoundingBox())` → FAIL.
+    let box_ = crate::vehicle::entity_aabb_of(
+        beichen_player::entity::store::EntityKind::Boat(boat.type_id),
+        center,
+    );
+    // `!level.noCollision(boat, boat.getBoundingBox())` → FAIL. `Level.noCollision`
+    // covers block shapes, then entity collisions (`getEntityCollisions(boat, box)`:
+    // `NO_SPECTATORS` + `boat.canCollideWith` = `canVehicleCollide`).
     {
         let world = &server.level(level).world;
         let getter = beichen_player::entity::store::PhysicsWorld { world };
-        let box_ = crate::vehicle::entity_aabb_of(
-            beichen_player::entity::store::EntityKind::Boat(boat.type_id),
-            center,
-        );
         if mc_physics::box_collides(box_, &getter, &[], None) {
             return false; // `InteractionResult.FAIL` (`BoatItem`): not consumed, no swing.
         }
+    }
+    if boat_box_hits_entity(server, level, box_) {
+        return false; // entity in the box: FAIL, item not consumed.
     }
     crate::entities::spawn_entity(
         server,
@@ -3154,6 +3182,45 @@ fn boat_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: 
     );
     consume_one(server, eid, hand);
     true
+}
+
+/// `CollisionGetter.noEntityCollision(boat, box)` (`EntityGetter.getEntityCollisions`):
+/// whether a player or store entity the new boat can collide with intersects `box`.
+/// The predicate is `NO_SPECTATORS` and `canVehicleCollide` — the other entity is a
+/// boat/cart (`canBeCollidedWith`) or pushable (players, living mobs, boats, carts),
+/// and never shares the boat's vehicle (the new boat has no riders yet).
+fn boat_box_hits_entity(
+    server: &mut beichen_state::ServerState,
+    level: beichen_state::level::LevelId,
+    box_: mc_data::math::Aabb,
+) -> bool {
+    use mc_physics::AabbExt;
+    let area = box_.inflated(1.0e-7, 1.0e-7, 1.0e-7);
+    for (&pid, p) in server.players().players.iter() {
+        if p.level != level {
+            continue;
+        }
+        let player_box = beichen_player::movement::player_box(p.pose, p.pos);
+        if player_box.intersects(&area) && crate::vehicle::is_pushable(server, pid) {
+            return true;
+        }
+    }
+    for other_eid in crate::vehicle::nearby_store_eids(server, level, area) {
+        let Some(e) = server.level(level).entities.get(other_eid) else { continue };
+        if e.removed {
+            continue;
+        }
+        let other_box = crate::piston_entities::store_box(e);
+        if !other_box.intersects(&area) {
+            continue;
+        }
+        // A new boat has no passengers, so `isPassengerOfSameVehicle` is false
+        // for every candidate; the source id `-1` is never a real entity.
+        if crate::vehicle::can_vehicle_collide(server, -1, e) {
+            return true;
+        }
+    }
+    false
 }
 
 /// `MinecartItem.useOn` (`MinecartItem`): place the cart on the

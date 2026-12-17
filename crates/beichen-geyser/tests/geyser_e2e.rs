@@ -2386,3 +2386,137 @@ fn translator_item_stack_request_workstations_enchant_trade_anvil_and_grindstone
     assert_eq!(resps.len(), 1);
     assert_eq!(resps[0].status, ItemStackResponseStatus::Ok);
 }
+
+#[test]
+fn translator_handles_rider_jump_flight_swimming_and_stop_sleeping() {
+    use beichen_geyser::proto::io::{BedrockBlockPos, BedrockWriter, Vec2f, Vec3f};
+    use beichen_geyser::proto::packets::{
+        encode_rider_jump, PKT_PLAYER_ACTION, PKT_PLAYER_AUTH_INPUT,
+    };
+    use beichen_geyser::translator::SessionTranslator;
+    use mc_data::packets::play;
+    use mc_protocol::packets::play_serverbound as jsb;
+    use mc_protocol::Decode;
+
+    let ident = beichen_geyser::auth::BedrockIdentity {
+        bedrock_name: "RiderFlySwim".to_string(),
+        java_username: "B_RiderFlySwim".to_string(),
+        java_uuid: floodgate_uuid_from_xuid("2535400000008811").unwrap(),
+        xuid: "2535400000008811".to_string(),
+        device_os: 7,
+        current_input_mode: 1,
+        language_code: "en_US".to_string(),
+        game_version: "1.26.66".to_string(),
+        skin_id: "Standard_Steve".to_string(),
+        skin: beichen_geyser::auth::BedrockSkin::default_steve(),
+        client_public_key_b64: String::new(),
+        authenticated_via_oidc: false,
+    };
+    let mut tr = SessionTranslator::new(ident, &GeyserConfig::default());
+    tr.encoder.player_entity_id = 42;
+
+    // 1. RiderJump (0x14): > 0 -> START_RIDING_JUMP(3), 0 -> STOP_RIDING_JUMP(4)
+    let out_jump = tr.on_bedrock_packet(&encode_rider_jump(85));
+    assert_eq!(out_jump.to_java.len(), 1);
+    assert_eq!(out_jump.to_java[0].id, play::serverbound::PLAYER_COMMAND);
+    let mut s = out_jump.to_java[0].body.as_slice();
+    let cmd = jsb::PlayerCommand::decode(&mut s).unwrap();
+    assert_eq!(cmd.id, 42);
+    assert_eq!(cmd.action, 3);
+    assert_eq!(cmd.data, 85);
+
+    let out_stop = tr.on_bedrock_packet(&encode_rider_jump(0));
+    assert_eq!(out_stop.to_java.len(), 1);
+    let mut s = out_stop.to_java[0].body.as_slice();
+    let cmd = jsb::PlayerCommand::decode(&mut s).unwrap();
+    assert_eq!(cmd.action, 4);
+    assert_eq!(cmd.data, 0);
+
+    // Helper to build a minimal v2225 PlayerAuthInput packet with given input flag bit indices.
+    let make_auth_input = |flag_bits: &[i32], tick: u64| {
+        let mut w = BedrockWriter::with_capacity(64);
+        w.write_f32_le(0.0); // pitch
+        w.write_f32_le(0.0); // yaw
+        w.write_vec3f(Vec3f::new(0.0, 65.62, 0.0));
+        w.write_vec2f(Vec2f { x: 0.0, y: 1.0 });
+        w.write_f32_le(0.0); // head_yaw
+        w.write_var_u32(flag_bits.len() as u32);
+        for &bit in flag_bits {
+            w.write_var_i32(bit);
+        }
+        w.write_var_u32(1); // input_mode
+        w.write_var_u32(0); // play_mode
+        w.write_var_i32(2); // interaction_model
+        w.write_vec2f(Vec2f { x: 0.0, y: 0.0 }); // interact_rot
+        w.write_var_u64(tick);
+        w.write_vec3f(Vec3f::ZERO);
+        for _ in 0..5 {
+            w.write_bool(false); // optional interaction/stack/block_actions/vehicle_rot/predicted_veh
+        }
+        w.write_vec2f(Vec2f { x: 0.0, y: 1.0 });
+        w.write_vec3f(Vec3f::new(0.0, 0.0, 1.0));
+        w.write_vec2f(Vec2f { x: 0.0, y: 1.0 });
+        RawBedrockPacket::new(PKT_PLAYER_AUTH_INPUT, w.into_bytes())
+    };
+
+    // 2. PlayerAuthInput START_FLYING (42) -> PLAYER_ABILITIES(is_flying=true), duplicate ignored, STOP_FLYING (43) -> false
+    let out_fly = tr.on_bedrock_packet(&make_auth_input(&[42], 1));
+    let fly_pkts: Vec<_> = out_fly
+        .to_java
+        .iter()
+        .filter(|p| p.id == play::serverbound::PLAYER_ABILITIES)
+        .collect();
+    assert_eq!(fly_pkts.len(), 1);
+    let mut s = fly_pkts[0].body.as_slice();
+    assert!(jsb::PlayerAbilities::decode(&mut s).unwrap().is_flying);
+
+    let out_fly_dup = tr.on_bedrock_packet(&make_auth_input(&[42], 2));
+    assert!(out_fly_dup
+        .to_java
+        .iter()
+        .all(|p| p.id != play::serverbound::PLAYER_ABILITIES));
+
+    let out_unfly = tr.on_bedrock_packet(&make_auth_input(&[43], 3));
+    let unfly_pkts: Vec<_> = out_unfly
+        .to_java
+        .iter()
+        .filter(|p| p.id == play::serverbound::PLAYER_ABILITIES)
+        .collect();
+    assert_eq!(unfly_pkts.len(), 1);
+    let mut s = unfly_pkts[0].body.as_slice();
+    assert!(!jsb::PlayerAbilities::decode(&mut s).unwrap().is_flying);
+
+    // 3. PlayerAuthInput START_SWIMMING (29) / STOP_SWIMMING (30) -> PLAYER_COMMAND START_SPRINTING(1) / STOP_SPRINTING(2)
+    let out_swim = tr.on_bedrock_packet(&make_auth_input(&[29], 4));
+    let swim_cmd = out_swim
+        .to_java
+        .iter()
+        .find(|p| p.id == play::serverbound::PLAYER_COMMAND)
+        .expect("START_SWIMMING emits PLAYER_COMMAND");
+    let mut s = swim_cmd.body.as_slice();
+    assert_eq!(jsb::PlayerCommand::decode(&mut s).unwrap().action, 1);
+
+    let out_unswim = tr.on_bedrock_packet(&make_auth_input(&[30], 5));
+    let unswim_cmd = out_unswim
+        .to_java
+        .iter()
+        .find(|p| p.id == play::serverbound::PLAYER_COMMAND)
+        .expect("STOP_SWIMMING emits PLAYER_COMMAND");
+    let mut s = unswim_cmd.body.as_slice();
+    assert_eq!(jsb::PlayerCommand::decode(&mut s).unwrap().action, 2);
+
+    // 4. PKT_PLAYER_ACTION StopSleeping(6) -> PLAYER_COMMAND STOP_SLEEPING(0)
+    let mut w = BedrockWriter::with_capacity(24);
+    w.write_var_u64(42);
+    w.write_var_i32(6); // StopSleeping
+    w.write_s_block_pos(BedrockBlockPos::new(1, 64, 2));
+    w.write_s_block_pos(BedrockBlockPos::new(1, 64, 2));
+    w.write_var_i32(0);
+    let out_wake = tr.on_bedrock_packet(&RawBedrockPacket::new(PKT_PLAYER_ACTION, w.into_bytes()));
+    assert_eq!(out_wake.to_java.len(), 1);
+    assert_eq!(out_wake.to_java[0].id, play::serverbound::PLAYER_COMMAND);
+    let mut s = out_wake.to_java[0].body.as_slice();
+    let wake_cmd = jsb::PlayerCommand::decode(&mut s).unwrap();
+    assert_eq!(wake_cmd.id, 42);
+    assert_eq!(wake_cmd.action, 0);
+}

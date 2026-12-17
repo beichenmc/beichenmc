@@ -695,6 +695,9 @@ pub enum MobVariant {
         cannot_hunt: bool,
         charging_crossbow: bool,
         dancing: bool,
+        /// `Piglin.getInventory` (`InventoryCarrier` → `SimpleContainer(8)`);
+        /// see [`VillagerInventory`], saved as the `Inventory` list.
+        inventory: VillagerInventory,
     },
     /// `PiglinBrute` — only AbstractPiglin's immune flag (16) and
     /// save keys.
@@ -2835,6 +2838,7 @@ impl MobData {
                     cannot_hunt: false,
                     charging_crossbow: false,
                     dancing: false,
+                    inventory: VillagerInventory::default(),
                 }
             }
             // PiglinBrute — Monster.createAttributes with
@@ -4953,7 +4957,7 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
     // (equipment, name, effects, etc.) must not resurrect its old value.
     for (key, value) in tag.iter() {
         let keep = match key {
-            "Inventory" => matches!(mob.variant, MobVariant::Piglin { .. } | MobVariant::Pillager { .. })
+            "Inventory" => matches!(mob.variant, MobVariant::Pillager { .. })
                 && tag.get_list(key).is_some_and(|items| !items.is_empty()),
             // Zombie-family conversion trackers + door breaking: Zombie's
             // own arm rewrites the keys it models (extras land first, the
@@ -5506,11 +5510,14 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *stays_still = *still_timeout > 0;
         }
         // `AbstractPiglin` + `Piglin`.
-        MobVariant::Piglin { baby, immune_to_zombification, time_in_overworld, cannot_hunt, .. } => {
+        MobVariant::Piglin { baby, immune_to_zombification, time_in_overworld, cannot_hunt, inventory, .. } => {
             *immune_to_zombification = bool_of(tag, "IsImmuneToZombification").unwrap_or(false);
             *time_in_overworld = num(tag, "TimeInOverworld").unwrap_or(0.0) as i32;
             *baby = bool_of(tag, "IsBaby").unwrap_or(false);
             *cannot_hunt = bool_of(tag, "CannotHunt").unwrap_or(false);
+            // `InventoryCarrier.readInventoryFromTag` (`InventoryCarrier`):
+            // the piglin's `SimpleContainer(8)` inventory.
+            *inventory = read_villager_inventory(tag);
         }
         MobVariant::PiglinBrute { immune_to_zombification, time_in_overworld } => {
             *immune_to_zombification = bool_of(tag, "IsImmuneToZombification").unwrap_or(false);
@@ -6048,7 +6055,7 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
     tag.put_short("DeathTime", l.death_time as i16);
     tag.put_float("AbsorptionAmount", l.absorption);
     tag.put_int("current_impulse_context_reset_grace_time", mob.saved_impulse_grace);
-    if matches!(mob.variant, MobVariant::Piglin { .. } | MobVariant::Pillager { .. }) {
+    if matches!(mob.variant, MobVariant::Pillager { .. }) {
         tag.put_list("Inventory", List::new());
     }
     if let Some(extra) = &mob.saved_extras {
@@ -6598,11 +6605,14 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
         MobVariant::HappyGhast { still_timeout, .. } => {
             tag.put_int("still_timeout", *still_timeout);
         }
-        MobVariant::Piglin { baby, immune_to_zombification, time_in_overworld, cannot_hunt, .. } => {
+        MobVariant::Piglin { baby, immune_to_zombification, time_in_overworld, cannot_hunt, inventory, .. } => {
             tag.put_bool("IsImmuneToZombification", *immune_to_zombification);
             tag.put_int("TimeInOverworld", *time_in_overworld);
             tag.put_bool("IsBaby", *baby);
             tag.put_bool("CannotHunt", *cannot_hunt);
+            // `InventoryCarrier.writeInventoryToTag` (`InventoryCarrier`):
+            // only the non-empty stacks, in slot order.
+            tag.put_list("Inventory", write_villager_inventory(inventory));
         }
         MobVariant::PiglinBrute { immune_to_zombification, time_in_overworld } => {
             tag.put_bool("IsImmuneToZombification", *immune_to_zombification);

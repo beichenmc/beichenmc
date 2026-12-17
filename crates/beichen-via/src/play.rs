@@ -532,6 +532,11 @@ pub fn translate_play_clientbound(
                         last = (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?);
                         let _t = read_varint(&mut r)?;
                     }
+                    // 26.4 `PositionPath.Stepped` writes `startImmediately` AFTER the steps
+                    // (unlike `VecDelta.Stepped`, which writes it before them).
+                    if src >= ProtocolVersion::V26_4 {
+                        let _start_immediately = read_bool(&mut r)?;
+                    }
                     last
                 } else {
                     (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?)
@@ -560,8 +565,8 @@ pub fn translate_play_clientbound(
             x.encode(&mut out);
             y.encode(&mut out);
             z.encode(&mut out);
-            ((yaw * 256.0 / 360.0).floor() as i8).encode(&mut out);
-            ((pitch * 256.0 / 360.0).floor() as i8).encode(&mut out);
+            pack_angle_byte(yaw).encode(&mut out);
+            pack_angle_byte(pitch).encode(&mut out);
             write_bool(&mut out, on_ground);
             let mut packets = vec![(tp_id, out)];
             push_translated_rotate_head(&mut packets, maps, dst, eid, yaw, head_yaw);
@@ -1296,6 +1301,11 @@ pub fn translate_play_clientbound(
                         last = (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?);
                         let _t = read_varint(&mut r)?;
                     }
+                    // 26.4 `PositionPath.Stepped` writes `startImmediately` AFTER the steps
+                    // (unlike `VecDelta.Stepped`, which writes it before them).
+                    if src >= ProtocolVersion::V26_4 {
+                        let _start_immediately = read_bool(&mut r)?;
+                    }
                     last
                 } else {
                     (read_f64(&mut r)?, read_f64(&mut r)?, read_f64(&mut r)?)
@@ -1380,8 +1390,8 @@ pub fn translate_play_clientbound(
                 x.encode(&mut out);
                 y.encode(&mut out);
                 z.encode(&mut out);
-                ((yaw * 256.0 / 360.0).floor() as i8).encode(&mut out);
-                ((pitch * 256.0 / 360.0).floor() as i8).encode(&mut out);
+                pack_angle_byte(yaw).encode(&mut out);
+                pack_angle_byte(pitch).encode(&mut out);
                 write_bool(&mut out, og);
             } else {
                 // <=1.21.1 (x,y,z, yaw: i8, pitch: i8, on_ground) -> 1.21.2+

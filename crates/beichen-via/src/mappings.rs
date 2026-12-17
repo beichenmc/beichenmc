@@ -380,6 +380,24 @@ impl ViaMappings {
             named_name_to_id.insert(kind, per_v_rev);
         }
 
+        // Repair downgrade fallbacks in any existing archive (generated before the
+        // semantic rules below were added): item/block registry IDs by name work from
+        // the embedded named tables alone; block-state IDs additionally use the 26.4
+        // `mc-data` state table when it is available.
+        for kind in [RegistryKind::Item, RegistryKind::Block] {
+            if let (Some(names), Some(ids)) = (
+                named_id_to_name.get(&kind),
+                named_name_to_id.get(&kind),
+            ) {
+                repair_registry_fallbacks(kind, &mut reg_down, names, ids);
+            }
+        }
+        if mc_data::is_initialized() || mc_data::init_from_env().is_ok() {
+            if let Some(block_ids) = named_name_to_id.get(&RegistryKind::Block) {
+                repair_block_state_fallbacks(&mut block_down, block_ids);
+            }
+        }
+
         let pool_len = read_u32(&mut cur) as usize;
         let mut json_pool = Vec::with_capacity(pool_len);
         for _ in 0..pool_len {
@@ -1099,6 +1117,281 @@ impl ViaMappings {
     #[inline]
     pub fn login_c2s(&self, ver: ProtocolVersion, pkt: LoginServerbound) -> Option<i32> {
         self.canonical_to_raw(Phase::Login, Direction::Serverbound, ver, pkt as u16)
+    }
+}
+
+/// Semantic downgrade fallback for a resource name missing in a destination version.
+///
+/// Mirrors the fallback rules in `tools/via-gen/gen_mappings.py` so an existing
+/// `mappings.bin.zlib` archive gets the same fixes at load time without re-downloading
+/// the 16 Mojang server reports.
+fn semantic_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<String> {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let try_c = |cand: &str| -> Option<String> {
+        let full = if cand.starts_with("minecraft:") {
+            cand.to_string()
+        } else {
+            format!("minecraft:{cand}")
+        };
+        dst_has(&full).then_some(full)
+    };
+
+    // 26.3 poplar wood set -> oak (before generic shape fallbacks so
+    // `poplar_shelf` becomes `oak_shelf` where shelves exist).
+    if short.contains("poplar_") {
+        let cand = short.replace("poplar_", "oak_");
+        if let Some(hit) = try_c(&cand) {
+            return Some(hit);
+        }
+        if short.ends_with("_leaves") {
+            if let Some(hit) = try_c("oak_leaves") {
+                return Some(hit);
+            }
+        }
+    }
+
+    // 26.3 colored wool/concrete stairs & slabs -> their colored wool/concrete block.
+    for (suffix, base) in [
+        ("_wool_stairs", "_wool"),
+        ("_wool_slab", "_wool"),
+        ("_concrete_stairs", "_concrete"),
+        ("_concrete_slab", "_concrete"),
+    ] {
+        if let Some(color) = short.strip_suffix(suffix) {
+            if let Some(hit) = try_c(&format!("{color}{base}")) {
+                return Some(hit);
+            }
+        }
+    }
+    // 26.3 colored cushions (items) -> matching colored wool.
+    if let Some(color) = short.strip_suffix("_cushion") {
+        if let Some(hit) = try_c(&format!("{color}_wool")) {
+            return Some(hit);
+        }
+    }
+
+    // 26.3 explorer maps -> filled_map.
+    if short.ends_with("_map")
+        && !matches!(short, "map" | "empty_map" | "filled_map")
+        && let Some(hit) = try_c("filled_map")
+    {
+        return Some(hit);
+    }
+
+    // 26.2 cinnabar -> red sandstone family.
+    const CINNABAR_RULES: &[(&str, &str)] = &[
+        ("chiseled_cinnabar", "chiseled_red_sandstone"),
+        ("cinnabar_brick_slab", "red_sandstone_slab"),
+        ("cinnabar_brick_stairs", "red_sandstone_stairs"),
+        ("cinnabar_brick_wall", "red_sandstone_wall"),
+        ("cinnabar_bricks", "red_sandstone"),
+        ("polished_cinnabar_slab", "smooth_red_sandstone_slab"),
+        ("polished_cinnabar_stairs", "smooth_red_sandstone_stairs"),
+        ("polished_cinnabar_wall", "red_sandstone_wall"),
+        ("polished_cinnabar", "smooth_red_sandstone"),
+        ("cinnabar_slab", "red_sandstone_slab"),
+        ("cinnabar_stairs", "red_sandstone_stairs"),
+        ("cinnabar_wall", "red_sandstone_wall"),
+        ("cinnabar", "red_sandstone"),
+    ];
+    for &(from, to) in CINNABAR_RULES {
+        if short == from && let Some(hit) = try_c(to) {
+            return Some(hit);
+        }
+    }
+
+    // 26.2 sulfur -> sandstone family (plus the item-only cube drops).
+    const SULFUR_RULES: &[(&str, &str)] = &[
+        ("potent_sulfur", "sandstone"),
+        ("chiseled_sulfur", "chiseled_sandstone"),
+        ("polished_sulfur_slab", "smooth_sandstone_slab"),
+        ("polished_sulfur_stairs", "smooth_sandstone_stairs"),
+        ("polished_sulfur_wall", "sandstone_wall"),
+        ("polished_sulfur", "smooth_sandstone"),
+        ("sulfur_brick_slab", "sandstone_slab"),
+        ("sulfur_brick_stairs", "sandstone_stairs"),
+        ("sulfur_brick_wall", "sandstone_wall"),
+        ("sulfur_bricks", "sandstone"),
+        ("sulfur_spike", "pointed_dripstone"),
+        ("sulfur_slab", "sandstone_slab"),
+        ("sulfur_stairs", "sandstone_stairs"),
+        ("sulfur_wall", "sandstone_wall"),
+        ("sulfur", "sandstone"),
+        ("sulfur_cube_bucket", "bucket"),
+        ("sulfur_cube_spawn_egg", "pig_spawn_egg"),
+    ];
+    for &(from, to) in SULFUR_RULES {
+        if short == from && let Some(hit) = try_c(to) {
+            return Some(hit);
+        }
+    }
+
+    // 26.1/26.3 misc flora, beds and item-only drops.
+    const MISC_RULES: &[(&str, &str)] = &[
+        ("golden_dandelion", "dandelion"),
+        ("potted_golden_dandelion", "potted_dandelion"),
+        ("red_shrub", "crimson_roots"),
+        ("shelf_mushroom", "brown_mushroom"),
+        ("straw_bed", "yellow_bed"),
+        ("brittle_ice", "frosted_ice"),
+        ("ice_crystal", "amethyst_cluster"),
+        ("icicle", "pointed_dripstone"),
+        ("chiseled_soulshale", "soul_soil"),
+        ("snow_brick_slab", "quartz_slab"),
+        ("snow_brick_stairs", "quartz_stairs"),
+        ("snow_brick_wall", "diorite_wall"),
+        ("snow_bricks", "snow_block"),
+        ("packed_ice_brick_slab", "prismarine_brick_slab"),
+        ("packed_ice_brick_stairs", "prismarine_brick_stairs"),
+        ("packed_ice_brick_wall", "prismarine_wall"),
+        ("packed_ice_bricks", "packed_ice"),
+        ("chiseled_packed_ice", "packed_ice"),
+        ("calcite_pillar", "quartz_pillar"),
+        ("polished_calcite_brick_slab", "polished_diorite_slab"),
+        ("polished_calcite_brick_stairs", "polished_diorite_stairs"),
+        ("polished_calcite_brick_wall", "diorite_wall"),
+        ("polished_calcite_bricks", "calcite"),
+        ("polished_calcite_slab", "polished_diorite_slab"),
+        ("polished_calcite_stairs", "polished_diorite_stairs"),
+        ("polished_calcite_wall", "diorite_wall"),
+        ("polished_calcite", "calcite"),
+        ("calcite_slab", "diorite_slab"),
+        ("calcite_stairs", "diorite_stairs"),
+        ("calcite_wall", "diorite_wall"),
+        ("ice_ball", "snowball"),
+        ("frostbite_spawn_egg", "stray_spawn_egg"),
+    ];
+    for &(from, to) in MISC_RULES {
+        if short == from && let Some(hit) = try_c(to) {
+            return Some(hit);
+        }
+    }
+    // Items whose block fallback does not exist as an item (e.g. frosted_ice).
+    if short == "brittle_ice" && let Some(hit) = try_c("packed_ice") {
+        return Some(hit);
+    }
+    if short.starts_with("music_disc_") && short != "music_disc_13" {
+        if let Some(hit) = try_c("music_disc_13") {
+            return Some(hit);
+        }
+    }
+    if short.ends_with("_spawn_egg") && let Some(hit) = try_c("pig_spawn_egg") {
+        return Some(hit);
+    }
+    None
+}
+
+/// Patch `reg_down` transitions for Item/Block registry IDs whose name is absent in the
+/// destination version, using [`semantic_fallback_name`].
+fn repair_registry_fallbacks(
+    kind: RegistryKind,
+    reg_down: &mut [Vec<Vec<i16>>],
+    named_id_to_name: &[Vec<String>],
+    named_name_to_id: &[FxHashMap<String, i32>],
+) {
+    let ridx = kind as usize;
+    if reg_down.len() <= ridx || named_name_to_id.len() != named_id_to_name.len() {
+        return;
+    }
+    for hop in 0..named_name_to_id.len().saturating_sub(1) {
+        let src_names = &named_id_to_name[hop + 1];
+        let dst_map = &named_name_to_id[hop];
+        if dst_map.is_empty() {
+            continue;
+        }
+        let dst_has = |name: &str| dst_map.contains_key(name);
+        for (src_id, name) in src_names.iter().enumerate() {
+            if name.is_empty() || dst_map.contains_key(name.as_str()) {
+                continue;
+            }
+            let Some(target) = semantic_fallback_name(name, &dst_has) else {
+                continue;
+            };
+            let Some(&dst_id) = dst_map.get(target.as_str()) else {
+                continue;
+            };
+            if let Some(slot) = reg_down[ridx]
+                .get_mut(hop)
+                .and_then(|table| table.get_mut(src_id))
+            {
+                *slot = dst_id as i16;
+            }
+        }
+    }
+}
+
+fn map_state_down(block_down: &[Vec<u16>], from_ver: usize, to_ver: usize, mut state: usize) -> u16 {
+    let mut v = from_ver;
+    while v > to_ver {
+        state = block_down
+            .get(v - 1)
+            .and_then(|table| table.get(state))
+            .copied()
+            .unwrap_or(0) as usize;
+        v -= 1;
+    }
+    state as u16
+}
+
+/// Patch the adjacent block-state `down` hop where a 26.x block disappears from older
+/// versions, redirecting its states (property-matched where the replacement block has the
+/// same properties) to the semantic fallback block in that older version.
+///
+/// Uses `mc-data`'s 26.4 block-state table plus the archive's embedded named
+/// `minecraft:block` registry to know each version's block names.
+fn repair_block_state_fallbacks(
+    block_down: &mut [Vec<u16>],
+    named_blocks: &[FxHashMap<String, i32>],
+) {
+    let n_vers = named_blocks.len();
+    if n_vers < 2 || block_down.len() != n_vers - 1 {
+        return;
+    }
+    let v26 = n_vers - 1;
+    let mut patches: Vec<(usize, usize, u16)> = Vec::new();
+    let block_count = mc_data::block::Block::count();
+    for b in 0..block_count {
+        let block = mc_data::block::Block(b as u16);
+        let name = block.name();
+        // Oldest version that already has this block; the hop below it is where
+        // the fallback mapping belongs.
+        let mut m = v26;
+        while m > 0 && named_blocks[m - 1].contains_key(name) {
+            m -= 1;
+        }
+        if m == 0 {
+            continue;
+        }
+        let dst_names = &named_blocks[m - 1];
+        let dst_has = |n: &str| dst_names.contains_key(n);
+        let Some(target_name) = semantic_fallback_name(name, &dst_has) else {
+            continue;
+        };
+        let Some(target_block) = mc_data::block::Block::from_name(&target_name) else {
+            continue;
+        };
+        for state_id in block.states() {
+            let Some(src_state) = mc_data::block::BlockState::from_id(state_id) else {
+                continue;
+            };
+            let props: Vec<(&str, &str)> = src_state
+                .properties()
+                .as_slice()
+                .iter()
+                .map(|&(k, v)| (k, v))
+                .collect();
+            let target_26 = mc_data::block::state_from_name_and_props(&target_name, &props)
+                .unwrap_or_else(|| target_block.default_state());
+            let src_at_m = map_state_down(block_down, v26, m, state_id as usize) as usize;
+            let dst_at_lower =
+                map_state_down(block_down, v26, m - 1, target_26.0 as usize);
+            patches.push((m - 1, src_at_m, dst_at_lower));
+        }
+    }
+    for (hop, src, dst) in patches {
+        if let Some(slot) = block_down.get_mut(hop).and_then(|table| table.get_mut(src)) {
+            *slot = dst;
+        }
     }
 }
 

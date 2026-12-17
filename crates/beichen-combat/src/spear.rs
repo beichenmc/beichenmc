@@ -107,6 +107,29 @@ impl SpearAttacker {
     }
 }
 
+/// Resolve `minecraft:minimum_attack_charge` for a stack, honoring stack-level
+/// component overrides and removals (`!minimum_attack_charge`) before falling back
+/// to item defaults.
+pub fn minimum_attack_charge(stack: &mc_protocol::item::ItemStack) -> f32 {
+    if let Some(mc_protocol::item::DataComponent::Float(v)) =
+        stack.patch.get(mc_data::components::MINIMUM_ATTACK_CHARGE)
+    {
+        return if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    }
+    if stack
+        .patch
+        .removed()
+        .contains(&mc_data::components::MINIMUM_ATTACK_CHARGE)
+    {
+        return 0.0;
+    }
+    beichen_menu::defaults::for_item(stack.item)
+        .patch
+        .get("minecraft:minimum_attack_charge")
+        .and_then(|t| t.as_f64())
+        .unwrap_or(0.0) as f32
+}
+
 /// `stack.has(DataComponents.PIERCING_WEAPON)` for one stack — the attack
 /// packet's gate (`ServerGamePacketListenerImpl`).
 pub fn is_piercing_weapon(stack: &mc_protocol::item::ItemStack) -> bool {
@@ -197,12 +220,8 @@ pub fn handle_stab(server: &mut ServerState, player_id: i32) {
     }
     let Some(att) = player_attacker(server, player_id, 0) else { return };
     // `cannotAttackWithItem(mainHandItem, 5)` (`Player`):
-    // every spear declares `minimum_attack_charge 1.0`.
-    let min_charge = beichen_menu::defaults::for_item(att.stack.item)
-        .patch
-        .get("minecraft:minimum_attack_charge")
-        .and_then(|t| t.as_f64())
-        .unwrap_or(0.0) as f32;
+    // every spear declares `minimum_attack_charge 1.0`, overridable per stack.
+    let min_charge = minimum_attack_charge(&att.stack);
     let attack_speed = server
         .players_mut().players
         .get_mut(&player_id)
@@ -978,5 +997,40 @@ mod tests {
         assert_eq!(clamp_spear_wear(0), 1);
         assert_eq!(clamp_spear_wear(1), 1);
         assert_eq!(clamp_spear_wear(4), 4);
+    }
+
+    #[test]
+    fn minimum_attack_charge_honors_patch_override_and_removal() {
+        let mut stack = mc_protocol::item::ItemStack {
+            item: mc_data::item::Item(1),
+            count: 1,
+            patch: mc_protocol::item::DataComponentPatch::EMPTY,
+        };
+        assert_eq!(minimum_attack_charge(&stack), 0.0);
+
+        // Patched float override is honored and clamped to [0.0, 1.0].
+        stack.patch.set(
+            mc_data::components::MINIMUM_ATTACK_CHARGE,
+            mc_protocol::item::DataComponent::Float(0.75),
+        );
+        assert_eq!(minimum_attack_charge(&stack), 0.75);
+
+        stack.patch.set(
+            mc_data::components::MINIMUM_ATTACK_CHARGE,
+            mc_protocol::item::DataComponent::Float(f32::NAN),
+        );
+        assert_eq!(minimum_attack_charge(&stack), 0.0);
+
+        // Explicit removal overrides any item default.
+        let mut removed_patch = mc_protocol::item::DataComponentPatch::EMPTY;
+        removed_patch
+            .removed_mut()
+            .push(mc_data::components::MINIMUM_ATTACK_CHARGE);
+        let removed = mc_protocol::item::ItemStack {
+            item: mc_data::item::Item(1),
+            count: 1,
+            patch: removed_patch,
+        };
+        assert_eq!(minimum_attack_charge(&removed), 0.0);
     }
 }

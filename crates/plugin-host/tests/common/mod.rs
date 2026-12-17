@@ -2950,4 +2950,17 @@ impl beichen_plugin_host::item_meta::beichenmc::item_meta::item_meta::Host for F
     }
 }
 
+impl beichen_plugin_host::biome_blocks::beichenmc::biome_blocks::biome_blocks::Host for FakeCtx {
+    fn set_biome_blocks(
+        &mut self,
+        _world: String,
+        _entries: Vec<(
+            beichen_plugin_host::biome_blocks::beichenmc::biome_blocks::biome_blocks::BlockPos,
+            String,
+        )>,
+    ) -> R<u32> {
+        Ok(0)
+    }
+}
+
 impl beichen_plugin_host::FastHostLookup for FakeCtx {}

@@ -2938,13 +2938,70 @@ fn apply_enchant_preview_vetoes(data: &mut [i32], verdicts: &[bool]) {
 /// priced button of the player's open enchanting menu and clear the
 /// vetoed previews in `menu.data` before any broadcast sends them.
 /// No listener (vanilla / legacy guests) keeps previews untouched.
+/// The offers the preview gate shows its listener for one enchanting menu
+/// state: one `EnchantPreviewOffer` per enchantment of every priced button's
+/// full offer list (`EnchantmentMenu.getEnchantmentList`'s picks for that
+/// button — the same inputs `enchant_offers` reads when the button is
+/// clicked), with `button_of` parallel-mapping every offer back to its
+/// button. A mode that disabled one enchantment must see it even when it is
+/// not the button's clue — otherwise the clue-less second enchantment of an
+/// offer slips past the gate and the button stays clickable with it. The clue
+/// is one of the list entries in a stock offer; it is added when distinct, so
+/// the gate still names it. Pure: every input comes from the menu data array
+/// and the enchant slot, so the veto pipeline is testable without a server.
+fn expand_enchant_preview_offers(
+    enchantments: &mc_rules::enchant::Enchantments,
+    item: &mc_protocol::item::ItemStack,
+    costs: [i32; 3],
+    clues: [i32; 3],
+    seed: i32,
+    shelves: i32,
+) -> (Vec<beichen_state::hooks::EnchantPreviewOffer>, Vec<usize>) {
+    let mut offers = Vec::new();
+    let mut button_of = Vec::new();
+    for i in 0..3 {
+        if costs[i] <= 0 {
+            continue;
+        }
+        let mut names: Vec<String> =
+            beichen_menu::enchant::selected_enchantments(enchantments, item, costs[i], seed, i as i32)
+                .into_iter()
+                .filter_map(|(ench_id, _level)| beichen_menu::enchant::enchantment_name(ench_id))
+                .collect();
+        if clues[i] >= 0
+            && let Some(clue_name) = beichen_menu::enchant::enchantment_name(clues[i])
+            && !names.contains(&clue_name)
+        {
+            names.push(clue_name);
+        }
+        for hint in names {
+            offers.push(beichen_state::hooks::EnchantPreviewOffer { shelves, hint });
+            button_of.push(i);
+        }
+    }
+    (offers, button_of)
+}
+
+/// Fold one verdict per expanded offer back into per-button permissions: a
+/// button is vetoed when ANY enchantment of its offer list was denied, and a
+/// short verdict reply treats the missing tail as allowed.
+fn fold_enchant_preview_verdicts(button_of: &[usize], verdicts: &[bool]) -> [bool; 3] {
+    let mut by_slot = [true; 3];
+    for (offer_idx, button) in button_of.iter().enumerate() {
+        if verdicts.get(offer_idx) == Some(&false) {
+            by_slot[*button] = false;
+        }
+    }
+    by_slot
+}
+
 fn apply_enchant_preview_gate(server: &mut beichen_state::ServerState, player_id: i32) {
     if !server.listens(beichen_state::hooks::EventKind::EnchantOffers) {
         return;
     }
     let lid = server.player_level(player_id);
-    let offers: Vec<beichen_state::hooks::EnchantPreviewOffer> = {
-        let (_core, worlds, players, _) = server.state_split_mut();
+    let (offers, button_of): (Vec<beichen_state::hooks::EnchantPreviewOffer>, Vec<usize>) = {
+        let (core, worlds, players, _) = server.state_split_mut();
         let Some(p) = players.players.get(&player_id) else {
             return;
         };
@@ -2965,28 +3022,26 @@ fn apply_enchant_preview_gate(server: &mut beichen_state::ServerState, player_id
         // Raw (unclamped) shelf count — the cap decision belongs to the
         // mode, which clamps against its own configured maximum.
         let shelves = beichen_menu::enchant::bookshelves(&worlds.levels[lid.0 as usize].world, pos);
-        (0..3)
-            .filter(|i| costs[*i] > 0)
-            .map(|i| {
-                let clue = menu.data.get(4 + i).copied().unwrap_or(-1);
-                beichen_state::hooks::EnchantPreviewOffer {
-                    shelves,
-                    hint: if clue >= 0 {
-                        beichen_menu::enchant::enchantment_name(clue).unwrap_or_default()
-                    } else {
-                        String::new()
-                    },
-                }
-            })
-            .collect()
+        let item = beichen_menu::slot_item(menu.locals.first().unwrap_or(&mc_protocol::item::Slot(None)));
+        let seed = menu.data.get(3).copied().unwrap_or(0);
+        let clues: [i32; 3] = [
+            menu.data.get(4).copied().unwrap_or(-1),
+            menu.data.get(5).copied().unwrap_or(-1),
+            menu.data.get(6).copied().unwrap_or(-1),
+        ];
+        expand_enchant_preview_offers(&core.enchantments, &item, costs, clues, seed, shelves)
     };
+    if offers.is_empty() {
+        return;
+    }
     let mut g = server.take_game_slot();
     let verdicts = g
         .as_mut()
         .map(|g| g.on_enchant_offers(server.as_host_ops_mut(), &offers))
         .unwrap_or_else(|| vec![true; offers.len()]);
     let _ = server.swap_game_slot(g);
-    if verdicts.iter().all(|v| *v) {
+    let by_slot = fold_enchant_preview_verdicts(&button_of, &verdicts);
+    if by_slot.iter().all(|v| *v) {
         return;
     }
     let (_core, _worlds, players, _) = server.state_split_mut();
@@ -2996,21 +3051,6 @@ fn apply_enchant_preview_gate(server: &mut beichen_state::ServerState, player_id
     let Some(menu) = p.open_menu.as_mut() else {
         return;
     };
-    // Verdicts align with the priced slots in button order; expand them
-    // to per-button slots before clearing (unpriced slots stay untouched).
-    let mut by_slot = [true; 3];
-    let costs: [i32; 3] = [
-        menu.data.get(0).copied().unwrap_or(0),
-        menu.data.get(1).copied().unwrap_or(0),
-        menu.data.get(2).copied().unwrap_or(0),
-    ];
-    let mut idx = 0usize;
-    for slot in 0..3 {
-        if costs[slot] > 0 {
-            by_slot[slot] = verdicts.get(idx).copied().unwrap_or(true);
-            idx += 1;
-        }
-    }
     apply_enchant_preview_vetoes(&mut menu.data, &by_slot);
 }
 
@@ -3155,6 +3195,92 @@ mod tests {
         let mut short = [5, 12];
         apply_enchant_preview_vetoes(&mut short, &[false, false, false]);
         assert_eq!(short, [0, 0]);
+    }
+
+    /// Regression for "a disabled enchantment still appears in the enchanting
+    /// table": the gate shows its listener one offer per enchantment of every
+    /// priced button's full offer list — not just the clue — so denying
+    /// `minecraft:lunge` vetoes a button whether lunge is its clue or a
+    /// clue-less secondary entry of the same offer.
+    #[test]
+    fn enchant_preview_gate_vetoes_lunge_as_clue_and_as_secondary() {
+        let reg = mc_rules::enchant::registry();
+        let lunge = reg.id_of("minecraft:lunge").expect("lunge is registered");
+        let spear_item = mc_data::item::Item::from_name("minecraft:wooden_spear").expect("spear");
+        let spear = mc_protocol::item::ItemStack { item: spear_item, count: 1, patch: Default::default() };
+
+        // Find one seed whose offer carries lunge as the clue of its button
+        // and one whose offer carries it as a non-clue secondary entry.
+        let mut clue_case = None;
+        let mut secondary_case = None;
+        for seed in 1..20000i32 {
+            if clue_case.is_some() && secondary_case.is_some() {
+                break;
+            }
+            let (costs, clues) = beichen_menu::enchant::enchantment_costs(reg, &spear, 15, seed);
+            for button in 0..3 {
+                if costs[button] <= 0 {
+                    continue;
+                }
+                let list =
+                    beichen_menu::enchant::selected_enchantments(reg, &spear, costs[button], seed, button as i32);
+                if !list.iter().any(|(id, _)| *id == lunge) {
+                    continue;
+                }
+                if clues[button].0 == lunge {
+                    clue_case.get_or_insert((seed, button, costs, clues));
+                } else {
+                    secondary_case.get_or_insert((seed, button, costs, clues));
+                }
+            }
+        }
+        let (seed, button, costs, clues) = clue_case.expect("a seed with lunge as the clue");
+        let (seed2, button2, costs2, clues2) = secondary_case.expect("a seed with lunge as a secondary");
+
+        for (seed, button, costs, clues, case) in [
+            (seed, button, costs, clues, "clue"),
+            (seed2, button2, costs2, clues2, "secondary"),
+        ] {
+            let clue_ids = [clues[0].0, clues[1].0, clues[2].0];
+            let (offers, button_of) =
+                expand_enchant_preview_offers(reg, &spear, costs, clue_ids, seed, 15);
+            // The expansion must name lunge for the button at all — the old
+            // clue-only shape missed the secondary case outright.
+            assert!(
+                offers.iter().zip(&button_of).any(|(o, b)| *b == button && o.hint == "minecraft:lunge"),
+                "{case}: the listener never sees lunge, offers: {:?}",
+                offers.iter().map(|o| o.hint.as_str()).collect::<Vec<_>>()
+            );
+            // The listener denies exactly the lunge offers, allows the rest.
+            let verdicts: Vec<bool> =
+                offers.iter().map(|o| o.hint != "minecraft:lunge").collect();
+            let by_slot = fold_enchant_preview_verdicts(&button_of, &verdicts);
+            assert!(!by_slot[button], "{case}: the lunge button is vetoed");
+            for other in 0..3 {
+                if other != button && costs[other] > 0 {
+                    let other_has_lunge = beichen_menu::enchant::selected_enchantments(
+                        reg, &spear, costs[other], seed, other as i32,
+                    )
+                    .iter()
+                    .any(|(id, _)| *id == lunge);
+                    assert_eq!(
+                        by_slot[other], !other_has_lunge,
+                        "{case}: button {other} veto tracks its own list only"
+                    );
+                }
+            }
+            // The vetoed button's preview clears exactly like the menu write does.
+            let mut data = vec![0i32; 10];
+            for i in 0..3 {
+                data[i] = costs[i];
+                data[4 + i] = clues[i].0;
+                data[7 + i] = clues[i].1;
+            }
+            apply_enchant_preview_vetoes(&mut data, &by_slot);
+            assert_eq!(data[button], 0, "{case}: vetoed cost cleared");
+            assert_eq!(data[4 + button], -1, "{case}: vetoed enchant clue cleared");
+            assert_eq!(data[7 + button], -1, "{case}: vetoed level clue cleared");
+        }
     }
 
     #[test]

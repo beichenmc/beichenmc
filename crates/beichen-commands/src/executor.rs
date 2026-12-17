@@ -251,7 +251,8 @@ impl Dispatcher {
         // Registered against the canonical handlers in `builtins.rs`-style
         // closures below; they call into `server` state directly.
         let tps = self.literal("tps");
-        // Server-native stats readout: an admin command (Paper's `/tps` is op-default), so op 2 at the node.
+        // Server-native stats readout: op 2 default, also unlocked by `bukkit.command.tps`.
+        self.permission(tps, "bukkit.command.tps");
         self.on(tps, 2, |ctx| {
             let s = ctx.server.core().stats.tps_string();
             ctx.output.push(s);

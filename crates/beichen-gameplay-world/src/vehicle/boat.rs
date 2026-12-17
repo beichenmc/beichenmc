@@ -500,17 +500,20 @@ fn tick_paddles(server: &mut beichen_state::ServerState, eid: i32) {
 /// `AbstractBoat.tick` tail: push away / board nearby pushable entities
 /// (`AbstractBoat`).
 fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
-    let (box_, max_passengers, boat_kind) = {
+    let (box_, boat_box, max_passengers) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Boat(boat) = &e.data else { return };
+        let boat_box = vehicle_shared::entity_aabb_of(e.kind, e.pos);
         (
-            vehicle_shared::entity_aabb_of(e.kind, e.pos)
-                .inflated(0.200_000_002_980_232_24, -0.009_999_999_776_482_582, 0.200_000_002_980_232_24),
+            boat_box.inflated(
+                0.200_000_002_980_232_24,
+                -0.009_999_999_776_482_582,
+                0.200_000_002_980_232_24,
+            ),
+            boat_box,
             boat.max_passengers(),
-            e.kind,
         )
     };
-    let _ = boat_kind;
     // `!(getControllingPassenger() instanceof Player)` (`AbstractBoat`).
     let add_new_passengers = boat_controlling_passenger(server, eid).is_none();
 
@@ -525,7 +528,7 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
         if e.eid == eid || e.removed {
             continue;
         }
-        let b = vehicle_shared::entity_aabb_of(e.kind, e.pos);
+        let b = crate::piston_entities::store_box(e);
         if intersects(&b, &box_) {
             candidates.push(e.eid);
         }
@@ -534,14 +537,7 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
         if pid == eid || p.level != level {
             continue;
         }
-        let b = Aabb::new(
-            p.pos.x - 0.3,
-            p.pos.y,
-            p.pos.z - 0.3,
-            p.pos.x + 0.3,
-            p.pos.y + 1.8,
-            p.pos.z + 0.3,
-        );
+        let b = beichen_player::movement::player_box(p.pose, p.pos);
         if intersects(&b, &box_) {
             candidates.push(pid);
         }
@@ -560,31 +556,37 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
         if has_this_as_passenger {
             continue;
         }
+        // `EntitySelector.pushableBy`: `NO_SPECTATORS` and `Entity.isPushable`.
+        // Spectators, dead or climbing players and non-pushable entities (items,
+        // arrows, orbs, …) are not candidates: they neither board nor shove the
+        // boat. Without this filter a spectator/item in the inflated box pushed
+        // the boat away every tick.
+        if !vehicle_shared::is_pushable(server, other) {
+            continue;
+        }
+        let (other_box, is_passenger, living, itype) = match server.entity_of(other) {
+            Some(oe) => (
+                crate::piston_entities::store_box(oe),
+                oe.vehicle.is_some(),
+                oe.kind.is_mob(),
+                Some(oe.kind),
+            ),
+            None => {
+                let Some(p) = server.players().players.get(&other) else { continue };
+                (
+                    beichen_player::movement::player_box(p.pose, p.pos),
+                    p.vehicle.is_some(),
+                    true,
+                    None,
+                )
+            }
+        };
         let seats_full = server
             .entity_of(eid)
             .map(|v| v.passengers.len() >= max_passengers)
             .unwrap_or(true);
-        let boat_width = server.entity_of(eid).map(|v| v.kind.dims().0).unwrap_or(0.0);
-        let (is_passenger, width, living, itype) = match server.entity_of(other) {
-            Some(oe) => (
-                oe.vehicle.is_some(),
-                oe.kind.dims().0,
-                oe.kind.is_mob(),
-                Some(oe.kind),
-            ),
-            // A player: a LivingEntity (width 0.6) as far as boarding goes.
-            None => (
-                server
-                    .players().players
-                    .get(&other)
-                    .map(|p| p.vehicle.is_some())
-                    .unwrap_or(true),
-                0.6,
-                true,
-                None,
-            ),
-        };
-        let enough_space = width < boat_width;
+        let boat_width = boat_box.max_x - boat_box.min_x;
+        let enough_space = (other_box.max_x - other_box.min_x) < boat_width;
         // `!entity.is(EntityTypeTags.CANNOT_BE_PUSHED_ONTO_BOATS)` (`AbstractBoat`): a player is
         // `EntityType.PLAYER`, which the 26.3 tag lists, so a player who walks into a boat pushes it and is never seated.
         let cannot_board = match itype {
@@ -595,7 +597,21 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
         {
             passengers::mount(server, other, eid);
         } else {
-            vehicle_shared::push_pair(server, eid, other);
+            // `AbstractBoat.push(Entity)`: another boat is pushed when it is
+            // below this boat's top; any other entity (players included) only
+            // when its feet are at or below this boat's feet. Pushing a player
+            // standing on/above the hull is what glitched them sideways.
+            let other_is_boat = server
+                .entity_of(other)
+                .is_some_and(|e| matches!(e.data, EntData::Boat(_)));
+            let may_push = if other_is_boat {
+                other_box.min_y < boat_box.max_y
+            } else {
+                other_box.min_y <= boat_box.min_y
+            };
+            if may_push {
+                vehicle_shared::push_pair(server, eid, other);
+            }
         }
     }
 }

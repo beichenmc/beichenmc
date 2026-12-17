@@ -14,6 +14,8 @@ use beichen_server::gameplay::entities;
 use beichen_server::level::LevelId;
 use mc_data::math::Vec3;
 use mc_protocol::item::ItemStack;
+use mc_protocol::metadata::EntityDataValue;
+use mc_protocol::packets::play_clientbound_world::SetEntityData;
 
 const N: &str = "BreezeT";
 
@@ -580,6 +582,77 @@ fn breeze_fires_at_an_iron_golem_with_no_player_in_reach() {
 }
 
 /// `Shoot`: `breeze.playSound(BREEZE_SHOOT, 1.5F, 1.0F)`, the shot sound at volume 1.5 from the HOSTILE source.
+#[test]
+fn breeze_fires_every_thirty_ticks_with_the_shooting_pose() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.cmd(r#"summon minecraft:breeze 8.5 201.0 0.5 {Tags:["t"]}"#);
+    let breeze = breeze_eid(&srv);
+    // Keep the jump machine idle so only the `Shoot` cycle runs and the
+    // pose/metadata sequence is clean.
+    if let Some(EntData::Mob(m)) = srv.server.overworld_mut().entities.iter_mut().find(|e| e.eid == breeze).map(|e| &mut e.data) {
+        if let beichen_player::entity::living::MobVariant::Breeze { jump, .. } = &mut m.variant {
+            jump.cooldown = 100_000;
+        }
+    }
+    c.clear_journal();
+
+    let last_pose = |c: &FakeClient, eid: i32| -> Option<i32> {
+        c.all::<SetEntityData>()
+            .into_iter()
+            .filter(|p| p.id == eid)
+            .flat_map(|p| p.items)
+            .filter(|it| it.index == 6)
+            .filter_map(|it| match it.value {
+                EntityDataValue::Pose(p) => Some(p),
+                _ => None,
+            })
+            .next_back()
+    };
+
+    let mut seen_charges = std::collections::HashSet::new();
+    let mut shot_ticks = Vec::new();
+    let mut pose_before_shot = None;
+    let mut pose_after_shot = None;
+    let mut pose_after_recovery = None;
+    let mut pose_next_charge = None;
+    for tick in 1..=90 {
+        c.sync(&mut srv, 1);
+        for e in srv.server.overworld().entities.iter() {
+            if matches!(
+                &e.data,
+                EntData::Throwable { kind: ThrowableKind::BreezeWindCharge, .. }
+            ) && !e.removed
+                && seen_charges.insert(e.eid)
+            {
+                shot_ticks.push(tick);
+            }
+        }
+        // The tracker flushes a metadata write on the following tick's
+        // sendChanges pass, so a pose written at tick N arrives in the
+        // journal after `c.sync(1)` for tick N + 1.
+        match tick {
+            15 => pose_before_shot = last_pose(&c, breeze),
+            16 => pose_after_shot = last_pose(&c, breeze),
+            21 => pose_after_recovery = last_pose(&c, breeze),
+            32 => pose_next_charge = last_pose(&c, breeze),
+            _ => {}
+        }
+    }
+    assert!(shot_ticks.len() >= 3, "breeze should fire three times in 90 ticks, got {shot_ticks:?}");
+    assert_eq!(shot_ticks[0], 16, "the fire tick is the 16th tick of the 20-tick shooting window (15 charge + 1 fire)");
+    for w in shot_ticks.windows(2) {
+        assert_eq!(
+            w[1] - w[0],
+            30,
+            "the Shoot cycle is 15 charge + 1 fire + 4 recovery + 10 cooldown = 30 ticks, got {shot_ticks:?}"
+        );
+    }
+    assert_eq!(pose_before_shot, Some(beichen_player::pose::SHOOTING), "Pose.SHOOTING while charging");
+    assert_eq!(pose_after_shot, Some(beichen_player::pose::SHOOTING), "Pose.SHOOTING on the fire tick");
+    assert_eq!(pose_after_recovery, Some(beichen_player::pose::STANDING), "Pose.STANDING after the 4 recovery ticks");
+    assert_eq!(pose_next_charge, Some(beichen_player::pose::SHOOTING), "Pose.SHOOTING when the next charge starts");
+}
 #[test]
 fn the_breeze_shot_sound_is_at_volume_1_5() {
     let (mut srv, mut c) = boot();

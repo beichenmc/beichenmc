@@ -56,8 +56,6 @@ use crate::proto::packets::{
 const PKT_BLOCK_EVENT: u32 = 0x1A;
 /// Bedrock `OpenSign` packet ID (`0x12F`).
 const PKT_OPEN_SIGN: u32 = 0x12F;
-/// Bedrock `actor_flags` bit `11` (`EntityDataFlagSheared`).
-const ACTOR_FLAG_SHEARED: u64 = 1 << 11;
 /// Bedrock `actor_flags` bit `58` (`EntityDataFlagSpinAttack`).
 const ACTOR_FLAG_SPIN_ATTACK: u64 = 1 << 58;
 
@@ -2088,6 +2086,14 @@ impl JavaToBedrockEncoder {
                                     _ => {}
                                 }
                             }
+                            (7, EntityDataValue::Int(ticks_frozen)) => {
+                                // Java Entity::DATA_TICKS_FROZEN (0..=140) -> Bedrock FreezingEffectStrength (0.0..=1.0).
+                                let strength = (ticks_frozen.clamp(0, 140) as f32) / 140.0;
+                                meta.push((
+                                    actor_data_key::FREEZING_EFFECT_STRENGTH,
+                                    ActorDataValue::Float(strength),
+                                ));
+                            }
                             (8, EntityDataValue::ItemStack(slot))
                                 if self.entities.get(&eid.0).is_some_and(|e| e.is_item) =>
                             {
@@ -2211,6 +2217,12 @@ impl JavaToBedrockEncoder {
                                 }
                             }
                             (16, EntityDataValue::Boolean(is_baby)) => {
+                                has_flags = true;
+                                if is_baby {
+                                    flags |= actor_flags::BABY;
+                                } else {
+                                    flags &= !actor_flags::BABY;
+                                }
                                 meta.push((
                                     actor_data_key::SCALE,
                                     ActorDataValue::Float(if is_baby { 0.5 } else { 1.0 }),
@@ -2252,9 +2264,9 @@ impl JavaToBedrockEncoder {
                                 ));
                                 has_flags = true;
                                 if (sheep_data & 0x10) != 0 {
-                                    flags |= ACTOR_FLAG_SHEARED;
+                                    flags |= actor_flags::SHEARED;
                                 } else {
-                                    flags &= !ACTOR_FLAG_SHEARED;
+                                    flags &= !actor_flags::SHEARED;
                                 }
                             }
                             (23, EntityDataValue::Component(txt)) if is_text_display => {
@@ -4263,6 +4275,7 @@ fn build_bedrock_item_nbt(
     let mut damage = bedrock_item_color_meta(item_name).unwrap_or(0);
     let mut has_custom_name = false;
     let mut is_ominous_banner = false;
+    let mut glint_override = false;
 
     for (comp_id, val) in patch.added() {
         match (*comp_id, val) {
@@ -4294,6 +4307,12 @@ fn build_bedrock_item_nbt(
             }
             (id, DataComponent::Int(cost)) if id == item_comp::REPAIR_COST => {
                 nbt.insert("RepairCost", Tag::Int(*cost));
+            }
+            (id, DataComponent::Unit) if id == item_comp::UNBREAKABLE => {
+                nbt.insert("Unbreakable", Tag::Byte(1));
+            }
+            (id, DataComponent::Bool(true)) if id == item_comp::ENCHANTMENT_GLINT_OVERRIDE => {
+                glint_override = true;
             }
             (id, DataComponent::Int(_)) if id == item_comp::OMINOUS_BOTTLE_AMPLIFIER => {
                 is_ominous_banner = true;
@@ -4470,6 +4489,10 @@ fn build_bedrock_item_nbt(
             || item_name == "minecraft:shield")
     {
         nbt.insert("Type", Tag::Int(1));
+    }
+
+    if glint_override && !nbt.contains_key("ench") {
+        nbt.insert("ench", Tag::List(List(Vec::new())));
     }
 
     if !display.is_empty() {
@@ -7162,5 +7185,109 @@ mod tests {
             })
             .expect("USING_ITEM metadata key 25");
         assert_eq!(using_byte, 1);
+    }
+
+    #[test]
+    fn sheep_sheared_uses_bit_31_and_baby_sets_bit_11_plus_freezing_and_item_nbt() {
+        use crate::proto::packets::{decode_rider_jump, decode_set_actor_data_v2225, encode_rider_jump};
+        use mc_data::item::Item;
+
+        // 1. RiderJump codec roundtrip (0x14)
+        let rj = encode_rider_jump(75);
+        assert_eq!(rj.id, crate::proto::packets::PKT_RIDER_JUMP);
+        assert_eq!(decode_rider_jump(&rj.body).unwrap(), 75);
+
+        let mut enc = test_encoder();
+        let sheep_type = enc.sheep_entity_type_id;
+
+        // 2. Spawn sheep and apply sheared (bit 0x10) + color 14 (red) + ticks_frozen=70 (0.5)
+        let mut add_buf = Vec::new();
+        jw::AddEntity {
+            id: 50,
+            uuid: Uuid::from_u128(50),
+            entity_type: sheep_type,
+            x: 0.0,
+            y: 64.0,
+            z: 0.0,
+            movement: mc_data::math::Vec3::ZERO,
+            x_rot: Angle(0),
+            y_rot: Angle(0),
+            y_head_rot: Angle(0),
+            data: 0,
+        }
+        .encode(&mut add_buf);
+        let _ = enc.on_java_packet(jc::ADD_ENTITY, &add_buf);
+
+        let mut meta_buf = Vec::new();
+        VarInt(50).encode(&mut meta_buf);
+        mc_protocol::metadata::encode_packed(
+            &[
+                mc_protocol::metadata::EntityDataItem::new(7, EntityDataValue::Int(70)),
+                mc_protocol::metadata::EntityDataItem::new(16, EntityDataValue::Boolean(true)),
+                mc_protocol::metadata::EntityDataItem::new(17, EntityDataValue::Byte(0x10 | 14)),
+            ],
+            &mut meta_buf,
+        );
+        let out = enc.on_java_packet(jc::SET_ENTITY_DATA, &meta_buf);
+        assert_eq!(out.to_bedrock.len(), 1);
+        let decoded = decode_set_actor_data_v2225(&out.to_bedrock[0].body).unwrap();
+        let flags = decoded
+            .metadata
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                (actor_data_key::FLAGS, &ActorDataValue::Long(f)) => Some(f as u64),
+                _ => None,
+            })
+            .expect("FLAGS entry");
+        assert_ne!(flags & actor_flags::SHEARED, 0, "sheared must set bit 31");
+        assert_ne!(flags & actor_flags::BABY, 0, "is_baby must set bit 11");
+
+        let freeze = decoded
+            .metadata
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                (actor_data_key::FREEZING_EFFECT_STRENGTH, &ActorDataValue::Float(f)) => Some(f),
+                _ => None,
+            })
+            .expect("FREEZING_EFFECT_STRENGTH key 120");
+        assert!((freeze - 0.5).abs() < 1e-4);
+
+        // Unshearing must clear bit 31 WITHOUT clearing BABY bit 11!
+        meta_buf.clear();
+        VarInt(50).encode(&mut meta_buf);
+        mc_protocol::metadata::encode_packed(
+            &[mc_protocol::metadata::EntityDataItem::new(
+                17,
+                EntityDataValue::Byte(14),
+            )],
+            &mut meta_buf,
+        );
+        let out2 = enc.on_java_packet(jc::SET_ENTITY_DATA, &meta_buf);
+        let decoded2 = decode_set_actor_data_v2225(&out2.to_bedrock[0].body).unwrap();
+        let flags2 = decoded2
+            .metadata
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                (actor_data_key::FLAGS, &ActorDataValue::Long(f)) => Some(f as u64),
+                _ => None,
+            })
+            .expect("FLAGS entry");
+        assert_eq!(flags2 & actor_flags::SHEARED, 0, "unsheared must clear bit 31");
+        assert_ne!(flags2 & actor_flags::BABY, 0, "unshearing must preserve BABY bit 11");
+
+        // 3. Unbreakable + EnchantmentGlintOverride item NBT parity
+        let maps = BedrockMappings::global();
+        let mut patch = DataComponentPatch::default();
+        patch.set(item_comp::UNBREAKABLE, DataComponent::Unit);
+        patch.set(item_comp::ENCHANTMENT_GLINT_OVERRIDE, DataComponent::Bool(true));
+        let (_aux, nbt) = build_bedrock_item_nbt(
+            Item::from_name("minecraft:diamond_sword").unwrap(),
+            &patch,
+            maps,
+            None,
+            0,
+        );
+        assert_eq!(nbt.get("Unbreakable"), Some(&Tag::Byte(1)));
+        assert!(matches!(nbt.get("ench"), Some(Tag::List(l)) if l.0.is_empty()));
     }
 }

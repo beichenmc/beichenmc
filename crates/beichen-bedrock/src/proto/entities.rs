@@ -358,6 +358,7 @@ pub mod actor_data_key {
     pub const ALWAYS_SHOW_NAMETAG: u32 = 81;
     pub const SCORE_TAG: u32 = 84;
     pub const FLAGS_EXTENDED: u32 = 92;
+    pub const FREEZING_EFFECT_STRENGTH: u32 = 120;
 }
 
 /// Common Bedrock entity flag bits (key `0` = low 64 bits, key `92` = high 64 bits).
@@ -370,10 +371,14 @@ pub mod actor_flags {
     pub const INVISIBLE: u64 = 1 << 5;
     pub const POWERED: u64 = 1 << 9;
     pub const IGNITED: u64 = 1 << 10;
+    pub const BABY: u64 = 1 << 11;
     pub const CAN_SHOW_NAMETAG: u64 = 1 << 14;
     pub const ALWAYS_SHOW_NAMETAG: u64 = 1 << 15;
     pub const NO_AI: u64 = 1 << 16;
     pub const SILENT: u64 = 1 << 17;
+    pub const SITTING: u64 = 1 << 24;
+    pub const TAMED: u64 = 1 << 28;
+    pub const SHEARED: u64 = 1 << 31;
     pub const GLIDING: u64 = 1 << 32;
     pub const BREATHING: u64 = 1 << 35;
     pub const HAS_COLLISION: u64 = 1 << 48;

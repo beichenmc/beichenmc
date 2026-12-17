@@ -33,6 +33,7 @@ pub const PKT_ADD_ITEM_ACTOR: u32 = 0x0F;
 pub const PKT_TAKE_ITEM_ACTOR: u32 = 0x11;
 pub const PKT_MOVE_ACTOR_ABSOLUTE: u32 = 0x12;
 pub const PKT_MOVE_PLAYER: u32 = 0x13;
+pub const PKT_RIDER_JUMP: u32 = 0x14;
 pub const PKT_UPDATE_BLOCK: u32 = 0x15;
 pub const PKT_LEVEL_EVENT: u32 = 0x19;
 pub const PKT_ACTOR_EVENT: u32 = 0x1B;
@@ -1463,6 +1464,19 @@ pub fn encode_command_request(command: &str) -> RawBedrockPacket {
 }
 
 pub fn decode_request_chunk_radius(body: &[u8]) -> IoResult<i32> {
+    let mut r = BedrockReader::new(body);
+    r.read_var_i32()
+}
+
+/// Encode `RiderJump` / `PassengerJump` (`0x14`) carrying the mount jump strength (`0..=100`).
+pub fn encode_rider_jump(jump_strength: i32) -> RawBedrockPacket {
+    let mut w = BedrockWriter::with_capacity(5);
+    w.write_var_i32(jump_strength);
+    RawBedrockPacket::new(PKT_RIDER_JUMP, w.into_bytes())
+}
+
+/// Decode `RiderJump` / `PassengerJump` (`0x14`) -> `jump_strength`.
+pub fn decode_rider_jump(body: &[u8]) -> IoResult<i32> {
     let mut r = BedrockReader::new(body);
     r.read_var_i32()
 }

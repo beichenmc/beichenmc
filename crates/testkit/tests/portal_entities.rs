@@ -773,18 +773,23 @@ fn survival_crosses_both_frame_seams_but_not_the_outer_margins() {
     srv.cmd("gamemode survival Seam");
     c.sync(&mut srv, 4);
     let id = player_eid(&srv.server, NAME);
+    // Outside the full 1x1x1 portal block cell (z in [0, 1], player half-width 0.3).
+    srv.tp(NAME, 6.0, 202.0, -0.35);
+    c.sync(&mut srv, 4);
+    assert!(srv.player(NAME).portal_process.is_none(), "outside the X portal cell");
+    // Touching the portal block cell near its outer edge (z=0.03) arms travel.
     srv.tp(NAME, 6.0, 202.0, 0.03);
     c.sync(&mut srv, 4);
-    assert!(srv.player(NAME).portal_process.is_none(), "outside the X plane");
+    assert!(srv.player(NAME).portal_process.is_some(), "edge of the X portal cell arms");
     srv.tp(NAME, 6.0, 202.0, 0.5);
     c.until_server(&mut srv, "cross the X seam", 400, |s| s.players.players[&id].level == NETHER);
     assert_eq!(srv.player(NAME).level, NETHER);
     assert!((srv.player(NAME).pos.y - 45.0).abs() < 2.0, "linked to the Z frame");
 
-    // Leave the arrival plane long enough for the cooldown and old process to expire.
-    srv.cmd("execute in minecraft:the_nether run tp Seam -2.03 45.0 1.0");
+    // Leave the arrival block cell (x in [-3, -2], player half-width 0.3) long enough for cooldown to expire.
+    srv.cmd("execute in minecraft:the_nether run tp Seam -1.6 45.0 1.0");
     c.sync(&mut srv, 32);
-    assert_eq!(srv.player(NAME).portal_cooldown, 0, "outside the Z plane");
+    assert_eq!(srv.player(NAME).portal_cooldown, 0, "outside the Z portal cell");
     assert!(srv.player(NAME).portal_process.is_none());
     // The return leg's POI gate covers the 128-block square around the scaled exit (~289 chunks;
     // ~227 need a stored-chunk probe whose completion is wall-clock IO, draining only a few chunks

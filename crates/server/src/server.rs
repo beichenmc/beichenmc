@@ -2176,10 +2176,11 @@ impl Server {
 
     /// Runtime view-distance update (`PlayerList.setViewDistance`, runtime-only;
     /// does not modify `server.properties`). Updates the server and per-level
-    /// knobs, broadcasts `SetChunkCacheRadius` / Bedrock `ChunkRadiusUpdated`
-    /// in safe order (expand: radius packet before new chunks; shrink: drop
-    /// leaving chunks before radius packet), and resizes each online player's
-    /// tracking view without exceeding their own client slider.
+    /// knobs, sends Bedrock `ChunkRadiusUpdated` and, for a Java player whose
+    /// effective radius changes, `SetChunkCacheRadius` in safe order (expand:
+    /// radius packet before new chunks; shrink: drop leaving chunks before
+    /// radius packet), and resizes each online player's tracking view without
+    /// exceeding their own client slider.
     ///
     /// Returns `(old_view_distance, players_resized)`.
     pub fn set_view_distance(&mut self, new_vd: i32) -> (i32, usize) {
@@ -2225,13 +2226,19 @@ impl Server {
                     });
                 }
             } else {
+                let old_target_vd = crate::play::requested_view_distance(client_vd, old_vd);
                 let target_vd = crate::play::requested_view_distance(client_vd, new_vd);
+                // A player whose own slider already capped both the old and new server distances has
+                // the same effective view after this resize; its cache radius packet would be noise.
+                let radius_changed = target_vd != old_target_vd;
                 if expanding {
                     // Expand client chunk-cache ring BEFORE entering chunks can be sent.
-                    conn.send(
-                        wp::SetChunkCacheRadius::ID,
-                        &wp::SetChunkCacheRadius { radius: new_vd },
-                    );
+                    if radius_changed {
+                        conn.send(
+                            wp::SetChunkCacheRadius::ID,
+                            &wp::SetChunkCacheRadius { radius: new_vd },
+                        );
+                    }
                     if crate::play::apply_player_view_resize(self, eid, target_vd) {
                         resized += 1;
                     }
@@ -2240,10 +2247,12 @@ impl Server {
                     if crate::play::apply_player_view_resize(self, eid, target_vd) {
                         resized += 1;
                     }
-                    conn.send(
-                        wp::SetChunkCacheRadius::ID,
-                        &wp::SetChunkCacheRadius { radius: new_vd },
-                    );
+                    if radius_changed {
+                        conn.send(
+                            wp::SetChunkCacheRadius::ID,
+                            &wp::SetChunkCacheRadius { radius: new_vd },
+                        );
+                    }
                 }
             }
         }

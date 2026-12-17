@@ -849,14 +849,33 @@ pub(super) fn player_can_freeze(server: &ServerState, eid: i32) -> bool {
     beichen_state::entity_util::entity_can_freeze("minecraft:player")
 }
 
-/// `InsideBlockEffectType.FIRE_IGNITE` on a player (`BaseFireBlock.fireIgnite`: players ramp
-/// `remainingFireTicks` +1..3/tick while < 0, then `igniteForSeconds(8)` = 160): shared by the fire
-/// block and the lit campfire passes in [`tick_env`].
+/// `InsideBlockEffectType.FIRE_IGNITE` on a player (`BaseFireBlock.fireIgnite`):
+/// a negative `remainingFireTicks` — the ignition immunity window of
+/// `-getFireImmuneTicks()` (`Entity`) — climbs by exactly 1 per contact tick,
+/// while a player already at zero or above additionally climbs the level
+/// random's `nextInt(1, 3)` per tick; whenever the result reaches zero the
+/// entity ignites for 8 seconds (`igniteForSeconds(8)` = 160 ticks). A one-tick
+/// graze therefore only nudges the window up without igniting, and sustained
+/// contact ignites as the window closes. Shared by the fire block and the lit
+/// campfire passes in [`tick_env`].
 pub(super) fn player_fire_ignite(server: &mut ServerState, eid: i32) {
+    let negative = server.players().players.get(&eid).is_some_and(|p| p.fire_ticks < 0);
+    if negative {
+        if let Some(p) = server.players_mut().players.get_mut(&eid) {
+            p.fire_ticks += 1;
+        }
+    } else {
+        // `RandomSource.nextInt(1, 3)` — 1 or 2 — drawn on the level random only
+        // for a player whose window already closed (`BaseFireBlock`).
+        let level = server.players().players.get(&eid).map(|p| p.level);
+        let ramp = level.map(|l| server.level_mut(l).world_ticks.random.next_int_bound(2) + 1).unwrap_or(1);
+        if let Some(p) = server.players_mut().players.get_mut(&eid) {
+            p.fire_ticks += ramp;
+        }
+    }
     if let Some(p) = server.players_mut().players.get_mut(&eid) {
-        if p.fire_ticks < 0 {
-            p.fire_ticks += 2; // avg of vanilla's +1..3 ramp
-        } else {
+        if p.fire_ticks >= 0 {
+            // `igniteForSeconds(8)`: the burn is a ceiling (`max`), never a raise.
             p.fire_ticks = p.fire_ticks.max(160);
         }
     }
@@ -991,6 +1010,8 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         mut wire_cells,
         mut cactus,
         mut campfire_damage,
+        fire_hitbox,
+        lava_hitbox,
     ) = {
         let cached = CachedWorld4x4::new(&server.level(level).world);
         let feet_st = cached.block_state(feet_block);
@@ -1021,6 +1042,8 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         let mut wire_cells: Vec<BlockPos> = Vec::new();
         let mut cactus = false;
         let mut campfire_damage = 0.0_f32;
+        let mut fire_hitbox = false;
+        let mut lava_hitbox = false;
 
         let scan_plates_or_damage = !hidden || !spectator;
         for x in x0..=x1 {
@@ -1029,6 +1052,26 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
                     let cell = BlockPos::new(x, y, z);
                     let st = cached.block_state(cell);
                     let f = env_flags(st);
+                    if (f & ENV_FIRE) != 0 {
+                        fire_hitbox = true;
+                    }
+                    if (f & ENV_LAVA) != 0 && !lava_hitbox {
+                        // `EntityFluidInteraction`'s lava scan (`Entity`):
+                        // contact needs the fluid's actual surface — `y +
+                        // getHeight` (`FlowingFluid`) — to reach the box
+                        // bottom, so a box hovering above a low flow never
+                        // burns while an edge of it dipping under the surface
+                        // always does.
+                        if let Some(fc) = beichen_world::fluid::fluid_cell(st) {
+                            if fc.kind.is_lava() {
+                                let surface = cell.y as f64
+                                    + beichen_world::fluid::fluid_surface_height(&|bp| cached.block_state(bp), cell, fc) as f64;
+                                if surface >= hitbox.min_y {
+                                    lava_hitbox = true;
+                                }
+                            }
+                        }
+                    }
                     if (f & ENV_HITBOX_ANY) == 0 {
                         continue;
                     }
@@ -1070,13 +1113,19 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
             wire_cells,
             cactus,
             campfire_damage,
+            fire_hitbox,
+            lava_hitbox,
         )
     };
     let _ = (&mut cobweb_state, &mut honey_cells, &mut plate_cells, &mut wire_cells, &mut cactus, &mut campfire_damage);
 
     let in_water = head_in_water;
-    let in_lava = (feet_flags & ENV_LAVA) != 0;
-    let on_fire = ((feet_flags | above_flags) & ENV_FIRE) != 0 || in_lava;
+    // `Entity.isInLava`/`lavaHurt` (`Entity`) and the `FIRE_IGNITE` cell scan
+    // (`Entity.applyEffectsFromBlocks`) run over the whole player box: any
+    // hitbox cell the fire fills ignites, and lava contact follows the
+    // fluid surface reaching the box bottom — not just the feet centre.
+    let in_lava = lava_hitbox;
+    let on_fire = fire_hitbox || in_lava;
 
     // `BigDripleafBlock.entityInside` (`BigDripleafBlock`) on the player.
     if !hidden && (feet_flags & ENV_BIG_DRIPLEAF) != 0 {
@@ -1437,6 +1486,17 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
         // (`Player`), `playSound(null, …)` to everyone in range.
         let pitch = 1.6 + (server.game_rng().next_f32() - server.game_rng().next_f32()) * 0.4;
         hurt_sound_at(server, eid, "minecraft:entity.generic.extinguish_fire", 0.7, pitch);
+    }
+    // `fireIgnite`'s immunity window re-arms outside contact: a fresh entity
+    // starts at `-getFireImmuneTicks()` (`Entity`, 20 for players) and vanilla
+    // never restores the window once spent, but a negative value left behind by
+    // a graze must not wear down over repeated contacts — out of fire and lava
+    // the window resets to the full 20-tick immunity on the next tick.
+    if !on_fire && !in_lava {
+        let p = server.players_mut().players.get_mut(&eid).unwrap();
+        if p.fire_ticks <= 0 {
+            p.fire_ticks = -20;
+        }
     }
     // Burning damage tick (`remainingFireTicks % 20 == 0 && !isInLava` →
     // `on_fire` 1.0), then decrement (`Entity.baseTick`).

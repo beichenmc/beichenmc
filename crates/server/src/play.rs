@@ -1472,7 +1472,7 @@ pub(crate) fn move_player(
     let delta = Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z };
     let server_allows_flight = server.0.core.config.allow_flight;
     let prof_fluids = crate::movement_profile::Guard::new(crate::movement_profile::FLUIDS);
-    let (in_water, in_liquid, in_cobweb, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
+    let (in_water, in_liquid, in_cobweb, on_climbable, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
         Some(p0) => {
             let world = &server.level(p0.level).world;
             let cached = beichen_world::state::CachedWorld4x4::new(world);
@@ -1485,8 +1485,14 @@ pub(crate) fn move_player(
             let spectator = p0.gamemode == crate::player::GAMEMODE_SPECTATOR;
             let fall_flying = crate::gameplay::glide::player_is_fall_flying(p0);
             let spin = p0.auto_spin_attack_ticks > 0;
-            let reset = if on_ground || landed_in_liquid || spectator || fall_flying || spin {
-                true
+            // `LivingEntity.onClimbable` (`LivingEntity`), evaluated the way
+            // `ServerGamePacketListenerImpl` does for the impulse reset. The
+            // scan is skipped whenever ground contact or a fluid landing already
+            // resets the fall distance (`handleOnClimbable`'s `resetFallDistance`,
+            // `LivingEntity`, can add nothing to those) — the exact cases the
+            // climbable state matters for are airborne, fluid-free moves.
+            let on_climbable = if on_ground || landed_in_liquid || spectator || fall_flying || spin {
+                false
             } else {
                 let feet = mc_data::math::BlockPos::new(
                     target.x.floor() as i32,
@@ -1495,6 +1501,7 @@ pub(crate) fn move_player(
                 );
                 crate::gameplay::vehicle::living_on_climbable(world, feet, spectator, fall_flying)
             };
+            let reset = on_ground || landed_in_liquid || spectator || fall_flying || spin || on_climbable;
             let oy_dist = delta.y as f32;
             static LEVITATION_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
             let levitation_id = *LEVITATION_ID
@@ -1512,9 +1519,9 @@ pub(crate) fn move_player(
                 && !levitating
                 && !fall_flying
                 && !spin;
-            (in_water, in_liquid, in_cobweb, reset, may_be_floating)
+            (in_water, in_liquid, in_cobweb, on_climbable, reset, may_be_floating)
         }
-        None => (false, false, false, false, false),
+        None => (false, false, false, false, false, false),
     };
     // Gate `no_blocks_around_player` on the exact flight-check predicate (>98% skipped!).
     let no_blocks = if may_be_floating {
@@ -1572,7 +1579,11 @@ pub(crate) fn move_player(
     if !p.client_is_floating {
         p.above_ground_tick_count = 0;
     }
-    if in_water || in_cobweb {
+    if in_water || in_cobweb || on_climbable {
+        // `LivingEntity.handleOnClimbable` (`LivingEntity`) opens with
+        // `resetFallDistance()` for any climber: descending a ladder, vine or
+        // scaffolding banks nothing, and a fall banked before grabbing the
+        // climbable is erased exactly as water erases it.
         p.fall_distance = 0.0;
         p.last_fall_distance = 0.0;
     } else if delta.y < 0.0 {
@@ -1585,6 +1596,14 @@ pub(crate) fn move_player(
         let slow_falling = !p.effects.is_empty() && p.effects.contains_key(&slow_falling_id);
         let banked = if slow_falling { 0.0 } else { p.fall_distance };
         p.fall_distance = mc_rules::fall::accumulate_fall_distance(banked, delta.y, false);
+        // `Entity.checkFallDistanceAccumulation` (`Entity`): a descent slower
+        // than 0.5 per tick caps the banked distance at one block. Vanilla runs
+        // it for the glide of `updateFallFlying` (`LivingEntity`) and leash
+        // pulls, never for free fall — a free fall passes `-0.5` within a few
+        // ticks and a cap there would under-measure every landing.
+        if crate::gameplay::glide::player_is_fall_flying(p) {
+            p.fall_distance = mc_rules::fall::check_fall_distance_accumulation(p.fall_distance, delta.y);
+        }
     }
     // `ServerPlayer.trackStartFallingPosition` (`ServerPlayer`) runs
     // once per tick, AFTER `Player.aiStep`'s flying reset (`Player`).
@@ -1680,7 +1699,17 @@ pub(crate) fn move_player(
     p.last_good = p.pos;
     // `tryResetCurrentImpulseContext` (`LivingEntity`): clears the impact only
     // once the post-impulse grace has run out (`resetCurrentImpulseContext`).
-    if impulse_reset && p.impulse_grace == 0 {
+    // Vanilla runs it inside `causeFallDamage` — *after* the landing damage is
+    // computed — but the packet listener reaches it ahead of the fall check,
+    // so a ground landing that banks fall distance for `tick_fall` must not
+    // drop the impact here: `hurt_player_cause`'s landing path reads
+    // `impulse_impact` first and then clears it in the same cases
+    // (`damage > 0`, or a step-out at/above the impact point with the grace
+    // over — `tryReset`'s `effectiveDistance <= 0` branch). A reset trigger
+    // that is not a banked landing — grabbing a ladder, touching water,
+    // gliding — still clears an expired impact immediately, since the player
+    // never took the fall the impulse was protecting against.
+    if impulse_reset && p.impulse_grace == 0 && !(on_ground && p.last_fall_distance > 0.0) {
         p.impulse_impact = None;
     }
     server.0.sync_waypoint_transmitter_pos(move_level, eid, target);
@@ -2842,6 +2871,11 @@ fn handle_move_vehicle(
         e.y_rot = target_y_rot;
         e.x_rot = target_x_rot;
     }
+    // `Entity.positionRider` for the rider right away: following packets in
+    // the same tick (`UseItem`, `Interact`, `ContainerClick`) read `p.pos`
+    // for spawn/aim/reach/menu-validity, and must not see last tick's seat
+    // while galloping.
+    crate::gameplay::passengers::position_player_rider(server, eid, vehicle);
     let client_delta = Vec3::new(target_x - feet.x, target_y - feet.y, target_z - feet.z);
     // `vehicle.setOnGroundWithMovement(packet.onGround(), clientDeltaMovement)`
     // (`AbstractBoat.checkFallDamage` sets `lastYd`; ridden living mounts accumulate

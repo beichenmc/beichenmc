@@ -25,7 +25,8 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:team-nametag@0.1.0` | `crates/plugin-host/wit-team-nametag/` | none | Scoreboard team floating nametag visibility (`team-nametag.set-nametag-visibility`). |
 | `beichenmc:skin-mask@0.1.0` | `crates/plugin-host/wit-skin-mask/` | none | Presentation-only player skin masking (`skin-mask.set-skin-hidden`): suppress or restore a player's `textures` property in outgoing player-info entries. |
 | `beichenmc:udp@0.1.0` | `crates/plugin-host/wit-udp/` | `[egress] allow-udp-bind = [...]` | Bounded off-tick UDP datagram sockets (refused by default). |
-| `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
+| `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, quart-granular biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
+| `beichenmc:biome-blocks@0.1.0` | `crates/plugin-host/wit-biome-blocks/` | `[world-nbt] allow = true` | Per-block (1x1x1) biome painting (`biome-blocks.set-biome-blocks`) for MC 26.4+ block-resolution biome storage (refused by default). |
 | `beichenmc:tick-batch@0.1.0` | `crates/plugin-host/wit-tick-batch/` | none | Optional batched per-tick player/world snapshot callback to collapse high-frequency per-player crossings into one WASM call per tick. |
 | `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
 | `beichenmc:damage@0.1.0` | `crates/plugin-host/wit-damage/` | none | Optional guest export for committed player damage. |
@@ -536,7 +537,7 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | `world-nbt.get-block-entities(%world: string, positions: list<block-pos>) -> list<option<list<u8>>>` | Read raw NBT bytes for block entities at `positions`. |
 | `world-nbt.get-section-block-entities(%world: string, sx: s32, sy: s32, sz: s32) -> list<tuple<block-pos, list<u8>>>` | Read all block entities in chunk section `(sx, sy, sz)` as raw NBT. |
 | `world-nbt.set-block-entities(%world: string, entries: list<tuple<block-pos, list<u8>>>) -> u32` | Write raw block-entity NBT entries into `%world`. |
-| `world-nbt.set-biomes(%world: string, entries: list<tuple<block-pos, string>>) -> u32` | Set biome registry IDs at the given block positions. |
+| `world-nbt.set-biomes(%world: string, entries: list<tuple<block-pos, string>>) -> u32` | Set biome registry IDs at the given 4x4x4 quart coordinates `(qx, qy, qz)`. |
 | `world-nbt.get-entity-nbt(%world: string, uuid: string) -> option<list<u8>>` | Serialize a live entity's NBT by UUID. |
 | `world-nbt.spawn-entity-nbt(%world: string, uuid: string, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, copy-from: option<string>, nbt: list<u8>) -> option<s32>` | Spawn an entity from raw NBT (optionally cloning state from `copy-from` UUID). |
 | `world-nbt.merge-entity-nbt(%world: string, uuid: string, has-move: bool, rel-flags: u8, x: f64, y: f64, z: f64, yaw: f32, pitch: f32, nbt: list<u8>) -> bool` | Merge raw NBT fields (and optional absolute/relative move) into an existing entity. |
@@ -546,6 +547,12 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | `world-nbt.tick-blocks(%world: string, positions: list<block-pos>) -> u32` | Trigger immediate block ticks at `positions`. |
 | `world-nbt.ack-block-changes(player: string, sequence: s32)` | Send a block-change sequence acknowledgment to `player`. |
 | `world-nbt.set-movement-bypass(player: string, bypass: bool)` | Temporarily enable or disable server movement validation for `player`. |
+
+#### `beichenmc:biome-blocks@0.1.0`
+
+| WIT function | Description |
+|---|---|
+| `biome-blocks.set-biome-blocks(%world: string, entries: list<tuple<block-pos, string>>) -> u32` | Paint biome registry IDs at exact 1x1x1 block coordinates `(x, y, z)` in `%world` (MC 26.4+), mark affected chunks dirty, and broadcast `ChunksBiomes` packets to tracking players. Requires `[world-nbt] allow = true`. |
 
 #### `beichenmc:damage@0.1.0`
 
@@ -720,6 +727,7 @@ Every record, enum, variant, flags, resource, and type alias across `beichenmc:p
 | `udp` | `datagram` | record | `peer`, `data` |
 | `world-nbt` | `block-pos` | record | `x`, `y`, `z` |
 | `world-nbt` | `entity-nbt-info` | record | `uuid`, `kind`, `x`, `y`, `z`, `nbt` |
+| `biome-blocks` | `block-pos` | record | `x`, `y`, `z` |
 | `block-physics` | `block-pos` | record | `x`, `y`, `z` |
 | `damage` | `receipt` | record | `victim`, `attacker`, `cause`, `direct-type`, `dealt`, `absorbed` |
 | `enchant` | `preview-offer` | record | `shelves`, `hint` |

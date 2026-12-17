@@ -165,6 +165,7 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-skin-mask"))
         .chain(wit_files("wit-udp"))
         .chain(wit_files("wit-world-nbt"))
+        .chain(wit_files("wit-biome-blocks"))
         .chain(wit_files("wit-block-physics"))
         .chain(wit_files("wit-damage"))
         .chain(wit_files("wit-enchant"))
@@ -437,6 +438,14 @@ fn world_nbt_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-world-nbt")),
         "3ada4fc53e4a62a3f10b290aefb1379bc763ab2815671a503fb60036142c9f50"
+    );
+}
+
+#[test]
+fn biome_blocks_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-biome-blocks")),
+        "0d4f74bc8d0ee2e2a890f0e4ad4920a4b547b69c0e96fa60bf475daac1309d28"
     );
 }
 

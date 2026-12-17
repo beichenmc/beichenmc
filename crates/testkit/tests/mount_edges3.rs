@@ -288,3 +288,565 @@ fn an_empty_boat_rises_on_the_column_too() {
         srv.server.entity_of(boat).expect("boat").feet_pos().y
     );
 }
+
+// ---------------------------------------------------------------------------
+// Live-playtest horse regressions (repair-wave-2-2)
+// ---------------------------------------------------------------------------
+
+use beichen_player::entity::living::{MobVariant, SLOT_SADDLE};
+use beichen_player::entity::store::ThrowableKind;
+use mc_data::math::Vec3;
+use mc_protocol::item::HashedStack;
+use mc_protocol::packets::play_clientbound_world as wp2;
+use mc_protocol::packets::play_serverbound as sb;
+
+fn horse_saddle(srv: &TestServer, eid: i32) -> ItemStack {
+    match &srv.server.entity_of(eid).expect("mob").data {
+        EntData::Mob(m) => m.living.equipment[SLOT_SADDLE].clone(),
+        _ => panic!("not a mob"),
+    }
+}
+
+fn horse_body(srv: &TestServer, eid: i32) -> ItemStack {
+    match &srv.server.entity_of(eid).expect("mob").data {
+        EntData::Mob(m) => m.living.equipment[SLOT_BODY].clone(),
+        _ => panic!("not a mob"),
+    }
+}
+
+/// Summon a tamed, saddled, NoAI horse and have the player mount it through
+/// the real `Interact` path. Returns the horse eid with the bot seated.
+fn mount_tamed_horse(srv: &mut TestServer, c: &mut FakeClient, x: f64, z: f64) -> i32 {
+    srv.tp(N, x - 1.0, 201.0, z);
+    c.sync(srv, 4);
+    let out = srv.cmd(&format!(
+        "summon minecraft:horse {x} 201.0 {z} {{NoAI:1b,Tame:1b,equipment:{{saddle:{{id:\"minecraft:saddle\",count:1}}}}}}"
+    ));
+    assert!(out.contains("Summoned"), "summon horse: {out}");
+    c.sync(srv, 2);
+    let horse = find(srv, "minecraft:horse");
+    c.interact_entity(srv, horse, 0);
+    assert_eq!(srv.player(N).vehicle, Some(horse), "player rides the tamed saddled horse");
+    c.sync(srv, 2);
+    horse
+}
+
+/// (1b) `AbstractHorse.isTamed()` gates the saddle equip (`Horse.mobInteract`):
+/// holding a saddle on an untamed horse rears (`makeMad`) instead of silently
+/// consuming the saddle onto an illegal untamed mount.
+#[test]
+fn untamed_horse_holding_saddle_rears_and_never_equips() {
+    let (mut srv, mut c) = boot();
+    srv.tp(N, 4.5, 201.0, 3.5);
+    c.sync(&mut srv, 4);
+    let out = srv.cmd("summon minecraft:horse 5.5 201.0 3.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon horse: {out}");
+    let horse = find(&srv, "minecraft:horse");
+    c.sync(&mut srv, 2);
+    srv.give(N, "saddle", 1);
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "saddle");
+
+    let events = c.entity_events.len();
+    c.interact_entity(&mut srv, horse, 0);
+
+    assert!(
+        horse_saddle(&srv, horse).is_empty(),
+        "an untamed horse must not accept the saddle from `ItemStack.interactLivingEntity`"
+    );
+    assert_eq!(srv.count_item(N, "saddle"), 1, "the refused saddle stays in the player's hand");
+    assert_eq!(srv.player(N).vehicle, None, "the untamed horse rears instead of mounting");
+    assert!(
+        c.entity_events[events..]
+            .iter()
+            .any(|&(e, id)| e == horse && id == mc_data::entity_event::TAMING_FAILED),
+        "makeMad entity event 6 fired, events: {:?}",
+        &c.entity_events[events..]
+    );
+
+    // Contrast: a TAME horse taking the same saddle equips it (the gate is the tame flag).
+    let out = srv.cmd("summon minecraft:horse 6.5 201.0 3.5 {NoAI:1b,Tame:1b}");
+    assert!(out.contains("Summoned"), "summon tamed horse: {out}");
+    c.sync(&mut srv, 2);
+    let tamed = srv.server.overworld().entities.iter()
+        .filter(|e| e.kind.type_name() == "minecraft:horse" && !e.removed)
+        .map(|e| e.eid)
+        .find(|&eid| eid != horse)
+        .expect("tamed horse");
+    c.interact_entity(&mut srv, tamed, 0);
+    assert_eq!(
+        horse_saddle(&srv, tamed).item.name(),
+        "minecraft:saddle",
+        "a tamed horse equips the offered saddle"
+    );
+    assert_eq!(srv.count_item(N, "saddle"), 0, "the equipped saddle left the hand");
+}
+
+/// (1a) `Entity.removePassenger`'s `boardingCooldown = 60` must never gate a
+/// player: a dismounted or bucked-off player may remount immediately.
+#[test]
+fn dismount_and_taming_eject_never_arm_player_boarding_cooldown() {
+    let (mut srv, mut c) = boot();
+    let horse = mount_tamed_horse(&mut srv, &mut c, 5.5, 0.5);
+    let pid = srv.eid(N);
+
+    // Dismount path (`Entity.stopRiding` -> removeVehicle).
+    beichen_server::gameplay::passengers::dismount(&mut srv.server, pid);
+    assert_eq!(srv.player(N).vehicle, None, "dismount drops the link");
+    assert_eq!(srv.player(N).boarding_cooldown, 0, "dismount leaves no 60-tick cooldown");
+    // Mount path (`Entity.canRide`: !shift && boardingCooldown <= 0) directly.
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, horse),
+        "a player may remount immediately after dismounting"
+    );
+    // Eject path (`Entity.ejectPassengers`).
+    beichen_server::gameplay::passengers::eject_passengers(&mut srv.server, horse);
+    assert_eq!(srv.player(N).vehicle, None, "eject drops the link");
+    assert_eq!(srv.player(N).boarding_cooldown, 0, "eject leaves no 60-tick cooldown");
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, horse),
+        "a player may remount immediately after being ejected"
+    );
+
+    // The real untamed bucking roll (`RunAroundLikeCrazyGoal`: temper 0 ->
+    // roll fails -> modifyTemper(5), eject, makeMad) leaves the player free to
+    // climb back on the next click.
+    let out = srv.cmd("summon minecraft:horse 7.5 201.0 0.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon untamed horse: {out}");
+    c.sync(&mut srv, 2);
+    let wild = srv.server.overworld().entities.iter()
+        .filter(|e| e.kind.type_name() == "minecraft:horse" && !e.removed)
+        .map(|e| e.eid)
+        .find(|&eid| eid != horse)
+        .expect("wild horse");
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, wild),
+        "an untamed horse can be mounted (the bucking roll then ejects)"
+    );
+    {
+        let e = srv.server.entity_of_mut(wild).expect("wild horse");
+        if let EntData::Mob(m) = &mut e.data {
+            if let MobVariant::Horse { temper, .. } = &mut m.variant {
+                *temper = 0;
+            }
+        }
+    }
+    for _ in 0..50 {
+        beichen_server::gameplay::mobs::horse::taming_step(&mut srv.server, wild);
+    }
+    assert_eq!(srv.player(N).vehicle, None, "the failed taming roll bucked the player off");
+    assert_eq!(srv.player(N).boarding_cooldown, 0, "the bucking eject leaves no cooldown");
+    assert!(
+        beichen_server::gameplay::passengers::mount(&mut srv.server, pid, wild),
+        "the player can climb straight back onto the bucking horse"
+    );
+
+    // And through the packet `Interact` path after settling a tick.
+    beichen_server::gameplay::passengers::dismount(&mut srv.server, pid);
+    c.sync(&mut srv, 4);
+    srv.tp(N, 6.5, 201.0, 0.5);
+    c.sync(&mut srv, 4);
+    c.interact_entity(&mut srv, wild, 0);
+    assert_eq!(srv.player(N).vehicle, Some(wild), "Interact remounts on the very next click");
+}
+
+/// (2) `Player.aiStep`'s pickup box is the vehicle union for a rider: items
+/// and stuck arrows on the ground beside/under the horse are taken.
+#[test]
+fn a_rider_picks_up_items_and_arrows_from_the_ground() {
+    let (mut srv, mut c) = boot();
+    let horse = mount_tamed_horse(&mut srv, &mut c, 5.5, 0.5);
+    let hpos = srv.server.entity_of(horse).expect("horse").feet_pos();
+    let pid = srv.eid(N);
+
+    // Item 1.55 blocks to the horse's +x side, on the ground: inside the
+    // vehicle union box (horse half-width 0.698 + 1.0 = 1.698) but outside the
+    // seated player's own box (0.3 + 1.0 = 1.3) and its inflated y range.
+    let ix = hpos.x + 1.55;
+    let out = srv.cmd(&format!(
+        "summon minecraft:item {ix} 201.0 {z} {{Item:{{id:\"minecraft:diamond\",count:3}},PickupDelay:0s}}",
+        z = hpos.z
+    ));
+    assert!(out.contains("Summoned"), "summon item: {out}");
+    srv.tick_n(4);
+    c.sync(&mut srv, 4);
+    assert_eq!(
+        srv.count_item(N, "diamond"),
+        3,
+        "the mounted rider picks up a ground item beside the horse"
+    );
+
+    // Stuck arrow at the same reach: inside horse+1, outside the player box.
+    let arrow_x = hpos.x + 1.65;
+    let out = srv.cmd(&format!(
+        "summon arrow {arrow_x} 206.0 {z}",
+        z = hpos.z
+    ));
+    assert!(out.contains("Summoned"), "summon arrow: {out}");
+    srv.tick_n(1);
+    let arrow = srv.server.overworld().entities.iter()
+        .find(|e| matches!(e.data, EntData::Arrow { .. }) && !e.removed)
+        .map(|e| e.eid)
+        .expect("arrow entity");
+    {
+        let e = srv.server.entity_of_mut(arrow).expect("arrow");
+        e.pos = Vec3::new(arrow_x, 201.25, hpos.z);
+        e.vel = Vec3::default();
+        if let EntData::Arrow { in_ground, in_ground_time, pickup, owner, life, .. } = &mut e.data {
+            *in_ground = true;
+            *in_ground_time = 7;
+            *pickup = 1;
+            *owner = Some(pid);
+            *life = 0;
+        }
+    }
+    srv.tick_n(4);
+    c.sync(&mut srv, 4);
+    assert_eq!(
+        srv.count_item(N, "arrow"),
+        1,
+        "the mounted rider picks up a stuck arrow beside the horse"
+    );
+    assert!(
+        srv.server.entity_of(arrow).is_none_or(|e| e.removed),
+        "the picked-up arrow entity is removed"
+    );
+}
+
+/// Mount-inventory wire slot of a player flat slot inside a 0-column horse
+/// menu: slots 0/1 are saddle/armor, player slots start at wire 2.
+fn mount_wire(flat: usize) -> i16 {
+    (2 + (flat - 9)) as i16
+}
+
+fn raw_click(c: &FakeClient, slot: i16) {
+    c.send(
+        sb::ContainerClick::ID,
+        &sb::ContainerClick {
+            container_id: c.open_id,
+            state_id: c.open_state_id,
+            slot_num: slot,
+            button_num: 0,
+            container_input: 0,
+            changed_slots: Vec::new(),
+            carried_item: HashedStack::Empty,
+        },
+    );
+}
+
+fn raw_move_vehicle(c: &FakeClient, target: Vec3) {
+    c.send(
+        sb::MoveVehicle::ID,
+        &sb::MoveVehicle {
+            position: target,
+            y_rot: c.y_rot,
+            x_rot: c.x_rot,
+            on_ground: true,
+        },
+    );
+}
+
+fn slot_has(srv: &TestServer, flat: usize, name: &str) -> bool {
+    srv.player(N).inventory.slots[flat]
+        .0
+        .as_ref()
+        .is_some_and(|s| s.item.name() == name)
+}
+
+/// (3)(e) A rider presses E (`OPEN_INVENTORY` -> MountScreenOpen), the menu
+/// carries 2 equipment + 36 player slots (wire 2..=37), and every player slot
+/// can be picked up/placed without snapping back — while stationary and while
+/// the horse is moving (including a `MoveVehicle` + click in the same tick).
+#[test]
+fn mount_inventory_rearranges_player_slots_while_riding() {
+    let (mut srv, mut c) = boot();
+    let horse = mount_tamed_horse(&mut srv, &mut c, 5.5, 0.5);
+    srv.give(N, "diamond", 3);
+    c.sync(&mut srv, 4);
+    let start_flat = srv.find_slot(N, "diamond").expect("diamond in player inventory");
+    assert!((9..45).contains(&start_flat), "player inventory flat {start_flat}");
+
+    // E on the tamed mount -> PlayerCommand(5) -> MountScreenOpen.
+    c.player_command(&mut srv, 5, 0);
+    c.until(&mut srv, "the mount screen opens", 50, |c| {
+        c.open_id != 0 && c.open_items.len() == 38
+    });
+    let (cid, cols, entity) = c.mount_open.expect("MountScreenOpen arrives");
+    assert_eq!(entity, horse, "MountScreenOpen names the ridden horse");
+    assert_eq!(cols, 0, "a plain horse has 0 inventory columns");
+    assert_eq!(cid, c.open_id, "MountScreenOpen container id is the active menu");
+    assert_eq!(c.open_items.len(), 38, "2 equipment slots + 36 player slots");
+    assert_eq!(
+        srv.player(N).open_menu.as_ref().map(|m| m.id),
+        Some(cid),
+        "the server holds the mount inventory menu"
+    );
+
+    // Walk the diamonds through every player slot 2..=37, picking up and
+    // placing through the real click path and confirming the server + client
+    // mirrors agree after each move.
+    let mut cur = start_flat;
+    for next in (9..45).filter(|&f| f != start_flat) {
+        assert!(slot_has(&srv, cur, "minecraft:diamond"), "stack starts at flat {cur}");
+        c.click_open(&mut srv, mount_wire(cur));
+        c.click_open(&mut srv, mount_wire(next));
+        c.sync(&mut srv, 1);
+        assert!(
+            slot_has(&srv, next, "minecraft:diamond"),
+            "wire {} (flat {next}) holds the moved diamonds",
+            mount_wire(next)
+        );
+        assert!(
+            srv.player(N).inventory.slots[cur].0.is_none(),
+            "flat {cur} is empty after the move"
+        );
+        assert_eq!(
+            srv.player(N).open_menu.as_ref().map(|m| m.id),
+            Some(cid),
+            "the mount menu stays open while rearranging player slots"
+        );
+        c.assert_inventory_synced(&srv);
+        cur = next;
+    }
+
+    // Same-tick `MoveVehicle` + click: the menu must stay valid and the click
+    // must land even while the horse moves between ticks.
+    let mut feet = srv.server.entity_of(horse).expect("horse").feet_pos();
+    for step in 0..4 {
+        let next_flat = if step % 2 == 0 { 9 + 17 } else { 9 + 26 };
+        let target = Vec3::new(feet.x + 0.5, feet.y, feet.z);
+        raw_move_vehicle(&c, target);
+        raw_click(&c, mount_wire(cur));
+        c.barrier(&mut srv);
+        feet = srv.server.entity_of(horse).expect("horse").feet_pos();
+        assert!(
+            (feet.x - target.x).abs() < 0.05,
+            "the horse accepted the gallop step at {target:?}, at {feet:?}"
+        );
+        assert_eq!(
+            srv.player(N).open_menu.as_ref().map(|m| m.id),
+            Some(cid),
+            "the mount menu survives a galloping tick"
+        );
+        let carried = srv
+            .player(N)
+            .open_menu
+            .as_ref()
+            .and_then(|m| m.carried.0.clone());
+        assert!(
+            carried.as_ref().is_some_and(|s| s.item.name() == "minecraft:diamond"),
+            "the same-tick click picked the diamonds up while galloping: {carried:?}"
+        );
+
+        // Place them into another player slot in the next same-tick batch.
+        let next_target = Vec3::new(feet.x + 0.5, feet.y, feet.z);
+        raw_move_vehicle(&c, next_target);
+        raw_click(&c, mount_wire(next_flat));
+        c.barrier(&mut srv);
+        // The raw send above skipped the fake client's local prediction: a real
+        // client placing its whole carried stack predicts an empty cursor.
+        c.carried = mc_protocol::item::Slot(None);
+        feet = srv.server.entity_of(horse).expect("horse").feet_pos();
+        assert!(
+            slot_has(&srv, next_flat, "minecraft:diamond"),
+            "the galloping place put the diamonds in flat {next_flat}"
+        );
+        cur = next_flat;
+    }
+    c.assert_inventory_synced(&srv);
+
+    // Opening the mount menu with E while already moving in the same tick.
+    c.close_menu(&mut srv);
+    c.barrier(&mut srv);
+    assert_eq!(srv.player(N).open_menu.as_ref().map(|m| m.id), None, "menu closed");
+    let target = Vec3::new(feet.x + 0.6, feet.y, feet.z);
+    raw_move_vehicle(&c, target);
+    c.send(sb::PlayerCommand::ID, &sb::PlayerCommand { id: 0, action: 5, data: 0 });
+    c.barrier(&mut srv);
+    c.until(&mut srv, "mount screen re-opens while moving", 50, |c| c.open_id != 0);
+    assert_eq!(
+        srv.player(N).open_menu.as_ref().map(|m| m.id),
+        Some(c.open_id),
+        "E opens the mount menu on a moving horse"
+    );
+}
+
+fn thrown_potions(srv: &TestServer) -> Vec<(i32, ThrowableKind, Option<i32>, Vec3)> {
+    srv.server
+        .overworld()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.data {
+            EntData::Throwable { kind, owner, .. }
+                if matches!(kind, ThrowableKind::ThrownPotion | ThrowableKind::LingeringPotion) =>
+            {
+                Some((e.eid, *kind, *owner, e.pos))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// (4)(d) A rider throws splash and lingering potions, stationary and while
+/// galloping (`MoveVehicle` + `UseItem` in the same tick), and right-clicking
+/// the horse with a potion in hand is a PASS that consumes nothing and leaves
+/// the mount/equipment untouched.
+#[test]
+fn throws_splash_and_lingering_potions_while_riding_and_galloping() {
+    let (mut srv, mut c) = boot();
+    let horse = mount_tamed_horse(&mut srv, &mut c, 5.5, 0.5);
+    let pid = srv.eid(N);
+    assert!(!srv.player(N).on_ground, "a rider is not standing on the ground");
+
+    srv.give(N, "splash_potion", 1);
+    srv.give(N, "lingering_potion", 1);
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "splash_potion");
+    c.sync(&mut srv, 2);
+
+    // (d) Right-click the horse while holding a splash potion: PASS.
+    c.interact_entity_from_here(&mut srv, horse, 0);
+    assert_eq!(srv.count_item(N, "splash_potion"), 1, "Interact on the mount does not consume the potion");
+    assert_eq!(srv.player(N).vehicle, Some(horse), "the player remains seated");
+    assert!(horse_body(&srv, horse).is_empty(), "no equipment change from the Interact");
+    assert!(thrown_potions(&srv).is_empty(), "Interact alone throws nothing");
+
+    // Stationary throw (splash).
+    c.y_rot = 0.0;
+    c.x_rot = -90.0;
+    c.use_item(&mut srv, 0);
+    assert_eq!(srv.count_item(N, "splash_potion"), 0, "the splash potion was consumed by the throw");
+    let potions = thrown_potions(&srv);
+    assert_eq!(potions.len(), 1, "one thrown potion entity spawned: {potions:?}");
+    assert_eq!(potions[0].1, ThrowableKind::ThrownPotion);
+    assert_eq!(potions[0].2, Some(pid), "the thrown potion carries the rider as owner");
+
+    // Hold the lingering potion for the galloping throw.
+    c.hold(&mut srv, "lingering_potion");
+    c.sync(&mut srv, 2);
+
+    // Same-tick gallop + throw: spawn uses the rider's NEW seat position,
+    // not last tick's seat. Look straight up so x/z barely move after spawn.
+    let feet = srv.server.entity_of(horse).expect("horse").feet_pos();
+    let target = Vec3::new(feet.x + 0.8, feet.y, feet.z);
+    raw_move_vehicle(&c, target);
+    c.send(
+        sb::UseItem::ID,
+        &sb::UseItem { hand: 0, sequence: 1, y_rot: 0.0, x_rot: -90.0 },
+    );
+    c.barrier(&mut srv);
+    let feet_after = srv.server.entity_of(horse).expect("horse").feet_pos();
+    assert!(
+        (feet_after.x - target.x).abs() < 0.05,
+        "the gallop step was accepted: {feet_after:?} vs {target:?}"
+    );
+    assert_eq!(
+        srv.count_item(N, "lingering_potion"),
+        0,
+        "the lingering potion was consumed by the same-tick galloping throw"
+    );
+    let potions = thrown_potions(&srv);
+    let lingering = potions
+        .iter()
+        .find(|p| p.1 == ThrowableKind::LingeringPotion)
+        .expect("a thrown lingering potion entity spawned");
+    assert_eq!(lingering.2, Some(pid), "the lingering potion carries the rider as owner");
+    assert!(
+        (lingering.3.x - feet_after.x).abs() < 0.2,
+        "the potion spawned at the rider's current seat x ({}) not a lagging one ({})",
+        lingering.3.x,
+        feet_after.x
+    );
+    assert!(
+        (lingering.3.z - feet_after.z).abs() < 0.2,
+        "the potion spawned at the rider's current seat z ({}) not a lagging one ({})",
+        lingering.3.z,
+        feet_after.z
+    );
+    assert!(
+        lingering.3.y > feet_after.y + 2.5,
+        "the potion spawns at the rider's eye height ({} vs feet {})",
+        lingering.3.y,
+        feet_after.y
+    );
+
+    // (d) Right-click the horse with the remaining lingering potion in hand.
+    srv.give(N, "lingering_potion", 1);
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "lingering_potion");
+    c.sync(&mut srv, 2);
+    let before = thrown_potions(&srv)
+        .iter()
+        .filter(|p| p.1 == ThrowableKind::LingeringPotion)
+        .count();
+    c.interact_entity_from_here(&mut srv, horse, 0);
+    assert_eq!(srv.count_item(N, "lingering_potion"), 1, "Interact does not consume the lingering potion");
+    assert_eq!(
+        thrown_potions(&srv)
+            .iter()
+            .filter(|p| p.1 == ThrowableKind::LingeringPotion)
+            .count(),
+        before,
+        "Interact spawns no potion"
+    );
+    assert_eq!(srv.player(N).vehicle, Some(horse), "the rider is still on the horse");
+}
+
+/// (1c) `AbstractHorse.DATA_ID_FLAGS` (metadata index 18, bit 0x02 = tamed) is
+/// in the spawn metadata and pushed when `tameWithName` tames a wild horse.
+#[test]
+fn horse_tamed_flag_reaches_the_client_at_spawn_and_on_taming() {
+    let (mut srv, mut c) = boot();
+    srv.tp(N, 4.5, 201.0, 3.5);
+    c.sync(&mut srv, 4);
+    let out = srv.cmd("summon minecraft:horse 5.5 201.0 3.5 {NoAI:1b,Tame:1b}");
+    assert!(out.contains("Summoned"), "summon tamed horse: {out}");
+    let tamed = find(&srv, "minecraft:horse");
+    c.sync(&mut srv, 4);
+    let saw_tamed_flag = |c: &FakeClient, eid: i32| {
+        c.all::<wp2::SetEntityData>().into_iter().any(|m| {
+            m.id == eid
+                && m.items.iter().any(|it| {
+                    matches!((it.index, &it.value), (18, mc_protocol::metadata::EntityDataValue::Byte(b)) if b & 0x02 != 0)
+                })
+        })
+    };
+    assert!(
+        saw_tamed_flag(&c, tamed),
+        "the Tame:1b spawn metadata carries DATA_ID_FLAGS bit 0x02"
+    );
+    c.assert_entity_metadata_layout(tamed);
+
+    // Wild horse: tame it through the real `tameWithName` call in the
+    // RunAroundLikeCrazy roll (temper 100 guarantees `nextInt(100) < temper`).
+    let out = srv.cmd("summon minecraft:horse 7.5 201.0 3.5 {NoAI:1b}");
+    assert!(out.contains("Summoned"), "summon wild horse: {out}");
+    c.sync(&mut srv, 2);
+    let wild = srv.server.overworld().entities.iter()
+        .filter(|e| e.kind.type_name() == "minecraft:horse" && !e.removed)
+        .map(|e| e.eid)
+        .find(|&eid| eid != tamed)
+        .expect("wild horse");
+    let pid = srv.eid(N);
+    assert!(beichen_server::gameplay::passengers::mount(&mut srv.server, pid, wild));
+    {
+        let e = srv.server.entity_of_mut(wild).expect("wild horse");
+        if let EntData::Mob(m) = &mut e.data {
+            if let MobVariant::Horse { temper, .. } = &mut m.variant {
+                *temper = 100;
+            }
+        }
+    }
+    for _ in 0..50 {
+        beichen_server::gameplay::mobs::horse::taming_step(&mut srv.server, wild);
+    }
+    assert!(
+        beichen_server::gameplay::mobs::horse::is_tamed(&srv.server, wild),
+        "temper 100 makes the taming roll succeed"
+    );
+    c.sync(&mut srv, 4);
+    assert!(
+        saw_tamed_flag(&c, wild),
+        "tameWithName pushes DATA_ID_FLAGS bit 0x02 to the client"
+    );
+}

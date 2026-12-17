@@ -207,8 +207,9 @@ pub fn portal_tick(server: &mut beichen_state::ServerState, eid: i32) {
     let time_before = process.time;
     // While the delay runs, start the destination's non-generating loads, every 4 ticks, for a trip the mode would
     // allow: a mode that listens to portals may veto it (`GameMode::on_portal` has side effects, so it cannot be
-    // asked early), so it is only trusted once it has allowed a trip. Neither the firing tick nor a deferred
-    // retry (`time_before >= transition_time`) prefetches.
+    // asked early), so it is only trusted once it has allowed a trip. Modes like UHC mute `EventKind::Portal`
+    // whenever no portal-veto scenario is active so first-trip prefetch runs immediately. Neither the firing tick
+    // nor a deferred retry (`time_before >= transition_time`) prefetches.
     if process.kind == PortalKind::Nether
         && time_before < transition_time
         && time_before % 4 == 0
@@ -853,22 +854,35 @@ fn nether_destination_step(server: &mut beichen_state::ServerState, actor: &Port
     };
     let missing: Vec<ChunkPos> = {
         let l = &server.level(to);
-        needed.into_iter().filter(|cp| l.world.chunk(*cp).is_none()).collect()
+        needed.iter().copied().filter(|cp| l.world.chunk(*cp).is_none()).collect()
     };
     if prefetch_only {
         // During the delay only STORED chunks around an existing exit portal are loaded, without generating or
-        // promoting anything: the trip may still be cancelled, and vanilla loads nothing before it completes. The
-        // chunks of a portal that has to be created are requested by the real attempt.
+        // promoting anything: the trip may still be cancelled, so these reads must warm existing data only and
+        // never materialize terrain early. The chunks of a portal that has to be created are requested by the
+        // real attempt. Keep the whole residency square held while the stored reads land so the first chunks
+        // cannot age out behind the last one.
         if found.is_some() {
+            let world = &mut server.level_mut(to).world;
             for cp in missing {
-                server.level_mut(to).world.request_stored_load(cp);
+                world.request_stored_load(cp);
+            }
+            for cp in &needed {
+                world.hold_unviewed(*cp);
             }
         }
         return Destination::Deferred;
     }
     if !missing.is_empty() {
+        let world = &mut server.level_mut(to).world;
         for cp in missing {
-            server.level_mut(to).world.request_load(cp);
+            world.request_load(cp);
+        }
+        // This deferred pass runs again on the next tick. Hold every chunk of the square — including the
+        // ones already resident — or an early load can pass the 200-tick unviewed eviction while a slow
+        // generation of the last chunks is still in flight, making the residency gate impossible to finish.
+        for cp in &needed {
+            world.hold_unviewed(*cp);
         }
         // Defer: the process re-fires next tick (see `portal_tick`).
         return Destination::Deferred;
@@ -1201,11 +1215,20 @@ pub fn set_as_inside_portal(
 pub fn portal_cell_shape(state: BlockState, pos: BlockPos) -> Option<(PortalKind, Aabb)> {
     let (x, y, z) = (pos.x, pos.y, pos.z);
     match state.block().name() {
-        // Each Nether portal state has one outline box. It spans the full
-        // cell along the frame axis, so adjacent cells meet without gaps.
+        // `NetherPortalBlock` does not override `getEntityInsideCollisionShape`:
+        // the default is the full block shape (`BlockBehaviour`), not the thin
+        // outline `getShape` returns. Using the outline here loses contacts at
+        // the portal cell's edges/corners and leaves the process unarmed.
         "minecraft:nether_portal" => Some((
             PortalKind::Nether,
-            state.outline_shape()[0].moved(x as f64, y as f64, z as f64),
+            Aabb::new(
+                x as f64,
+                y as f64,
+                z as f64,
+                x as f64 + 1.0,
+                y as f64 + 1.0,
+                z as f64 + 1.0,
+            ),
         )),
         // `EndPortalBlock.SHAPE = Block.column(16, 6, 12)`
         // (`EndPortalBlock`): full XZ, y 6/16..12/16.

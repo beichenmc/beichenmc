@@ -155,11 +155,94 @@ pub fn crafted_by(ctx: &mut MenuCtx, menu: &Menu, index: usize, stack: &mut Item
 /// `AbstractContainerMenu.isValidSlotIndex` + dispatch into `do_click`.
 /// Returns the number of state-id bumps the click produced (informational).
 pub fn clicked(ctx: &mut MenuCtx, menu: &mut Menu, slot_index: i16, button: i8, input: i32) {
+    let pre_positions = bundle_positions(menu, ctx.inv);
+    let pre_selected = ctx.inv.bundle_selected.clone();
     do_click(ctx, menu, slot_index as i32, button as i32, input);
+    migrate_bundle_selections(ctx.inv, menu, &pre_positions, &pre_selected);
+    // A deselection preserved in `bundle_pending` only bridges the deselect
+    // packet into the very next click (the extraction gesture); whatever this
+    // click was, the bridge is spent now.
+    if !ctx.inv.bundle_pending.is_empty() {
+        ctx.inv.bundle_pending.clear();
+    }
     // `CrafterSlot.setChanged` → `CrafterMenu.slotsChanged`: the result is a pure function of the grid, so
     // re-deriving it after every click matches every grid write.
     if matches!(menu.kind, crate::MenuKind::Crafter { .. }) {
         menus::slots_changed(ctx, menu);
+    }
+}
+
+/// Every bundle's current location — flat inventory slots plus the cursor —
+/// keyed the way [`Inventory::bundle_selected`] is. Snapshotted before and
+/// after a click so a moved bundle's selection follows it.
+fn bundle_positions(menu: &Menu, inv: &Inventory) -> rustc_hash::FxHashMap<usize, ItemStack> {
+    let mut out = rustc_hash::FxHashMap::default();
+    for (flat, slot) in inv.slots.iter().enumerate() {
+        if let Some(stack) = slot.0.as_ref().filter(|s| crate::bundle::contents_of(s).is_some()) {
+            out.insert(flat, stack.clone());
+        }
+    }
+    if let Some(carried) = menu.carried.0.as_ref().filter(|s| crate::bundle::contents_of(s).is_some()) {
+        out.insert(CARRIED_KEY, carried.clone());
+    }
+    out
+}
+
+/// Selection bookkeeping after a click, keeping the per-slot model of
+/// [`Inventory::bundle_selected`] consistent with the bundle moves the click
+/// performed. Vanilla keeps the selected index inside the stack's own server
+/// object, so a pickup, place, swap, hotbar-swap or quick-move carries it
+/// along; the port's flat-slot keys must follow the stack instead. Entries
+/// the click itself wrote through `bundle_store` (insert/extract) are left
+/// alone — they already name the slot the click operated on. A bundle that
+/// vanishes (thrown, moved into a menu-local slot, merged away) or whose twin
+/// cannot be told apart loses its entry, as does an entry whose slot held no
+/// bundle even before the click.
+fn migrate_bundle_selections(
+    inv: &mut Inventory,
+    menu: &Menu,
+    pre_positions: &rustc_hash::FxHashMap<usize, ItemStack>,
+    pre_selected: &rustc_hash::FxHashMap<usize, i32>,
+) {
+    if inv.bundle_selected.is_empty() {
+        return;
+    }
+    let post_positions = bundle_positions(menu, inv);
+    let keys: Vec<usize> = inv.bundle_selected.keys().copied().collect();
+    let mut migrations: Vec<(usize, usize, i32)> = Vec::new();
+    let mut stale: Vec<usize> = Vec::new();
+    for key in keys {
+        let sel = inv.bundle_selected[&key];
+        if pre_selected.get(&key) != Some(&sel) {
+            // Written or cleared by the click itself: authoritative already.
+            continue;
+        }
+        let Some(pre_stack) = pre_positions.get(&key) else {
+            stale.push(key);
+            continue;
+        };
+        if post_positions.get(&key).is_some_and(|post| crate::stacks_match(post, pre_stack)) {
+            continue; // The bundle never left the slot.
+        }
+        let mut found = post_positions
+            .iter()
+            .filter(|(_, stack)| crate::stacks_match(stack, pre_stack))
+            .map(|(k, _)| *k);
+        match (found.next(), found.next()) {
+            (Some(target), None) => migrations.push((key, target, sel)),
+            // Gone — or two identical twins moved and there is no telling
+            // which one carried the selection.
+            _ => stale.push(key),
+        }
+    }
+    for key in stale {
+        inv.bundle_selected.remove(&key);
+    }
+    for (from, _, _) in &migrations {
+        inv.bundle_selected.remove(from);
+    }
+    for (_, to, sel) in migrations {
+        inv.bundle_selected.insert(to, sel);
     }
 }
 
@@ -560,11 +643,16 @@ fn try_item_click_behaviour_override(
 
 /// The mutable contents of the stack at `key` (a menu slot or the cursor),
 /// seeded with its remembered selected index (`BundleContents.Mutable(contents)`
-/// copies `selectedItem`).
+/// copies `selectedItem`). A deselect bridged into this click by
+/// [`Inventory::bundle_pending`] counts as the live selection: the client
+/// sends it immediately before the extraction click, and without it the
+/// extraction would always take the first entry.
 fn bundle_mutable(inv: &Inventory, key: Option<usize>, stack: &ItemStack) -> crate::bundle::Mutable {
     let initial = crate::bundle::contents_of(stack).unwrap_or_default();
     let mut m = crate::bundle::Mutable::new(&initial);
-    if let Some(sel) = key.and_then(|k| inv.bundle_selected.get(&k).copied()) {
+    if let Some(sel) = key.and_then(|k| {
+        inv.bundle_selected.get(&k).copied().or_else(|| inv.bundle_pending.get(&k).copied())
+    }) {
         m.selected_item = sel;
     }
     m
@@ -572,7 +660,8 @@ fn bundle_mutable(inv: &Inventory, key: Option<usize>, stack: &ItemStack) -> cra
 
 /// Write the mutable contents back onto the stack at `key` and remember its
 /// selected index (`stack.set(DataComponents.BUNDLE_CONTENTS, contents
-/// .toImmutable())`).
+/// .toImmutable())`). The pending bridge entry dies here too: an extraction
+/// consumed it, anything else never needed it.
 fn bundle_store(inv: &mut Inventory, key: Option<usize>, contents: &crate::bundle::Mutable, stack: &mut ItemStack) {
     crate::bundle::set_contents(stack, &contents.to_immutable());
     if let Some(key) = key {
@@ -581,6 +670,7 @@ fn bundle_store(inv: &mut Inventory, key: Option<usize>, contents: &crate::bundl
         } else {
             inv.bundle_selected.insert(key, contents.selected_item);
         }
+        inv.bundle_pending.remove(&key);
     }
 }
 
@@ -1052,6 +1142,192 @@ mod bundle_click_tests {
             crate::bundle::contents_of(&ctx.inv.slots[9].0.clone().expect("bundle")).expect("contents");
         assert!(left.is_empty(), "the entry left the bundle, got {left:?}");
         assert_eq!(ctx.bundle_sounds, vec![crate::bundle::Sound::RemoveOne]);
+    }
+
+    /// A bundle with the three entries `[stone×8, dirt×4, sand×2]` — extraction
+    /// index 1 is the dirt, index 0 the stone.
+    fn three_entry_bundle() -> ItemStack {
+        let mut bundle = stack("minecraft:bundle", 1);
+        crate::bundle::set_contents(
+            &mut bundle,
+            &[
+                crate::bundle::stack_to_template(&stack("minecraft:stone", 8)),
+                crate::bundle::stack_to_template(&stack("minecraft:dirt", 4)),
+                crate::bundle::stack_to_template(&stack("minecraft:sand", 2)),
+            ],
+        );
+        bundle
+    }
+
+    fn make_ctx<'a>(inv: &'a mut Inventory, world: &'a World) -> MenuCtx<'a> {
+        MenuCtx {
+            inv,
+            world,
+            maps: None,
+            creative: false,
+            enchantments: mc_rules::enchant::registry(),
+            spectator: false,
+            xp_level: 0,
+            xp_drain: 0,
+            xp_award: 0,
+            drops: Vec::new(),
+            equipment_dirty: false,
+            crafted: Vec::new(),
+            crafted_items: Vec::new(),
+            potions_taken: Vec::new(),
+            bundle_sounds: Vec::new(),
+        }
+    }
+
+    fn temp_world(tag: &str) -> World {
+        let dir = std::env::temp_dir().join(format!("beichen-bundle-{tag}-{}", std::process::id()));
+        World::open(dir, None).expect("world")
+    }
+
+    /// The extraction gesture's packet order: the scrolled-to index survives
+    /// the deselect bridge (`bundle_selected` → `bundle_pending` on the `-1`)
+    /// so the secondary click ejects entry 1 (dirt), not the first one.
+    #[test]
+    fn deselect_bridge_extracts_the_scrolled_entry() {
+        let world = temp_world("bridge");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        // The scroll selected index 1, then the `-1` of the gesture moved it
+        // into the pending bridge (handle_select_bundle_item).
+        inv.bundle_pending.insert(9, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 1, input::PICKUP);
+        }
+        let carried = menu.carried.0.clone().expect("extracted entry on the cursor");
+        assert_eq!(carried.item.name(), "minecraft:dirt", "the scrolled-to entry is extracted, not the first");
+        assert_eq!(carried.count, 4);
+        let left = crate::bundle::contents_of(&inv.slots[9].0.clone().expect("bundle")).expect("contents");
+        assert_eq!(left.len(), 2);
+        assert!(inv.bundle_selected.get(&9).is_none(), "extraction clears the selection");
+        assert!(inv.bundle_pending.is_empty(), "the bridge is spent");
+    }
+
+    /// Same extraction with the selection still live (no deselect arrived):
+    /// the scrolled-to index wins over the first entry as well.
+    #[test]
+    fn live_selection_extracts_the_scrolled_entry() {
+        let world = temp_world("live");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        inv.bundle_selected.insert(9, 2);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 1, input::PICKUP);
+        }
+        let carried = menu.carried.0.clone().expect("extracted entry on the cursor");
+        assert_eq!(carried.item.name(), "minecraft:sand", "index 2 leaves the bundle");
+        assert_eq!(carried.count, 2);
+    }
+
+    /// The pending bridge is spent after one click even when that click never
+    /// touched the bundle: a later extraction must not resurrect a stale index.
+    #[test]
+    fn pending_bridge_dies_after_one_unrelated_click() {
+        let world = temp_world("spent");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        inv.slots[20] = to_slot(stack("minecraft:cobblestone", 3));
+        inv.bundle_pending.insert(9, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            // An ordinary pickup on an unrelated slot.
+            clicked(&mut ctx, &mut menu, 20, 0, input::PICKUP);
+        }
+        assert!(inv.bundle_pending.is_empty(), "the bridge survives no further than the next click");
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            // Put the picked-up cobblestone back so the cursor is empty again.
+            clicked(&mut ctx, &mut menu, 20, 0, input::PICKUP);
+        }
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 1, input::PICKUP);
+        }
+        let carried = menu.carried.0.clone().expect("extracted entry on the cursor");
+        assert_eq!(carried.item.name(), "minecraft:stone", "with no selection the first entry is extracted");
+    }
+
+    /// A primary-click pickup deselects the bundle first
+    /// (`overrideOtherStackedOnMe` PRIMARY with an empty cursor:
+    /// `toggleSelectedItem(self, -1)`), so nothing migrates onto the cursor.
+    /// Scrolling while the bundle is carried then keys the selection to the
+    /// cursor, and placing the bundle into a slot moves that key along.
+    #[test]
+    fn pickup_and_place_migrate_the_selection_with_the_bundle() {
+        let world = temp_world("pickup");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        inv.bundle_selected.insert(9, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 0, input::PICKUP);
+        }
+        assert!(menu.carried.0.is_some(), "the bundle is on the cursor");
+        assert!(inv.slots[9].0.is_none());
+        assert_eq!(inv.bundle_selected.get(&9), None, "the source key is gone");
+        assert_eq!(
+            inv.bundle_selected.get(&CARRIED_KEY),
+            None,
+            "a primary-click pickup deselects the bundle, nothing migrates"
+        );
+        // The user scrolls while the bundle is carried
+        // (`ServerboundSelectBundleItem` for the cursor), then places it.
+        inv.bundle_selected.insert(CARRIED_KEY, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 20, 0, input::PICKUP);
+        }
+        assert!(menu.carried.0.is_none(), "the bundle was placed");
+        assert!(inv.slots[20].0.is_some());
+        assert_eq!(inv.bundle_selected.get(&CARRIED_KEY), None);
+        assert_eq!(inv.bundle_selected.get(&20).copied(), Some(1), "the selection followed the bundle into the slot");
+    }
+
+    /// A hotbar swap (SWAP input) exchanges the two slots' stacks; the
+    /// selection moves to the hotbar slot with its bundle.
+    #[test]
+    fn hotbar_swap_migrates_the_bundle_selection() {
+        let world = temp_world("swap");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        inv.bundle_selected.insert(9, 2);
+        // Hotbar button 0 = flat 36, empty: the bundle moves there.
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 0, input::SWAP);
+        }
+        assert!(inv.slots[9].0.is_none(), "the main slot emptied into the hotbar");
+        assert!(inv.slots[36].0.is_some(), "the bundle landed in hotbar slot 0");
+        assert_eq!(inv.bundle_selected.get(&9), None);
+        assert_eq!(inv.bundle_selected.get(&36).copied(), Some(2), "the selection migrated to the hotbar slot");
+    }
+
+    /// A bundle leaving the inventory-backed slots entirely (thrown out of
+    /// the window) drops its selection instead of leaving a stale key behind.
+    #[test]
+    fn throwing_the_bundle_drops_its_selection() {
+        let world = temp_world("throw");
+        let mut inv = Inventory::default();
+        let mut menu = Menu::inventory();
+        inv.slots[9] = to_slot(three_entry_bundle());
+        inv.bundle_selected.insert(9, 1);
+        {
+            let mut ctx = make_ctx(&mut inv, &world);
+            clicked(&mut ctx, &mut menu, 9, 0, input::THROW);
+        }
+        assert!(inv.slots[9].0.is_none(), "the bundle was thrown");
+        assert!(inv.bundle_selected.get(&9).is_none(), "no stale selection key survives the throw");
     }
 }
 
