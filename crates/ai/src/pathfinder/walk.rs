@@ -30,6 +30,8 @@ pub struct WalkNodeEvaluator {
     /// `FlyNodeEvaluator` mode: `getPathType` is `FlyNodeEvaluator.getPathType` (`fly.rs`), which vanilla's
     /// `getPathTypeOfMob` reaches through the virtual `getPathType` call.
     pub flying: bool,
+    /// True when the prepared mob can stand on lava (`Strider.canStandOnFluid`).
+    can_stand_on_fluid: bool,
 }
 
 impl WalkNodeEvaluator {
@@ -40,16 +42,19 @@ impl WalkNodeEvaluator {
             state_cache: PathTypeCache::new(),
             amphibious: false,
             flying: false,
+            can_stand_on_fluid: false,
         }
     }
 
     pub fn prepare(&mut self, mob: &PathMob) {
         self.base.prepare(mob);
+        self.can_stand_on_fluid = mob.can_stand_on_fluid;
         self.path_types_by_pos.clear();
         self.state_cache.clear();
     }
 
     pub fn done(&mut self) {
+        self.can_stand_on_fluid = false;
         self.path_types_by_pos.clear();
         self.base.done();
     }
@@ -273,9 +278,14 @@ impl WalkNodeEvaluator {
     }
 
     /// `WalkNodeEvaluator.getFloorLevel(BlockPos)` — `WalkNodeEvaluator`: for a mob that can float or is
-    /// amphibious, water at `pos` reads as the surface (`pos.y + 0.5`); otherwise the block below's top.
+    /// amphibious, water at `pos` reads as the surface (`pos.y + 0.5`); for a mob that stands on lava
+    /// (`Strider.canStandOnFluid`), lava at `pos` reads as its half-block surface (`pos.y + 0.5`);
+    /// otherwise the block below's top.
     pub fn floor_level(&self, world: &dyn MobWorld, pos: BlockPos) -> f64 {
-        if (self.base.can_float || self.amphibious) && world::is_water_state(world.block_state(pos)) {
+        let state = world.block_state(pos);
+        if (self.base.can_float || self.amphibious) && world::is_water_state(state) {
+            pos.y as f64 + 0.5
+        } else if self.can_stand_on_fluid && world::is_lava_fluid(state.physics().fluid_type) {
             pos.y as f64 + 0.5
         } else {
             get_floor_level(world, pos)

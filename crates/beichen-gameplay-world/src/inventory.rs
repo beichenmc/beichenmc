@@ -1701,8 +1701,11 @@ pub fn handle_container_close(server: &mut beichen_state::ServerState, player_id
 /// the client already had — the `extra (ours only): set_slot` row packet_diff
 /// `chest` reported after every other divergence was fixed.
 ///
-/// `remoteCarried` has no `container`/`containerSlot` to match, and vanilla's
-/// loop only copies the SLOTS, so the carried remote is left alone.
+/// The client has a single cursor shared across screens: while `menu` was open,
+/// `menu.remote_carried` tracked what the client believes sits on the cursor.
+/// Carrying it back onto `p.inventory.remote_carried` lets the closing
+/// `broadcast_inventory` emit `SetCursorItem(Empty)` whenever a carried stack
+/// was cleared on close, while staying silent when the cursor was already empty.
 fn transfer_state_to_inventory(p: &mut beichen_player::Player, menu: &Menu) {
     for (i, desc) in menu.slots.iter().enumerate() {
         if let beichen_menu::Backing::Inv(flat) = desc.backing {
@@ -1711,6 +1714,7 @@ fn transfer_state_to_inventory(p: &mut beichen_player::Player, menu: &Menu) {
             }
         }
     }
+    p.inventory.remote_carried = menu.remote_carried.clone();
 }
 
 /// `Player.getInventory().placeItemBackInInventory(stack)` — add to the

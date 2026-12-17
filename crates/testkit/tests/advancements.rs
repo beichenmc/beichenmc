@@ -187,3 +187,37 @@ fn a_vanished_players_advancement_announces_only_to_the_player() {
     advancements::award(&mut srv.server, eid, "minecraft:story/upgrade_tools", "stone_pickaxe");
     observer.until(&mut srv, "public announcement after unvanish", 200, sees_announcement);
 }
+
+/// Completing an advancement with an XP reward (e.g. `minecraft:nether/explore_nether`,
+/// "Hot Tourist Destinations", 500 XP) must immediately transmit `SetExperience` to the client.
+#[test]
+fn advancement_experience_reward_sends_set_experience_packet() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let (mut srv, mut c, _log) = boot();
+    let eid = srv.eid(N);
+    c.sync(&mut srv, 4);
+    c.clear_journal();
+
+    for biome in [
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:crimson_forest",
+        "minecraft:warped_forest",
+        "minecraft:basalt_deltas",
+    ] {
+        advancements::award(&mut srv.server, eid, "minecraft:nether/explore_nether", biome);
+    }
+    c.sync(&mut srv, 4);
+
+    assert_eq!(srv.player(N).xp_total, 500, "Hot Tourist Destinations grants 500 XP");
+    assert!(!srv.player(N).xp_dirty, "xp_dirty cleared after sync_xp");
+    let xp_pkts: Vec<_> = c.all::<wp::SetExperience>();
+    assert_eq!(
+        xp_pkts.len(),
+        1,
+        "client must receive exactly one SetExperience packet (got {xp_pkts:?})"
+    );
+    assert_eq!(xp_pkts[0].total, 500);
+    assert!(xp_pkts[0].level > 0);
+}

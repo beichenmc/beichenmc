@@ -425,3 +425,66 @@ fn a_vanilla_menu_opened_over_a_container_zero_cursor_does_not_void_it() {
     assert_eq!(server_count(&srv), 64, "the stack survives the click and the close");
     assert_eq!(c.inv_count("diamond"), 64, "the client sees it too");
 }
+
+/// Closing an open container while holding an item on the cursor must explicitly clear the
+/// client's cursor via `SetCursorItem(Empty)` (via `menu.remote_carried` handoff), while
+/// closing with an already-empty cursor emits no spurious `SetCursorItem`.
+#[test]
+fn closing_open_menu_while_carrying_item_sends_empty_cursor_item() {
+    let (mut srv, mut c) = boot_chest();
+    srv.cmd(&format!("clear {N}"));
+    srv.give(N, "shield", 1);
+    c.sync(&mut srv, 4);
+
+    // Open chest and pick up the shield from player inventory inside the chest menu.
+    c.place_at_from_here(&mut srv, CHEST, 1, Vec3 { x: 0.5, y: 0.0, z: 0.5 });
+    c.sync(&mut srv, 4);
+    assert!(c.open_id != 0, "chest opened");
+
+    let shield_flat = srv
+        .player(N)
+        .inventory
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| s.0.as_ref().filter(|st| st.item.name() == "minecraft:shield").map(|_| i))
+        .expect("shield in player inventory");
+    let menu_slot = srv
+        .player(N)
+        .open_menu
+        .as_ref()
+        .expect("open menu")
+        .slots
+        .iter()
+        .enumerate()
+        .find_map(|(i, d)| matches!(d.backing, beichen_menu::Backing::Inv(f) if f == shield_flat).then_some(i as i16))
+        .expect("shield slot mapped in open menu");
+
+    c.click_open(&mut srv, menu_slot);
+    c.sync(&mut srv, 2);
+    assert_eq!(c.carried_name(), Some("minecraft:shield"), "shield sits on cursor inside chest");
+
+    // Close chest while still holding shield on cursor -> client must receive SetCursorItem(Empty).
+    c.clear_journal();
+    c.close_menu(&mut srv);
+    c.sync(&mut srv, 4);
+    let cursor_pkts: Vec<_> = c.all::<wp::SetCursorItem>();
+    assert!(
+        cursor_pkts.iter().any(|p| p.contents.0.is_none()),
+        "closing open menu while carrying an item must send SetCursorItem(Empty), got {cursor_pkts:?}"
+    );
+    assert_eq!(c.carried_name(), None, "client cursor is cleared");
+    assert_eq!(c.inv_count("shield"), 1, "shield returned to player inventory");
+
+    // Reopen and close with an empty cursor -> no spurious SetCursorItem packet.
+    c.place_at_from_here(&mut srv, CHEST, 1, Vec3 { x: 0.5, y: 0.0, z: 0.5 });
+    c.sync(&mut srv, 4);
+    c.clear_journal();
+    c.close_menu(&mut srv);
+    c.sync(&mut srv, 4);
+    let empty_close_pkts: Vec<_> = c.all::<wp::SetCursorItem>();
+    assert!(
+        empty_close_pkts.is_empty(),
+        "closing an open menu with an empty cursor must not emit spurious SetCursorItem, got {empty_close_pkts:?}"
+    );
+}

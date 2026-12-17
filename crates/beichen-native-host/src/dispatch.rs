@@ -1089,7 +1089,7 @@ fn dispatch_json(
                 if let Some(pr) = progress {
                     p.xp_progress = pr.clamp(0.0, 1.0);
                 }
-                p.xp_dirty = true;
+                p.sync_xp();
             }
             HostResponse::Ok
         }

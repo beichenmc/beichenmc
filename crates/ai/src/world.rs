@@ -1643,6 +1643,9 @@ pub trait MobWorld: BlockGetter {
             }
             _ => {}
         }
+        if mob.can_stand_on_fluid && is_lava_fluid(self.block_state(pos).physics().fluid_type) {
+            return true;
+        }
         self.block_state(BlockPos::new(pos.x, pos.y - 1, pos.z))
             .physics()
             .solid_render

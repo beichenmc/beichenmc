@@ -275,3 +275,66 @@ fn an_occupied_bed_with_no_sleeper_overlays_occupied() {
     assert_eq!(srv.player(N).sleeping_pos, None, "no sleep starts in an occupied bed");
 }
 
+/// Sleeping and waking a villager pushes `DATA_POSE` (`SLEEPING` -> `STANDING`) and
+/// `DATA_SLEEPING_POS_ID` (`Some(bed)` -> `None`) so tracking clients never keep a woken
+/// villager lying flat on the ground.
+#[test]
+fn villager_sleep_and_wake_pushes_pose_and_sleeping_pos_metadata() {
+    use mc_protocol::metadata::EntityDataValue;
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 4);
+    srv.cmd("setblock 3 201 0 minecraft:red_bed[part=head,facing=south]");
+    srv.cmd("setblock 3 201 -1 minecraft:red_bed[part=foot,facing=south]");
+    srv.cmd("summon minecraft:villager 2 201 0 {VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:none\",level:1}}");
+    srv.cmd("time set 6000");
+    srv.tick_n(40);
+    c.sync(&mut srv, 2);
+    let eid = villager_eid(&srv);
+    c.clear_journal();
+
+    // Nightfall: villager enters the bed -> client must receive SLEEPING pose and bed pos.
+    srv.cmd("time set 13000");
+    srv.tick_n(200);
+    c.sync(&mut srv, 4);
+    assert!(villager_state(&srv, eid).1, "fixture: villager is sleeping");
+
+    let head = BlockPos::new(3, 201, 0);
+    let sleep_packets: Vec<_> = c
+        .all::<wp::SetEntityData>()
+        .into_iter()
+        .filter(|p| p.id == eid)
+        .collect();
+    assert!(
+        sleep_packets.iter().any(|p| p.items.iter().any(|it| it.index == 6 && matches!(it.value, EntityDataValue::Pose(beichen_player::pose::SLEEPING)))),
+        "entering bed must push Pose::SLEEPING"
+    );
+    assert!(
+        sleep_packets.iter().any(|p| p.items.iter().any(|it| it.index == beichen_player::meta::SLEEPING_POS && matches!(it.value, EntityDataValue::OptionalBlockPos(Some(bp)) if bp == head))),
+        "entering bed must push SLEEPING_POS = Some(bed)"
+    );
+
+    // Kicking the villager out of bed must push STANDING pose and clear SLEEPING_POS.
+    c.clear_journal();
+    c.place(&mut srv, head, 1);
+    c.sync(&mut srv, 4);
+    assert!(!villager_state(&srv, eid).1, "villager woke up");
+    let wake_packets: Vec<_> = c
+        .all::<wp::SetEntityData>()
+        .into_iter()
+        .filter(|p| p.id == eid)
+        .collect();
+    assert!(
+        wake_packets.iter().any(|p| p.items.iter().any(|it| it.index == 6 && matches!(it.value, EntityDataValue::Pose(beichen_player::pose::STANDING)))),
+        "waking villager must push Pose::STANDING"
+    );
+    assert!(
+        wake_packets.iter().any(|p| p.items.iter().any(|it| it.index == beichen_player::meta::SLEEPING_POS && matches!(it.value, EntityDataValue::OptionalBlockPos(None)))),
+        "waking villager must push SLEEPING_POS = None"
+    );
+}
+

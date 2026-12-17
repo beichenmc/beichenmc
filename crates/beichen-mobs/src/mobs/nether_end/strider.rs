@@ -28,7 +28,7 @@ use mc_ai::goals::{
     RandomLookAroundGoal, RandomStrollGoal, TargetKind, TemptGoal,
 };
 use mc_ai::mth::at_bottom_center;
-use mc_ai::pathfinder::PathComputationType;
+use mc_ai::pathfinder::{PathComputationType, PathType};
 use mc_ai::{Flag, Flags, Goal, GoalCtx, MobWorld, PathMob};
 use mc_data::item::Item;
 use mc_data::math::{Aabb, BlockPos, Vec3};
@@ -48,6 +48,13 @@ fn strider_tempt_item(item: Item) -> bool {
 
 /// `Strider.registerGoals` (`Strider`).
 pub fn register_goals(mob: &mut MobData) {
+    // `Strider` constructor: striders walk across lava and fire with zero
+    // pathfinding malus while treating water as impassable.
+    mob.ai.state.can_stand_on_fluid = true;
+    mob.ai.state.set_pathfinding_malus(PathType::Water, -1.0);
+    mob.ai.state.set_pathfinding_malus(PathType::Lava, 0.0);
+    mob.ai.state.set_pathfinding_malus(PathType::FireInNeighbor, 0.0);
+    mob.ai.state.set_pathfinding_malus(PathType::Fire, 0.0);
     let goals = &mut mob.ai.goals;
     goals.add_goal(1, Box::new(PanicGoal::new(1.65)));
     goals.add_goal(2, Box::new(BreedGoal::new(1.0)));

@@ -1539,12 +1539,22 @@ impl Player {
     }
 
     /// `set_experience`.
-    pub fn sync_xp(&self) {
+    pub fn sync_xp(&mut self) {
         self.conn.send(wp::SetExperience::ID, &wp::SetExperience {
             progress: self.xp_progress,
             level: self.xp_level,
             total: self.xp_total,
         });
+        self.xp_dirty = false;
+    }
+
+    /// Flush `xp_dirty` when an XP mutation has not yet been synced to the client.
+    pub fn sync_xp_if_dirty(&mut self) -> bool {
+        if !self.xp_dirty {
+            return false;
+        }
+        self.sync_xp();
+        true
     }
 }
 

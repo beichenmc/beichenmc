@@ -119,3 +119,28 @@ fn a_strider_on_a_warm_block_is_not_suffocating() {
         "the strider stands on the warm block the tag check reads"
     );
 }
+
+/// A strider standing on lava must pathfind across lava when tempted by a player holding
+/// `minecraft:warped_fungus_on_a_stick` (`PathType::Lava` malus 0, `can_stand_on_fluid`).
+#[test]
+fn strider_on_lava_follows_warped_fungus_on_a_stick() {
+    let (mut srv, mut c) = boot();
+    // Build a 9x5 lava pool surrounded by a stone rim at y=201 (surface at y=201.5).
+    srv.cmd("fill -2 200 -3 8 200 3 minecraft:netherrack");
+    srv.cmd("fill -2 201 -3 8 201 3 minecraft:netherrack");
+    srv.cmd("fill -1 201 -2 6 201 2 minecraft:lava");
+    // Place player on the far shore holding a warped fungus on a stick.
+    srv.cmd(&format!("clear {N}"));
+    srv.give(N, "warped_fungus_on_a_stick", 1);
+    srv.tp(N, 7.5, 202.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    let strider = srv.summon("minecraft:strider", 0.5, 201.6, 0.5, "{}");
+    let start_x = srv.server.entity_of(strider).expect("strider").pos.x;
+    srv.tick_n(80);
+    let end = srv.server.entity_of(strider).expect("strider").pos;
+    assert!(
+        end.x > start_x + 1.5,
+        "tempted strider must walk across lava toward player holding warped_fungus_on_a_stick (start_x={start_x:.2}, end={end:?})"
+    );
+}

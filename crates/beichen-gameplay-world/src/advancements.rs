@@ -579,6 +579,7 @@ fn grant_rewards(server: &mut beichen_state::ServerState, eid: i32, rewards: &Ad
         && let Some(p) = server.players_mut().players.get_mut(&eid)
     {
         beichen_combat::health::give_experience_points(p, rewards.experience);
+        p.sync_xp();
     }
     for table in &rewards.loot {
         grant_loot(server, eid, table);

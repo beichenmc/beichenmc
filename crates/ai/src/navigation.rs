@@ -624,7 +624,7 @@ impl PathNavigation {
 
             if !self.is_done() {
                 let target = self.path.as_ref().unwrap().next_entity_pos(mob);
-                let ground_y = self.get_ground_y(world, target);
+                let ground_y = self.get_ground_y_for(world, mob, target);
                 // `Mob.getMoveControl().setWantedPosition(...)`
                 // (`PathNavigation.followThePath`) — polymorphic: the
                 // ghast's control replaces the generic one.
@@ -633,6 +633,21 @@ impl PathNavigation {
                     .set_wanted_position(target.x, ground_y, target.z, self.speed_modifier);
             }
         }
+    }
+
+    /// `PathNavigation.getGroundY` — `PathNavigation`, accounting for lava-standing mobs (`Strider`).
+    fn get_ground_y_for(&self, world: &dyn MobWorld, mob: &PathMob, target: Vec3) -> f64 {
+        if mob.can_stand_on_fluid {
+            let block_pos = BlockPos::new(
+                mth::floor_f64(target.x),
+                mth::floor_f64(target.y),
+                mth::floor_f64(target.z),
+            );
+            if crate::world::is_lava_fluid(world.block_state(block_pos).physics().fluid_type) {
+                return block_pos.y as f64 + 0.5;
+            }
+        }
+        self.get_ground_y(world, target)
     }
 
     /// `PathNavigation.getGroundY` — `PathNavigation`.

@@ -3834,7 +3834,7 @@ impl MobData {
             return crate::pose::DYING;
         }
         match &self.variant {
-            MobVariant::Villager { sleeping: true, .. } => 2,
+            MobVariant::Villager { sleeping: true, .. } => crate::pose::SLEEPING,
             MobVariant::Warden { pose, .. } => *pose,
             _ => crate::pose::STANDING,
         }

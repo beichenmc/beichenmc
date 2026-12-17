@@ -338,6 +338,7 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
         // so this snapshot carries vanilla's saturation.
         if let Some(p) = server.players_mut().players.get_mut(&player_id) {
             p.sync_health_if_changed();
+            p.sync_xp_if_dirty();
         }
         // Compatibility for a death without a client respawn request. Vanilla's
         // `immediate_respawn` only suppresses the death screen; the client still
@@ -549,6 +550,7 @@ pub fn tick_player(server: &mut ServerState, player_id: i32) {
     // in vanilla's order; the gate keeps an unchanged value off the wire.
     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
         p.sync_health_if_changed();
+        p.sync_xp_if_dirty();
     }
 }
 

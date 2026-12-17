@@ -2413,10 +2413,34 @@ fn sleep_step(
         *v.sleeping = true;
         *v.last_slept = game_time;
     });
+    push_sleeping_meta(server, eid, Some(pos));
     with_brain_mut(server, eid, |brain| {
         brain.erase(MemoryModuleType::WalkTarget);
         brain.erase(MemoryModuleType::CantReachWalkTargetSince);
     });
+}
+
+/// Push `DATA_POSE` (`SLEEPING` / `STANDING`) and `DATA_SLEEPING_POS_ID`
+/// (`LivingEntity.startSleeping` / `stopSleeping`) so tracking clients stay in sync
+/// whenever a villager beds down or wakes up.
+fn push_sleeping_meta(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    bed: Option<BlockPos>,
+) {
+    use mc_protocol::metadata::{EntityDataItem, EntityDataValue};
+    let pose = if bed.is_some() {
+        beichen_player::pose::SLEEPING
+    } else {
+        beichen_player::pose::STANDING
+    };
+    if let Some(e) = server.entity_of_mut(eid) {
+        e.push_meta(EntityDataItem::new(6, EntityDataValue::Pose(pose)));
+        e.push_meta(EntityDataItem::new(
+            beichen_player::meta::SLEEPING_POS,
+            EntityDataValue::OptionalBlockPos(bed),
+        ));
+    }
 }
 
 /// `SleepInBed.start`'s door pass (`SleepInBed`): `InteractWithDoor.
@@ -2537,10 +2561,28 @@ pub fn wake_villager(
         set_bed_occupied(server, level, pos, false);
         stand_up(server, eid, level, pos);
     }
-    with_villager_mut(server, eid, |v| {
+    let was_sleeping = with_villager_mut(server, eid, |v| {
+        let prev = *v.sleeping;
         *v.sleeping = false;
         *v.last_woken = game_time;
-    });
+        prev
+    })
+    .unwrap_or(false);
+    if was_sleeping {
+        let is_dead = server.entity_of(eid).is_some_and(|e| {
+            matches!(&e.data, EntData::Mob(m) if m.living.dead)
+        });
+        if is_dead {
+            if let Some(e) = server.entity_of_mut(eid) {
+                e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+                    beichen_player::meta::SLEEPING_POS,
+                    mc_protocol::metadata::EntityDataValue::OptionalBlockPos(None),
+                ));
+            }
+        } else {
+            push_sleeping_meta(server, eid, None);
+        }
+    }
 }
 
 /// `BedBlock.kickVillagerOutOfBed` (`BedBlock`): the first sleeping
