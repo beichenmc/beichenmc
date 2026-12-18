@@ -356,7 +356,10 @@ impl Default for BlockConfig {
         Self {
             max_place_reach: 4.85,
             creative_place_reach: 5.85,
-            max_break_reach: 4.85,
+            // Match `handle_player_action`'s `block_interaction_range (4.5) +
+            // BLOCK_INTERACTION_DISTANCE_VERIFICATION_BUFFER (1.0)` so legitimate
+            // survival breaks between 4.85 and 5.5 blocks are never cancelled/reverted.
+            max_break_reach: 5.5,
             min_place_look_dot: 0.20,
             max_places_per_sec: 12,
             max_places_per_tick: 2,

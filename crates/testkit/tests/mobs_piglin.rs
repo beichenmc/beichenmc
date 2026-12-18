@@ -483,3 +483,41 @@ fn hitting_piglin_or_brute_broadcasts_anger_to_nearby_adults_immediately() {
     assert_eq!(angry_at(&srv2.server, brute2), Some(player2), "struck brute angers at attacker");
     assert_eq!(angry_at(&srv2.server, buddy), Some(player2), "nearby adult piglin angers when brute is struck");
 }
+
+#[test]
+fn hoglin_overlapping_lava_edge_is_detected_and_slowed() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    // Lava sits at x=4..=6, z=4..=6, y=201. The hoglin (width ~1.4) stands at x=3.8,
+    // so its center block (x=3) is air while its hitbox edge overlaps lava at x=4.
+    srv.cmd("fill 4 201 4 6 201 6 minecraft:lava");
+    c.sync(&mut srv, 2);
+
+    let hoglin = summon_nbt(
+        &mut srv,
+        "hoglin",
+        "{Age:0,Invulnerable:1b,PersistenceRequired:1b}",
+        3.8,
+        201.0,
+        5.5,
+    );
+    srv.server.entity_of_mut(hoglin).unwrap().vel = mc_data::math::Vec3::new(0.2, 0.0, 0.0);
+    srv.tick();
+
+    let (in_lava, vx) = srv
+        .server
+        .entity_of(hoglin)
+        .and_then(|e| match &e.data {
+            EntData::Mob(m) => Some((m.ai.state.in_lava, e.vel.x)),
+            _ => None,
+        })
+        .expect("hoglin alive");
+    assert!(
+        in_lava,
+        "hoglin overlapping lava edge with its wide hitbox must set in_lava=true"
+    );
+    assert!(
+        vx < 0.13,
+        "hoglin in lava must receive ~0.5x lava horizontal drag (vx={vx})"
+    );
+}

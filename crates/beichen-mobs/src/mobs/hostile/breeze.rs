@@ -54,7 +54,15 @@ const SLIDE_FINISH_JUMP_COOLDOWN_TICKS: i32 = 10;
 /// breeze, `tags.json` `[17]`). Wind charges are never turned around.
 pub fn deflects_projectile(server: &beichen_state::ServerState, breeze: i32, projectile: i32) -> bool {
     let Some(e) = server.entity_of(breeze) else { return false };
-    let is_deflector = matches!(&e.data, EntData::Mob(m) if m.type_name() == "minecraft:breeze")
+    let is_deflector = !e.removed
+        && matches!(
+            &e.data,
+            EntData::Mob(m)
+                if m.type_name() == "minecraft:breeze"
+                    && !m.living.dead
+                    && m.living.health > 0.0
+                    && m.living.death_time == 0
+        )
         && mc_data::entity::EntityType::from_name(e.kind.type_name()).is_some_and(|ty| {
             mc_data::tags::contains("minecraft:entity_type", "minecraft:deflects_projectiles", ty.0)
         });
@@ -140,12 +148,16 @@ fn sync_shoot_pose(server: &mut beichen_state::ServerState, eid: i32, shooting: 
 /// `charge_ticks` counts the remaining ticks of the 20-tick shooting window while
 /// it runs (0 = idle).
 pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some((mut charge, mut cooldown, jump_shoot, jump_pose, is_stuck)) =
+    let Some((alive, mut charge, mut cooldown, jump_shoot, jump_pose, is_stuck)) =
         server.entity_of(eid).and_then(|e| match &e.data {
             EntData::Mob(mob) => match mob.variant {
                 MobVariant::Breeze { charge_ticks, cooldown, jump } => {
+                    let alive = !e.removed
+                        && !mob.living.dead
+                        && mob.living.health > 0.0
+                        && mob.living.death_time == 0;
                     let is_stuck = e.vehicle.is_some();
-                    Some((charge_ticks, cooldown, jump.shoot, jump.pose, is_stuck))
+                    Some((alive, charge_ticks, cooldown, jump.shoot, jump.pose, is_stuck))
                 }
                 _ => None,
             },
@@ -154,6 +166,20 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     else {
         return;
     };
+    if !alive {
+        // Cancel any pending/charged shot immediately once the breeze is dead or dying.
+        if charge > 0 || cooldown > 0 {
+            if let Some(e) = server.entity_of_mut(eid) {
+                if let EntData::Mob(mob) = &mut e.data {
+                    if let MobVariant::Breeze { charge_ticks, cooldown: cd, .. } = &mut mob.variant {
+                        *charge_ticks = 0;
+                        *cd = 0;
+                    }
+                }
+            }
+        }
+        return;
+    }
     // `Shoot`'s target is `ATTACK_TARGET`, the nearest attackable player (`attack_target`), aimed at `getY(0.3)`.
     let target: Option<(i32, Vec3)> = attack_target(server, eid).map(|t| (t.eid, t.aim()));
     let was_shooting = charge > 0;
@@ -353,9 +379,18 @@ pub fn shot_uncertainty(difficulty_id: i32) -> f32 {
 /// (`BreezeWindCharge`), launched at `0.7` toward `aim` (the target's `getY(0.3)` anchor) with the difficulty
 /// spread. `aim` is the anchor [`AttackTarget::aim`] returns.
 pub fn shoot(server: &mut beichen_state::ServerState, eid: i32, aim: Vec3) {
-    let Some((feet, height, level)) = server.entity_of(eid).and_then(|e| match &e.data {
-        EntData::Mob(m) => Some((e.feet_pos(), m.dims().1 as f64, e.level)),
-        _ => None,
+    let Some((feet, height, level)) = server.entity_of(eid).and_then(|e| {
+        if e.removed {
+            return None;
+        }
+        match &e.data {
+            EntData::Mob(m)
+                if !m.living.dead && m.living.health > 0.0 && m.living.death_time == 0 =>
+            {
+                Some((e.feet_pos(), m.dims().1 as f64, e.level))
+            }
+            _ => None,
+        }
     }) else {
         return;
     };

@@ -30,10 +30,10 @@ pub use host::{
 };
 
 pub use ast::{
-    ArgumentKind, CONTEXT_AMOUNT, CONTEXT_SEP, CommandRun, ExecSource, NO_CONTEXT_ERR, Node,
-    NodeKind, ParseRegistries, ParseSource, Parsed, PluginCommandPermission, UNKNOWN_COMMAND,
-    begin_feedback_tap, end_feedback_tap, plain_reply, player_lines, record_feedback,
-    unknown_command,
+    ArgumentKind, CONTEXT_AMOUNT, CONTEXT_SEP, CommandRun, ERROR_PREFIX, ExecSource,
+    NO_CONTEXT_ERR, Node, NodeKind, ParseRegistries, ParseSource, Parsed, PluginCommandPermission,
+    UNKNOWN_COMMAND, begin_feedback_tap, end_feedback_tap, plain_reply, player_lines,
+    record_feedback, unknown_command,
 };
 pub(crate) use ast::{RETURN_REACHED, parse_error};
 

@@ -622,32 +622,37 @@ pub(super) fn throwable_hit_entity(server: &mut beichen_state::ServerState, eid:
                 .or_else(|| damage::damage_type("minecraft:generic"))
                 .unwrap();
             // `AbstractWindCharge.onHitEntity` (`AbstractWindCharge`): `owner.setLastHurtMob(entity)` before the hit.
-            if let Some(o) = owner {
-                server.set_last_hurt_mob( o, victim);
+            // A player's own thrown wind charge must not deal direct self-damage (0.0 on self; 1.0 on other targets).
+            let self_hit_player_charge =
+                matches!(kind, ThrowableKind::WindCharge) && owner == Some(victim);
+            if !self_hit_player_charge {
+                if let Some(o) = owner {
+                    server.set_last_hurt_mob( o, victim);
+                }
+                hurt_projectile_victim(
+                    server,
+                    victim,
+                    &DamageSource {
+                        ty,
+                        causing: None,
+                        direct: None,
+                        source_position: None,
+                        direct_position: Some((pos.x, pos.y, pos.z)),
+                        is_direct: Some(true),
+                        weapon_components: None,
+                        direct_has_weapon: false,
+                        direct_is_piercing_arrow: false,
+                        direct_projectile_velocity: None,
+                        causing_is_living_non_player: false,
+                        causing_is_player,
+                        direct_eid: None,
+                        direct_type_name: None,
+                        location: None,
+                    },
+                    1.0,
+                    owner,
+                );
             }
-            hurt_projectile_victim(
-                server,
-                victim,
-                &DamageSource {
-                    ty,
-                    causing: None,
-                    direct: None,
-                    source_position: None,
-                    direct_position: Some((pos.x, pos.y, pos.z)),
-                    is_direct: Some(true),
-                    weapon_components: None,
-                    direct_has_weapon: false,
-                    direct_is_piercing_arrow: false,
-                    direct_projectile_velocity: None,
-                    causing_is_living_non_player: false,
-                    causing_is_player,
-                    direct_eid: None,
-                    direct_type_name: None,
-                    location: None,
-                },
-                1.0,
-                owner,
-            );
             // `AbstractWindCharge.onHitEntity` (`AbstractWindCharge`): `this.explode(this.position())` at the
             // entity hit's location, not the charge's pre-move position.
             wind_charge_burst(server, level, location, kind, eid, owner);

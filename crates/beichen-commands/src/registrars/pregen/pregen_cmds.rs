@@ -356,9 +356,26 @@ fn arg<'a>(ctx: &'a CommandCtx<'_>, at: usize) -> &'a str {
     ctx.parsed.args.get(at).map_or("", String::as_str)
 }
 
+fn pregen_prefix() -> Text {
+    Text::literal("[Pregen] ").named("gold")
+}
+
 /// One reply line to the source (`send_feedback`: the source's own line, no admin copy).
 fn reply(ctx: &mut CommandCtx, line: String) {
-    crate::player_cmds::send_feedback(ctx, Text::literal(line));
+    crate::player_cmds::send_feedback(ctx, style_pregen_line(&line));
+}
+
+fn style_pregen_line(line: &str) -> Text {
+    let color = if line.starts_with("No hay ") {
+        "gray"
+    } else if line.starts_with("Tarea pausada") || line.starts_with("Tarea cancelada") {
+        "yellow"
+    } else if line.starts_with("Tarea iniciada") || line.starts_with("Continuando") {
+        "green"
+    } else {
+        "aqua"
+    };
+    pregen_prefix().then(Text::literal(line.to_string()).named(color))
 }
 
 /// Resolve loaded dimensions by key, Bukkit name or on-disk folder name.
@@ -925,7 +942,7 @@ fn notify_owner(
     let Some(owner) = task.owner.as_deref() else { return };
     let Some(eid) = crate::host::name_index_eid(name_index, owner) else { return };
     if let Some(p) = players.get(&eid) {
-        p.conn.send(up::SystemChat::ID, &up::SystemChat { content: Text::literal(line), overlay: false });
+        p.conn.send(up::SystemChat::ID, &up::SystemChat { content: style_pregen_line(&line), overlay: false });
     }
 }
 

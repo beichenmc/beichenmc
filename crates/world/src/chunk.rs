@@ -618,6 +618,14 @@ impl Chunk {
         self.cache_generation
     }
 
+    /// Assign a world-unique instance base generation on chunk install/reload
+    /// so stale in-flight frame jobs from a previous residency cannot alias
+    /// this chunk's cache generation.
+    #[inline]
+    pub fn set_cache_generation(&mut self, generation: u64) {
+        self.cache_generation = generation;
+    }
+
     #[inline]
     pub fn is_dirty(&self) -> bool {
         self.dirty

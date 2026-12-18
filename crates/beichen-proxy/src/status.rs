@@ -400,7 +400,7 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        // Legacy `§` / `&` color & formatting codes (`&#rrggbb`, `&0..&f`, `&k..&r`)
+        // Legacy `§` / `&` color & formatting codes (`&#rrggbb`, `&x&r&r&g&g&b&b`, `&0..&f`, `&k..&r`)
         let is_legacy_amp = bytes[i] == b'&';
         let is_legacy_sec = input[i..].starts_with('§');
         if is_legacy_amp || is_legacy_sec {
@@ -414,6 +414,13 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
                 style.reset();
                 style.color = Some(hex_cand.to_ascii_lowercase());
                 i += prefix_len + 7;
+                continue;
+            }
+            if let Some((hex_color, consumed)) = parse_legacy_x_hex(input, i) {
+                style.emit(std::mem::take(&mut cur_text), &mut parts);
+                style.reset();
+                style.color = Some(hex_color);
+                i += consumed;
                 continue;
             }
             if let Some(code) = rest.chars().next() {
@@ -559,9 +566,29 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
                     style.obfuscated = true;
                     true
                 }
-                "/obfuscated" | "/obf" => {
+                "/obfuscated" | "/obf" | "!obfuscated" | "!obf" => {
                     style.emit(std::mem::take(&mut cur_text), &mut parts);
                     style.obfuscated = false;
+                    true
+                }
+                "!bold" | "!b" => {
+                    style.emit(std::mem::take(&mut cur_text), &mut parts);
+                    style.bold = false;
+                    true
+                }
+                "!italic" | "!i" | "!em" => {
+                    style.emit(std::mem::take(&mut cur_text), &mut parts);
+                    style.italic = false;
+                    true
+                }
+                "!underlined" | "!u" => {
+                    style.emit(std::mem::take(&mut cur_text), &mut parts);
+                    style.underlined = false;
+                    true
+                }
+                "!strikethrough" | "!st" => {
+                    style.emit(std::mem::take(&mut cur_text), &mut parts);
+                    style.strikethrough = false;
                     true
                 }
                 "newline" | "br" => {
@@ -623,6 +650,181 @@ pub fn minimessage_to_component_json(input: &str) -> serde_json::Value {
     } else {
         serde_json::json!({ "text": "", "extra": parts })
     }
+}
+
+fn parse_legacy_x_hex(input: &str, start: usize) -> Option<(String, usize)> {
+    let mut rest = &input[start..];
+    let first_prefix = if rest.starts_with('§') {
+        '§'.len_utf8()
+    } else if rest.starts_with('&') {
+        1
+    } else {
+        return None;
+    };
+    rest = &rest[first_prefix..];
+    if !rest.starts_with('x') && !rest.starts_with('X') {
+        return None;
+    }
+    rest = &rest[1..];
+    let mut consumed = first_prefix + 1;
+    let mut hex = String::with_capacity(7);
+    hex.push('#');
+    for _ in 0..6 {
+        let p = if rest.starts_with('§') {
+            '§'.len_utf8()
+        } else if rest.starts_with('&') {
+            1
+        } else {
+            return None;
+        };
+        rest = &rest[p..];
+        let ch = rest.chars().next()?;
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(ch.to_ascii_lowercase());
+        rest = &rest[ch.len_utf8()..];
+        consumed += p + ch.len_utf8();
+    }
+    Some((hex, consumed))
+}
+
+fn is_known_minimessage_tag(lower_tag: &str) -> bool {
+    matches!(
+        lower_tag,
+        "bold"
+            | "b"
+            | "/bold"
+            | "/b"
+            | "!bold"
+            | "!b"
+            | "italic"
+            | "i"
+            | "em"
+            | "/italic"
+            | "/i"
+            | "/em"
+            | "!italic"
+            | "!i"
+            | "!em"
+            | "underlined"
+            | "u"
+            | "/underlined"
+            | "/u"
+            | "!underlined"
+            | "!u"
+            | "strikethrough"
+            | "st"
+            | "/strikethrough"
+            | "/st"
+            | "!strikethrough"
+            | "!st"
+            | "obfuscated"
+            | "obf"
+            | "/obfuscated"
+            | "/obf"
+            | "!obfuscated"
+            | "!obf"
+            | "reset"
+            | "r"
+            | "/color"
+            | "/gradient"
+            | "black"
+            | "dark_blue"
+            | "dark_green"
+            | "dark_aqua"
+            | "dark_red"
+            | "dark_purple"
+            | "gold"
+            | "gray"
+            | "grey"
+            | "dark_gray"
+            | "dark_grey"
+            | "blue"
+            | "green"
+            | "aqua"
+            | "red"
+            | "light_purple"
+            | "yellow"
+            | "white"
+            | "/black"
+            | "/dark_blue"
+            | "/dark_green"
+            | "/dark_aqua"
+            | "/dark_red"
+            | "/dark_purple"
+            | "/gold"
+            | "/gray"
+            | "/grey"
+            | "/dark_gray"
+            | "/dark_grey"
+            | "/blue"
+            | "/green"
+            | "/aqua"
+            | "/red"
+            | "/light_purple"
+            | "/yellow"
+            | "/white"
+    ) || (lower_tag.starts_with('#')
+        && lower_tag.len() == 7
+        && lower_tag[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        || lower_tag.starts_with("color:")
+        || lower_tag.starts_with("gradient:")
+}
+
+/// Strip legacy `&`/`§` color codes (`&0..&f`, `&k..&r`, `&#rrggbb`, `&x&r&r&g&g&b&b`) and known
+/// MiniMessage tags while preserving literal text and unknown `<placeholders>` (e.g. `<jugador>`).
+pub fn strip_formatting(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_amp = bytes[i] == b'&';
+        let is_sec = input[i..].starts_with('§');
+        if is_amp || is_sec {
+            let prefix_len = if is_sec { '§'.len_utf8() } else { 1 };
+            let rest = &input[i + prefix_len..];
+            if let Some(hex_cand) = rest.get(..7)
+                && hex_cand.starts_with('#')
+                && hex_cand[1..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                i += prefix_len + 7;
+                continue;
+            }
+            if let Some((_, consumed)) = parse_legacy_x_hex(input, i) {
+                i += consumed;
+                continue;
+            }
+            if let Some(code) = rest.chars().next() {
+                let lower = code.to_ascii_lowercase();
+                if matches!(
+                    lower,
+                    '0'..='9' | 'a'..='f' | 'k'..='o' | 'r'
+                ) {
+                    i += prefix_len + code.len_utf8();
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'<'
+            && let Some(end) = input[i + 1..].find('>')
+        {
+            let lower_tag = input[i + 1..i + 1 + end].to_ascii_lowercase();
+            if lower_tag == "newline" || lower_tag == "br" {
+                out.push('\n');
+                i += end + 2;
+                continue;
+            }
+            if is_known_minimessage_tag(&lower_tag) {
+                i += end + 2;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Convert a MiniMessage and/or legacy `&`/`§` formatted string into a Minecraft
@@ -699,6 +901,29 @@ mod tests {
         assert_eq!(text.extra[3].style.bold, None);
         assert_eq!(text.extra[4].style.color, mc_protocol::text::TextColor::named("yellow"));
         assert_eq!(text.extra[4].style.bold, Some(true));
+    }
+
+    #[test]
+    fn strip_formatting_removes_codes_and_preserves_placeholders() {
+        assert_eq!(
+            strip_formatting("&c&lTestNet &8&l» &7Uso: &e/find <jugador>"),
+            "TestNet » Uso: /find <jugador>"
+        );
+        assert_eq!(
+            strip_formatting("&#12ab34A &x&f&f&0&0&0&0B <gold>[C]</gold> <gradient:#000000:#ffffff>D</gradient> <!italic>E"),
+            "A B [C] D E"
+        );
+    }
+
+    #[test]
+    fn parses_legacy_x_hex_and_negative_decorations() {
+        let j = minimessage_to_component_json("&x&a&b&c&d&e&fHex<italic>I<!italic>N");
+        let extra = j["extra"].as_array().expect("extra spans");
+        assert_eq!(extra[0]["color"], "#abcdef");
+        assert_eq!(extra[0]["text"], "Hex");
+        assert_eq!(extra[1]["italic"], true);
+        assert!(extra[2].get("italic").is_none());
+        assert_eq!(extra[2]["text"], "N");
     }
 
     #[test]

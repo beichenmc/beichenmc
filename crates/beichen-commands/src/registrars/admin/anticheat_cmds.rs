@@ -2,32 +2,89 @@
 //! mode (`off` | `shadow` | `alert` | `mitigate`) with zero restart.
 
 use beichen_anticheat::{CheckKind, PlayerId};
+use mc_protocol::text::Text;
 
-use crate::{ArgumentKind, Dispatcher, NodeKind};
+use crate::{ArgumentKind, CommandCtx, Dispatcher, NodeKind};
 
 const OP: u8 = 2;
+
+fn ac_prefix() -> Text {
+    Text::literal("[Anticheat] ").named("gold")
+}
+
+fn mode_color(mode: &str) -> &'static str {
+    match mode {
+        "off" => "gray",
+        "shadow" => "yellow",
+        "alert" => "gold",
+        "mitigate" => "green",
+        _ => "aqua",
+    }
+}
+
+fn bool_badge(on: bool) -> Text {
+    Text::literal(if on { "true" } else { "false" }).named(if on { "green" } else { "red" })
+}
+
+fn emit_status(ctx: &mut CommandCtx) {
+    let raw = ctx.server.anticheat_format_status();
+    let body = raw.strip_prefix("Anticheat: ").unwrap_or(&raw);
+    let mut msg = ac_prefix();
+    for (idx, part) in body.split(" | ").enumerate() {
+        if idx > 0 {
+            msg = msg.then(Text::literal(" | ").named("dark_gray"));
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            let val_text = match (k, v) {
+                ("mode", m) => Text::literal(m).named(mode_color(m)),
+                ("antiesp" | "xray" | "guest", "true") => Text::literal("true").named("green"),
+                ("antiesp" | "xray" | "guest", "false") => Text::literal("false").named("red"),
+                _ => Text::literal(v).named("aqua"),
+            };
+            msg = msg
+                .then(Text::literal(format!("{k}=")).named("gray"))
+                .then(val_text);
+        } else {
+            msg = msg.then(Text::literal(part).named("gray"));
+        }
+    }
+    crate::player_cmds::send_feedback(ctx, msg);
+}
 
 pub fn register(d: &mut Dispatcher) {
     let root = d.literal("anticheat");
     d.require(root, OP);
     d.on(root, OP, |ctx| {
-        ctx.output.push(ctx.server.anticheat_format_status());
+        emit_status(ctx);
         Ok(())
     });
 
     let status = d.child(root, NodeKind::Literal("status".into()), OP);
     d.on(status, OP, |ctx| {
-        ctx.output.push(ctx.server.anticheat_format_status());
+        emit_status(ctx);
         Ok(())
     });
 
     let log = d.child(root, NodeKind::Literal("log".into()), OP);
     d.on(log, OP, |ctx| {
-        if ctx.server.services().anticheat.recent_alerts.is_empty() {
-            ctx.output.push("Anticheat log is empty.".into());
+        let lines: Vec<String> = ctx
+            .server
+            .services()
+            .anticheat
+            .recent_alerts
+            .iter()
+            .rev()
+            .take(15)
+            .cloned()
+            .collect();
+        if lines.is_empty() {
+            crate::player_cmds::send_feedback(
+                ctx,
+                ac_prefix().then(Text::literal("Anticheat log is empty.").named("gray")),
+            );
         } else {
-            for line in ctx.server.services_mut().anticheat.recent_alerts.iter().rev().take(15) {
-                ctx.output.push(line.clone());
+            for line in lines {
+                crate::player_cmds::send_feedback(ctx, Text::literal(line).named("yellow"));
             }
         }
         Ok(())
@@ -62,7 +119,14 @@ pub fn register(d: &mut Dispatcher) {
                 ac.engine.reset_player(PlayerId(eid as u64), player.pos, player.on_ground);
             }
         }
-        ctx.output.push(format!("Anticheat mode set to {}.", ac.mode_name()));
+        let mode_name = ac.mode_name();
+        crate::player_cmds::send_feedback(
+            ctx,
+            ac_prefix()
+                .then(Text::literal("mode set to ").named("gray"))
+                .then(Text::literal(mode_name).named(mode_color(mode_name)))
+                .then(Text::literal(".").named("gray")),
+        );
         Ok(())
     });
 
@@ -78,12 +142,12 @@ pub fn register(d: &mut Dispatcher) {
     d.ask_server(player_arg);
     d.suggests(player_arg, crate::suggest::Values::Players);
     d.on(player_arg, OP, |ctx| {
-        let name = ctx.parsed.args.first().map(String::as_str).unwrap_or("");
+        let name = ctx.parsed.args.first().map(String::as_str).unwrap_or("").to_string();
         let eid = ctx
             .server
             .players().players
             .iter()
-            .find(|(_, p)| p.identity.name.eq_ignore_ascii_case(name))
+            .find(|(_, p)| p.identity.name.eq_ignore_ascii_case(&name))
             .map(|(&eid, _)| eid);
         let Some(eid) = eid else {
             return Err(format!("Player '{name}' is not online."));
@@ -98,28 +162,57 @@ pub fn register(d: &mut Dispatcher) {
             }
         }
         if active.is_empty() {
-            ctx.output
-                .push(format!("Anticheat VLs for {name}: clean (0.0)."));
+            crate::player_cmds::send_feedback(
+                ctx,
+                ac_prefix()
+                    .then(Text::literal("VLs for ").named("gray"))
+                    .then(Text::literal(&name).named("aqua"))
+                    .then(Text::literal(": ").named("gray"))
+                    .then(Text::literal("clean (0.0)").named("green"))
+                    .then(Text::literal(".").named("gray")),
+            );
         } else {
-            ctx.output
-                .push(format!("Anticheat VLs for {name}: {}", active.join(", ")));
+            crate::player_cmds::send_feedback(
+                ctx,
+                ac_prefix()
+                    .then(Text::literal("VLs for ").named("gray"))
+                    .then(Text::literal(&name).named("aqua"))
+                    .then(Text::literal(": ").named("gray"))
+                    .then(Text::literal(active.join(", ")).named("yellow")),
+            );
         }
-        if let Some(player) = ctx.server.services().anticheat.engine.player(pid) {
-            let history = player.movement_history();
-            // Show the lead-in to the latest burst, not just its final symptom.
-            let end = history.iter().rposition(|s| s.finding.is_some()).map_or(history.len(), |i| {
-                let first = history.range(..i).rposition(|s| s.finding.is_none()).map_or(0, |j| j + 1);
-                (first + 4).min(history.len())
-            });
-            if end != 0 {
+        let history_lines: Option<(String, Vec<String>)> = ctx
+            .server
+            .services()
+            .anticheat
+            .engine
+            .player(pid)
+            .and_then(|player| {
+                let history = player.movement_history();
+                // Show the lead-in to the latest burst, not just its final symptom.
+                let end = history.iter().rposition(|s| s.finding.is_some()).map_or(history.len(), |i| {
+                    let first = history.range(..i).rposition(|s| s.finding.is_none()).map_or(0, |j| j + 1);
+                    (first + 4).min(history.len())
+                });
+                if end == 0 {
+                    return None;
+                }
                 let profile = player.version_profile;
-                ctx.output.push(format!(
+                let header = format!(
                     "Movement {:?}/{}: server/client tick, ms, keys, ground (prior/claimed/support), collisions (H/V), velocity, predicted, actual",
                     profile.tier, profile.protocol_version,
-                ));
-                for sample in history.range(end.saturating_sub(8)..end) {
-                    ctx.output.push(format_sample(sample));
-                }
+                );
+                let samples = history
+                    .range(end.saturating_sub(8)..end)
+                    .map(format_sample)
+                    .collect();
+                Some((header, samples))
+            });
+        if let Some((header, samples)) = history_lines {
+            crate::player_cmds::send_feedback(ctx, Text::literal(header).named("aqua"));
+            for line in samples {
+                let color = if line.contains('[') { "red" } else { "gray" };
+                crate::player_cmds::send_feedback(ctx, Text::literal(line).named(color));
             }
         }
         Ok(())
@@ -139,7 +232,13 @@ pub fn register(d: &mut Dispatcher) {
     d.on(antiesp_arg, OP, |ctx| {
         let on = parse_toggle(ctx.parsed.args.first().map(String::as_str).unwrap_or(""))?;
         ctx.server.services_mut().anticheat.engine.config.antiesp.enabled = on;
-        ctx.output.push(format!("Anticheat Anti-ESP set to {on}."));
+        crate::player_cmds::send_feedback(
+            ctx,
+            ac_prefix()
+                .then(Text::literal("Anti-ESP set to ").named("gray"))
+                .then(bool_badge(on))
+                .then(Text::literal(".").named("gray")),
+        );
         Ok(())
     });
 
@@ -158,7 +257,13 @@ pub fn register(d: &mut Dispatcher) {
         let on = parse_toggle(ctx.parsed.args.first().map(String::as_str).unwrap_or(""))?;
         ctx.server.services_mut().anticheat.engine.config.xray.obfuscate = on;
         ctx.server.anticheat_sync_world_xray_encoders();
-        ctx.output.push(format!("Anticheat Anti-Xray set to {on}."));
+        crate::player_cmds::send_feedback(
+            ctx,
+            ac_prefix()
+                .then(Text::literal("Anti-Xray set to ").named("gray"))
+                .then(bool_badge(on))
+                .then(Text::literal(".").named("gray")),
+        );
         Ok(())
     });
 }

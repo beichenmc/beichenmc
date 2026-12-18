@@ -1,14 +1,13 @@
-//! Minimal legacy `&`-formatting → JSON text-component serializer for
-//! guest plugins (no serde; the JSON grammar for text components is tiny).
+//! Shared chat-formatting serializer for guest plugins (zero external deps).
 //!
-//! `broadcast`/`send_message`/… on the host take a serialized JSON text
-//! component. Vanilla legacy codes: `&0-9a-f` colors, `&k` obfuscated,
-//! `&l` bold, `&m` strikethrough, `&n` underline, `o` italic, `r` reset.
-//! (Style + legacy format parsing.)
+//! Converts legacy `&`/`§` codes (including `&#RRGGBB` and `&x&r&r&g&g&b&b`
+//! 24-bit hex) and Adventure-style MiniMessage tags into Minecraft 1.21.5+ /
+//! 26.4 JSON text components (`click_event` / `hover_event` snake_case).
 
-#[derive(Default, Clone, PartialEq)]
-struct Style {
-    color: Option<char>,
+#[derive(Default, Clone, PartialEq, Eq)]
+struct LegacyStyle {
+    /// Named color (`"gold"`) or lowercase `#rrggbb`.
+    color: Option<String>,
     bold: bool,
     italic: bool,
     underlined: bool,
@@ -29,88 +28,197 @@ fn color_name(c: char) -> Option<&'static str> {
         .map(|i| NAMES[i])
 }
 
-/// Serialize a `&`-formatted string to a JSON text component.
+fn is_legacy_prefix(c: char) -> bool {
+    c == '&' || c == '\u{00a7}'
+}
+
+/// Try to consume `#RRGGBB` (6 ASCII hex digits) right after a `&`/`§` prefix.
+/// Returns lowercase `"#rrggbb"` and advances `i` past the 7 chars on success.
+fn try_parse_hash_hex(bytes: &[u8], i: usize) -> Option<(String, usize)> {
+    if bytes.get(i) != Some(&b'#') || i + 7 > bytes.len() {
+        return None;
+    }
+    let hex = &bytes[i + 1..i + 7];
+    if !hex.iter().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = String::with_capacity(7);
+    out.push('#');
+    for &b in hex {
+        out.push((b as char).to_ascii_lowercase());
+    }
+    Some((out, i + 7))
+}
+
+/// Try to consume `x&r&r&g&g&b&b` (Bungee/Spigot hex form, accepting either `&`
+/// or `§` before each nibble and upper/lowercase `x` / hex digits) starting at
+/// the `x`/`X` byte offset `i`.
+fn try_parse_bungee_hex(s: &str, i: usize) -> Option<(String, usize)> {
+    let mut chars = s[i..].char_indices();
+    let (_, x) = chars.next()?;
+    if x != 'x' && x != 'X' {
+        return None;
+    }
+    let mut hex = String::with_capacity(7);
+    hex.push('#');
+    let mut end_rel = 0usize;
+    for _ in 0..6 {
+        let (_, sep) = chars.next()?;
+        if !is_legacy_prefix(sep) {
+            return None;
+        }
+        let (idx, d) = chars.next()?;
+        if !d.is_ascii_hexdigit() {
+            return None;
+        }
+        hex.push(d.to_ascii_lowercase());
+        end_rel = idx + d.len_utf8();
+    }
+    Some((hex, i + end_rel))
+}
+
+/// Serialize a `&`/`§`-formatted string to a Minecraft JSON text component.
 ///
-/// `{"text":"","extra":[{"text":"…","color":"gold","bold":true},…]}`
-/// Plain input with no codes produces a bare `{"text":"…"}`.
+/// Supports vanilla `&0-9a-f` colors, `&k`/`&l`/`&m`/`&n`/`&o`/`&r` formats,
+/// `&#RRGGBB` / `§#RRGGBB` and `&x&r&r&g&g&b&b` / `§x§r§r§g§g§b§b` 24-bit hex.
+/// Unknown `&X` sequences are preserved verbatim with their original case
+/// (e.g. `AT&T` stays `AT&T`). Plain input with no codes returns `{"text":"…"}`.
 pub fn legacy_to_json(input: &str) -> String {
-    #[derive(Default)]
     struct Seg {
-        style: Style,
+        style: LegacyStyle,
         text: String,
     }
     let mut segs: Vec<Seg> = Vec::new();
-    let mut cur = Seg::default();
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if (c == '&' || c == '\u{00a7}') && chars.peek().is_some() {
-            let code = chars.next().unwrap().to_ascii_lowercase();
+    let mut cur_style = LegacyStyle::default();
+    let mut cur_text = String::new();
+
+    let flush = |segs: &mut Vec<Seg>, style: &LegacyStyle, text: &mut String| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = segs.last_mut() {
+            if last.style == *style {
+                last.text.push_str(text);
+                text.clear();
+                return;
+            }
+        }
+        segs.push(Seg {
+            style: style.clone(),
+            text: std::mem::take(text),
+        });
+    };
+
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        let next_i = i + ch.len_utf8();
+
+        if is_legacy_prefix(ch) && next_i < bytes.len() {
+            if let Some((hex, end)) = try_parse_hash_hex(bytes, next_i) {
+                flush(&mut segs, &cur_style, &mut cur_text);
+                cur_style = LegacyStyle {
+                    color: Some(hex),
+                    ..Default::default()
+                };
+                i = end;
+                continue;
+            }
+            if let Some((hex, end)) = try_parse_bungee_hex(input, next_i) {
+                flush(&mut segs, &cur_style, &mut cur_text);
+                cur_style = LegacyStyle {
+                    color: Some(hex),
+                    ..Default::default()
+                };
+                i = end;
+                continue;
+            }
+
+            let orig = input[next_i..].chars().next().unwrap();
+            let code_end = next_i + orig.len_utf8();
+            let code = orig.to_ascii_lowercase();
             match code {
                 '0'..='9' | 'a'..='f' => {
-                    cur.style = Style {
-                        color: Some(code),
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style = LegacyStyle {
+                        color: color_name(code).map(str::to_string),
                         ..Default::default()
                     };
+                    i = code_end;
                     continue;
                 }
                 'k' => {
-                    cur.style.obfuscated = true;
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style.obfuscated = true;
+                    i = code_end;
                     continue;
                 }
                 'l' => {
-                    cur.style.bold = true;
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style.bold = true;
+                    i = code_end;
                     continue;
                 }
                 'm' => {
-                    cur.style.strikethrough = true;
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style.strikethrough = true;
+                    i = code_end;
                     continue;
                 }
                 'n' => {
-                    cur.style.underlined = true;
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style.underlined = true;
+                    i = code_end;
                     continue;
                 }
                 'o' => {
-                    cur.style.italic = true;
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style.italic = true;
+                    i = code_end;
                     continue;
                 }
                 'r' => {
-                    cur.style = Style::default();
+                    flush(&mut segs, &cur_style, &mut cur_text);
+                    cur_style = LegacyStyle::default();
+                    i = code_end;
                     continue;
                 }
-                _ => {}
+                _ => {
+                    // Not a formatting code: preserve both chars with original case.
+                    cur_text.push(ch);
+                    cur_text.push(orig);
+                    i = code_end;
+                    continue;
+                }
             }
-            // Not a code: emit the '&' and the char verbatim.
-            cur.text.push(c);
-            cur.text.push(code);
-            continue;
         }
-        cur.text.push(c);
-        // Style boundary: a code applies to the text that follows it, so we
-        // close a segment whenever the NEXT char is a code and cur has text.
-        if matches!(chars.peek(), Some('&' | '\u{00a7}')) && !cur.text.is_empty() {
-            segs.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.text.is_empty() {
-        segs.push(cur);
-    }
 
-    let styled = segs.iter().any(|s| s.style != Style::default());
+        cur_text.push(ch);
+        i = next_i;
+    }
+    flush(&mut segs, &cur_style, &mut cur_text);
+
+    let styled = segs.iter().any(|s| s.style != LegacyStyle::default());
     let mut out = String::with_capacity(input.len() + 32);
     if !styled {
+        let mut combined = String::with_capacity(input.len());
+        for s in &segs {
+            combined.push_str(&s.text);
+        }
         out.push_str("{\"text\":");
-        json_string(&mut out, input);
+        json_string(&mut out, &combined);
         out.push('}');
         return out;
     }
     out.push_str("{\"text\":\"\",\"extra\":[");
-    for (i, s) in segs.iter().enumerate() {
-        if i > 0 {
+    for (idx, s) in segs.iter().enumerate() {
+        if idx > 0 {
             out.push(',');
         }
         out.push_str("{\"text\":");
         json_string(&mut out, &s.text);
-        if let Some(c) = s.style.color.and_then(color_name) {
+        if let Some(ref c) = s.style.color {
             out.push_str(",\"color\":");
             json_string(&mut out, c);
         }
@@ -191,34 +299,514 @@ pub fn user_text(s: &str, max_chars: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// MiniMessage
+// MiniMessage -> Minecraft 1.21.5+ / 26.4 JSON Text Component serializer
 // ---------------------------------------------------------------------------
-//
-// `net.kyori.adventure.text.minimessage` — the tag grammar the UHC plugin
-// writes every message in (`<gold>`, `<gradient:red:blue>`, `<rainbow>`,
-// `<bold>`, `<click:run_command:'/spawn'>`, `<hover:show_text:'…'>`).
-//
-// This lives in the SDK rather than behind a host function because it is a
-// pure string → string transform: a host round-trip would cost one wasm call
-// per message for something a guest can do in-line, and it must also work
-// during `on-enable` (before any host window is open). The host keeps its
-// own `types.text` (a JSON component), so nothing in the WIT changes.
-//
-// Supported tags: the 16 named colors, `reset`, `bold`/`b`/`<!/b>`,
-// `italic`/`i`/`em`, `underlined`/`u`, `strikethrough`/`st`, `obfuscated`/
-// `obf`, `gradient:<from>:<to>[:…]`, `rainbow[:phase]`, and the closing
-// `</tag>` forms for all of them. Click/hover/translatable tags are
-// recognized and dropped (their text content is kept) — a guest that needs
-// them builds the JSON itself.
-//
-// Unclosed tags apply to the end of the string, which is what the parser
-// upstream does for a well-formed-but-truncated input.
 
-/// A style stack entry: the tag name that opened it, used for matching
-/// `</tag>` closes.
-fn mm_color(name: &str) -> Option<&'static str> {
-    // `dark_grey`/`grey` are the British aliases MiniMessage also accepts.
-    Some(match name {
+const MAX_MM_DEPTH: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MmClick {
+    RunCommand(String),
+    SuggestCommand(String),
+    OpenUrl(String),
+    CopyToClipboard(String),
+    ChangePage(i32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MmHover {
+    /// Pre-serialized JSON text component for `hover_event.value`.
+    ShowTextJson(String),
+}
+
+#[derive(Clone, Debug)]
+enum MmGradSpec {
+    Gradient {
+        stops: Vec<(u8, u8, u8)>,
+        phase: f32,
+    },
+    Rainbow {
+        phase: f32,
+        reverse: bool,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MmStyle {
+    color: Option<String>,
+    grad_id: Option<usize>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underlined: Option<bool>,
+    strikethrough: Option<bool>,
+    obfuscated: Option<bool>,
+    click: Option<MmClick>,
+    hover: Option<MmHover>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MmFrame {
+    style: MmStyle,
+    family: &'static str,
+    tag_key: String,
+}
+
+#[derive(Clone, Debug)]
+struct MmSegment {
+    text: String,
+    style: MmStyle,
+}
+
+/// Convert a MiniMessage string into a Minecraft 26.4 JSON text component.
+///
+/// Supports:
+/// - 16 named colors (`grey`/`dark_grey` aliases included), `<#RRGGBB>`, and
+///   `<color:#RRGGBB>` / `<color:name>` (`c`, `colour` aliases).
+/// - Decorations (`bold`/`b`, `italic`/`i`/`em`, `underlined`/`u`,
+///   `strikethrough`/`st`, `obfuscated`/`obf`), negated forms (`<!italic>`,
+///   `<!bold>`, `<!i>`, `<!b>`, `<!u>`, `<!st>`, `<!obf>`, `<italic:false>`),
+///   `<reset>`, and `<newline>`/`<br>`.
+/// - Proper nested style stack so closing `</red>`, `</#RRGGBB>`, `</gradient>`,
+///   etc. restores outer colors/decorations/events.
+/// - Closed and unclosed multi-stop `<gradient:from:to[:...]>...</gradient>`
+///   and `<rainbow[:phase]>...</rainbow>` emitting per-character hex colors.
+/// - Quote-aware `<click:run_command|suggest_command|open_url|copy_to_clipboard|change_page:...>`
+///   and recursive `<hover:show_text:...>` emitting MC 26.4 snake_case
+///   `click_event` / `hover_event`.
+/// - `\<`, `\>`, `\\` backslash escapes.
+/// - Literal preservation of unknown tags such as `<player>`, `<world>`,
+///   `<status|reload|clear>`, and `<status|reload|debug <player>>`.
+pub fn minimessage_to_json(input: &str) -> String {
+    minimessage_to_json_depth(input, 0)
+}
+
+fn minimessage_to_json_depth(input: &str, depth: usize) -> String {
+    if depth > MAX_MM_DEPTH || !input.as_bytes().iter().any(|&b| b == b'<' || b == b'\\') {
+        return plain_to_json(input);
+    }
+
+    let mut segs: Vec<MmSegment> = Vec::new();
+    let mut stack: Vec<MmFrame> = vec![MmFrame::default()];
+    let mut grads: Vec<MmGradSpec> = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut lit_start = 0usize;
+
+    let push_text = |segs: &mut Vec<MmSegment>, style: &MmStyle, text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = segs.last_mut() {
+            if last.style == *style {
+                last.text.push_str(text);
+                return;
+            }
+        }
+        segs.push(MmSegment {
+            text: text.to_string(),
+            style: style.clone(),
+        });
+    };
+
+    while i < bytes.len() {
+        // Backslash escapes: `\<`, `\>`, `\\`.
+        if bytes[i] == b'\\' {
+            if let Some(&next) = bytes.get(i + 1) {
+                if matches!(next, b'<' | b'>' | b'\\') {
+                    let cur_style = stack.last().unwrap().style.clone();
+                    push_text(&mut segs, &cur_style, &input[lit_start..i]);
+                    let escaped = match next {
+                        b'<' => "<",
+                        b'>' => ">",
+                        _ => "\\",
+                    };
+                    push_text(&mut segs, &cur_style, escaped);
+                    i += 2;
+                    lit_start = i;
+                    continue;
+                }
+            }
+        }
+
+        if bytes[i] == b'<' {
+            // Find the closing `>`, honoring `'...'` and `"..."` quoted regions.
+            // If another unquoted `<` appears before `>`, treat this `<` as literal
+            // so inputs like `1 < 2 and <red>hi</red>` and
+            // `/axiom <status|reload|debug <player>>` stay intact.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            let mut nested_lt = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                } else {
+                    match b {
+                        b'\'' | b'"' => quote = Some(b),
+                        b'<' => {
+                            nested_lt = true;
+                            break;
+                        }
+                        b'>' => break,
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+
+            if nested_lt || j >= bytes.len() {
+                i += 1;
+                continue;
+            }
+
+            let raw = &input[i + 1..j];
+            if raw.is_empty() {
+                i += 1;
+                continue;
+            }
+
+            let cur_style = stack.last().unwrap().style.clone();
+            if i > lit_start {
+                push_text(&mut segs, &cur_style, &input[lit_start..i]);
+            }
+
+            if let Some(close_raw) = raw.strip_prefix('/') {
+                if !try_close_mm_tag(&mut stack, close_raw) {
+                    // Unknown closing tag: preserve literally.
+                    push_text(&mut segs, &cur_style, &input[i..=j]);
+                }
+            } else if !apply_open_mm_tag(raw, depth, &mut stack, &mut grads, &mut segs, &cur_style) {
+                // Unknown opening tag: preserve literally (e.g. `<player>`, `<world>`).
+                push_text(&mut segs, &cur_style, &input[i..=j]);
+            }
+
+            i = j + 1;
+            lit_start = i;
+            continue;
+        }
+
+        i += utf8_char_len(bytes[i]);
+    }
+
+    if lit_start < input.len() {
+        let cur_style = stack.last().unwrap().style.clone();
+        push_text(&mut segs, &cur_style, &input[lit_start..]);
+    }
+
+    // Expand gradient/rainbow spans into per-character hex-colored segments.
+    if !grads.is_empty() {
+        let mut totals = vec![0usize; grads.len()];
+        for seg in &segs {
+            if let Some(gid) = seg.style.grad_id {
+                totals[gid] += seg.text.chars().count();
+            }
+        }
+        let mut cursors = vec![0usize; grads.len()];
+        let mut expanded: Vec<MmSegment> = Vec::with_capacity(segs.len());
+        for seg in segs {
+            if let Some(gid) = seg.style.grad_id {
+                let total = totals[gid];
+                let spec = &grads[gid];
+                for ch in seg.text.chars() {
+                    let mut st = seg.style.clone();
+                    st.grad_id = None;
+                    st.color = Some(sample_grad(spec, cursors[gid], total));
+                    cursors[gid] += 1;
+                    let mut text = String::with_capacity(ch.len_utf8());
+                    text.push(ch);
+                    expanded.push(MmSegment { text, style: st });
+                }
+            } else if let Some(last) = expanded.last_mut().filter(|l| l.style == seg.style) {
+                last.text.push_str(&seg.text);
+            } else {
+                expanded.push(seg);
+            }
+        }
+        segs = expanded;
+    }
+
+    if segs.is_empty() {
+        return plain_to_json("");
+    }
+    if segs.len() == 1 {
+        let mut out = String::with_capacity(segs[0].text.len() + 32);
+        write_mm_segment_json(&mut out, &segs[0]);
+        return out;
+    }
+
+    let mut out = String::with_capacity(input.len() + 64);
+    out.push_str("{\"text\":\"\",\"extra\":[");
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_mm_segment_json(&mut out, seg);
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Apply an opening tag. Returns `false` if the tag is unrecognized and should
+/// be emitted verbatim as literal text.
+fn apply_open_mm_tag(
+    raw: &str,
+    depth: usize,
+    stack: &mut Vec<MmFrame>,
+    grads: &mut Vec<MmGradSpec>,
+    segs: &mut Vec<MmSegment>,
+    cur_style: &MmStyle,
+) -> bool {
+    let (name_raw, rest) = match raw.split_once(':') {
+        Some((n, r)) => (n.trim(), Some(r)),
+        None => (raw.trim(), None),
+    };
+    let name_lc = name_raw.to_ascii_lowercase();
+
+    let (negated, base_name) = match name_lc.strip_prefix('!') {
+        Some(inner) => (true, inner),
+        None => (false, name_lc.as_str()),
+    };
+
+    if negated {
+        let val = Some(false);
+        let (family, apply): (&'static str, fn(&mut MmStyle, Option<bool>)) = match base_name {
+            "b" | "bold" => ("bold", |s, v| s.bold = v),
+            "i" | "em" | "italic" => ("italic", |s, v| s.italic = v),
+            "u" | "underlined" => ("underlined", |s, v| s.underlined = v),
+            "st" | "strikethrough" => ("strikethrough", |s, v| s.strikethrough = v),
+            "obf" | "obfuscated" => ("obfuscated", |s, v| s.obfuscated = v),
+            _ => return false,
+        };
+        if rest.is_some() {
+            return false;
+        }
+        let mut frame = stack.last().unwrap().clone();
+        apply(&mut frame.style, val);
+        frame.family = family;
+        frame.tag_key = family.to_string();
+        stack.push(frame);
+        return true;
+    }
+
+    match base_name {
+        "reset" => {
+            if rest.is_some() {
+                return false;
+            }
+            stack.truncate(1);
+            true
+        }
+        "newline" | "br" => {
+            if rest.is_some() {
+                return false;
+            }
+            if let Some(last) = segs.last_mut() {
+                if last.style == *cur_style {
+                    last.text.push('\n');
+                    return true;
+                }
+            }
+            segs.push(MmSegment {
+                text: "\n".to_string(),
+                style: cur_style.clone(),
+            });
+            true
+        }
+        "b" | "bold" => push_decoration(stack, "bold", rest, |s, v| s.bold = v),
+        "i" | "em" | "italic" => push_decoration(stack, "italic", rest, |s, v| s.italic = v),
+        "u" | "underlined" => push_decoration(stack, "underlined", rest, |s, v| s.underlined = v),
+        "st" | "strikethrough" => {
+            push_decoration(stack, "strikethrough", rest, |s, v| s.strikethrough = v)
+        }
+        "obf" | "obfuscated" => {
+            push_decoration(stack, "obfuscated", rest, |s, v| s.obfuscated = v)
+        }
+        "color" | "c" | "colour" => {
+            let Some(r) = rest else { return false };
+            let Some(col) = parse_mm_color(&unquote_mm_arg(r)) else {
+                return false;
+            };
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.color = Some(col.clone());
+            frame.style.grad_id = None;
+            frame.family = "color";
+            frame.tag_key = col;
+            stack.push(frame);
+            true
+        }
+        "gradient" => {
+            let Some(r) = rest else { return false };
+            let Some(spec) = parse_gradient(r) else {
+                return false;
+            };
+            let gid = grads.len();
+            grads.push(spec);
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.color = None;
+            frame.style.grad_id = Some(gid);
+            frame.family = "gradient";
+            frame.tag_key = "gradient".to_string();
+            stack.push(frame);
+            true
+        }
+        "rainbow" => {
+            let spec = parse_rainbow(rest.unwrap_or(""));
+            let gid = grads.len();
+            grads.push(spec);
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.color = None;
+            frame.style.grad_id = Some(gid);
+            frame.family = "rainbow";
+            frame.tag_key = "rainbow".to_string();
+            stack.push(frame);
+            true
+        }
+        "click" => {
+            let Some(r) = rest else { return false };
+            let Some((action, val_raw)) = r.split_once(':') else {
+                return false;
+            };
+            let val = unquote_mm_arg(val_raw);
+            let click = match action.trim().to_ascii_lowercase().as_str() {
+                "run_command" => MmClick::RunCommand(val),
+                "suggest_command" => MmClick::SuggestCommand(val),
+                "open_url" => MmClick::OpenUrl(val),
+                "copy_to_clipboard" => MmClick::CopyToClipboard(val),
+                "change_page" => match val.parse::<i32>() {
+                    Ok(p) => MmClick::ChangePage(p),
+                    Err(_) => return false,
+                },
+                _ => return false,
+            };
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.click = Some(click);
+            frame.family = "click";
+            frame.tag_key = "click".to_string();
+            stack.push(frame);
+            true
+        }
+        "hover" => {
+            let Some(r) = rest else { return false };
+            let Some((action, val_raw)) = r.split_once(':') else {
+                return false;
+            };
+            if !action.trim().eq_ignore_ascii_case("show_text") {
+                return false;
+            }
+            let val = unquote_mm_arg(val_raw);
+            let hover_json = minimessage_to_json_depth(&val, depth + 1);
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.hover = Some(MmHover::ShowTextJson(hover_json));
+            frame.family = "hover";
+            frame.tag_key = "hover".to_string();
+            stack.push(frame);
+            true
+        }
+        _ => {
+            if rest.is_some() {
+                return false;
+            }
+            let Some(col) = parse_mm_color(name_raw) else {
+                return false;
+            };
+            let mut frame = stack.last().unwrap().clone();
+            frame.style.color = Some(col.clone());
+            frame.style.grad_id = None;
+            frame.family = "color";
+            frame.tag_key = col;
+            stack.push(frame);
+            true
+        }
+    }
+}
+
+fn push_decoration(
+    stack: &mut Vec<MmFrame>,
+    family: &'static str,
+    rest: Option<&str>,
+    apply: fn(&mut MmStyle, Option<bool>),
+) -> bool {
+    let val = match rest {
+        None => true,
+        Some(r) => match unquote_mm_arg(r).to_ascii_lowercase().as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return false,
+        },
+    };
+    let mut frame = stack.last().unwrap().clone();
+    apply(&mut frame.style, Some(val));
+    frame.family = family;
+    frame.tag_key = family.to_string();
+    stack.push(frame);
+    true
+}
+
+fn try_close_mm_tag(stack: &mut Vec<MmFrame>, close_raw: &str) -> bool {
+    let trimmed = close_raw.trim();
+    if trimmed.is_empty() {
+        if stack.len() > 1 {
+            stack.pop();
+        }
+        return true;
+    }
+    let name_raw = trimmed.split(':').next().unwrap_or("").trim();
+    let name_lc = name_raw.to_ascii_lowercase();
+    if name_lc == "reset" {
+        stack.truncate(1);
+        return true;
+    }
+    let (family, specific_key) = match mm_close_info(name_raw) {
+        Some(info) => info,
+        None => return false,
+    };
+    // Prefer an exact tag_key match (e.g. `</red>` finds `<red>`), then fall
+    // back to the tag family (e.g. `</color>` closes any color frame).
+    if let Some(key) = specific_key {
+        if let Some(pos) = (1..stack.len()).rev().find(|&k| stack[k].family == family && stack[k].tag_key == key) {
+            stack.truncate(pos);
+            return true;
+        }
+    }
+    if let Some(pos) = (1..stack.len()).rev().find(|&k| stack[k].family == family) {
+        stack.truncate(pos);
+    }
+    true
+}
+
+fn mm_close_info(name_raw: &str) -> Option<(&'static str, Option<String>)> {
+    let lc = name_raw.to_ascii_lowercase();
+    let stripped = lc.strip_prefix('!').unwrap_or(&lc);
+    match stripped {
+        "b" | "bold" => Some(("bold", None)),
+        "i" | "em" | "italic" => Some(("italic", None)),
+        "u" | "underlined" => Some(("underlined", None)),
+        "st" | "strikethrough" => Some(("strikethrough", None)),
+        "obf" | "obfuscated" => Some(("obfuscated", None)),
+        "click" => Some(("click", None)),
+        "hover" => Some(("hover", None)),
+        "gradient" => Some(("gradient", None)),
+        "rainbow" => Some(("rainbow", None)),
+        "color" | "c" | "colour" => Some(("color", None)),
+        _ => parse_mm_color(name_raw).map(|col| ("color", Some(col))),
+    }
+}
+
+fn parse_mm_color(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(format!("#{}", hex.to_ascii_lowercase()));
+        }
+        return None;
+    }
+    let canonical = match s.to_ascii_lowercase().as_str() {
         "black" => "black",
         "dark_blue" => "dark_blue",
         "dark_green" => "dark_green",
@@ -236,83 +824,126 @@ fn mm_color(name: &str) -> Option<&'static str> {
         "yellow" => "yellow",
         "white" => "white",
         _ => return None,
-    })
+    };
+    Some(canonical.to_string())
 }
 
-/// One MiniMessage segment.
-struct MmSeg {
-    text: String,
-    color: Option<String>,
-    bold: bool,
-    italic: bool,
-    underlined: bool,
-    strikethrough: bool,
-    obfuscated: bool,
-}
-
-impl MmSeg {
-    fn new(color: &Option<String>, bold: bool, italic: bool, underlined: bool, strikethrough: bool, obfuscated: bool) -> Self {
-        Self {
-            text: String::new(),
-            color: color.clone(),
-            bold,
-            italic,
-            underlined,
-            strikethrough,
-            obfuscated,
+fn color_to_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let s = raw.trim();
+    if let Some(h) = s.strip_prefix('#') {
+        if h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+            return Some((r, g, b));
         }
+        return None;
     }
+    let rgb = match s.to_ascii_lowercase().as_str() {
+        "black" => (0, 0, 0),
+        "dark_blue" => (0, 0, 170),
+        "dark_green" => (0, 170, 0),
+        "dark_aqua" => (0, 170, 170),
+        "dark_red" => (170, 0, 0),
+        "dark_purple" => (170, 0, 170),
+        "gold" => (255, 170, 0),
+        "gray" | "grey" => (170, 170, 170),
+        "dark_gray" | "dark_grey" => (85, 85, 85),
+        "blue" => (85, 85, 255),
+        "green" => (85, 255, 85),
+        "aqua" => (85, 255, 255),
+        "red" => (255, 85, 85),
+        "light_purple" => (255, 85, 255),
+        "yellow" => (255, 255, 85),
+        "white" => (255, 255, 255),
+        _ => return None,
+    };
+    Some(rgb)
 }
 
-/// Interpolate a color along `from…to` at position `t` in `[0, 1]`.
-fn lerp_color(from: &str, to: &str, t: f32) -> Option<String> {
-    fn rgb(name: &str) -> Option<(u8, u8, u8)> {
-        // 24-bit `#rrggbb` plus the 16 named colors.
-        if let Some(h) = name.strip_prefix('#') {
-            if h.len() == 6 {
-                let r = u8::from_str_radix(&h[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&h[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&h[4..6], 16).ok()?;
-                return Some((r, g, b));
+fn parse_gradient(raw: &str) -> Option<MmGradSpec> {
+    let parts: Vec<&str> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut stops = Vec::with_capacity(parts.len());
+    let mut phase = 0.0f32;
+    for (idx, part) in parts.iter().enumerate() {
+        if let Some(rgb) = color_to_rgb(part) {
+            stops.push(rgb);
+        } else if idx + 1 == parts.len() && stops.len() >= 2 {
+            if let Ok(p) = part.parse::<f32>() {
+                if p.is_finite() {
+                    phase = p.clamp(-1.0, 1.0);
+                    continue;
+                }
             }
             return None;
+        } else {
+            return None;
         }
-        let (r, g, b) = match name {
-            "black" => (0, 0, 0),
-            "dark_blue" => (0, 0, 170),
-            "dark_green" => (0, 170, 0),
-            "dark_aqua" => (0, 170, 170),
-            "dark_red" => (170, 0, 0),
-            "dark_purple" => (170, 0, 170),
-            "gold" => (255, 170, 0),
-            "gray" | "grey" => (170, 170, 170),
-            "dark_gray" | "dark_grey" => (85, 85, 85),
-            "blue" => (85, 85, 255),
-            "green" => (85, 255, 85),
-            "aqua" => (85, 255, 255),
-            "red" => (255, 85, 85),
-            "light_purple" => (255, 85, 255),
-            "yellow" => (255, 255, 85),
-            "white" => (255, 255, 255),
-            _ => return None,
-        };
-        Some((r, g, b))
     }
-    let (r0, g0, b0) = rgb(from)?;
-    let (r1, g1, b1) = rgb(to)?;
-    let t = t.clamp(0.0, 1.0);
-    let mix = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * t).round() as u8 };
-    Some(format!("#{:02x}{:02x}{:02x}", mix(r0, r1), mix(g0, g1), mix(b0, b1)))
+    if stops.len() < 2 {
+        return None;
+    }
+    Some(MmGradSpec::Gradient { stops, phase })
+}
+
+fn parse_rainbow(raw: &str) -> MmGradSpec {
+    let s = raw.trim();
+    let (reverse, rest) = match s.strip_prefix('!') {
+        Some(r) => (true, r.trim()),
+        None => (false, s),
+    };
+    let phase = if rest.is_empty() {
+        0.0
+    } else {
+        rest.parse::<f32>().ok().filter(|p| p.is_finite()).unwrap_or(0.0)
+    };
+    MmGradSpec::Rainbow { phase, reverse }
+}
+
+fn sample_grad(spec: &MmGradSpec, index: usize, total: usize) -> String {
+    match spec {
+        MmGradSpec::Gradient { stops, phase } => {
+            let base = if total <= 1 {
+                0.0
+            } else {
+                index as f32 / (total - 1) as f32
+            };
+            let t = if *phase == 0.0 {
+                base
+            } else {
+                (base + phase).rem_euclid(1.0)
+            };
+            let spans = (stops.len() - 1) as f32;
+            let scaled = (t * spans).clamp(0.0, spans);
+            let seg = (scaled.floor() as usize).min(stops.len() - 2);
+            let local_t = scaled - seg as f32;
+            let (r0, g0, b0) = stops[seg];
+            let (r1, g1, b1) = stops[seg + 1];
+            let mix = |a: u8, b: u8| -> u8 {
+                (a as f32 + (b as f32 - a as f32) * local_t).round() as u8
+            };
+            format!("#{:02x}{:02x}{:02x}", mix(r0, r1), mix(g0, g1), mix(b0, b1))
+        }
+        MmGradSpec::Rainbow { phase, reverse } => {
+            let frac = index as f32 / total.max(1) as f32;
+            let pos = if *reverse { -frac } else { frac };
+            rainbow_color(phase + pos)
+        }
+    }
 }
 
 /// `#rrggbb` rotated to `t` in `[0, 1]` (`<rainbow>`).
 fn rainbow_color(t: f32) -> String {
-    let h = (t.fract() * 360.0).rem_euclid(360.0);
-    let s = 1.0f32;
-    let v = 1.0f32;
-    let c = v * s;
+    let h = (t.rem_euclid(1.0) * 360.0).rem_euclid(360.0);
+    let c = 1.0f32;
     let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
     let (r, g, b) = match h as u32 / 60 {
         0 => (c, x, 0.0),
         1 => (x, c, 0.0),
@@ -321,220 +952,106 @@ fn rainbow_color(t: f32) -> String {
         4 => (x, 0.0, c),
         _ => (c, 0.0, x),
     };
-    let f = |v: f32| ((v + m) * 255.0).round() as u8;
+    let f = |v: f32| (v * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", f(r), f(g), f(b))
 }
 
-/// Serialize a MiniMessage string to a JSON text component.
-///
-/// Unknown tags are stripped (their inner text is kept), which is what
-/// MiniMessage does with a tag it cannot resolve in strict mode: it renders
-/// the literal text.
-pub fn minimessage_to_json(input: &str) -> String {
-    let mut segs: Vec<MmSeg> = Vec::new();
-    let mut cur = MmSeg::new(&None, false, false, false, false, false);
-    let mut open: Vec<String> = Vec::new();
-    let mut chars = input.chars().peekable();
-    let mut gradient: Option<(String, String)> = None;
-    let mut rainbow: Option<f32> = None;
-
-    fn flush(segs: &mut Vec<MmSeg>, cur: &mut MmSeg) {
-        if !cur.text.is_empty() {
-            segs.push(MmSeg::new(
-                &cur.color,
-                cur.bold,
-                cur.italic,
-                cur.underlined,
-                cur.strikethrough,
-                cur.obfuscated,
-            ));
-            let n = segs.len() - 1;
-            segs[n].text = std::mem::take(&mut cur.text);
-        }
+fn utf8_char_len(b: u8) -> usize {
+    if b < 0x80 {
+        1
+    } else if b >> 5 == 0b110 {
+        2
+    } else if b >> 4 == 0b1110 {
+        3
+    } else {
+        4
     }
+}
 
-    while let Some(c) = chars.next() {
-        if c != '<' {
-            cur.text.push(c);
-            continue;
-        }
-        // Find the closing `>`; an unterminated `<` is literal.
-        let mut tag = String::new();
-        let mut closed = false;
-        while let Some(n) = chars.next() {
-            if n == '>' {
-                closed = true;
-                break;
-            }
-            tag.push(n);
-        }
-        if !closed {
-            cur.text.push('<');
-            cur.text.push_str(&tag);
-            continue;
-        }
-        let close = tag.starts_with('/');
-        let body = tag.trim_start_matches('/');
-        // The arguments (after the first `:`) and the name.
-        let (name, args) = match body.split_once(':') {
-            Some((n, a)) => (n, Some(a)),
-            None => (body, None),
-        };
-        // A click/hover tag: drop the tag, keep its content.
-        if matches!(name, "click" | "hover" | "key" | "lang" | "translatable" | "score" | "selector" | "nbt" | "font") {
-            continue;
-        }
-        if close {
-            flush(&mut segs, &mut cur);
-            // Closing a color resets it; closing a decoration clears it.
-            match name {
-                "gradient" => {
-                    gradient = None;
-                    cur.color = None;
-                }
-                "rainbow" => {
-                    rainbow = None;
-                    cur.color = None;
-                }
-                "bold" | "b" => cur.bold = false,
-                "italic" | "i" | "em" => cur.italic = false,
-                "underlined" | "u" => cur.underlined = false,
-                "strikethrough" | "st" => cur.strikethrough = false,
-                "obfuscated" | "obf" => cur.obfuscated = false,
-                "reset" => {
-                    cur = MmSeg::new(&None, false, false, false, false, false);
-                }
-                other => {
-                    if mm_color(other).is_some() {
-                        cur.color = None;
-                    }
-                }
-            }
-            open.pop();
-            continue;
-        }
-        flush(&mut segs, &mut cur);
-        match name {
-            "gradient" => {
-                let stops: Vec<&str> = args.unwrap_or("").split(':').filter(|s| !s.is_empty()).collect();
-                if stops.len() >= 2 {
-                    gradient = Some((stops[0].to_string(), stops[stops.len() - 1].to_string()));
-                }
-            }
-            "rainbow" => {
-                rainbow = Some(args.and_then(|a| a.parse().ok()).unwrap_or(0.0));
-            }
-            "reset" => {
-                cur = MmSeg::new(&None, false, false, false, false, false);
-                gradient = None;
-                rainbow = None;
-            }
-            "bold" | "b" => cur.bold = true,
-            "italic" | "i" | "em" => cur.italic = true,
-            "underlined" | "u" => cur.underlined = true,
-            "strikethrough" | "st" => cur.strikethrough = true,
-            "obfuscated" | "obf" => cur.obfuscated = true,
-            other => {
-                if let Some(color) = mm_color(other) {
-                    cur.color = Some(color.to_string());
-                    gradient = None;
-                    rainbow = None;
-                }
-                // Any other tag is stripped (content kept).
-            }
-        }
-        open.push(name.to_string());
+fn unquote_mm_arg(raw: &str) -> String {
+    let s = raw.trim();
+    let Some(quote) = s.chars().next().filter(|&c| c == '\'' || c == '"') else {
+        return s.to_string();
+    };
+    if s.len() < 2 || !s.ends_with(quote) {
+        return s.to_string();
     }
-    flush(&mut segs, &mut cur);
-
-    // A gradient and a rainbow are per-CHARACTER in MiniMessage, so expand
-    // each still-uncoloured segment into one segment per character and
-    // colour them along the ramp.
-    if let Some((from, to)) = &gradient {
-        let mut out: Vec<MmSeg> = Vec::with_capacity(segs.len());
-        let total: usize = segs.iter().filter(|s| s.color.is_none()).map(|s| s.text.chars().count()).sum();
-        let mut i = 0usize;
-        for s in segs.drain(..) {
-            if s.color.is_some() {
-                out.push(s);
+    let inner = &s[1..s.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                if next == quote || next == '\\' {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
                 continue;
             }
-            for ch in s.text.chars() {
-                let mut seg = MmSeg::new(&None, s.bold, s.italic, s.underlined, s.strikethrough, s.obfuscated);
-                seg.text.push(ch);
-                seg.color = lerp_color(from, to, i as f32 / (total.max(2) - 1) as f32);
-                out.push(seg);
-                i += 1;
-            }
         }
-        segs = out;
+        out.push(ch);
     }
-    if let Some(phase) = rainbow {
-        let mut out: Vec<MmSeg> = Vec::with_capacity(segs.len());
-        let total: usize = segs.iter().filter(|s| s.color.is_none()).map(|s| s.text.chars().count()).sum();
-        let mut i = 0usize;
-        for s in segs.drain(..) {
-            if s.color.is_some() {
-                out.push(s);
-                continue;
-            }
-            for ch in s.text.chars() {
-                let mut seg = MmSeg::new(&None, s.bold, s.italic, s.underlined, s.strikethrough, s.obfuscated);
-                seg.text.push(ch);
-                seg.color = Some(rainbow_color(phase + i as f32 / total.max(1) as f32));
-                out.push(seg);
-                i += 1;
-            }
-        }
-        segs = out;
-    }
-
-    if segs.is_empty() {
-        return plain_to_json("");
-    }
-    if segs.len() == 1 {
-        return mm_seg_json(&segs[0], true);
-    }
-    let mut out = String::with_capacity(input.len() + 32);
-    out.push_str("{\"text\":\"\",\"extra\":[");
-    for (i, s) in segs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&mm_seg_json(s, true));
-    }
-    out.push_str("]}");
     out
 }
 
-/// One segment as a JSON text component (style fields omitted when default).
-fn mm_seg_json(s: &MmSeg, styled: bool) -> String {
-    let mut out = String::with_capacity(s.text.len() + 24);
+fn write_mm_segment_json(out: &mut String, seg: &MmSegment) {
     out.push_str("{\"text\":");
-    json_string(&mut out, &s.text);
-    if styled {
-        if let Some(c) = &s.color {
-            out.push_str(",\"color\":");
-            json_string(&mut out, c);
+    json_string(out, &seg.text);
+    if let Some(ref c) = seg.style.color {
+        out.push_str(",\"color\":");
+        json_string(out, c);
+    }
+    for (flag, key) in [
+        (seg.style.bold, "bold"),
+        (seg.style.italic, "italic"),
+        (seg.style.underlined, "underlined"),
+        (seg.style.strikethrough, "strikethrough"),
+        (seg.style.obfuscated, "obfuscated"),
+    ] {
+        if let Some(v) = flag {
+            out.push_str(",\"");
+            out.push_str(key);
+            out.push_str(if v { "\":true" } else { "\":false" });
         }
-        if s.bold {
-            out.push_str(",\"bold\":true");
+    }
+    if let Some(ref click) = seg.style.click {
+        out.push_str(",\"click_event\":{");
+        match click {
+            MmClick::RunCommand(cmd) => {
+                out.push_str("\"action\":\"run_command\",\"command\":");
+                json_string(out, cmd);
+            }
+            MmClick::SuggestCommand(cmd) => {
+                out.push_str("\"action\":\"suggest_command\",\"command\":");
+                json_string(out, cmd);
+            }
+            MmClick::OpenUrl(url) => {
+                out.push_str("\"action\":\"open_url\",\"url\":");
+                json_string(out, url);
+            }
+            MmClick::CopyToClipboard(val) => {
+                out.push_str("\"action\":\"copy_to_clipboard\",\"value\":");
+                json_string(out, val);
+            }
+            MmClick::ChangePage(page) => {
+                out.push_str("\"action\":\"change_page\",\"page\":");
+                out.push_str(&page.to_string());
+            }
         }
-        if s.italic {
-            out.push_str(",\"italic\":true");
-        }
-        if s.underlined {
-            out.push_str(",\"underlined\":true");
-        }
-        if s.strikethrough {
-            out.push_str(",\"strikethrough\":true");
-        }
-        if s.obfuscated {
-            out.push_str(",\"obfuscated\":true");
+        out.push('}');
+    }
+    if let Some(ref hover) = seg.style.hover {
+        match hover {
+            MmHover::ShowTextJson(val_json) => {
+                out.push_str(",\"hover_event\":{\"action\":\"show_text\",\"value\":");
+                out.push_str(val_json);
+                out.push('}');
+            }
         }
     }
     out.push('}');
-    out
 }
 
 #[cfg(test)]
@@ -557,8 +1074,9 @@ mod minimessage_tests {
         let j = minimessage_to_json("<red><bold>both</bold> red only");
         assert!(j.contains("\"color\":\"red\""), "{j}");
         assert!(j.contains("\"bold\":true"), "bold applied then closed: {j}");
-        // After `</bold>` there must be a segment that is red but not bold.
-        assert!(j.contains("red only"), "{j}");
+        let tail = j.split("\"text\":\" red only\"").nth(1).unwrap_or("");
+        assert!(tail.contains("\"color\":\"red\""), "red survives </bold>: {j}");
+        assert!(!tail.contains("\"bold\":true"), "bold cleared after </bold>: {j}");
     }
 
     #[test]
@@ -570,31 +1088,188 @@ mod minimessage_tests {
     }
 
     #[test]
+    fn nested_colors_restore_outer_color_on_close() {
+        let j = minimessage_to_json("<gold>[<red>WARN</red>]</gold>");
+        assert!(j.contains("{\"text\":\"[\",\"color\":\"gold\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"WARN\",\"color\":\"red\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"]\",\"color\":\"gold\"}"), "{j}");
+    }
+
+    #[test]
+    fn hex_and_color_tags_are_supported_and_nested() {
+        let j = minimessage_to_json("<#31B0E6>Outer <color:#FF5500>Inner</color> Back</#31B0E6>");
+        assert!(j.contains("{\"text\":\"Outer \",\"color\":\"#31b0e6\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"Inner\",\"color\":\"#ff5500\"}"), "{j}");
+        assert!(j.contains("{\"text\":\" Back\",\"color\":\"#31b0e6\"}"), "{j}");
+
+        let named = minimessage_to_json("<color:aqua>Hi</color>");
+        assert_eq!(named, "{\"text\":\"Hi\",\"color\":\"aqua\"}");
+    }
+
+    #[test]
+    fn unknown_tags_and_placeholders_are_preserved_literally() {
+        assert_eq!(
+            minimessage_to_json("<red>Usage: /tp <player> <world></red>"),
+            "{\"text\":\"Usage: /tp <player> <world>\",\"color\":\"red\"}"
+        );
+        assert_eq!(
+            minimessage_to_json("Usage: /axiom <status|reload|debug <player>>"),
+            "{\"text\":\"Usage: /axiom <status|reload|debug <player>>\"}"
+        );
+        assert_eq!(
+            minimessage_to_json("<yellow>Mode <status|reload|clear></yellow>"),
+            "{\"text\":\"Mode <status|reload|clear>\",\"color\":\"yellow\"}"
+        );
+        assert_eq!(
+            minimessage_to_json("1 < 2 and <green>ok</green>"),
+            "{\"text\":\"\",\"extra\":[{\"text\":\"1 < 2 and \"},{\"text\":\"ok\",\"color\":\"green\"}]}"
+        );
+        assert_eq!(
+            minimessage_to_json("keep </unknown> tag"),
+            "{\"text\":\"keep </unknown> tag\"}"
+        );
+    }
+
+    #[test]
+    fn negated_decorations_emit_false() {
+        let j = minimessage_to_json("<!italic><!bold><!underlined><!strikethrough><!obfuscated>Item");
+        assert!(j.contains("\"italic\":false"), "{j}");
+        assert!(j.contains("\"bold\":false"), "{j}");
+        assert!(j.contains("\"underlined\":false"), "{j}");
+        assert!(j.contains("\"strikethrough\":false"), "{j}");
+        assert!(j.contains("\"obfuscated\":false"), "{j}");
+
+        let short = minimessage_to_json("<!i><!b><!u><!st><!obf>Short");
+        assert!(short.contains("\"italic\":false"), "{short}");
+        assert!(short.contains("\"bold\":false"), "{short}");
+        assert!(short.contains("\"underlined\":false"), "{short}");
+        assert!(short.contains("\"strikethrough\":false"), "{short}");
+        assert!(short.contains("\"obfuscated\":false"), "{short}");
+
+        let nested = minimessage_to_json("<!italic>A <italic>B</italic> C");
+        assert!(nested.contains("{\"text\":\"A \",\"italic\":false}"), "{nested}");
+        assert!(nested.contains("{\"text\":\"B\",\"italic\":true}"), "{nested}");
+        assert!(nested.contains("{\"text\":\" C\",\"italic\":false}"), "{nested}");
+    }
+
+    #[test]
     fn gradient_interpolates_between_two_stops() {
         let j = minimessage_to_json("<gradient:red:blue>abc");
-        // Two hex colors appear, and they differ.
-        let colors: Vec<&str> = j.match_indices("#").map(|(i, _)| &j[i..i + 7]).collect();
-        assert!(colors.len() >= 2, "at least two interpolated colours: {j}");
+        let colors: Vec<&str> = j.match_indices('#').map(|(i, _)| &j[i..i + 7]).collect();
+        assert_eq!(colors.len(), 3, "one color per char: {j}");
         assert_ne!(colors[0], colors[1], "a gradient is not one colour: {j}");
+        assert_ne!(colors[1], colors[2], "a gradient progresses: {j}");
+    }
+
+    #[test]
+    fn closed_gradient_and_rainbow_emit_colors_and_restore_outer_color() {
+        let j = minimessage_to_json("<gold>A<gradient:#ff0000:#0000ff>XY</gradient>B</gold>");
+        assert!(j.contains("{\"text\":\"A\",\"color\":\"gold\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"X\",\"color\":\"#ff0000\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"Y\",\"color\":\"#0000ff\"}"), "{j}");
+        assert!(j.contains("{\"text\":\"B\",\"color\":\"gold\"}"), "{j}");
+
+        let r = minimessage_to_json("<rainbow>abc</rainbow>!");
+        let colors: Vec<&str> = r.match_indices('#').map(|(i, _)| &r[i..i + 7]).collect();
+        assert_eq!(colors.len(), 3, "closed rainbow still emits per-char hex: {r}");
+        assert_ne!(colors[0], colors[1], "{r}");
+        assert!(r.contains("{\"text\":\"!\"}"), "tail after </rainbow> is plain: {r}");
+    }
+
+    #[test]
+    fn multi_stop_gradient_and_bold_inside_gradient() {
+        let j = minimessage_to_json("<gradient:red:green:blue>A<bold>B</bold>C</gradient>");
+        assert!(j.contains("\"text\":\"A\",\"color\":\"#ff5555\""), "{j}");
+        assert!(j.contains("\"text\":\"B\",\"color\":\"#55ff55\",\"bold\":true"), "{j}");
+        assert!(j.contains("\"text\":\"C\",\"color\":\"#5555ff\""), "{j}");
     }
 
     #[test]
     fn rainbow_produces_distinct_hex_colors() {
         let j = minimessage_to_json("<rainbow>abc");
-        assert!(j.contains('#'), "rainbow emits hex colours: {j}");
+        let colors: Vec<&str> = j.match_indices('#').map(|(i, _)| &j[i..i + 7]).collect();
+        assert_eq!(colors.len(), 3, "rainbow emits hex colours: {j}");
+        assert_ne!(colors[0], colors[1], "{j}");
     }
 
     #[test]
-    fn click_and_hover_tags_are_dropped_but_keep_their_text() {
-        let j = minimessage_to_json("<click:run_command:'/spawn'>go</click>");
-        assert!(j.contains("\"text\":\"go\""), "{j}");
-        assert!(!j.contains("run_command"), "the tag is gone: {j}");
+    fn click_and_hover_emit_mc264_snake_case_events() {
+        let run = minimessage_to_json("<click:run_command:'/spawn'>go</click>");
+        assert!(
+            run.contains("\"click_event\":{\"action\":\"run_command\",\"command\":\"/spawn\"}"),
+            "{run}"
+        );
+        let sug = minimessage_to_json("<click:suggest_command:'/msg Steve '>msg</click>");
+        assert!(
+            sug.contains("\"click_event\":{\"action\":\"suggest_command\",\"command\":\"/msg Steve \"}"),
+            "{sug}"
+        );
+        let url = minimessage_to_json("<click:open_url:'https://beichen.uhce.top'>site</click>");
+        assert!(
+            url.contains("\"click_event\":{\"action\":\"open_url\",\"url\":\"https://beichen.uhce.top\"}"),
+            "{url}"
+        );
+        let copy = minimessage_to_json("<click:copy_to_clipboard:'1234'>copy</click>");
+        assert!(
+            copy.contains("\"click_event\":{\"action\":\"copy_to_clipboard\",\"value\":\"1234\"}"),
+            "{copy}"
+        );
+        let hov = minimessage_to_json("<hover:show_text:'<gray>Click to <aqua>TP</aqua></gray>'>[TP]</hover>");
+        assert!(
+            hov.contains("\"hover_event\":{\"action\":\"show_text\",\"value\":"),
+            "{hov}"
+        );
+        assert!(hov.contains("\"text\":\"Click to \",\"color\":\"gray\""), "{hov}");
+        assert!(hov.contains("\"text\":\"TP\",\"color\":\"aqua\""), "{hov}");
     }
 
     #[test]
     fn a_bare_lt_is_literal() {
         let j = minimessage_to_json("1 < 2");
         assert!(j.contains('1'), "{j}");
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::legacy_to_json;
+
+    #[test]
+    fn hash_hex_and_bungee_hex_emit_hex_colors() {
+        let j = legacy_to_json("&#31B0E6Hello &fWorld");
+        assert_eq!(
+            j,
+            "{\"text\":\"\",\"extra\":[{\"text\":\"Hello \",\"color\":\"#31b0e6\"},{\"text\":\"World\",\"color\":\"white\"}]}"
+        );
+
+        let sec = legacy_to_json("§#00FF88Hi");
+        assert_eq!(
+            sec,
+            "{\"text\":\"\",\"extra\":[{\"text\":\"Hi\",\"color\":\"#00ff88\"}]}"
+        );
+
+        let bx = legacy_to_json("&x&3&1&B&0&e&6Hex");
+        assert_eq!(
+            bx,
+            "{\"text\":\"\",\"extra\":[{\"text\":\"Hex\",\"color\":\"#31b0e6\"}]}"
+        );
+
+        let sx = legacy_to_json("§x§A§A§B§B§C§CTest");
+        assert_eq!(
+            sx,
+            "{\"text\":\"\",\"extra\":[{\"text\":\"Test\",\"color\":\"#aabbcc\"}]}"
+        );
+    }
+
+    #[test]
+    fn unknown_ampersand_preserves_original_case() {
+        assert_eq!(legacy_to_json("AT&T"), "{\"text\":\"AT&T\"}");
+        assert_eq!(
+            legacy_to_json("&aAT&T"),
+            "{\"text\":\"\",\"extra\":[{\"text\":\"AT&T\",\"color\":\"green\"}]}"
+        );
+        assert_eq!(legacy_to_json("&#12345"), "{\"text\":\"&#12345\"}");
+        assert_eq!(legacy_to_json("&X&G&H"), "{\"text\":\"&X&G&H\"}");
     }
 }
 

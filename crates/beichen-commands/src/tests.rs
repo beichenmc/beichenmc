@@ -1371,3 +1371,33 @@ fn mobcap_requires_op_level_2_and_validates_categories_and_min_0() {
     assert!(d.parse_as("mobcap monsters -1", 2).is_none(), "negative limits must fail parse");
     assert!(d.parse_as("mobcap bogus 10", 2).is_none(), "unknown categories must fail parse");
 }
+
+#[test]
+fn error_lines_render_red_without_affecting_plain_output() {
+    use mc_protocol::text::TextColor;
+    let red = TextColor::named("red");
+
+    let exec_err = wrap_error("No entity was found\nSecond line".to_string());
+    let lines = player_lines(&exec_err, "kill @e");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].style.color, red);
+    assert_eq!(lines[0].to_plain(), "No entity was found");
+    assert_eq!(lines[1].style.color, red);
+    assert_eq!(lines[1].to_plain(), "Second line");
+    assert_eq!(plain_reply(&exec_err), "No entity was found\nSecond line");
+
+    let no_ctx = syntax_error("execute store", NO_CURSOR, "Unknown objective 'x'".to_string());
+    assert!(no_ctx.starts_with(NO_CONTEXT_ERR));
+    // Simulate server.rs stripping leading NO_CONTEXT_ERR before player_lines.
+    let stripped = no_ctx.trim_start_matches(NO_CONTEXT_ERR);
+    let nc_lines = player_lines(stripped, "execute store");
+    assert_eq!(nc_lines.len(), 1);
+    assert_eq!(nc_lines[0].style.color, red);
+    assert_eq!(nc_lines[0].to_plain(), "Unknown objective 'x'");
+    assert_eq!(plain_reply(&no_ctx), "Unknown objective 'x'");
+
+    // Plain Ok(()) output stays unstyled.
+    let ok_lines = player_lines("There are 1 of a max of 20 players online: Steve", "list");
+    assert_eq!(ok_lines.len(), 1);
+    assert_eq!(ok_lines[0].style.color, None);
+}

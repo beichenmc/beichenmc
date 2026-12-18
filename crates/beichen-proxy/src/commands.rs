@@ -470,16 +470,17 @@ fn apply_punishment_side_effects(
         }
     } else if outcome.punishment.punishment_type.is_mute() {
         if let Some(p) = state.find_player(&outcome.punishment.name) {
-            let notice = state.bans.format_mute_notice(&outcome.punishment, now_millis());
-            let _ = p.control_tx.send(PlayerControl::SendSystemChat(notice));
+            let notice = state.brand_text(&state.bans.format_mute_notice(&outcome.punishment, now_millis()));
+            let _ = p.control_tx.send(PlayerControl::SendFormattedChat(notice));
         }
     } else if outcome.punishment.punishment_type.is_warning()
         && let Some(p) = state.find_player(&outcome.punishment.name)
     {
-        let _ = p.control_tx.send(PlayerControl::SendSystemChat(format!(
-            "[北辰] Has recibido una advertencia de {}: {} (ID #{})",
+        let notice = state.brand_text(&format!(
+            "&e[北辰] &7Has recibido una advertencia de &e{}&8: &f{} &8(&7ID &f#{}&8)",
             outcome.punishment.operator, outcome.punishment.reason, outcome.punishment.id
-        )));
+        ));
+        let _ = p.control_tx.send(PlayerControl::SendFormattedChat(notice));
     }
 
     // Publish multi-proxy live kick/broadcast event over Redis (no-op if `bans.redis-url` unset)
@@ -577,15 +578,15 @@ async fn execute_command_inner(
                     .servers
                     .backends
                     .iter()
-                    .map(|(k, v)| format!("{k} ({v})"))
+                    .map(|(k, v)| format!("&e{k} &8(&7{v}&8)"))
                     .collect();
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] Backends: {}",
-                    servers.join(", ")
+                    "&6[北辰] &cBackends &8» {}",
+                    servers.join("&7, ")
                 )]);
             }
             if !has_any_perm(state, &sender, &["velocity.command.server", "beichen.proxy.server"]) {
-                return CommandOutcome::Handled(vec!["[北辰] No tienes permiso para /server.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7No tienes permiso para &e/server&7.".into()]);
             }
             let current_server = sender.current_server.unwrap_or("");
             if parts.len() < 2 {
@@ -595,11 +596,17 @@ async fn execute_command_inner(
                     .servers
                     .backends
                     .keys()
-                    .cloned()
+                    .map(|s| {
+                        if s.eq_ignore_ascii_case(current_server) {
+                            format!("&a{s}")
+                        } else {
+                            format!("&e{s}")
+                        }
+                    })
                     .collect();
                 return CommandOutcome::Handled(vec![
-                    format!("[北辰] Servidor actual: {current_server}"),
-                    format!("[北辰] Disponibles: {}", servers.join(", ")),
+                    format!("&6[北辰] &cServidor actual &8» &a{current_server}"),
+                    format!("&6[北辰] &cDisponibles &8» {}", servers.join("&7, ")),
                 ]);
             }
             let target = parts[1];
@@ -613,16 +620,16 @@ async fn execute_command_inner(
                 .cloned();
             let Some(resolved_target) = resolved_target else {
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] El servidor `{target}` no existe."
+                    "&c[北辰] &7El servidor &e{target} &7no existe."
                 )]);
             };
             if resolved_target.eq_ignore_ascii_case(current_server) {
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] Ya estás conectado a `{resolved_target}`."
+                    "&e[北辰] &7Ya estás conectado a &a{resolved_target}&7."
                 )]);
             }
             CommandOutcome::SwitchServer {
-                message: format!("[北辰] Conectando a `{resolved_target}`..."),
+                message: format!("&a[北辰] &7Conectando a &e{resolved_target}&7..."),
                 target: resolved_target,
             }
         }
@@ -635,17 +642,17 @@ async fn execute_command_inner(
                 return CommandOutcome::PassToBackend;
             };
             if !has_any_perm(state, &sender, &["beichen.proxy.hub"]) {
-                return CommandOutcome::Handled(vec!["[北辰] No tienes permiso para /hub.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7No tienes permiso para &e/hub&7.".into()]);
             }
             CommandOutcome::SwitchServer {
                 target: target.clone(),
-                message: format!("[北辰] Volviendo a `{target}`..."),
+                message: format!("&a[北辰] &7Volviendo a &e{target}&7..."),
             }
         }
 
         "glist" => {
             if !has_any_perm(state, &sender, &["velocity.command.glist", "beichen.proxy.glist"]) {
-                return CommandOutcome::Handled(vec!["[北辰] No tienes permiso para /glist.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7No tienes permiso para &e/glist&7.".into()]);
             }
             let all = state.all_players();
             let servers: Vec<String> = state
@@ -663,7 +670,7 @@ async fn execute_command_inner(
                         Some(found) => Some(found.clone()),
                         None => {
                             return CommandOutcome::Handled(vec![format!(
-                                "[北辰] El servidor `{raw}` no existe."
+                                "&c[北辰] &7El servidor &e{raw} &7no existe."
                             )]);
                         }
                     }
@@ -680,7 +687,7 @@ async fn execute_command_inner(
             // Vanished players are invisible here (names and counts)
             // unless the viewer holds vanish-see.
             shown.retain(|p| !state.perms.is_hidden(p.uuid) || can_see_hidden(state, &sender, p.uuid));
-            let mut lines = vec![format!("[北辰] Jugadores en línea: {}", shown.len())];
+            let mut lines = vec![format!("&6[北辰] &cJugadores en línea &8» &e{}", shown.len())];
             for s in servers {
                 if scope.as_ref().is_some_and(|sc| !sc.eq_ignore_ascii_case(&s)) {
                     continue;
@@ -688,9 +695,17 @@ async fn execute_command_inner(
                 let names: Vec<String> = shown
                     .iter()
                     .filter(|p| p.current_server.eq_ignore_ascii_case(&s))
-                    .map(|p| format!("{}({})", p.username, p.protocol.name()))
+                    .map(|p| format!("&f{}&8(&7{}&8)", p.username, p.protocol.name()))
                     .collect();
-                lines.push(format!("  [{s}] ({}): {}", names.len(), names.join(", ")));
+                lines.push(format!(
+                    "  &8[&a{s}&8] &8(&e{}&8)&8: {}",
+                    names.len(),
+                    if names.is_empty() {
+                        "&7ninguno".to_owned()
+                    } else {
+                        names.join("&7, ")
+                    }
+                ));
             }
             CommandOutcome::Handled(lines)
         }
@@ -702,12 +717,12 @@ async fn execute_command_inner(
         // No addresses or connection details are ever shown here.
         "viaver" | "viaversion" | "vvbukkit" => {
             if !has_any_perm(state, &sender, VIAVER_PERMS) {
-                return CommandOutcome::Handled(vec!["[北辰] No tienes permiso para /viaver.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7No tienes permiso para &e/viaver&7.".into()]);
             }
             let usage = || {
                 vec![
-                    "[北辰] Uso: /viaver list [servidor]".to_owned(),
-                    "[北辰] Muestra los jugadores en línea agrupados por su versión real de cliente.".to_owned(),
+                    "&cUso &8» &7&o/viaver list [servidor]".to_owned(),
+                    "&6[北辰] &7Muestra los jugadores en línea agrupados por su versión real de cliente.".to_owned(),
                 ]
             };
             let Some(&sub) = parts.get(1) else {
@@ -716,7 +731,7 @@ async fn execute_command_inner(
                     && let Some(me) = state.find_player(sender.name)
                 {
                     lines.push(format!(
-                        "[北辰] Tu versión de cliente: {} (protocolo {}).",
+                        "&6[北辰] &cTu versión &8» &e{} &8(&7protocolo &f{}&8)",
                         me.protocol.name(),
                         me.protocol.protocol()
                     ));
@@ -740,7 +755,7 @@ async fn execute_command_inner(
                         Some(found) => Some(found),
                         None => {
                             return CommandOutcome::Handled(vec![format!(
-                                "[北辰] El servidor `{raw}` no existe."
+                                "&c[北辰] &7El servidor &e{raw} &7no existe."
                             )]);
                         }
                     }
@@ -754,8 +769,8 @@ async fn execute_command_inner(
             retain_visible(state, &sender, &mut players);
             if players.is_empty() {
                 let where_msg = match &scope {
-                    Some(s) => format!("[北辰] No hay jugadores conectados en `{s}`."),
-                    None => "[北辰] No hay jugadores conectados.".to_owned(),
+                    Some(s) => format!("&e[北辰] &7No hay jugadores conectados en &e{s}&7."),
+                    None => "&e[北辰] &7No hay jugadores conectados.".to_owned(),
                 };
                 return CommandOutcome::Handled(vec![where_msg]);
             }
@@ -771,21 +786,21 @@ async fn execute_command_inner(
             groups.sort_by(|a, b| b.0.protocol().cmp(&a.0.protocol()));
             let mut lines = vec![match &scope {
                 Some(s) => format!(
-                    "[北辰] Versiones de cliente en `{s}` ({} jugador(es)):",
+                    "&6[北辰] &cVersiones en &e{s} &8(&e{} &7jugador(es)&8):",
                     players.len()
                 ),
                 None => format!(
-                    "[北辰] Versiones de cliente en toda la red ({} jugador(es)):",
+                    "&6[北辰] &cVersiones en toda la red &8(&e{} &7jugador(es)&8):",
                     players.len()
                 ),
             }];
             for (ver, mut names) in groups {
                 names.sort_by_key(|n| n.to_ascii_lowercase());
                 lines.push(format!(
-                    "  {} (protocolo {}): {}",
+                    "  &e{} &8(&7protocolo &f{}&8)&8: &f{}",
                     ver.name(),
                     ver.protocol(),
-                    names.join(", ")
+                    names.join("&7, &f")
                 ));
             }
             CommandOutcome::Handled(lines)
@@ -793,43 +808,43 @@ async fn execute_command_inner(
 
         "find" => {
             if !has_any_perm(state, &sender, &["beichen.proxy.find", "velocity.command.find"]) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /find.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/find&7.".into()]);
             }
             let Some(&who) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /find <jugador>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/find <jugador>".into()]);
             };
             match state.find_player(who) {
                 // A vanished player reads as offline to a viewer
                 // without vanish-see — never leak server or IP.
                 Some(p) if state.perms.is_hidden(p.uuid) && !can_see_hidden(state, &sender, p.uuid) => {
-                    CommandOutcome::Handled(vec![format!("[北辰] `{who}` no está conectado.")])
+                    CommandOutcome::Handled(vec![format!("&c[北辰] &e{who} &7no está conectado.")])
                 }
                 Some(p) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] {} está en `{}` (MC {}, proto {}, IP {}).",
+                    "&6[北辰] &a{} &7está en &e{} &8(&7MC &e{}&8, &7proto &f{}&8, &7IP &f{}&8).",
                     p.username,
                     p.current_server,
                     p.protocol.name(),
                     p.protocol.protocol(),
                     p.peer.ip(),
                 )]),
-                None => CommandOutcome::Handled(vec![format!("[北辰] `{who}` no está conectado.")]),
+                None => CommandOutcome::Handled(vec![format!("&c[北辰] &e{who} &7no está conectado.")]),
             }
         }
 
         "send" => {
             if !has_any_perm(state, &sender, &["velocity.command.send", "beichen.proxy.send"]) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /send.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/send&7.".into()]);
             }
             if parts.len() < 3 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /send <jugador|all|current> <servidor>".into(),
+                    "&cUso &8» &7&o/send <jugador|all|current> <servidor>".into(),
                 ]);
             }
             let who = parts[1];
             let target_srv = parts[2];
             if !state.config.read().servers.backends.contains_key(target_srv) {
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] Servidor `{target_srv}` no encontrado."
+                    "&c[北辰] &7Servidor &e{target_srv} &7no encontrado."
                 )]);
             }
             let targets = if who.eq_ignore_ascii_case("all") {
@@ -849,26 +864,26 @@ async fn execute_command_inner(
                     .send(PlayerControl::SwitchServer(target_srv.to_owned()));
             }
             CommandOutcome::Handled(vec![format!(
-                "[北辰] Enviando {n} jugador(es) a `{target_srv}`."
+                "&a[北辰] &7Enviando &e{n} &7jugador(es) a &e{target_srv}&7."
             )])
         }
 
         "alert" => {
             if !has_any_perm(state, &sender, &["beichen.proxy.alert"]) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /alert.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/alert&7.".into()]);
             }
             if parts.len() < 2 {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /alert <mensaje>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/alert <mensaje>".into()]);
             }
-            let msg = format!("[Alerta 北辰] {}", parts[1..].join(" "));
+            let msg = format!("&8[&c&lAlerta 北辰&8] &f{}", parts[1..].join(" "));
             state.broadcast_chat(&msg);
-            CommandOutcome::Handled(vec!["[北辰] Alerta enviada.".into()])
+            CommandOutcome::Handled(vec!["&a[北辰] &7Alerta enviada.".into()])
         }
 
         "skin" => {
             let Some(&sub) = parts.get(1) else {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /skin <jugador|clear|update|url <https://...> [slim|classic]|set <jugador> <skin|clear|url>>".into(),
+                    "&cUso &8» &7&o/skin <jugador|clear|update|url <https://...> [slim|classic]|set <jugador> <skin|clear|url>>".into(),
                 ]);
             };
 
@@ -884,11 +899,11 @@ async fn execute_command_inner(
                         "beichen.proxy.admin",
                     ],
                 ) {
-                    return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /skin set.".into()]);
+                    return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/skin set&7.".into()]);
                 }
                 if parts.len() < 4 {
                     return CommandOutcome::Handled(vec![
-                        "[北辰] Uso: /skin set <jugador> <skin|clear|url <https://...> [slim|classic]>".into(),
+                        "&cUso &8» &7&o/skin set <jugador> <skin|clear|url <https://...> [slim|classic]>".into(),
                     ]);
                 }
                 let target_raw = parts[2];
@@ -903,11 +918,11 @@ async fn execute_command_inner(
                         .skins
                         .resolve_properties(&target_name, Some(target_uuid), Vec::new())
                         .await;
-                    (refreshed, format!("[北辰] Skin de `{target_name}` restablecida."))
+                    (refreshed, format!("&a[北辰] &7Skin de &e{target_name} &7restablecida."))
                 } else if skin_arg.eq_ignore_ascii_case("url") {
                     let Some(&raw_url) = parts.get(4) else {
                         return CommandOutcome::Handled(vec![
-                            "[北辰] Uso: /skin set <jugador> url <https://...> [slim|classic]".into(),
+                            "&cUso &8» &7&o/skin set <jugador> url <https://...> [slim|classic]".into(),
                         ]);
                     };
                     let slim = parts
@@ -922,11 +937,11 @@ async fn execute_command_inner(
                                 .await;
                             (
                                 vec![prop],
-                                format!("[北辰] Skin URL ({variant}) aplicada a `{target_name}`."),
+                                format!("&a[北辰] &7Skin URL &8(&e{variant}&8) &7aplicada a &e{target_name}&7."),
                             )
                         }
                         Err(e) => {
-                            return CommandOutcome::Handled(vec![format!("[北辰] {e}")]);
+                            return CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]);
                         }
                     }
                 } else {
@@ -942,7 +957,7 @@ async fn execute_command_inner(
                         .collect();
                     (
                         props,
-                        format!("[北辰] Skin de `{target_name}` cambiada a `{skin_arg}`."),
+                        format!("&a[北辰] &7Skin de &e{target_name} &7cambiada a &e{skin_arg}&7."),
                     )
                 };
 
@@ -950,9 +965,10 @@ async fn execute_command_inner(
                     if !new_props.is_empty() && !state.skins.should_defer_refresh(&online.current_server) {
                         let _ = online.control_tx.send(PlayerControl::RefreshSkin(new_props));
                     } else {
-                        let _ = online.control_tx.send(PlayerControl::SendSystemChat(
-                            "[北辰] Un administrador actualizó tu skin (se aplicará al cambiar de servidor o reconectar).".into(),
-                        ));
+                        let note = state.brand_text(
+                            "&6[北辰] &7Un administrador actualizó tu skin &8(&7se aplicará al cambiar de servidor o reconectar&8).",
+                        );
+                        let _ = online.control_tx.send(PlayerControl::SendFormattedChat(note));
                     }
                 }
                 return CommandOutcome::Handled(vec![summary]);
@@ -960,7 +976,7 @@ async fn execute_command_inner(
 
             if sender.is_console {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Desde consola usa: /skin set <jugador> <skin|clear|url <url>>".into(),
+                    "&cUso &8» &7&o/skin set <jugador> <skin|clear|url <url>>".into(),
                 ]);
             }
 
@@ -969,7 +985,7 @@ async fn execute_command_inner(
                 &sender,
                 &["skinsrestorer.command.skin", "skinsrestorer.player", "beichen.proxy.skin"],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /skin.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/skin&7.".into()]);
             }
 
             let bypass_cd = has_any_perm(
@@ -979,7 +995,7 @@ async fn execute_command_inner(
             );
             if let Some(rem) = state.skins.check_cooldown(sender.name, bypass_cd) {
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] Espera {rem}s antes de cambiar tu skin de nuevo. (Wait {rem}s.)"
+                    "&c[北辰] &7Espera &e{rem}s &7antes de cambiar tu skin de nuevo. &8(&7Wait &e{rem}s&8)"
                 )]);
             }
 
@@ -998,12 +1014,12 @@ async fn execute_command_inner(
                     .await;
                 if defer {
                     return CommandOutcome::Handled(vec![
-                        "[北辰] Skin restablecida. Se aplicará al cambiar de servidor o reconectar.".into(),
+                        "&a[北辰] &7Skin restablecida. Se aplicará al cambiar de servidor o reconectar.".into(),
                     ]);
                 }
                 return CommandOutcome::RefreshSkin {
                     properties: refreshed,
-                    messages: vec!["[北辰] Skin restablecida. Aplicando al instante...".into()],
+                    messages: vec!["&a[北辰] &7Skin restablecida. Aplicando al instante...".into()],
                 };
             }
 
@@ -1011,7 +1027,7 @@ async fn execute_command_inner(
                 let fresh = state.skins.fetch_signed_skin_fresh(sender.name).await;
                 let Some(prop) = fresh else {
                     return CommandOutcome::Handled(vec![
-                        "[北辰] No se encontró una textura oficial de Mojang para actualizar.".into(),
+                        "&c[北辰] &7No se encontró una textura oficial de Mojang para actualizar.".into(),
                     ]);
                 };
                 if !bypass_cd {
@@ -1019,12 +1035,12 @@ async fn execute_command_inner(
                 }
                 if defer {
                     return CommandOutcome::Handled(vec![
-                        "[北辰] Skin actualizada en caché. Se aplicará al cambiar de servidor o reconectar.".into(),
+                        "&a[北辰] &7Skin actualizada en caché. Se aplicará al cambiar de servidor o reconectar.".into(),
                     ]);
                 }
                 return CommandOutcome::RefreshSkin {
                     properties: vec![prop],
-                    messages: vec!["[北辰] Skin actualizada desde Mojang. Aplicando...".into()],
+                    messages: vec!["&a[北辰] &7Skin actualizada desde Mojang. Aplicando...".into()],
                 };
             }
 
@@ -1039,15 +1055,15 @@ async fn execute_command_inner(
                         "beichen.proxy.skin",
                     ],
                 ) {
-                    return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /skin url.".into()]);
+                    return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/skin url&7.".into()]);
                 }
                 let Some(&raw_url) = parts.get(2) else {
                     return CommandOutcome::Handled(vec![
-                        "[北辰] Uso: /skin url <https://...> [slim|classic]".into(),
+                        "&cUso &8» &7&o/skin url <https://...> [slim|classic]".into(),
                     ]);
                 };
                 if let Err(e) = crate::skins::SkinService::validate_public_skin_url(raw_url) {
-                    return CommandOutcome::Handled(vec![format!("[北辰] {e}")]);
+                    return CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]);
                 }
                 let slim = parts
                     .get(3)
@@ -1064,23 +1080,23 @@ async fn execute_command_inner(
                             .await;
                         if defer {
                             return CommandOutcome::Handled(vec![format!(
-                                "[北辰] Skin URL ({variant}) guardada. Se aplicará al cambiar de servidor o reconectar."
+                                "&a[北辰] &7Skin URL &8(&e{variant}&8) &7guardada. Se aplicará al cambiar de servidor o reconectar."
                             )]);
                         }
                         return CommandOutcome::RefreshSkin {
                             properties: vec![prop],
                             messages: vec![format!(
-                                "[北辰] Skin URL ({variant}) generada con MineSkin. Aplicando al instante..."
+                                "&a[北辰] &7Skin URL &8(&e{variant}&8) &7generada con MineSkin. Aplicando al instante..."
                             )],
                         };
                     }
-                    Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                    Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
                 }
             }
 
             if !crate::skins::SkinService::is_valid_skin_name(sub) {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Nombre de skin inválido (solo letras, números y guion bajo _, 1–16 caracteres)."
+                    "&c[北辰] &7Nombre de skin inválido &8(&7solo letras, números y _, 1–16 caracteres&8)."
                         .into(),
                 ]);
             }
@@ -1091,18 +1107,18 @@ async fn execute_command_inner(
             if let Some(prop) = state.skins.fetch_signed_skin(sub).await {
                 if defer {
                     return CommandOutcome::Handled(vec![format!(
-                        "[北辰] Skin cambiada a `{sub}`. Se aplicará al cambiar de servidor o reconectar."
+                        "&a[北辰] &7Skin cambiada a &e{sub}&7. Se aplicará al cambiar de servidor o reconectar."
                     )]);
                 }
                 return CommandOutcome::RefreshSkin {
                     properties: vec![prop],
                     messages: vec![format!(
-                        "[北辰] Skin cambiada a `{sub}`. Aplicando al instante..."
+                        "&a[北辰] &7Skin cambiada a &e{sub}&7. Aplicando al instante..."
                     )],
                 };
             }
             CommandOutcome::Handled(vec![format!(
-                "[北辰] Skin `{sub}` guardada (no se pudo obtener textura firmada de Mojang ahora)."
+                "&e[北辰] &7Skin &e{sub} &7guardada &8(&7no se pudo obtener textura firmada de Mojang ahora&8)."
             )])
         }
 
@@ -1110,21 +1126,21 @@ async fn execute_command_inner(
         "changepassword" | "cpw" | "cp" if auth_active && !sender.is_console => {
             if parts.len() < 3 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /changepassword <actual> <nueva>".into(),
+                    "&cUso &8» &7&o/changepassword <actual> <nueva>".into(),
                 ]);
             }
             match state.auth.change_password(sender.name, parts[1], parts[2]).await {
-                Ok(()) => CommandOutcome::Handled(vec!["[北辰] Contraseña actualizada.".into()]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Ok(()) => CommandOutcome::Handled(vec!["&a[北辰] &7Contraseña actualizada.".into()]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
         "logout" if auth_active && !sender.is_console => {
             if let Err(e) = state.auth.logout(sender.name).await {
-                return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]);
+                return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]);
             }
             CommandOutcome::LogoutToLimbo {
-                messages: vec!["[北辰] Sesión cerrada. Volviendo a la pantalla de inicio de sesión...".into()],
+                messages: vec!["&e[北辰] &7Sesión cerrada. Volviendo a la pantalla de inicio de sesión...".into()],
             }
         }
 
@@ -1132,10 +1148,10 @@ async fn execute_command_inner(
             let pw = parts.get(1).copied().unwrap_or("");
             match state.auth.unregister_self(sender.name, pw).await {
                 Ok(()) => CommandOutcome::Kick {
-                    messages: vec!["[北辰] Tu cuenta ha sido eliminada.".into()],
-                    reason: "Cuenta eliminada / Account unregistered.".into(),
+                    messages: vec!["&a[北辰] &7Tu cuenta ha sido eliminada.".into()],
+                    reason: "&e&l北辰 &8» &7Cuenta eliminada / Account unregistered.".into(),
                 },
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
@@ -1148,7 +1164,7 @@ async fn execute_command_inner(
                 },
                 Ok(AuthCmdResult::ReplyAndLogout(messages)) => CommandOutcome::LogoutToLimbo { messages },
                 Ok(AuthCmdResult::ForceLoginTarget { messages, .. }) => CommandOutcome::Handled(messages),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
@@ -1165,7 +1181,7 @@ async fn execute_command_inner(
                     reason: kick_reason,
                 },
                 Ok(_) => CommandOutcome::Handled(vec![]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
@@ -1186,21 +1202,21 @@ async fn execute_command_inner(
                         .is_some_and(|a| a.is_premium);
                     if !is_premium || auth_cfg.require_totp_for_premium {
                         return CommandOutcome::Handled(vec![
-                            "[北辰] Tu rango requiere 2FA obligatorio; no puedes desactivarlo.".into(),
+                            "&c[北辰] &7Tu rango requiere &62FA obligatorio&7; no puedes desactivarlo.".into(),
                         ]);
                     }
                 }
             }
             match state.auth.handle_totp_command(sender.name, &parts[1..]).await {
                 Ok(lines) => CommandOutcome::Handled(lines),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
         "email" if auth_active && !sender.is_console => {
             match state.auth.handle_email_command(sender.name, &parts[1..]).await {
                 Ok(lines) => CommandOutcome::Handled(lines),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7{e}")]),
             }
         }
 
@@ -1219,7 +1235,7 @@ async fn execute_command_inner(
                     "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso de administrador de auth.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso de administrador de auth.".into()]);
             }
             let unblock_ip = if parts
                 .get(1)
@@ -1241,16 +1257,16 @@ async fn execute_command_inner(
                         && removed > 0
                     {
                         lines.push(format!(
-                            "[北辰] Revocado(s) {removed} IP-ban(s) persistido(s) para `{ip}`."
+                            "&a[北辰] &7Revocado(s) &e{removed} &7IP-ban(s) persistido(s) para &e{ip}&7."
                         ));
                     }
                     CommandOutcome::Handled(lines)
                 }
                 Ok(AuthCmdResult::ForceLoginTarget { target, mut messages }) => {
                     if state.trigger_limbo_forcelogin(&target) {
-                        messages.push(format!("[北辰] `{target}` liberado del Auth Limbo."));
+                        messages.push(format!("&a[北辰] &e{target} &7liberado del Auth Limbo."));
                     } else {
-                        messages.push(format!("[北辰] `{target}` no estaba esperando en Auth Limbo."));
+                        messages.push(format!("&e[北辰] &e{target} &7no estaba esperando en Auth Limbo."));
                     }
                     CommandOutcome::Handled(messages)
                 }
@@ -1259,7 +1275,7 @@ async fn execute_command_inner(
                     reason: kick_reason,
                 },
                 Ok(AuthCmdResult::ReplyAndLogout(messages)) => CommandOutcome::LogoutToLimbo { messages },
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1274,11 +1290,11 @@ async fn execute_command_inner(
                     "beichen.bans.ban", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /ban.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/ban&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             let Some(&raw_target) = args.first() else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /ban [-s] <jugador> [razón]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/ban [-s] <jugador> [razón]".into()]);
             };
             let reason = args[1..].join(" ");
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, raw_target).await;
@@ -1299,11 +1315,11 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, target_ip);
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] `{target_name}` baneado permanentemente (ID #{}): {}",
+                        "&c[北辰] &e{target_name} &7baneado permanentemente &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1317,19 +1333,19 @@ async fn execute_command_inner(
                     "beichen.bans.tempban", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /tempban.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/tempban&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             if args.len() < 2 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /tempban [-s] <jugador> <duración|#layout> [razón]".into(),
+                    "&cUso &8» &7&o/tempban [-s] <jugador> <duración|#layout> [razón]".into(),
                 ]);
             }
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, args[0]).await;
             let keys = vec![target_name.to_ascii_lowercase(), target_uuid.simple().to_string()];
             let (dur_ms, calc) = match state.bans.resolve_duration(&keys, args[1]).await {
                 Ok(v) => v,
-                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             };
             let reason = args[2..].join(" ");
             match state
@@ -1352,11 +1368,11 @@ async fn execute_command_inner(
                         .map(format_duration_ms)
                         .unwrap_or_else(|| "Permanente".to_owned());
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] `{target_name}` baneado por {dur_label} (ID #{}): {}",
+                        "&c[北辰] &e{target_name} &7baneado por &e{dur_label} &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1365,16 +1381,16 @@ async fn execute_command_inner(
                 state,
                 &sender,
                 &[
-                    "ab.ipban.perma", "ab.ipban.*", "ab.all",
+                    "ab.ipban.perma", "ab.ipban.*", "ab.ban.*", "ab.all",
                     "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
                     "beichen.bans.ipban", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /ipban.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/ipban&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             let Some(&raw_target) = args.first() else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /ipban [-s] <jugador|IP|CIDR> [razón]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/ipban [-s] <jugador|IP|CIDR> [razón]".into()]);
             };
             let reason = args[1..].join(" ");
             let (target_name, ip_or_cidr, parsed_ip) = if is_valid_ip_or_cidr(raw_target) {
@@ -1385,7 +1401,7 @@ async fn execute_command_inner(
                 let (name, _uuid, ip_opt) = resolve_target_player(state, raw_target).await;
                 let Some(found_ip) = ip_opt else {
                     return CommandOutcome::Handled(vec![format!(
-                        "[北辰] No se conoce la IP de `{raw_target}`. Especifica una IP o rango CIDR."
+                        "&c[北辰] &7No se conoce la IP de &e{raw_target}&7. Especifica una IP o rango CIDR."
                     )]);
                 };
                 (name, found_ip.to_string(), Some(found_ip))
@@ -1407,11 +1423,11 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, parsed_ip);
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] IP/rango `{ip_or_cidr}` ({target_name}) baneado permanentemente (ID #{}): {}",
+                        "&c[北辰] &7IP/rango &e{ip_or_cidr} &8(&f{target_name}&8) &7baneado permanentemente &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1420,17 +1436,17 @@ async fn execute_command_inner(
                 state,
                 &sender,
                 &[
-                    "ab.ipban.temp", "ab.ipban.*", "ab.all",
+                    "ab.ipban.temp", "ab.ipban.*", "ab.ban.*", "ab.all",
                     "libertybans.ban.do.target.ip", "libertybans.ban.do.*", "libertybans.ban.*", "libertybans.*",
                     "beichen.bans.tempipban", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /tempipban.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/tempipban&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             if args.len() < 2 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /tempipban [-s] <jugador|IP|CIDR> <duración|#layout> [razón]".into(),
+                    "&cUso &8» &7&o/tempipban [-s] <jugador|IP|CIDR> <duración|#layout> [razón]".into(),
                 ]);
             }
             let (target_name, ip_or_cidr, parsed_ip) = if is_valid_ip_or_cidr(args[0]) {
@@ -1441,7 +1457,7 @@ async fn execute_command_inner(
                 let (name, _uuid, ip_opt) = resolve_target_player(state, args[0]).await;
                 let Some(found_ip) = ip_opt else {
                     return CommandOutcome::Handled(vec![format!(
-                        "[北辰] No se conoce la IP de `{}`. Especifica una IP o rango CIDR.",
+                        "&c[北辰] &7No se conoce la IP de &e{}&7. Especifica una IP o rango CIDR.",
                         args[0]
                     )]);
                 };
@@ -1450,7 +1466,7 @@ async fn execute_command_inner(
             let keys = vec![target_name.to_ascii_lowercase(), ip_or_cidr.to_ascii_lowercase()];
             let (dur_ms, calc) = match state.bans.resolve_duration(&keys, args[1]).await {
                 Ok(v) => v,
-                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             };
             let reason = args[2..].join(" ");
             match state
@@ -1473,11 +1489,11 @@ async fn execute_command_inner(
                         .map(format_duration_ms)
                         .unwrap_or_else(|| "Permanente".to_owned());
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] IP/rango `{ip_or_cidr}` ({target_name}) baneado por {dur_label} (ID #{}): {}",
+                        "&c[北辰] &7IP/rango &e{ip_or_cidr} &8(&f{target_name}&8) &7baneado por &e{dur_label} &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1491,11 +1507,11 @@ async fn execute_command_inner(
                     "beichen.bans.mute", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /mute.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/mute&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             let Some(&raw_target) = args.first() else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /mute [-s] <jugador> [razón]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/mute [-s] <jugador> [razón]".into()]);
             };
             let reason = args[1..].join(" ");
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, raw_target).await;
@@ -1516,11 +1532,11 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, target_ip);
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] `{target_name}` silenciado permanentemente (ID #{}): {}",
+                        "&6[北辰] &e{target_name} &7silenciado permanentemente &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1534,19 +1550,19 @@ async fn execute_command_inner(
                     "beichen.bans.tempmute", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /tempmute.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/tempmute&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             if args.len() < 2 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /tempmute [-s] <jugador> <duración|#layout> [razón]".into(),
+                    "&cUso &8» &7&o/tempmute [-s] <jugador> <duración|#layout> [razón]".into(),
                 ]);
             }
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, args[0]).await;
             let keys = vec![target_name.to_ascii_lowercase(), target_uuid.simple().to_string()];
             let (dur_ms, calc) = match state.bans.resolve_duration(&keys, args[1]).await {
                 Ok(v) => v,
-                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             };
             let reason = args[2..].join(" ");
             match state
@@ -1569,11 +1585,11 @@ async fn execute_command_inner(
                         .map(format_duration_ms)
                         .unwrap_or_else(|| "Permanente".to_owned());
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] `{target_name}` silenciado por {dur_label} (ID #{}): {}",
+                        "&6[北辰] &e{target_name} &7silenciado por &e{dur_label} &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1587,11 +1603,11 @@ async fn execute_command_inner(
                     "beichen.bans.warn", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /warn.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/warn&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             let Some(&raw_target) = args.first() else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /warn [-s] <jugador> [razón]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/warn [-s] <jugador> [razón]".into()]);
             };
             let reason = args[1..].join(" ");
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, raw_target).await;
@@ -1612,18 +1628,18 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, target_ip);
                     let mut lines = vec![format!(
-                        "[北辰] Advertencia emitida a `{target_name}` (ID #{}): {}",
+                        "&e[北辰] &7Advertencia emitida a &e{target_name} &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )];
                     if let Some(ref esc) = out.escalated {
                         lines.push(format!(
-                            "[北辰] AutoWarn escaló a {} (ID #{})",
+                            "&c[北辰] &7AutoWarn escaló a &c{} &8(&f#{}&8)",
                             esc.punishment.punishment_type, esc.punishment.id
                         ));
                     }
                     CommandOutcome::Handled(lines)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1637,19 +1653,19 @@ async fn execute_command_inner(
                     "beichen.bans.tempwarn", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /tempwarn.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/tempwarn&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             if args.len() < 2 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /tempwarn [-s] <jugador> <duración|#layout> [razón]".into(),
+                    "&cUso &8» &7&o/tempwarn [-s] <jugador> <duración|#layout> [razón]".into(),
                 ]);
             }
             let (target_name, target_uuid, target_ip) = resolve_target_player(state, args[0]).await;
             let keys = vec![target_name.to_ascii_lowercase(), target_uuid.simple().to_string()];
             let (dur_ms, calc) = match state.bans.resolve_duration(&keys, args[1]).await {
                 Ok(v) => v,
-                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             };
             let reason = args[2..].join(" ");
             match state
@@ -1669,18 +1685,18 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, target_ip);
                     let mut lines = vec![format!(
-                        "[北辰] Advertencia temporal emitida a `{target_name}` (ID #{}): {}",
+                        "&e[北辰] &7Advertencia temporal emitida a &e{target_name} &8(&f#{}&8)&8: &f{}",
                         out.punishment.id, out.punishment.reason
                     )];
                     if let Some(ref esc) = out.escalated {
                         lines.push(format!(
-                            "[北辰] AutoWarn escaló a {} (ID #{})",
+                            "&c[北辰] &7AutoWarn escaló a &c{} &8(&f#{}&8)",
                             esc.punishment.punishment_type, esc.punishment.id
                         ));
                     }
                     CommandOutcome::Handled(lines)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1694,14 +1710,14 @@ async fn execute_command_inner(
                     "beichen.bans.kick", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /kick.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/kick&7.".into()]);
             }
             let (silent, args) = extract_silent_flag(&parts[1..]);
             let Some(&raw_target) = args.first() else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /kick [-s] <jugador> [razón]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/kick [-s] <jugador> [razón]".into()]);
             };
             let Some(online) = state.find_player(raw_target) else {
-                return CommandOutcome::Handled(vec![format!("[北辰] `{raw_target}` no está conectado.")]);
+                return CommandOutcome::Handled(vec![format!("&c[北辰] &e{raw_target} &7no está conectado.")]);
             };
             let reason = args[1..].join(" ");
             match state
@@ -1721,11 +1737,11 @@ async fn execute_command_inner(
                 Ok(out) => {
                     apply_punishment_side_effects(state, &out, Some(online.peer.ip()));
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] `{}` expulsado (ID #{}): {}",
+                        "&c[北辰] &e{} &7expulsado &8(&f#{}&8)&8: &f{}",
                         online.username, out.punishment.id, out.punishment.reason
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1747,10 +1763,10 @@ async fn execute_command_inner(
                     "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /unban.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/unban&7.".into()]);
             }
             let Some(&raw_target) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /unban <jugador|IP>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/unban <jugador|IP>".into()]);
             };
             let uuid_opt = if raw_target.parse::<IpAddr>().is_ok() {
                 None
@@ -1760,12 +1776,12 @@ async fn execute_command_inner(
             };
             match state.bans.unban(raw_target, uuid_opt).await {
                 Ok(0) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{raw_target}` no tiene ningún ban activo."
+                    "&e[北辰] &e{raw_target} &7no tiene ningún ban activo."
                 )]),
                 Ok(n) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] Se eliminaron {n} ban(s) activo(s) de `{raw_target}`."
+                    "&a[北辰] &7Se eliminaron &e{n} &7ban(s) activo(s) de &e{raw_target}&7."
                 )]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1779,27 +1795,26 @@ async fn execute_command_inner(
                     "beichen.bans.unmute", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /unmute.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/unmute&7.".into()]);
             }
             let Some(&raw_target) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /unmute <jugador>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/unmute <jugador>".into()]);
             };
             let (name, u, _ip) = resolve_target_player(state, raw_target).await;
             match state.bans.unmute(&name, Some(u)).await {
                 Ok(0) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{name}` no está silenciado."
+                    "&e[北辰] &e{name} &7no está silenciado."
                 )]),
                 Ok(n) => {
                     if let Some(p) = state.find_player(&name) {
-                        let _ = p.control_tx.send(PlayerControl::SendSystemChat(
-                            "[北辰] Tu silencio ha sido levantado.".to_owned(),
-                        ));
+                        let note = state.brand_text("&a[北辰] &7Tu silencio ha sido levantado.");
+                        let _ = p.control_tx.send(PlayerControl::SendFormattedChat(note));
                     }
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] Se eliminaron {n} mute(s) activo(s) de `{name}`."
+                        "&a[北辰] &7Se eliminaron &e{n} &7mute(s) activo(s) de &e{name}&7."
                     )])
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -1813,28 +1828,28 @@ async fn execute_command_inner(
                     "beichen.bans.unwarn", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /unwarn.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/unwarn&7.".into()]);
             }
             let Some(&arg) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /unwarn <id|jugador>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/unwarn <id|jugador>".into()]);
             };
             if let Ok(id) = arg.trim_start_matches('#').parse::<i32>() {
                 match state.bans.unwarn_by_id(id).await {
                     Ok(true) => CommandOutcome::Handled(vec![format!(
-                        "[北辰] Advertencia #{id} eliminada."
+                        "&a[北辰] &7Advertencia &f#{id} &7eliminada."
                     )]),
                     Ok(false) => CommandOutcome::Handled(vec![format!(
-                        "[北辰] No existe sanción activa con ID #{id}."
+                        "&c[北辰] &7No existe sanción activa con ID &f#{id}&7."
                     )]),
-                    Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                    Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
                 }
             } else {
                 let (name, u, _ip) = resolve_target_player(state, arg).await;
                 match state.bans.unwarn_all(&name, Some(u)).await {
                     Ok(n) => CommandOutcome::Handled(vec![format!(
-                        "[北辰] Se eliminaron {n} advertencia(s) activa(s) de `{name}`."
+                        "&a[北辰] &7Se eliminaron &e{n} &7advertencia(s) activa(s) de &e{name}&7."
                     )]),
-                    Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                    Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
                 }
             }
         }
@@ -1849,10 +1864,10 @@ async fn execute_command_inner(
                     "beichen.bans.check", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /check.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/check&7.".into()]);
             }
             let Some(&raw_target) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /check <jugador|IP>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/check <jugador|IP>".into()]);
             };
             let is_ip_query = raw_target.parse::<IpAddr>().is_ok();
             let (name, u_opt, ip_opt) = if let Ok(ip) = raw_target.parse::<IpAddr>() {
@@ -1863,7 +1878,7 @@ async fn execute_command_inner(
             };
             let active = match state.bans.active_for(&name, u_opt, ip_opt).await {
                 Ok(rows) => rows,
-                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => return CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             };
             let notes = if let Some(u) = u_opt {
                 state.bans.active_notes(&name, Some(u)).await.unwrap_or_default()
@@ -1906,19 +1921,13 @@ async fn execute_command_inner(
                         .map(|a| a.uuid);
                     let banned = state.bans.check_account_banned(&acc_name, acc_uuid).await.is_some();
                     let online = state.find_player(&acc_name).is_some();
-                    let status = if banned {
-                        "[BANEADO]"
-                    } else if online {
-                        "[ONLINE]"
-                    } else {
-                        "[OFFLINE]"
-                    };
-                    alts.push(format!("{acc_name} {status}"));
+                    alts.push(format_alt_entry(&acc_name, banned, online));
                 }
             }
             let lines = format_check_report(
                 &name,
                 u_opt,
+                ip_opt,
                 is_ip_query,
                 online_info.as_ref().map(|(s, v)| (s.as_str(), v.as_str())),
                 is_premium,
@@ -1941,10 +1950,10 @@ async fn execute_command_inner(
                     "beichen.bans.history", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /history.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/history&7.".into()]);
             }
             let Some(&raw_target) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /history <jugador> [límite]".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/history <jugador> [límite]".into()]);
             };
             let limit = parts
                 .get(2)
@@ -1954,11 +1963,11 @@ async fn execute_command_inner(
             let (name, u, _ip) = resolve_target_player(state, raw_target).await;
             match state.bans.history(&name, Some(u), limit).await {
                 Ok(rows) if rows.is_empty() => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{name}` no tiene historial de sanciones."
+                    "&6[北辰] &e{name} &7no tiene historial de sanciones."
                 )]),
                 Ok(rows) => {
                     let mut lines = vec![format!(
-                        "[北辰] Historial de `{name}` (últimas {}):",
+                        "&6[北辰] &cHistorial de &e{name} &8(&7últimas &e{}&8):",
                         rows.len()
                     )];
                     for p in rows {
@@ -1967,14 +1976,15 @@ async fn execute_command_inner(
                         } else {
                             format_duration_ms((p.end - p.start).max(0))
                         };
+                        let col = punishment_type_color(p.punishment_type);
                         lines.push(format!(
-                            "  #{} {} ({}) — {} [por {}]",
-                            p.id, p.punishment_type, dur, p.reason, p.operator
+                            "  &8#&f{} {}{} &8(&e{dur}&8) &8| &7{} &8(&7Por &e{}&8)",
+                            p.id, col, p.punishment_type, p.reason, p.operator
                         ));
                     }
                     CommandOutcome::Handled(lines)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2001,29 +2011,32 @@ async fn execute_command_inner(
                 )
             };
             if !allowed {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /warns.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/warns&7.".into()]);
             }
             let raw_target = match target_arg {
                 Some(t) => t,
                 None if !sender.is_console => sender.name,
-                None => return CommandOutcome::Handled(vec!["[北辰] Uso: /warns <jugador>".into()]),
+                None => return CommandOutcome::Handled(vec!["&cUso &8» &7&o/warns <jugador>".into()]),
             };
             let (name, u, _ip) = resolve_target_player(state, raw_target).await;
             match state.bans.active_warnings(&name, Some(u)).await {
                 Ok(rows) if rows.is_empty() => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{name}` tiene 0 advertencias activas."
+                    "&a[北辰] &e{name} &7tiene &a0 &7advertencias activas."
                 )]),
                 Ok(rows) => {
                     let mut lines = vec![format!(
-                        "[北辰] Advertencias activas de `{name}` ({}):",
+                        "&e[北辰] &cAdvertencias activas de &e{name} &8(&e{}&8):",
                         rows.len()
                     )];
                     for p in rows {
-                        lines.push(format!("  #{} — {} [por {}]", p.id, p.reason, p.operator));
+                        lines.push(format!(
+                            "  &8#&f{} &8| &7{} &8(&7Por &e{}&8)",
+                            p.id, p.reason, p.operator
+                        ));
                     }
                     CommandOutcome::Handled(lines)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2037,7 +2050,7 @@ async fn execute_command_inner(
                     "beichen.bans.banlist", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /banlist.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/banlist&7.".into()]);
             }
             let limit = parts
                 .get(1)
@@ -2046,24 +2059,25 @@ async fn execute_command_inner(
                 .clamp(1, 50);
             match state.bans.banlist(limit).await {
                 Ok(rows) if rows.is_empty() => CommandOutcome::Handled(vec![
-                    "[北辰] No hay sanciones activas.".into(),
+                    "&a[北辰] &7No hay sanciones activas.".into(),
                 ]),
                 Ok(rows) => {
                     let now = now_millis();
-                    let mut lines = vec![format!("[北辰] Sanciones activas ({}):", rows.len())];
+                    let mut lines = vec![format!("&6[北辰] &cSanciones activas &8(&e{}&8):", rows.len())];
                     for p in rows {
                         let rem = p
                             .remaining_ms(now)
                             .map(format_duration_ms)
                             .unwrap_or_else(|| "Permanente".to_owned());
+                        let col = punishment_type_color(p.punishment_type);
                         lines.push(format!(
-                            "  #{} {} {} ({}) — {} [por {}]",
-                            p.id, p.punishment_type, p.name, rem, p.reason, p.operator
+                            "  &8#&f{} {}{} &f{} &8(&e{rem}&8) &8| &7{} &8(&7Por &e{}&8)",
+                            p.id, col, p.punishment_type, p.name, p.reason, p.operator
                         ));
                     }
                     CommandOutcome::Handled(lines)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2077,25 +2091,25 @@ async fn execute_command_inner(
                     "beichen.bans.changereason", "beichen.bans.*", "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /change-reason.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/change-reason&7.".into()]);
             }
             if parts.len() < 3 {
                 return CommandOutcome::Handled(vec![
-                    "[北辰] Uso: /change-reason <id> <nueva razón>".into(),
+                    "&cUso &8» &7&o/change-reason <id> <nueva razón>".into(),
                 ]);
             }
             let Ok(id) = parts[1].trim_start_matches('#').parse::<i32>() else {
-                return CommandOutcome::Handled(vec!["[北辰] ID inválido.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7ID inválido.".into()]);
             };
             let new_reason = parts[2..].join(" ");
             match state.bans.change_reason(id, &new_reason).await {
                 Ok(true) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] Razón de la sanción #{id} actualizada a: {new_reason}"
+                    "&a[北辰] &7Razón de la sanción &f#{id} &7actualizada a &8» &f{new_reason}"
                 )]),
                 Ok(false) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] No se encontró ninguna sanción con ID #{id}."
+                    "&c[北辰] &7No se encontró ninguna sanción con ID &f#{id}&7."
                 )]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2105,10 +2119,10 @@ async fn execute_command_inner(
                 &sender,
                 &["ab.note.use", "ab.all", "libertybans.note", "libertybans.*", "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin"],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /note.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/note&7.".into()]);
             }
             if parts.len() < 3 {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /note <jugador> <texto>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/note <jugador> <texto>".into()]);
             }
             let (target_name, target_uuid, _) = resolve_target_player(state, parts[1]).await;
             let text = parts[2..].join(" ");
@@ -2118,10 +2132,10 @@ async fn execute_command_inner(
                 .await
             {
                 Ok(p) => CommandOutcome::Handled(vec![format!(
-                    "[北辰] Nota #{} añadida a `{target_name}`: {}",
+                    "&a[北辰] &7Nota &f#{} &7añadida a &e{target_name}&8: &f{}",
                     p.id, p.reason
                 )]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2131,24 +2145,24 @@ async fn execute_command_inner(
                 &sender,
                 &["ab.note.view", "ab.check", "ab.all", "libertybans.note", "libertybans.*", "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin"],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /notes.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/notes&7.".into()]);
             }
             let Some(&raw) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /notes <jugador>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/notes <jugador>".into()]);
             };
             let (target_name, target_uuid, _) = resolve_target_player(state, raw).await;
             match state.bans.active_notes(&target_name, Some(target_uuid)).await {
                 Ok(notes) if notes.is_empty() => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{target_name}` no tiene notas de moderación."
+                    "&6[北辰] &e{target_name} &7no tiene notas de moderación."
                 )]),
                 Ok(notes) => {
-                    let mut out = vec![format!("[北辰] Notas de `{target_name}` ({}):", notes.len())];
+                    let mut out = vec![format!("&6[北辰] &cNotas de &e{target_name} &8(&e{}&8):", notes.len())];
                     for n in notes {
-                        out.push(format!("  #{} ({}): {}", n.id, n.operator, n.reason));
+                        out.push(format!("  &8#&f{} &8(&e{}&8)&8: &7{}", n.id, n.operator, n.reason));
                     }
                     CommandOutcome::Handled(out)
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2158,18 +2172,18 @@ async fn execute_command_inner(
                 &sender,
                 &["ab.note.delete", "ab.all", "libertybans.note", "libertybans.*", "beichen.bans.note", "beichen.bans.*", "beichen.proxy.admin"],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /delnote.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/delnote&7.".into()]);
             }
             let Some(&raw_id) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /delnote <id>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/delnote <id>".into()]);
             };
             let Ok(id) = raw_id.trim_start_matches('#').parse::<i32>() else {
-                return CommandOutcome::Handled(vec!["[北辰] ID inválido.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7ID inválido.".into()]);
             };
             match state.bans.delete_note_by_id(id).await {
-                Ok(true) => CommandOutcome::Handled(vec![format!("[北辰] Nota #{id} eliminada.")]),
-                Ok(false) => CommandOutcome::Handled(vec![format!("[北辰] Nota #{id} no encontrada.")]),
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+                Ok(true) => CommandOutcome::Handled(vec![format!("&a[北辰] &7Nota &f#{id} &7eliminada.")]),
+                Ok(false) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Nota &f#{id} &7no encontrada.")]),
+                Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error &8» &c{e}")]),
             }
         }
 
@@ -2188,10 +2202,10 @@ async fn execute_command_inner(
                     "beichen.proxy.admin",
                 ],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /alts.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/alts&7.".into()]);
             }
             let Some(&query) = parts.get(1) else {
-                return CommandOutcome::Handled(vec!["[北辰] Uso: /alts <jugador|ip>".into()]);
+                return CommandOutcome::Handled(vec!["&cUso &8» &7&o/alts <jugador|ip>".into()]);
             };
             let target_ip = if query.parse::<IpAddr>().is_ok() {
                 query.to_owned()
@@ -2199,7 +2213,7 @@ async fn execute_command_inner(
                 let (_, _, ip_opt) = resolve_target_player(state, query).await;
                 let Some(found) = ip_opt else {
                     return CommandOutcome::Handled(vec![format!(
-                        "[北辰] No se conoce la IP de `{query}`."
+                        "&c[北辰] &7No se conoce la IP de &e{query}&7."
                     )]);
                 };
                 found.to_string()
@@ -2216,7 +2230,7 @@ async fn execute_command_inner(
             };
             if list.is_empty() {
                 return CommandOutcome::Handled(vec![format!(
-                    "[北辰] No hay cuentas registradas en `{target_ip}`."
+                    "&e[北辰] &7No hay cuentas registradas en &e{target_ip}&7."
                 )]);
             }
             let mut entries = Vec::with_capacity(list.len());
@@ -2231,19 +2245,12 @@ async fn execute_command_inner(
                     .map(|a| a.uuid);
                 let banned = state.bans.check_account_banned(&acc_name, acc_uuid).await.is_some();
                 let online = state.find_player(&acc_name).is_some();
-                let status = if banned {
-                    "[BANEADO]"
-                } else if online {
-                    "[ONLINE]"
-                } else {
-                    "[OFFLINE]"
-                };
-                entries.push(format!("{acc_name} {status}"));
+                entries.push(format_alt_entry(&acc_name, banned, online));
             }
             CommandOutcome::Handled(vec![format!(
-                "[北辰] Alts en IP ({}): {}",
+                "&6[北辰] &cAlts en IP &8(&e{}&8) &8» {}",
                 entries.len(),
-                entries.join(", ")
+                entries.join("&7, ")
             )])
         }
 
@@ -2251,9 +2258,9 @@ async fn execute_command_inner(
         "reload" if sender.is_console => match state.reload_config() {
             Ok(()) => {
                 let _ = state.perms.sync_from_db().await;
-                CommandOutcome::Handled(vec!["[北辰] Configuración y permisos recargados.".into()])
+                CommandOutcome::Handled(vec!["&a[北辰] &7Configuración y permisos recargados.".into()])
             }
-            Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error al recargar: {e}")]),
+            Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error al recargar &8» &c{e}")]),
         },
 
         "proxy" => {
@@ -2262,25 +2269,25 @@ async fn execute_command_inner(
                 &sender,
                 &["velocity.command.plugins", "velocity.command.reload", "beichen.proxy.admin"],
             ) {
-                return CommandOutcome::Handled(vec!["[北辰] Sin permiso para /proxy.".into()]);
+                return CommandOutcome::Handled(vec!["&c[北辰] &7Sin permiso para &e/proxy&7.".into()]);
             }
             match parts.get(1).copied().unwrap_or("status") {
                 "reload" => match state.reload_config() {
                     Ok(()) => {
                         let _ = state.perms.sync_from_db().await;
-                        CommandOutcome::Handled(vec!["[北辰] Configuración recargada.".into()])
+                        CommandOutcome::Handled(vec!["&a[北辰] &7Configuración recargada.".into()])
                     }
-                    Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error al recargar: {e}")]),
+                    Err(e) => CommandOutcome::Handled(vec![format!("&c[北辰] &7Error al recargar &8» &c{e}")]),
                 },
                 _ => {
                     use std::sync::atomic::Ordering::Relaxed;
                     let up = state.started_at.elapsed().as_secs();
                     CommandOutcome::Handled(vec![format!(
-                        "[北辰] beichenmc-proxy uptime={up}s players={} conns={} auth_schema={:?} bans_ready={} passthrough={} via={} switches={} bans_blocked={} mutes_blocked={} tcp_info={}",
+                        "&6[北辰] &ebeichenmc-proxy &8| &7uptime=&f{up}s &8| &7players=&a{} &8| &7conns=&f{} &8| &7auth=&e{:?} &8| &7bans={} &8| &7passthrough=&f{} &8| &7via=&f{} &8| &7switches=&f{} &8| &7bans_blk=&c{} &8| &7mutes_blk=&6{} &8| &7tcp_info=&f{}",
                         state.player_count(),
                         state.firewall.active_connections(),
                         state.auth.resolved_schema(),
-                        state.bans.is_ready(),
+                        if state.bans.is_ready() { "&atrue" } else { "&cfalse" },
                         state.metrics.packets_passthrough.load(Relaxed),
                         state.metrics.packets_translated.load(Relaxed),
                         state.metrics.server_switches.load(Relaxed),
@@ -2543,10 +2550,34 @@ pub fn complete_proxy_command(
     Some((start, length, candidates))
 }
 
+fn punishment_type_color(ptype: PunishmentType) -> &'static str {
+    match ptype {
+        PunishmentType::Ban
+        | PunishmentType::TempBan
+        | PunishmentType::IpBan
+        | PunishmentType::TempIpBan
+        | PunishmentType::Kick => "&c",
+        PunishmentType::Mute | PunishmentType::TempMute => "&6",
+        PunishmentType::Warning | PunishmentType::TempWarning => "&e",
+        PunishmentType::Note => "&b",
+    }
+}
+
+fn format_alt_entry(name: &str, banned: bool, online: bool) -> String {
+    if banned {
+        format!("&f{name} &c[BANEADO]")
+    } else if online {
+        format!("&f{name} &a[ONLINE]")
+    } else {
+        format!("&7{name} &8[OFFLINE]")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn format_check_report(
     name: &str,
     uuid: Option<Uuid>,
+    ip: Option<IpAddr>,
     is_ip_query: bool,
     online_info: Option<(&str, &str)>,
     is_premium: Option<bool>,
@@ -2556,63 +2587,77 @@ fn format_check_report(
     alts: &[String],
     now_ms: i64,
 ) -> Vec<String> {
-    let mut lines = Vec::with_capacity(8 + active.len() + notes.len());
+    let mut lines = Vec::with_capacity(10 + active.len() * 2 + notes.len());
     if is_ip_query {
-        lines.push(format!("[北辰] Check de IP `{name}`:"));
+        lines.push(format!("&7Consultando IP &e&o{name}"));
     } else {
-        let mut header = format!("[北辰] Check de `{name}`");
-        if let Some(u) = uuid {
-            header.push_str(&format!(" | UUID: {u}"));
+        let state_badge = if online_info.is_some() {
+            "&8(&a&oONLINE&8)"
+        } else {
+            "&8(&c&oOFFLINE&8)"
+        };
+        lines.push(format!("&7Consultando a &e&o{name} {state_badge}"));
+        if let Some((srv, proto)) = online_info {
+            lines.push(format!("&cServidor &8» &a{srv} &8(&7MC &e{proto}&8)"));
         }
-        match online_info {
-            Some((srv, proto)) => header.push_str(&format!(" | ONLINE en `{srv}` ({proto})")),
-            None => header.push_str(" | OFFLINE"),
+        if let Some(u) = uuid {
+            lines.push(format!("&cUUID &8» &7{u}"));
+        }
+        if let Some(addr) = ip {
+            lines.push(format!("&cIP &8» &7{addr}"));
         }
         if let Some(prem) = is_premium {
-            header.push_str(if prem { " | Premium" } else { " | No-Premium" });
+            lines.push(format!(
+                "&cCuenta &8» {}",
+                if prem { "&aPremium" } else { "&7No-Premium" }
+            ));
         }
-        lines.push(header);
     }
 
     if active.is_empty() {
-        lines.push("  Sanciones activas: Ninguna".to_owned());
+        lines.push("&cSanciones activas &8» &aNinguna".to_owned());
     } else {
-        lines.push(format!("  Sanciones activas ({}):", active.len()));
+        lines.push(format!("&cSanciones activas &8» &e{}", active.len()));
         for p in active {
             let rem = p
                 .remaining_ms(now_ms)
                 .map(format_duration_ms)
                 .unwrap_or_else(|| "Permanente".to_owned());
+            let col = punishment_type_color(p.punishment_type);
             lines.push(format!(
-                "    #{} {} ({}) — {} [por {}]",
-                p.id, p.punishment_type, rem, p.reason, p.operator
+                "  &8#&f{} {}{} &8(&e{rem}&8) &8| &7Por &e{}",
+                p.id, col, p.punishment_type, p.operator
             ));
+            lines.push(format!("    &cRazón &8» &7{}", p.reason));
         }
     }
 
     if !notes.is_empty() {
-        lines.push(format!("  Notas de staff ({}):", notes.len()));
+        lines.push(format!("&cNotas de staff &8» &e{}", notes.len()));
         for n in notes.iter().take(5) {
-            lines.push(format!("    #{} {} [por {}]", n.id, n.reason, n.operator));
+            lines.push(format!("  &8#&f{} &7{} &8(&e{}&8)", n.id, n.reason, n.operator));
         }
         if notes.len() > 5 {
-            lines.push(format!("    ... (+{} más, usa /notes {name})", notes.len() - 5));
+            lines.push(format!(
+                "  &7... &8(&e+{} más&8, &7usa &e/notes {name}&8)",
+                notes.len() - 5
+            ));
         }
     }
 
     if history.is_empty() {
-        lines.push("  Historial reciente: Sin registros".to_owned());
+        lines.push("&cHistorial reciente &8» &7Sin registros".to_owned());
     } else {
         let shown = history.len().min(5);
         lines.push(format!(
-            "  Historial reciente ({} mostrados de {}, usa /history {name}):",
-            shown,
+            "&cHistorial reciente &8» &7{shown}/{} &8(&7usa &e/history {name}&8)",
             history.len()
         ));
         for h in history.iter().take(5) {
+            let col = punishment_type_color(h.punishment_type);
             lines.push(format!(
-                "    #{} {} — {} [por {}]",
-                h.id, h.punishment_type, h.reason, h.operator
+                "  &8#&f{} {}{} &8| &7{} &8(&e{}&8)",
+                h.id, col, h.punishment_type, h.reason, h.operator
             ));
         }
     }
@@ -2620,12 +2665,12 @@ fn format_check_report(
     if !alts.is_empty() {
         let shown = alts.len().min(12);
         let mut alt_line = format!(
-            "  Cuentas en misma IP ({}): {}",
+            "&cCuentas en misma IP &8» &e{}&8: {}",
             alts.len(),
-            alts[..shown].join(", ")
+            alts[..shown].join("&7, ")
         );
         if alts.len() > shown {
-            alt_line.push_str(&format!(" (+{} más)", alts.len() - shown));
+            alt_line.push_str(&format!(" &8(&e+{} más&8)", alts.len() - shown));
         }
         lines.push(alt_line);
     }
@@ -2772,20 +2817,25 @@ mod hub_passthrough_tests {
         let lines = handled_lines(
             try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "viaver list").await,
         );
-        let joined = lines.join("\n");
+        let raw_joined = lines.join("\n");
+        assert!(raw_joined.contains("&e1.21.4"), "expected colorized version: {raw_joined}");
+        let joined = crate::status::strip_formatting(&raw_joined);
         assert!(joined.contains("1.21.4 (protocolo 769): Old"), "{joined}");
         assert!(joined.contains("1.21.11 (protocolo 774): Mid"), "{joined}");
         assert!(joined.contains("26.4 (protocolo 778): Native"), "{joined}");
         assert!(!joined.contains("127.0.0.1"), "address leaked: {joined}");
+        assert!(!raw_joined.contains('`'), "literal backtick leaked: {raw_joined}");
 
         // Server scope: only that backend's players; alias root works too.
         let lines = handled_lines(
             try_handle_proxy_command(&state, staff, "Staff", ip, "lobby", "vvbukkit list uhc").await,
         );
-        let joined = lines.join("\n");
-        assert!(joined.contains("`uhc`"), "{joined}");
+        let raw_joined = lines.join("\n");
+        let joined = crate::status::strip_formatting(&raw_joined);
+        assert!(joined.contains("Versiones en uhc"), "{joined}");
         assert!(joined.contains("Old") && joined.contains("Mid"), "{joined}");
         assert!(!joined.contains("Native"), "{joined}");
+        assert!(!raw_joined.contains('`'), "literal backtick leaked: {raw_joined}");
 
         // Unknown scope is an explicit error, not a silent empty list.
         let lines = handled_lines(
@@ -2913,8 +2963,8 @@ mod hub_passthrough_tests {
         let lines = handled_lines(
             try_handle_proxy_command(&state, Uuid::new_v4(), "Player1", ip, "lobby", "glist").await,
         );
-        let joined = lines.join("\n");
-        assert!(joined.contains("Jugadores en línea: 1"), "{joined}");
+        let joined = crate::status::strip_formatting(&lines.join("\n"));
+        assert!(joined.contains("Jugadores en línea » 1"), "{joined}");
         assert!(joined.contains("Visible"), "{joined}");
         assert!(!joined.contains("Ghost"), "{joined}");
 
@@ -2922,7 +2972,7 @@ mod hub_passthrough_tests {
         let lines = handled_lines(
             try_handle_proxy_command(&state, Uuid::new_v4(), "Staff", ip, "lobby", "viaver list").await,
         );
-        let joined = lines.join("\n");
+        let joined = crate::status::strip_formatting(&lines.join("\n"));
         assert!(joined.contains("(1 jugador(es))"), "{joined}");
         assert!(joined.contains("Visible"), "{joined}");
         assert!(!joined.contains("Ghost"), "{joined}");
@@ -2966,8 +3016,8 @@ mod hub_passthrough_tests {
         let lines = handled_lines(
             try_handle_proxy_command(&state, Uuid::new_v4(), "Seer", ip, "lobby", "glist").await,
         );
-        let joined = lines.join("\n");
-        assert!(joined.contains("Jugadores en línea: 2"), "{joined}");
+        let joined = crate::status::strip_formatting(&lines.join("\n"));
+        assert!(joined.contains("Jugadores en línea » 2"), "{joined}");
         assert!(joined.contains("Ghost"), "{joined}");
     }
 
@@ -3131,10 +3181,16 @@ mod hub_passthrough_tests {
                 calculation: None,
             },
         ];
-        let alts = vec!["Yoshu [ONLINE]".to_owned(), "AltAcc [BANEADO]".to_owned()];
+        let alts = vec![
+            format_alt_entry("Yoshu", false, true),
+            format_alt_entry("AltAcc", true, false),
+            format_alt_entry("QuietAlt", false, false),
+        ];
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
         let lines = format_check_report(
             "Yoshu",
             Some(uid),
+            Some(ip),
             false,
             Some(("main", "26.4")),
             Some(true),
@@ -3144,22 +3200,35 @@ mod hub_passthrough_tests {
             &alts,
             1_700_000_100_000,
         );
-        let joined = lines.join("\n");
-        assert!(joined.contains("Check de `Yoshu`"));
-        assert!(joined.contains("ONLINE en `main` (26.4)"));
-        assert!(joined.contains("Premium"));
-        assert!(joined.contains("Sanciones activas (1):"));
-        assert!(joined.contains("#946 WARNING (Permanente) — Flood [por ModOne]"));
-        assert!(joined.contains("Notas de staff (1):"));
-        assert!(joined.contains("Revisar alts"));
-        assert!(joined.contains("Historial reciente (2 mostrados de 2"));
-        assert!(joined.contains("#500 TEMP_MUTE — Spam [por ModTwo]"));
-        assert!(joined.contains("Cuentas en misma IP (2): Yoshu [ONLINE], AltAcc [BANEADO]"));
+        let raw = lines.join("\n");
+        assert!(!raw.contains('`'), "literal backtick leaked in /check: {raw}");
+        assert!(raw.contains("&7Consultando a &e&oYoshu &8(&a&oONLINE&8)"), "{raw}");
+        assert!(raw.contains("&cServidor &8» &amain &8(&7MC &e26.4&8)"), "{raw}");
+        assert!(raw.contains("&cUUID &8» &7"), "{raw}");
+        assert!(raw.contains("&cIP &8» &7198.51.100.42"), "{raw}");
+        assert!(raw.contains("&cCuenta &8» &aPremium"), "{raw}");
+        assert!(raw.contains("    &cRazón &8» &7Flood"), "{raw}");
+        assert!(raw.contains("&a[ONLINE]"), "{raw}");
+        assert!(raw.contains("&c[BANEADO]"), "{raw}");
+        assert!(raw.contains("&8[OFFLINE]"), "{raw}");
+
+        let plain = crate::status::strip_formatting(&raw);
+        assert!(plain.contains("Consultando a Yoshu (ONLINE)"), "{plain}");
+        assert!(plain.contains("Servidor » main (MC 26.4)"), "{plain}");
+        assert!(plain.contains("Sanciones activas » 1"), "{plain}");
+        assert!(plain.contains("#946 WARNING (Permanente) | Por ModOne"), "{plain}");
+        assert!(plain.contains("Razón » Flood"), "{plain}");
+        assert!(plain.contains("Notas de staff » 1"), "{plain}");
+        assert!(plain.contains("Revisar alts"), "{plain}");
+        assert!(plain.contains("Historial reciente » 2/2 (usa /history Yoshu)"), "{plain}");
+        assert!(plain.contains("#500 TEMP_MUTE | Spam (ModTwo)"), "{plain}");
+        assert!(plain.contains("Yoshu [ONLINE], AltAcc [BANEADO], QuietAlt [OFFLINE]"), "{plain}");
 
         // Clean offline player still gets full profile + empty active/history summary
-        let clean = format_check_report(
+        let clean_raw = format_check_report(
             "CleanPlayer",
             Some(uid),
+            None,
             false,
             None,
             Some(false),
@@ -3170,9 +3239,111 @@ mod hub_passthrough_tests {
             1_700_000_100_000,
         )
         .join("\n");
-        assert!(clean.contains("OFFLINE"));
-        assert!(clean.contains("No-Premium"));
-        assert!(clean.contains("Sanciones activas: Ninguna"));
-        assert!(clean.contains("Historial reciente: Sin registros"));
+        let clean = crate::status::strip_formatting(&clean_raw);
+        assert!(clean.contains("OFFLINE"), "{clean}");
+        assert!(clean.contains("No-Premium"), "{clean}");
+        assert!(clean.contains("Sanciones activas » Ninguna"), "{clean}");
+        assert!(clean.contains("Historial reciente » Sin registros"), "{clean}");
+    }
+
+    #[test]
+    fn brand_text_strips_formatting_and_avoids_double_brackets_on_alerts() {
+        for (prefix, expected_alert, expected_cmd) in [
+            ("[MyNet]", "&8[&c&lAlerta MyNet&8] &fHi", "&6[MyNet] &7Test"),
+            ("&8[&6MyNet&8]", "&8[&c&lAlerta MyNet&8] &fHi", "&6&8[&6MyNet&8] &7Test"),
+            ("&c&lMyNet &8&l»", "&8[&c&lAlerta MyNet&8] &fHi", "&6&c&lMyNet &8&l» &7Test"),
+            (
+                "<gold>[MyNet]</gold>",
+                "&8[&c&lAlerta MyNet&8] &fHi",
+                "&6<gold>[MyNet]</gold> &7Test",
+            ),
+            (
+                "<b><dark_gray>[<gradient:#ffaa00:#ffff55>MyNet</gradient><dark_gray>]</b>",
+                "&8[&c&lAlerta MyNet&8] &fHi",
+                "&6<b><dark_gray>[<gradient:#ffaa00:#ffff55>MyNet</gradient><dark_gray>]</b> &7Test",
+            ),
+        ] {
+            let mut cfg = ProxyConfig::default();
+            cfg.forwarding_secret = Some("test-forwarding-secret".to_owned());
+            cfg.forwarding_secret_file = None;
+            cfg.brand_prefix = prefix.to_owned();
+            let state = ProxyState::new(cfg, None).expect("state");
+
+            assert_eq!(
+                state.brand_text("&8[&c&lAlerta 北辰&8] &fHi"),
+                expected_alert,
+                "prefix={prefix}"
+            );
+            assert_eq!(
+                state.brand_text("&6[北辰] &7Test"),
+                expected_cmd,
+                "prefix={prefix}"
+            );
+            assert_eq!(
+                crate::status::strip_formatting(&state.brand_text("&8[&c&lAlerta 北辰&8] &fHi")),
+                "[Alerta MyNet] Hi",
+                "prefix={prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatted_chat_and_ban_screen_produce_colored_nbt_and_json() {
+        let mut cfg = ProxyConfig::default();
+        cfg.forwarding_secret = Some("test-forwarding-secret".to_owned());
+        cfg.forwarding_secret_file = None;
+        cfg.brand_prefix = "&c&lTestNet &8&l»".to_owned();
+        let state = ProxyState::new(cfg, None).expect("state");
+
+        // Brand BEFORE formatting in encode_formatted_system_chat_packet
+        let branded = state.brand_text("&6[北辰] &aListo");
+        let nbt = crate::status::formatted_text_to_nbt(&branded);
+        let text = mc_protocol::text::Text::from_nbt(&nbt).expect("valid NBT text");
+        assert_eq!(text.to_plain(), "TestNet » Listo");
+        assert!(!text.extra.is_empty(), "expected colored spans: {text:?}");
+
+        // Default ban screen renders with colors in JSON (for Login Disconnect)
+        let ban = beichen_bans::Punishment {
+            id: 42,
+            name: "Player".to_owned(),
+            uuid: Uuid::nil().simple().to_string(),
+            reason: "Testing".to_owned(),
+            operator: "Mod".to_owned(),
+            punishment_type: beichen_bans::PunishmentType::Ban,
+            start: 1_700_000_000_000,
+            end: -1,
+            calculation: None,
+        };
+        let screen = state.brand_text(&ban.format_ban_screen(1_700_000_100_000));
+        let json = crate::status::minimessage_to_component_json(&screen);
+        let extra = json["extra"].as_array().expect("colored ban screen spans");
+        assert!(
+            extra.iter().any(|p| p["color"] == "red"),
+            "expected red label in ban screen: {json}"
+        );
+        assert!(
+            !json.to_string().contains("&c"),
+            "raw legacy code leaked in JSON: {json}"
+        );
+    }
+
+    #[test]
+    fn commands_rs_contains_no_literal_backticks_in_user_strings() {
+        let src = include_str!("commands.rs");
+        // Verify none of the command return strings emit Markdown backticks.
+        for (idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with("assert") {
+                continue;
+            }
+            if trimmed.contains("[北辰]") || trimmed.contains("&cUso") {
+                assert!(
+                    !trimmed.contains('`'),
+                    "commands.rs line {} contains literal backtick in user message: {}",
+                    idx + 1,
+                    trimmed
+                );
+            }
+        }
     }
 }

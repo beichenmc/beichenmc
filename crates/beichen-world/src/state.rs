@@ -637,6 +637,10 @@ pub struct World {
     /// Ticks seen by [`World::drain_io`] (one call per tick per level): the clock
     /// the frame fail-safe counts misses in.
     io_epoch: u64,
+    /// Monotonic per-install upper-32-bit epoch assigned to every newly installed
+    /// chunk's `cache_generation` so stale in-flight frame responses from a prior
+    /// residency can never alias a reloaded chunk even after edits.
+    next_cache_instance: u64,
     /// Chunks held by an unresolved `NetEvent::SpawnPrepare` — they are not
     /// aged and not evicted until the spawn area is resident AND the joining
     /// conn's own view has requested its chunks (vanilla's `PLAYER_SPAWN`
@@ -1516,6 +1520,7 @@ impl World {
             bedrock_framed_cache: FramedChunkCache::from_env(),
             bedrock_obfuscator: None,
             io_epoch: 0,
+            next_cache_instance: 1,
             spawn_hold: FxHashSet::default(),
             unload_journal: VecDeque::new(),
             dragon_ticket: FxHashSet::default(),
@@ -1700,6 +1705,7 @@ impl World {
             bedrock_framed_cache: FramedChunkCache::from_env(),
             bedrock_obfuscator: None,
             io_epoch: 0,
+            next_cache_instance: 1,
             spawn_hold: FxHashSet::default(),
             unload_journal: VecDeque::new(),
             dragon_ticket: FxHashSet::default(),
@@ -3537,6 +3543,19 @@ impl World {
         );
     }
 
+    /// Assign a world-unique upper-32-bit instance epoch to a newly installed
+    /// chunk so stale in-flight `IoResp::Framed` / `IoResp::FramedBedrock`
+    /// jobs from a prior residency can never match after unload/reload.
+    #[inline]
+    fn assign_cache_instance(&mut self, chunk: &mut Chunk) {
+        let instance = self.next_cache_instance;
+        self.next_cache_instance = self.next_cache_instance.wrapping_add(1);
+        if self.next_cache_instance == 0 {
+            self.next_cache_instance = 1;
+        }
+        chunk.set_cache_generation(instance << 32);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn install_resident_prepared(
         &mut self,
@@ -3577,6 +3596,7 @@ impl World {
             ChunkStatus::Full
         };
         self.index_pending_tick_keys(pos, &chunk);
+        self.assign_cache_instance(&mut chunk);
         let in_halo = self.halo.contains(&pos);
         self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status, in_halo });
         #[cfg(test)]
@@ -3681,6 +3701,7 @@ impl World {
             chunk.compact();
             self.pending_tick_keys.remove(&pos);
         }
+        self.assign_cache_instance(&mut chunk);
         self.chunks.insert(
             pos,
             LoadedChunk {
@@ -4679,9 +4700,10 @@ impl World {
     /// light init, packet prebuild or entity hand-over. For offline hosts
     /// that replay block updates over a set of proto chunks (the worldgen
     /// diff harness); the server installs through `install_resident`.
-    pub fn insert_offline_chunk(&mut self, chunk: Chunk) {
+    pub fn insert_offline_chunk(&mut self, mut chunk: Chunk) {
         let pos = chunk.pos;
         self.index_pending_tick_keys(pos, &chunk);
+        self.assign_cache_instance(&mut chunk);
         // Offline hosts run the replay explicitly (`OfflineLevel::promote_all`),
         // so the chunk is promoted from the start.
         self.chunks.insert(pos, LoadedChunk { chunk, unviewed_ticks: 0, status: ChunkStatus::Full, in_halo: self.halo.contains(&pos) });

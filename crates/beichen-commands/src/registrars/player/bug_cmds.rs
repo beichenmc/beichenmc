@@ -193,15 +193,21 @@ fn tick_window(current_tick: u64, now_unix_ms: u64) -> Option<serde_json::Value>
 
 /// Player-facing refusal reply for a rejected report.
 fn reject_output(ctx: &mut CommandCtx, reject: &BugReject) {
-    match reject {
-        BugReject::Cooldown(secs) => {
-            ctx.output.push(format!("[Bug] Please wait {secs}s between bug reports."));
-        }
-        BugReject::QueueFull => {
-            ctx.output
-                .push("[Bug] Report backlog is full right now - please try again shortly.".into());
-        }
-    }
+    use mc_protocol::text::Text;
+    let msg = match reject {
+        BugReject::Cooldown(secs) => Text::literal("[Bug] ")
+            .named("gold")
+            .then(Text::literal("Please wait ").named("yellow"))
+            .then(Text::literal(format!("{secs}s")).named("aqua"))
+            .then(Text::literal(" between bug reports.").named("yellow")),
+        BugReject::QueueFull => Text::literal("[Bug] ")
+            .named("gold")
+            .then(
+                Text::literal("Report backlog is full right now - please try again shortly.")
+                    .named("red"),
+            ),
+    };
+    crate::player_cmds::send_feedback(ctx, msg);
     ctx.result = Some((true, 0));
 }
 
@@ -348,9 +354,15 @@ fn bug_cmd(ctx: &mut CommandCtx) -> Result<(), String> {
         .commit(uuid, now, report);
     match outcome {
         Ok(id) => {
-            ctx.output.push(format!(
-                "[Bug] Report #{id} queued - thank you. Quote this number to staff."
-            ));
+            use mc_protocol::text::Text;
+            crate::player_cmds::send_feedback(
+                ctx,
+                Text::literal("[Bug] ")
+                    .named("gold")
+                    .then(Text::literal("Report ").named("green"))
+                    .then(Text::literal(format!("#{id}")).named("aqua"))
+                    .then(Text::literal(" queued - thank you. Quote this number to staff.").named("gray")),
+            );
             ctx.result = Some((true, 1));
         }
         Err(reject) => reject_output(ctx, &reject),

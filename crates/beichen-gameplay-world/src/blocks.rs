@@ -222,26 +222,26 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         .active_dig_snapshot(pid, pos, start, per_tick, server_tick);
                     let expected_ticks = inst_expected.min(best_expected);
                     let instant_break = per_tick >= 1.0 || expected_ticks <= 1.0;
-                    let ac_ok = server.ac_check_block_break(
-                        player_id,
-                        pos,
-                        instant_break,
-                        expected_ticks,
-                        ticks as u64,
-                    );
-                    if !ac_ok {
-                        let lvl = server.player_level(player_id);
-                        if let Some(p) = server.players_mut().players.get_mut(&player_id) {
-                            p.destroying = None;
-                            p.last_sent_destroy_state = -1;
-                        }
-                        server.services_mut().anticheat.engine.on_dig_abort(pid);
-                        send_destroy_stage(server, player_id, pos, -1);
-                        sync_block(server, lvl, pos);
-                        return;
-                    }
                     let progress = (per_tick * (ticks + 1) as f32).max(accum_progress);
                     if progress >= 0.7 {
+                        let ac_ok = server.ac_check_block_break(
+                            player_id,
+                            pos,
+                            instant_break,
+                            expected_ticks,
+                            ticks as u64,
+                        );
+                        if !ac_ok {
+                            let lvl = server.player_level(player_id);
+                            if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+                                p.destroying = None;
+                                p.last_sent_destroy_state = -1;
+                            }
+                            server.services_mut().anticheat.engine.on_dig_abort(pid);
+                            send_destroy_stage(server, player_id, pos, -1);
+                            sync_block(server, lvl, pos);
+                            return;
+                        }
                         if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                             p.destroying = None;
                             p.last_sent_destroy_state = -1;
@@ -252,11 +252,20 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         return;
                     }
                     // Short: keep going for a few ticks (`hasDelayedDestroy`).
-                    if let Some(p) = server.players_mut().players.get_mut(&player_id) {
-                        if p.delayed_destroy.is_none() {
-                            p.destroying = None;
-                            p.delayed_destroy = Some((pos, start));
-                        }
+                    // Do not run `FastBreak` cancellation on an early STOP that is not
+                    // breaking the block yet — vanilla arms `delayed_destroy` and waits
+                    // for full server-side dig time, preventing both FastBreak exploits
+                    // and false rollbacks on jittery/early releases.
+                    let replaced_delayed = if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+                        p.destroying = None;
+                        p.last_sent_destroy_state = -1;
+                        let prev = p.delayed_destroy.replace((pos, start));
+                        prev.map(|(dp, _)| dp).filter(|dp| *dp != pos)
+                    } else {
+                        None
+                    };
+                    if let Some(old_dpos) = replaced_delayed {
+                        send_destroy_stage(server, player_id, old_dpos, -1);
                     }
                     server.services_mut().anticheat.engine.on_dig_abort(pid);
                 }
@@ -495,12 +504,17 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
     }
     let delayed = p.delayed_destroy;
     let active = p.destroying;
+    let mut delayed_only_return = true;
     if let Some((dpos, dstart)) = delayed {
+        let same_as_active = active == Some(dpos);
+        delayed_only_return = active.is_none() || same_as_active;
         let state = server.level(server.player_level(player_id)).world.block_state(dpos);
         if state.is_air() {
             if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                 p.delayed_destroy = None;
-                p.last_sent_destroy_state = -1;
+                if delayed_only_return {
+                    p.last_sent_destroy_state = -1;
+                }
             }
             send_destroy_stage(server, player_id, dpos, -1);
         } else {
@@ -515,11 +529,13 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
             if progress >= 1.0 {
                 if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                     p.delayed_destroy = None;
-                    p.last_sent_destroy_state = -1;
+                    if delayed_only_return {
+                        p.last_sent_destroy_state = -1;
+                    }
                 }
                 send_destroy_stage(server, player_id, dpos, -1);
                 crate::host::with_acting(server, player_id, |server| break_block(server, player_id, dpos));
-            } else {
+            } else if delayed_only_return {
                 let stage = (progress * 10.0) as i32;
                 let last = server.players().players.get(&player_id).map(|p| p.last_sent_destroy_state).unwrap_or(-1);
                 if stage != last {
@@ -530,8 +546,11 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
                 }
             }
         }
-        return;
+        if delayed_only_return {
+            return;
+        }
     }
+    let _ = delayed_only_return;
     let Some(pos) = active else { return };
     let state = server.level(server.player_level(player_id)).world.block_state(pos);
     if state.is_air() {

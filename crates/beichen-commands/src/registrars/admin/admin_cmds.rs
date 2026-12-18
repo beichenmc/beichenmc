@@ -134,9 +134,15 @@ fn view_distance_query(ctx: &mut CommandCtx) -> Result<(), String> {
     let sim = core.config.simulation_distance;
     player_cmds::send_feedback(
         ctx,
-        Text::literal(format!(
-            "View distance is {current} chunks (max: {max_vd}, simulation distance: {sim})."
-        )),
+        Text::literal("[ViewDistance] ")
+            .named("gold")
+            .then(Text::literal("View distance is ").named("gray"))
+            .then(Text::literal(current.to_string()).named("aqua"))
+            .then(Text::literal(" chunks (max: ").named("gray"))
+            .then(Text::literal(max_vd.to_string()).named("yellow"))
+            .then(Text::literal(", simulation distance: ").named("gray"))
+            .then(Text::literal(sim.to_string()).named("aqua"))
+            .then(Text::literal(").").named("gray")),
     );
     ctx.result = Some((true, current));
     Ok(())
@@ -154,15 +160,23 @@ fn view_distance_set(ctx: &mut CommandCtx) -> Result<(), String> {
         ));
     }
     let (old_vd, resized) = ctx.server.set_view_distance(chunks);
-    let line = if old_vd == chunks {
-        format!("View distance is already {chunks} chunks.")
+    let msg = if old_vd == chunks {
+        Text::literal("[ViewDistance] ")
+            .named("gold")
+            .then(Text::literal("View distance is already ").named("gray"))
+            .then(Text::literal(chunks.to_string()).named("yellow"))
+            .then(Text::literal(" chunks.").named("gray"))
     } else {
         let noun = if resized == 1 { "player" } else { "players" };
-        format!(
-            "Set view distance from {old_vd} to {chunks} chunks ({resized} {noun} resized; runtime only)."
-        )
+        Text::literal("[ViewDistance] ")
+            .named("gold")
+            .then(Text::literal("Set view distance from ").named("green"))
+            .then(Text::literal(old_vd.to_string()).named("yellow"))
+            .then(Text::literal(" to ").named("green"))
+            .then(Text::literal(chunks.to_string()).named("aqua"))
+            .then(Text::literal(format!(" chunks ({resized} {noun} resized; runtime only).")).named("gray"))
     };
-    player_cmds::send_success(ctx, Text::literal(line));
+    player_cmds::send_success(ctx, msg);
     ctx.result = Some((true, chunks));
     Ok(())
 }
@@ -170,17 +184,21 @@ fn view_distance_set(ctx: &mut CommandCtx) -> Result<(), String> {
 /// `/mobcap`: report all live spawn-limit categories and the configured ceiling.
 fn mob_cap_query_all(ctx: &mut CommandCtx) -> Result<(), String> {
     let max_cap = ctx.server.core().knobs.beichen.mob_cap.max.clamp(0, 512);
-    let summary: Vec<String> = MOB_CAP_CATEGORIES
-        .iter()
-        .map(|&cat| {
-            let v = ctx.server.mob_cap(cat).unwrap_or(0);
-            format!("{cat}={v}")
-        })
-        .collect();
-    player_cmds::send_feedback(
-        ctx,
-        Text::literal(format!("Mob caps (max: {max_cap}): {}", summary.join(", "))),
-    );
+    let mut msg = Text::literal("[MobCap] ")
+        .named("gold")
+        .then(Text::literal("Mob caps (max: ").named("gray"))
+        .then(Text::literal(max_cap.to_string()).named("yellow"))
+        .then(Text::literal("): ").named("gray"));
+    for (idx, &cat) in MOB_CAP_CATEGORIES.iter().enumerate() {
+        if idx > 0 {
+            msg = msg.then(Text::literal(", ").named("dark_gray"));
+        }
+        let v = ctx.server.mob_cap(cat).unwrap_or(0);
+        msg = msg
+            .then(Text::literal(format!("{cat}=")).named("gray"))
+            .then(Text::literal(v.to_string()).named("aqua"));
+    }
+    player_cmds::send_feedback(ctx, msg);
     ctx.result = Some((true, ctx.server.mob_cap("monsters").unwrap_or(0)));
     Ok(())
 }
@@ -194,7 +212,15 @@ fn mob_cap_query_one(ctx: &mut CommandCtx, category: &str) -> Result<(), String>
         .ok_or_else(|| format!("Unknown mob cap category '{category}'."))?;
     player_cmds::send_feedback(
         ctx,
-        Text::literal(format!("Mob cap for {category} is {current} (max: {max_cap}).")),
+        Text::literal("[MobCap] ")
+            .named("gold")
+            .then(Text::literal("Mob cap for ").named("gray"))
+            .then(Text::literal(category).named("aqua"))
+            .then(Text::literal(" is ").named("gray"))
+            .then(Text::literal(current.to_string()).named("green"))
+            .then(Text::literal(" (max: ").named("gray"))
+            .then(Text::literal(max_cap.to_string()).named("yellow"))
+            .then(Text::literal(").").named("gray")),
     );
     ctx.result = Some((true, current));
     Ok(())
@@ -205,12 +231,26 @@ fn mob_cap_query_one(ctx: &mut CommandCtx, category: &str) -> Result<(), String>
 fn mob_cap_set(ctx: &mut CommandCtx, category: &str) -> Result<(), String> {
     let limit = int_min_at(ctx, 0, 0)?;
     let (old_limit, new_limit) = ctx.server.set_mob_cap(category, limit)?;
-    let line = if old_limit == new_limit {
-        format!("Mob cap for {category} is already {new_limit}.")
+    let msg = if old_limit == new_limit {
+        Text::literal("[MobCap] ")
+            .named("gold")
+            .then(Text::literal("Mob cap for ").named("gray"))
+            .then(Text::literal(category).named("aqua"))
+            .then(Text::literal(" is already ").named("gray"))
+            .then(Text::literal(new_limit.to_string()).named("yellow"))
+            .then(Text::literal(".").named("gray"))
     } else {
-        format!("Set mob cap for {category} from {old_limit} to {new_limit} (runtime only).")
+        Text::literal("[MobCap] ")
+            .named("gold")
+            .then(Text::literal("Set mob cap for ").named("green"))
+            .then(Text::literal(category).named("aqua"))
+            .then(Text::literal(" from ").named("green"))
+            .then(Text::literal(old_limit.to_string()).named("yellow"))
+            .then(Text::literal(" to ").named("green"))
+            .then(Text::literal(new_limit.to_string()).named("aqua"))
+            .then(Text::literal(" (runtime only).").named("gray"))
     };
-    player_cmds::send_success(ctx, Text::literal(line));
+    player_cmds::send_success(ctx, msg);
     ctx.result = Some((true, new_limit));
     Ok(())
 }

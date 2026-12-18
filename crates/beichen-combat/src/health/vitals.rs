@@ -1794,8 +1794,15 @@ pub const POST_IMPULSE_GRACE_TICKS: i32 = 40;
 pub fn set_ignore_fall_damage_from_current_impulse(server: &mut ServerState, eid: i32, ignore: bool, pos: Vec3) {
     let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
     if ignore {
+        // Keep the lower impact Y across chained mid-air wind charges (or while grace is active),
+        // matching `MaceItem.calculateImpactPosition`, so a second boost mid-jump does not raise the
+        // fall-damage floor and hurt the player on landing back at their launch height.
+        let impact = match p.impulse_impact {
+            Some(prev) if prev.y <= pos.y && (!p.on_ground || p.impulse_grace > 0) => prev,
+            _ => pos,
+        };
         p.impulse_grace = p.impulse_grace.max(POST_IMPULSE_GRACE_TICKS);
-        p.impulse_impact = Some(pos);
+        p.impulse_impact = Some(impact);
     } else {
         p.impulse_grace = 0;
     }

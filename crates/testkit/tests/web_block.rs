@@ -69,3 +69,96 @@ fn cobweb_sticks_living_entities_and_weaving_lightens_the_web() {
         "the multiplier is consumed by the move"
     );
 }
+
+#[test]
+fn spiders_and_cave_spiders_are_immune_to_cobwebs() {
+    let (mut srv, mut c) = boot();
+    set(&mut srv, BlockPos::new(4, 200, 0), Block::from_name("minecraft:stone").unwrap().default_state());
+    set(&mut srv, BlockPos::new(4, 201, 0), Block::from_name("minecraft:cobweb").unwrap().default_state());
+    set(&mut srv, BlockPos::new(6, 200, 0), Block::from_name("minecraft:stone").unwrap().default_state());
+    set(&mut srv, BlockPos::new(6, 201, 0), Block::from_name("minecraft:cobweb").unwrap().default_state());
+    c.sync(&mut srv, 2);
+
+    let spider = srv.summon_eid("minecraft:spider", 4.5, 201.0, 0.5, "{NoAI:1b,PersistenceRequired:1b}");
+    let cave_spider = srv.summon_eid("minecraft:cave_spider", 6.5, 201.0, 0.5, "{NoAI:1b,PersistenceRequired:1b}");
+    for eid in [spider, cave_spider] {
+        srv.server.entity_of_mut(eid).unwrap().fall_distance = 5.0;
+    }
+
+    srv.tick_n(2);
+
+    for (label, eid) in [("spider", spider), ("cave_spider", cave_spider)] {
+        let e = srv.server.entity_of(eid).expect("spider alive");
+        assert_eq!(
+            e.stuck_speed_multiplier,
+            Vec3::ZERO,
+            "{label} must be immune to cobweb slowdown"
+        );
+        assert!(
+            e.fall_distance > 0.0,
+            "{label} must not call makeStuckInBlock in cobweb (fall_distance={})",
+            e.fall_distance
+        );
+    }
+}
+
+#[test]
+fn thrown_trident_passes_through_cobweb_at_full_speed() {
+    use beichen_player::entity::store::EntData;
+    use beichen_server::level::LevelId;
+    use mc_protocol::item::ItemStack;
+
+    let (mut srv, mut c) = boot();
+    for x in 2..=6 {
+        set(&mut srv, BlockPos::new(x, 203, 0), Block::from_name("minecraft:cobweb").unwrap().default_state());
+    }
+    c.sync(&mut srv, 2);
+
+    let trident = beichen_server::gameplay::entities::spawn_entity(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        EntData::Trident {
+            base_damage: 8.0,
+            pickup: 1,
+            life: 0,
+            loyalty: 0,
+            owner: None,
+            dealt: false,
+            in_ground: false,
+            in_ground_time: 0,
+            no_physics: false,
+            return_ticks: 0,
+            stack: ItemStack {
+                item: mc_data::item::Item::from_name("minecraft:trident").expect("trident"),
+                count: 1,
+                patch: Default::default(),
+            },
+        },
+        Vec3::new(1.5, 203.5, 0.5),
+        Vec3::new(1.5, 0.0, 0.0),
+        0.0,
+        0.0,
+        None,
+    );
+
+    srv.tick_n(4);
+
+    let e = srv.server.entity_of(trident).expect("trident still exists");
+    let in_ground = matches!(&e.data, EntData::Trident { in_ground: true, .. });
+    assert!(!in_ground, "trident must not embed in cobweb");
+    assert!(
+        e.pos.x > 6.5,
+        "trident should pass straight through cobwebs (x={})",
+        e.pos.x
+    );
+    assert!(
+        e.vel.x > 1.3,
+        "trident should retain full flight speed through cobwebs (vx={})",
+        e.vel.x
+    );
+    assert_eq!(
+        e.stuck_speed_multiplier,
+        Vec3::ZERO,
+        "trident must not accumulate stuck_speed_multiplier in cobweb"
+    );
+}

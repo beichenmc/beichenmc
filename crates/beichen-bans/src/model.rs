@@ -163,7 +163,11 @@ impl Punishment {
                 .replace("{PLAYER}", &self.name);
         }
         format!(
-            "北辰 — {kind}\n\nRazón / Reason: {}\nPor / By: {}\nDuración restante / Remaining: {}\nID: #{}",
+            "&c&l北辰 &8» &c{kind}\n\n\
+             &cRazón / Reason &8» &7{}\n\
+             &cPor / By &8» &e{}\n\
+             &cDuración restante / Remaining &8» &e{}\n\
+             &cID &8» &8#&f{}",
             self.reason, self.operator, duration, self.id
         )
     }
@@ -195,7 +199,7 @@ impl Punishment {
                 .replace("{PLAYER}", &self.name);
         }
         format!(
-            "[北辰] Estás silenciado ({duration}) — Razón: {} (Por: {}, ID #{})",
+            "&c{prefix} &7Estás silenciado &8(&e{duration}&8) &8— &cRazón &8» &7{} &8(&7Por &e{}&8, &7ID &f#{}&8)",
             self.reason, self.operator, self.id
         )
     }
@@ -320,11 +324,11 @@ pub fn parse_duration_ms(input: &str) -> Result<Option<i64>> {
             i += 1;
         }
         if i == num_start {
-            return Err(anyhow!("duración inválida `{input}` (ejemplos: 10m, 2h, 7d, 1mo)"));
+            return Err(anyhow!("duración inválida {input} (ejemplos: 10m, 2h, 7d, 1mo)"));
         }
         let val: i64 = s[num_start..i]
             .parse()
-            .map_err(|_| anyhow!("número inválido en `{input}`"))?;
+            .map_err(|_| anyhow!("número inválido en {input}"))?;
         let unit_start = i;
         while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
             i += 1;
@@ -338,14 +342,14 @@ pub fn parse_duration_ms(input: &str) -> Result<Option<i64>> {
             "w" | "wk" | "week" | "weeks" => 604_800,
             "mo" | "mon" | "month" | "months" => 2_592_000, // 30d (AdvancedBan standard)
             "y" | "yr" | "year" | "years" => 31_536_000,    // 365d
-            _ => return Err(anyhow!("unidad de tiempo desconocida `{unit}` en `{input}`")),
+            _ => return Err(anyhow!("unidad de tiempo desconocida {unit} en {input}")),
         };
         total_ms = total_ms.saturating_add(val.saturating_mul(mult_secs).saturating_mul(1000));
         parsed_any = true;
     }
 
     if !parsed_any || total_ms <= 0 {
-        return Err(anyhow!("la duración debe ser mayor a 0 (`{input}`)"));
+        return Err(anyhow!("la duración debe ser mayor a 0 ({input})"));
     }
     Ok(Some(total_ms))
 }

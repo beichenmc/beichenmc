@@ -238,7 +238,12 @@ async fn authme_fastlogin_prod_schema_autodetect_policies_and_totp() {
     assert!(auth.verify_totp_login(totp_acc, &valid_code, ip2).await.unwrap().is_some());
 
     let setup_lines = auth.handle_totp_command("NewPlayer1", &["setup"]).await.unwrap();
-    let secret = setup_lines[0].rsplit(": ").next().unwrap().trim().to_owned();
+    let secret = setup_lines[0]
+        .rsplit("» &e")
+        .next()
+        .unwrap()
+        .trim()
+        .to_owned();
     assert_eq!(secret.len(), 32);
     // Confirm using previous 30s step (valid within ±1 skew) so current step is strictly newer
     let prev_code = totp::totp_at(&secret, now_secs.saturating_sub(30)).unwrap();
@@ -716,7 +721,7 @@ async fn security_regressions_floodgate_default_totp_replay_and_hybrid_authme() 
     auth.unblock_bruteforce_ip(ip);
     auth.register_cracked("TotpUser", "ValidPass!99", ip, false).await.unwrap();
     let setup = auth.handle_totp_command("TotpUser", &["setup"]).await.unwrap();
-    let secret = setup[0].rsplit(": ").next().unwrap().trim().to_owned();
+    let secret = setup[0].rsplit("» &e").next().unwrap().trim().to_owned();
     for _ in 0..5 {
         let r = auth.handle_totp_command("TotpUser", &["confirm", "000000"]).await.unwrap();
         assert!(r[0].contains("inválido"));
@@ -729,7 +734,7 @@ async fn security_regressions_floodgate_default_totp_replay_and_hybrid_authme() 
     // Fresh user: test TOTP login replay rejection
     auth.register_cracked("ReplayUser", "ValidPass!99", ip, false).await.unwrap();
     let s2 = auth.handle_totp_command("ReplayUser", &["setup"]).await.unwrap();
-    let sec2 = s2[0].rsplit(": ").next().unwrap().trim().to_owned();
+    let sec2 = s2[0].rsplit("» &e").next().unwrap().trim().to_owned();
     let prev = totp::totp_at(&sec2, now_secs.saturating_sub(30)).unwrap();
     let cur = totp::totp_at(&sec2, now_secs).unwrap();
     let c2 = auth.handle_totp_command("ReplayUser", &["confirm", &prev]).await.unwrap();

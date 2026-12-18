@@ -242,8 +242,8 @@ impl Dispatcher {
             return Err(UNKNOWN_COMMAND.into());
         }
         match self.handlers.get(&ctx.parsed.node) {
-            Some(h) => h(ctx),
-            None => Err("Command has no handler".into()),
+            Some(h) => h(ctx).map_err(wrap_error),
+            None => Err(wrap_error("Command has no handler".into())),
         }
     }
 
@@ -565,7 +565,13 @@ impl Dispatcher {
         // /stop
         let stop = self.literal("stop");
         self.on(stop, 4, |ctx| {
-            ctx.output.push("Stopping server".into());
+            use mc_protocol::text::Text;
+            player_cmds::send_feedback(
+                ctx,
+                Text::literal("[Server] ")
+                    .named("gold")
+                    .then(Text::literal("Stopping server").named("yellow")),
+            );
             ctx.server.request_stop();
             Ok(())
         });
@@ -577,10 +583,16 @@ impl Dispatcher {
         // PID 1 to spawn. `/hotrestart <path>` simply fails to parse.
         let hotrestart = self.literal("hotrestart");
         self.on(hotrestart, 4, |ctx| {
+            use mc_protocol::text::Text;
             let caller = ctx.source_name;
             match ctx.server.request_hot_restart(caller) {
                 Ok(msg) => {
-                    ctx.output.push(msg);
+                    player_cmds::send_feedback(
+                        ctx,
+                        Text::literal("[HotRestart] ")
+                            .named("gold")
+                            .then(Text::literal(msg).named("green")),
+                    );
                     Ok(())
                 }
                 Err(err) => Err(err),

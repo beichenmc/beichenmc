@@ -386,15 +386,16 @@ impl ProxyState {
         for p in self.all_players() {
             let _ = p
                 .control_tx
-                .send(PlayerControl::SendSystemChat(branded.clone()));
+                .send(PlayerControl::SendFormattedChat(branded.clone()));
         }
     }
 
     pub fn broadcast_formatted_chat(&self, formatted_msg: &str) {
+        let branded = self.brand_text(formatted_msg);
         for p in self.all_players() {
             let _ = p
                 .control_tx
-                .send(PlayerControl::SendFormattedChat(formatted_msg.to_owned()));
+                .send(PlayerControl::SendFormattedChat(branded.clone()));
         }
     }
 
@@ -430,13 +431,21 @@ impl ProxyState {
         }
     }
 
-    /// Rewrite default `北辰` branding to the configured `brand-prefix` (e.g. `"[MyNetwork]"`).
+    /// Rewrite default `北辰` branding to the configured `brand-prefix` (e.g. `"[MyNetwork]"`,
+    /// `"&8[&6MyNetwork&8]"`, `"&c&lMyNetwork &8&l»"`, or `"<gold>[MyNetwork]</gold>"`).
     pub fn brand_text(&self, text: &str) -> String {
+        if !text.contains("北辰") {
+            return text.to_owned();
+        }
         let bp = self.config.read().brand_prefix.clone();
         if bp == "[北辰]" || bp.is_empty() {
             return text.to_owned();
         }
-        let bare = bp.trim_matches(|c| c == '[' || c == ']').trim();
+        let stripped = crate::status::strip_formatting(&bp);
+        let bare = stripped
+            .trim()
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '»' | '›' | '|'))
+            .trim();
         let step1 = text.replace("[北辰]", &bp);
         if bare.is_empty() {
             step1

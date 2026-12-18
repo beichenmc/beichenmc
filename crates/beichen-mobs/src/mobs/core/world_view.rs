@@ -2067,10 +2067,10 @@ pub(crate) fn sync_mob_body(
     state.villager_is_farmer = villagers::is_farmer(mob);
     state.villager_has_farm_seeds = villagers::has_farm_seeds(mob);
     state.villager_secondary_blocks = villagers::secondary_poi_blocks(mob);
-    // One lower-box sample supplies water height, feet lava and climbable.
+    // One lower-box sample supplies water height, lava contact and climbable.
     // Do not retain it across travel or deferred block writes.
-    let (in_water, fluid_height, feet_state) = sample_mob_fluids(&PhysicsWorld { world }, feet, w);
-    let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+    let (in_water, fluid_height, in_lava, feet_state) =
+        sample_mob_fluids_full(&PhysicsWorld { world }, feet, w, h);
     // `LivingEntity.onClimbable()` (`LivingEntity`): the
     // spider family overrides it with the synched climb flag
     // (`Spider`); everything else checks the `#climbable` block
@@ -2219,7 +2219,28 @@ pub fn fluid_state(world: &beichen_world::World, feet: Vec3, width: f32) -> (boo
 /// once and its state is reused for the surface calculation. The feet cell
 /// is also returned for the lava/climbable predicates in the body snapshot.
 pub(crate) fn sample_mob_fluids<G: BlockGetter>(world: &G, feet: Vec3, width: f32) -> (bool, f32, mc_data::block::BlockState) {
+    let (in_water, height, _, feet_state) = sample_mob_fluids_full(world, feet, width, 1.0);
+    (in_water, height, feet_state)
+}
+
+/// Same lower two-block query as [`sample_mob_fluids`], also returning whether
+/// the mob's deflated bounding box overlaps lava (not just the single center
+/// cell, which misses wide mobs such as hoglins at lava edges). Reads the exact
+/// same cells as [`sample_mob_fluids`] with zero extra world lookups.
+pub(crate) fn sample_mob_fluids_full<G: BlockGetter>(
+    world: &G,
+    feet: Vec3,
+    width: f32,
+    height: f32,
+) -> (bool, f32, bool, mc_data::block::BlockState) {
     let hw = width as f64 * 0.5;
+    let hw_in = (hw - 0.001).max(0.0);
+    let min_x = feet.x - hw_in;
+    let max_x = feet.x + hw_in;
+    let min_z = feet.z - hw_in;
+    let max_z = feet.z + hw_in;
+    let min_y = feet.y + 0.001;
+    let max_y = feet.y + height as f64 - 0.001;
     let x0 = (feet.x - hw).floor() as i32;
     let x1 = (feet.x + hw - 1.0e-7).floor() as i32;
     let z0 = (feet.z - hw).floor() as i32;
@@ -2228,18 +2249,38 @@ pub(crate) fn sample_mob_fluids<G: BlockGetter>(world: &G, feet: Vec3, width: f3
     let center = BlockPos::new(feet.x.floor() as i32, y0, feet.z.floor() as i32);
     let feet_state = world.block_state(center);
     let mut in_water = false;
-    let mut height = 0.0f64;
+    let mut in_lava = false;
+    let mut water_height = 0.0f64;
     for x in x0..=x1 {
+        let cell_in_x = (x as f64) < max_x && (x as f64 + 1.0) > min_x;
         for z in z0..=z1 {
+            let cell_in_xz = cell_in_x && (z as f64) < max_z && (z as f64 + 1.0) > min_z;
             let pos = BlockPos::new(x, y0, z);
             let lower = if pos == center { feet_state } else { world.block_state(pos) };
             let upper = world.block_state(BlockPos::new(x, y0 + 1, z));
             for (dy, st) in [lower, upper].into_iter().enumerate() {
+                let phys = st.physics();
+                if cell_in_xz && !in_lava && mc_ai::world::is_lava_fluid(phys.fluid_type) {
+                    let cy = y0 + dy as i32;
+                    if (cy as f64) < max_y {
+                        let depth = if dy == 0
+                            && mc_ai::world::is_lava_fluid(upper.physics().fluid_type)
+                        {
+                            1.0
+                        } else if phys.has_fluid {
+                            f64::from((phys.fluid_amount as f32 / 9.0).clamp(0.0, 1.0))
+                        } else {
+                            0.0
+                        };
+                        if cy as f64 + depth >= min_y {
+                            in_lava = true;
+                        }
+                    }
+                }
                 if !mc_ai::world::is_water_state(st) {
                     continue;
                 }
                 in_water = true;
-                let phys = st.physics();
                 let depth = if !phys.has_fluid {
                     0.0
                 } else {
@@ -2256,11 +2297,11 @@ pub(crate) fn sample_mob_fluids<G: BlockGetter>(world: &G, feet: Vec3, width: f3
                         f64::from((phys.fluid_amount as f32 / 9.0).clamp(0.0, 1.0))
                     }
                 };
-                height = height.max(y0 as f64 + dy as f64 + depth);
+                water_height = water_height.max(y0 as f64 + dy as f64 + depth);
             }
         }
     }
-    (in_water, (height - feet.y).max(0.0) as f32, feet_state)
+    (in_water, (water_height - feet.y).max(0.0) as f32, in_lava, feet_state)
 }
 
 /// `Entity.baseTick` → `updateFluidInteraction` sets `isInWater` (and the lava flag) every tick, NoAI or not
@@ -2269,18 +2310,18 @@ pub(crate) fn sample_mob_fluids<G: BlockGetter>(world: &G, feet: Vec3, width: f3
 /// (`ActivationRange.checkEntityImmunities`, Paper entity activation range).
 pub(crate) fn refresh_fluid_state(server: &mut beichen_state::ServerState, eid: i32) {
     let level = server.entity_level(eid);
-    let Some((feet, w)) = server.entity_of(eid).and_then(|e| match &e.data {
+    let Some((feet, w, h)) = server.entity_of(eid).and_then(|e| match &e.data {
         EntData::Mob(m) => {
             let (w, h) = m.dims();
-            Some((Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w))
+            Some((Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w, h))
         }
         _ => None,
     }) else {
         return;
     };
     let world = &server.level(level).world;
-    let (in_water, fluid_height, feet_state) = sample_mob_fluids(&PhysicsWorld { world }, feet, w);
-    let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+    let (in_water, fluid_height, in_lava, _feet_state) =
+        sample_mob_fluids_full(&PhysicsWorld { world }, feet, w, h);
     if let Some(e) = server.entity_of_mut(eid) {
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.in_water = in_water;

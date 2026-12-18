@@ -766,3 +766,58 @@ fn breeze_gates_shooting_on_shoot_memory_and_standing_pose() {
     assert!(saw_jump, "breeze should long-jump first");
     assert!(saw_shot_after_land, "breeze should fire during BREEZE_SHOOT window after landing");
 }
+
+#[test]
+fn dying_breeze_cancels_charged_shot_and_never_fires() {
+    use beichen_player::entity::living::BreezePose;
+    use beichen_server::gameplay::mobs as server_mobs;
+
+    let (mut srv, mut c) = boot();
+    let breeze = srv.summon_eid(
+        "minecraft:breeze",
+        8.5,
+        201.0,
+        0.5,
+        "{PersistenceRequired:1b,Silent:1b}",
+    );
+    c.sync(&mut srv, 2);
+
+    // Arm a shot mid-windup (just before the fire tick).
+    if let Some(EntData::Mob(mob)) = srv.server.entity_of_mut(breeze).map(|e| &mut e.data) {
+        if let beichen_player::entity::living::MobVariant::Breeze { charge_ticks, jump, .. } = &mut mob.variant {
+            *charge_ticks = 6;
+            jump.shoot = 100;
+            jump.pose = BreezePose::Standing;
+        }
+    }
+
+    // Kill the breeze so it enters its 20-tick death animation (`death_time > 0`).
+    let src = beichen_server::gameplay::health::mk_simple_source("minecraft:generic");
+    beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, breeze, &src, 100.0, None);
+
+    // Dead/dying breeze must not deflect projectiles either.
+    let arrow = spawn_arrow(&mut srv, 8.5);
+    assert!(
+        !server_mobs::breeze::deflects_projectile(&srv.server, breeze, arrow),
+        "dead/dying breeze must not deflect projectiles"
+    );
+
+    // Even direct `shoot()` must refuse a dead/dying breeze.
+    server_mobs::breeze::shoot(&mut srv.server, breeze, Vec3::new(0.5, 202.0, 0.5));
+
+    for _ in 0..20 {
+        srv.tick();
+        assert!(
+            wind_charge_y(&srv).is_none(),
+            "dead/dying breeze must never fire a wind charge after dying"
+        );
+    }
+
+    if let Some(e) = srv.server.entity_of(breeze) {
+        if let EntData::Mob(mob) = &e.data {
+            if let beichen_player::entity::living::MobVariant::Breeze { charge_ticks, .. } = mob.variant {
+                assert_eq!(charge_ticks, 0, "pending breeze shot must be cancelled on death");
+            }
+        }
+    }
+}

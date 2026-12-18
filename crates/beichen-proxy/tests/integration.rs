@@ -1893,8 +1893,8 @@ async fn authme_limbo_bossbar_blindness_bruteforce_totp_enroll_and_alt_alerts_e2
             let plain = Text::from_nbt(&mc_nbt::read_network(&mut r).unwrap())
                 .unwrap()
                 .to_plain();
-            if let Some(pos) = plain.find("(Base32): ") {
-                break plain[pos + "(Base32): ".len()..].trim().to_owned();
+            if let Some(pos) = plain.find("Clave secreta 2FA » ") {
+                break plain[pos + "Clave secreta 2FA » ".len()..].trim().to_owned();
             }
         }
     };
@@ -2813,7 +2813,7 @@ async fn points_5_and_6_bot_verify_limbo_cidr_ban_evasion_notes_alts_and_plhide_
         .parse()
         .unwrap();
     let list_msg = send_and_read(&mut staff, cmd_c2s, id_schat, "notes TargetGuy").await;
-    assert!(list_msg.contains("Notas de `TargetGuy`"), "got {list_msg}");
+    assert!(list_msg.contains("Notas de TargetGuy"), "got {list_msg}");
     let note_line = loop {
         let p = staff.read_packet().await.unwrap().unwrap();
         if p.id == id_schat {

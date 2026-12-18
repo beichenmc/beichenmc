@@ -822,13 +822,15 @@ pub(crate) fn encode_system_chat_packet(
 }
 
 pub(crate) fn encode_formatted_system_chat_packet(
+    state: &ProxyState,
     client_ver: ProtocolVersion,
     formatted_text: &str,
 ) -> Option<(i32, Vec<u8>)> {
     let maps = ViaMappings::global();
     let id = maps.play_s2c(client_ver, PlayClientbound::SystemChat)?;
-    let tag = crate::status::formatted_text_to_nbt(formatted_text);
-    let mut body = Vec::with_capacity(formatted_text.len() + 32);
+    let branded = state.brand_text(formatted_text);
+    let tag = crate::status::formatted_text_to_nbt(&branded);
+    let mut body = Vec::with_capacity(branded.len() + 32);
     write_normalized_text_ver(&mut body, &tag, client_ver);
     false.encode(&mut body); // overlay = false
     Some((id, body))
@@ -864,13 +866,15 @@ pub fn enqueue_system_chat(
 }
 
 /// Queue a formatted (legacy `&`/`§` and/or MiniMessage) SystemChat message
-/// non-blockingly into `client.write_buf`. Wire bytes match [`send_formatted_system_chat`].
+/// non-blockingly into `client.write_buf` (branding before formatting).
+/// Wire bytes match [`send_formatted_system_chat`].
 pub fn enqueue_formatted_system_chat(
+    state: &ProxyState,
     client: &mut McConn,
     client_ver: ProtocolVersion,
     formatted_text: &str,
 ) {
-    if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, formatted_text) {
+    if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, formatted_text) {
         client.enqueue_packet(id, &body);
     }
 }
@@ -901,13 +905,14 @@ pub async fn send_system_chat(
 }
 
 /// Send a formatted (legacy `&`/`§` and/or MiniMessage) SystemChat message in `client_ver`
-/// (JSON for `1.20.1..=1.20.2`, Network NBT for `1.20.3..=26.3`).
+/// (branding before formatting; JSON for `1.20.1..=1.20.2`, Network NBT for `1.20.3..=26.3`).
 pub async fn send_formatted_system_chat(
+    state: &ProxyState,
     client: &mut McConn,
     client_ver: ProtocolVersion,
     formatted_text: &str,
 ) -> Result<()> {
-    if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, formatted_text) {
+    if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, formatted_text) {
         client.write_packet(id, &body).await?;
     }
     Ok(())
@@ -1220,7 +1225,7 @@ async fn handle_limbo_auth_failure(
             .await;
     }
     Some(format!(
-        "Demasiados intentos fallidos. IP bloqueada temporalmente ({secs}s). (Too many failed attempts; blocked for {secs}s.)"
+        "&c&l北辰 &8» &cDemasiados intentos fallidos\n&7IP bloqueada temporalmente (&e{secs}s&7). / Too many failed attempts; blocked for &e{secs}s&7."
     ))
 }
 
@@ -1261,7 +1266,7 @@ pub async fn run_auth_limbo(
     let Some((fl_session_id, mut forcelogin_rx)) = state.try_register_limbo_forcelogin(username)
     else {
         return Ok(AuthLimboResult::Disconnected(
-            "Ya hay una sesión de autenticación activa para esta cuenta. (Another login session is already active.)"
+            "&c&l北辰 &8» &cSesión activa\n&7Ya hay una sesión de autenticación activa para esta cuenta. / Another login session is already active."
                 .to_owned(),
         ));
     };
@@ -1316,45 +1321,78 @@ pub async fn run_auth_limbo(
     );
 
     let reg_prompt = if auth_cfg.register_require_confirm {
-        "[北辰] Regístrate con /register <contraseña> <contraseña> (EN: /register <password> <password>)"
+        "&6[北辰] &7Regístrate con &e/register <contraseña> <contraseña> &8(&7EN: &e/register <password> <password>&8)"
     } else {
-        "[北辰] Regístrate con /register <contraseña> (EN: /register <password>)"
+        "&6[北辰] &7Regístrate con &e/register <contraseña> &8(&7EN: &e/register <password>&8)"
     };
     let login_prompt =
-        "[北辰] Bienvenido de nuevo. Inicia sesión con /login <contraseña> (EN: /login <password>)";
+        "&6[北辰] &7Bienvenido de nuevo. Inicia sesión con &e/login <contraseña> &8(&7EN: &e/login <password>&8)";
     let enroll_prompt =
-        "[北辰] Tu rango requiere 2FA obligatorio. Ejecuta /2fa setup y luego /2fa confirm <código 6 dígitos>.";
+        "&e[北辰] &7Tu rango requiere &62FA obligatorio&7. Ejecuta &e/2fa setup &7y luego &e/2fa confirm <código 6 dígitos>&7.";
 
     if pending_totp_enroll.is_some() {
-        send_title(state, client, client_ver, "北辰 2FA Obligatorio", "Usa /2fa setup").await?;
-        send_system_chat(state, client, client_ver, enroll_prompt).await?;
-    } else if pending_totp_acc.is_some() {
-        state.metrics.auth_totp_challenges.fetch_add(1, Relaxed);
-        send_title(state, client, client_ver, "北辰 2FA", "Usa /2fa <código>").await?;
-        send_system_chat(
+        send_formatted_title(
             state,
             client,
             client_ver,
-            "[北辰] Introduce tu código 2FA con /2fa <código 6 dígitos> (EN: /2fa <code>)",
+            "&6&l北辰 &8» &e2FA Obligatorio",
+            "&7Usa &e/2fa setup",
+            10,
+            200,
+            20,
+        )
+        .await?;
+        send_formatted_system_chat(state, client, client_ver, enroll_prompt).await?;
+    } else if pending_totp_acc.is_some() {
+        state.metrics.auth_totp_challenges.fetch_add(1, Relaxed);
+        send_formatted_title(
+            state,
+            client,
+            client_ver,
+            "&6&l北辰 &8» &e2FA",
+            "&7Usa &e/2fa <código>",
+            10,
+            200,
+            20,
+        )
+        .await?;
+        send_formatted_system_chat(
+            state,
+            client,
+            client_ver,
+            "&6[北辰] &7Introduce tu código 2FA con &e/2fa <código 6 dígitos> &8(&7EN: &e/2fa <code>&8)",
         )
         .await?;
     } else if is_registered {
-        send_title(state, client, client_ver, "北辰 Auth", "Usa /login <contraseña>").await?;
-        send_system_chat(state, client, client_ver, login_prompt).await?;
-    } else {
-        send_title(
+        send_formatted_title(
             state,
             client,
             client_ver,
-            "北辰 Auth",
-            if auth_cfg.register_require_confirm {
-                "Usa /register <pass> <pass>"
-            } else {
-                "Usa /register <pass>"
-            },
+            "&e&l北辰 &8» &fAuth",
+            "&7Usa &e/login <contraseña>",
+            10,
+            200,
+            20,
         )
         .await?;
-        send_system_chat(state, client, client_ver, reg_prompt).await?;
+        send_formatted_system_chat(state, client, client_ver, login_prompt).await?;
+    } else {
+        send_formatted_title(
+            state,
+            client,
+            client_ver,
+            "&e&l北辰 &8» &fAuth",
+            if auth_cfg.register_require_confirm {
+                "&7Usa &e/register <pass> <pass>"
+            } else {
+                "&7Usa &e/register <pass>"
+            },
+            10,
+            200,
+            20,
+        )
+        .await?;
+        send_formatted_system_chat(state, client, client_ver, reg_prompt).await?;
     }
 
     let timeout_secs = auth_cfg.auth_timeout_secs.max(15);
@@ -1405,7 +1443,7 @@ pub async fn run_auth_limbo(
                 send_bossbar_remove(client, client_ver, bar_id).await?;
             }
             return Ok(AuthLimboResult::Disconnected(
-                "Tiempo de espera para inicio de sesión excedido. (Authentication timed out.)"
+                "&c&l北辰 &8» &cTiempo agotado\n&7Tiempo de espera para inicio de sesión excedido. / Authentication timed out."
                     .to_owned(),
             ));
         }
@@ -1417,7 +1455,7 @@ pub async fn run_auth_limbo(
                         if let Some(bar_id) = bossbar_id {
                             send_bossbar_remove(client, client_ver, bar_id).await?;
                         }
-                        send_system_chat(state, client, client_ver, "[北辰] Autenticado por un administrador. Conectando...").await?;
+                        send_formatted_system_chat(state, client, client_ver, "&a[北辰] &7Autenticado por un administrador. Conectando...").await?;
                         transition_play_to_config(client, client_ver).await?;
                         return Ok(AuthLimboResult::ForceLoggedIn);
                     }
@@ -1426,7 +1464,7 @@ pub async fn run_auth_limbo(
                             let _ = send_bossbar_remove(client, client_ver, bar_id).await;
                         }
                         return Ok(AuthLimboResult::Disconnected(
-                            "Sesión de autenticación cancelada. Vuelve a conectar. (Authentication session cancelled.)"
+                            "&c&l北辰 &8» &cSesión cancelada\n&7Sesión de autenticación cancelada. Vuelve a conectar. / Authentication session cancelled."
                                 .to_owned(),
                         ));
                     }
@@ -1469,13 +1507,13 @@ pub async fn run_auth_limbo(
                 let msg = if pending_totp_enroll.is_some() {
                     enroll_prompt
                 } else if pending_totp_acc.is_some() {
-                    "[北辰] Introduce tu código 2FA con /2fa <código 6 dígitos> (EN: /2fa <code>)"
+                    "&6[北辰] &7Introduce tu código 2FA con &e/2fa <código 6 dígitos> &8(&7EN: &e/2fa <code>&8)"
                 } else if is_registered {
                     login_prompt
                 } else {
                     reg_prompt
                 };
-                let _ = send_system_chat(state, client, client_ver, msg).await;
+                let _ = send_formatted_system_chat(state, client, client_ver, msg).await;
             }
             pkt_res = tokio::time::timeout(remaining, client.read_packet()) => {
                 let pkt = match pkt_res {
@@ -1507,7 +1545,7 @@ pub async fn run_auth_limbo(
                             "Auth Limbo timed out waiting for authentication"
                         );
                         return Ok(AuthLimboResult::Disconnected(
-                            "Tiempo de espera para inicio de sesión excedido. (Authentication timed out.)"
+                            "&c&l北辰 &8» &cTiempo agotado\n&7Tiempo de espera para inicio de sesión excedido. / Authentication timed out."
                                 .to_owned(),
                         ));
                     }
@@ -1516,7 +1554,7 @@ pub async fn run_auth_limbo(
                 if Some(pkt.id) == cmd_id || Some(pkt.id) == signed_cmd_id {
                     if !quick_delay.is_zero() && Instant::now().duration_since(entered_at) < quick_delay {
                         return Ok(AuthLimboResult::Disconnected(
-                            "Comandos demasiado rápidos tras conectar. Vuelve a entrar.".to_owned(),
+                            "&c&l北辰 &8» &cDemasiado rápido\n&7Comandos demasiado rápidos tras conectar. Vuelve a entrar.".to_owned(),
                         ));
                     }
 
@@ -1534,7 +1572,7 @@ pub async fn run_auth_limbo(
                                 match state.auth.handle_totp_command(&acc.nickname, &parts[1..]).await {
                                     Ok(lines) => {
                                         for line in lines {
-                                            send_system_chat(state, client, client_ver, &line).await?;
+                                            send_formatted_system_chat(state, client, client_ver, &line).await?;
                                         }
                                         if let Ok(Some(updated)) = state.auth.store().get_by_name(&acc.nickname).await
                                             && updated.has_totp()
@@ -1542,20 +1580,20 @@ pub async fn run_auth_limbo(
                                             if let Some(bar_id) = bossbar_id {
                                                 send_bossbar_remove(client, client_ver, bar_id).await?;
                                             }
-                                            send_system_chat(state, client, client_ver, "[北辰] ¡2FA configurado! Conectando...").await?;
+                                            send_formatted_system_chat(state, client, client_ver, "&a[北辰] &7¡2FA configurado! Conectando...").await?;
                                             transition_play_to_config(client, client_ver).await?;
                                             return Ok(AuthLimboResult::Authenticated(Box::new(updated)));
                                         }
                                     }
                                     Err(e) => {
-                                        send_system_chat(state, client, client_ver, &format!("[北辰] {e}")).await?;
+                                        send_formatted_system_chat(state, client, client_ver, &format!("&c[北辰] &7{e}")).await?;
                                     }
                                 }
                             } else {
-                                send_system_chat(state, client, client_ver, enroll_prompt).await?;
+                                send_formatted_system_chat(state, client, client_ver, enroll_prompt).await?;
                             }
                         } else {
-                            send_system_chat(state, client, client_ver, enroll_prompt).await?;
+                            send_formatted_system_chat(state, client, client_ver, enroll_prompt).await?;
                         }
                         continue;
                     }
@@ -1564,7 +1602,7 @@ pub async fn run_auth_limbo(
                     if let Some(acc) = pending_totp_acc.clone() {
                         if matches!(root_lc.as_str(), "2fa" | "totp" | "code") {
                             let Some(&code) = parts.get(1) else {
-                                send_system_chat(state, client, client_ver, "[北辰] Uso: /2fa <código 6 dígitos>").await?;
+                                send_formatted_system_chat(state, client, client_ver, "&cUso &8» &7&o/2fa <código 6 dígitos>").await?;
                                 continue;
                             };
                             match state.auth.verify_totp_login(acc, code, ip).await? {
@@ -1573,7 +1611,7 @@ pub async fn run_auth_limbo(
                                     if let Some(bar_id) = bossbar_id {
                                         send_bossbar_remove(client, client_ver, bar_id).await?;
                                     }
-                                    send_system_chat(state, client, client_ver, "[北辰] ¡2FA verificado! Conectando...").await?;
+                                    send_formatted_system_chat(state, client, client_ver, "&a[北辰] &7¡2FA verificado! Conectando...").await?;
                                     transition_play_to_config(client, client_ver).await?;
                                     return Ok(AuthLimboResult::Authenticated(Box::new(verified)));
                                 }
@@ -1586,19 +1624,19 @@ pub async fn run_auth_limbo(
                                     attempts += 1;
                                     if auth_cfg.kick_on_wrong_password || attempts >= max_attempts {
                                         return Ok(AuthLimboResult::Disconnected(
-                                            "Código 2FA incorrecto. (Invalid 2FA code.)".to_owned(),
+                                            "&c&l北辰 &8» &cCódigo 2FA incorrecto\n&7Invalid 2FA code.".to_owned(),
                                         ));
                                     }
-                                    send_system_chat(
+                                    send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        &format!("[北辰] Código 2FA incorrecto ({attempts}/{max_attempts})."),
+                                        &format!("&c[北辰] &7Código 2FA incorrecto &8(&e{attempts}&7/&e{max_attempts}&8)."),
                                     ).await?;
                                 }
                             }
                         } else {
-                            send_system_chat(state, client, client_ver, "[北辰] Introduce tu código 2FA con /2fa <código>.").await?;
+                            send_formatted_system_chat(state, client, client_ver, "&6[北辰] &7Introduce tu código 2FA con &e/2fa <código>&7.").await?;
                         }
                         continue;
                     }
@@ -1607,15 +1645,15 @@ pub async fn run_auth_limbo(
                         "register" | "reg" => {
                             if auth_cfg.register_require_confirm {
                                 if parts.len() < 3 {
-                                    send_system_chat(state, client, client_ver, "[北辰] Uso: /register <contraseña> <contraseña>").await?;
+                                    send_formatted_system_chat(state, client, client_ver, "&cUso &8» &7&o/register <contraseña> <contraseña>").await?;
                                     continue;
                                 }
                                 if parts[1] != parts[2] {
-                                    send_system_chat(state, client, client_ver, "[北辰] Las contraseñas no coinciden / Passwords do not match.").await?;
+                                    send_formatted_system_chat(state, client, client_ver, "&c[北辰] &7Las contraseñas no coinciden / Passwords do not match.").await?;
                                     continue;
                                 }
                             } else if parts.len() < 2 {
-                                send_system_chat(state, client, client_ver, "[北辰] Uso: /register <contraseña>").await?;
+                                send_formatted_system_chat(state, client, client_ver, "&cUso &8» &7&o/register <contraseña>").await?;
                                 continue;
                             }
                             match state.auth.register_cracked(username, parts[1], ip, false).await {
@@ -1623,13 +1661,13 @@ pub async fn run_auth_limbo(
                                     state.metrics.auth_cracked_logins.fetch_add(1, Relaxed);
                                     if require_totp_enrollment && !rec.has_totp() {
                                         pending_totp_enroll = Some(rec);
-                                        send_title(state, client, client_ver, "北辰 2FA Obligatorio", "Usa /2fa setup").await?;
-                                        send_system_chat(state, client, client_ver, enroll_prompt).await?;
+                                        send_formatted_title(state, client, client_ver, "&6&l北辰 &8» &e2FA Obligatorio", "&7Usa &e/2fa setup", 10, 200, 20).await?;
+                                        send_formatted_system_chat(state, client, client_ver, enroll_prompt).await?;
                                     } else {
                                         if let Some(bar_id) = bossbar_id {
                                             send_bossbar_remove(client, client_ver, bar_id).await?;
                                         }
-                                        send_system_chat(state, client, client_ver, "[北辰] ¡Registrado! Conectando al servidor...").await?;
+                                        send_formatted_system_chat(state, client, client_ver, "&a[北辰] &7¡Registrado! Conectando al servidor...").await?;
                                         tracing::info!(
                                             player = %username,
                                             version = %client_ver,
@@ -1642,13 +1680,13 @@ pub async fn run_auth_limbo(
                                     }
                                 }
                                 Err(e) => {
-                                    send_system_chat(state, client, client_ver, &format!("[北辰] {e}")).await?;
+                                    send_formatted_system_chat(state, client, client_ver, &format!("&c[北辰] &7{e}")).await?;
                                 }
                             }
                         }
                         "login" | "l" | "log" => {
                             if parts.len() < 2 {
-                                send_system_chat(state, client, client_ver, "[北辰] Uso: /login <contraseña>").await?;
+                                send_formatted_system_chat(state, client, client_ver, "&cUso &8» &7&o/login <contraseña>").await?;
                                 continue;
                             }
                             match state.auth.verify_password_login(username, parts[1], ip).await? {
@@ -1656,13 +1694,13 @@ pub async fn run_auth_limbo(
                                     state.metrics.auth_cracked_logins.fetch_add(1, Relaxed);
                                     if require_totp_enrollment && !rec.has_totp() {
                                         pending_totp_enroll = Some(rec);
-                                        send_title(state, client, client_ver, "北辰 2FA Obligatorio", "Usa /2fa setup").await?;
-                                        send_system_chat(state, client, client_ver, enroll_prompt).await?;
+                                        send_formatted_title(state, client, client_ver, "&6&l北辰 &8» &e2FA Obligatorio", "&7Usa &e/2fa setup", 10, 200, 20).await?;
+                                        send_formatted_system_chat(state, client, client_ver, enroll_prompt).await?;
                                     } else {
                                         if let Some(bar_id) = bossbar_id {
                                             send_bossbar_remove(client, client_ver, bar_id).await?;
                                         }
-                                        send_system_chat(state, client, client_ver, "[北辰] ¡Sesión iniciada! Conectando...").await?;
+                                        send_formatted_system_chat(state, client, client_ver, "&a[北辰] &7¡Sesión iniciada! Conectando...").await?;
                                         tracing::info!(
                                             player = %username,
                                             version = %client_ver,
@@ -1677,12 +1715,12 @@ pub async fn run_auth_limbo(
                                 PasswordLoginOutcome::NeedsTotp(acc) => {
                                     state.metrics.auth_totp_challenges.fetch_add(1, Relaxed);
                                     pending_totp_acc = Some(acc);
-                                    send_title(state, client, client_ver, "北辰 2FA", "Usa /2fa <código>").await?;
-                                    send_system_chat(
+                                    send_formatted_title(state, client, client_ver, "&6&l北辰 &8» &e2FA", "&7Usa &e/2fa <código>", 10, 200, 20).await?;
+                                    send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        "[北辰] Contraseña correcta. Introduce tu código de autenticador con /2fa <código 6 dígitos>.",
+                                        "&a[北辰] &7Contraseña correcta. Introduce tu código de autenticador con &e/2fa <código 6 dígitos>&7.",
                                     ).await?;
                                 }
                                 PasswordLoginOutcome::InvalidPassword => {
@@ -1694,20 +1732,20 @@ pub async fn run_auth_limbo(
                                     attempts += 1;
                                     if auth_cfg.kick_on_wrong_password || attempts >= max_attempts {
                                         return Ok(AuthLimboResult::Disconnected(
-                                            "Contraseña incorrecta. (Wrong password.)".to_owned(),
+                                            "&c&l北辰 &8» &cContraseña incorrecta\n&7Wrong password.".to_owned(),
                                         ));
                                     }
-                                    send_system_chat(
+                                    send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        &format!("[北辰] Contraseña incorrecta ({attempts}/{max_attempts})."),
+                                        &format!("&c[北辰] &7Contraseña incorrecta &8(&e{attempts}&7/&e{max_attempts}&8)."),
                                     ).await?;
                                 }
                             }
                         }
                         _ => {
-                            send_system_chat(
+                            send_formatted_system_chat(
                                 state,
                                 client,
                                 client_ver,
@@ -1753,7 +1791,17 @@ pub async fn run_bot_verify_limbo(
     )
     .await?;
 
-    send_title(state, client, client_ver, "Verificando...", "Anti-Bot").await?;
+    send_formatted_title(
+        state,
+        client,
+        client_ver,
+        "&e&lVerificando...",
+        "&7Anti-Bot",
+        10,
+        200,
+        20,
+    )
+    .await?;
 
     let maps = ViaMappings::global();
     if let Some(ka_s2c) = maps.play_s2c(client_ver, PlayClientbound::KeepAlive) {
@@ -1924,10 +1972,10 @@ pub async fn run_reconnect_limbo(
     )
     .await?;
 
-    let chat_notice = state.brand_text(&format!(
+    let chat_notice = format!(
         "&c[北辰] &fEl servidor &e{target_server} &fse está reiniciando. No cierres el juego — te reconectaremos automáticamente."
-    ));
-    send_formatted_system_chat(client, client_ver, &chat_notice).await?;
+    );
+    send_formatted_system_chat(state, client, client_ver, &chat_notice).await?;
 
     let maps = ViaMappings::global();
     let cmd_id = maps.play_c2s(client_ver, PlayServerbound::ChatCommand);
@@ -1997,10 +2045,10 @@ pub async fn run_reconnect_limbo(
                 }
             }
 
-            let ready_chat = state.brand_text(&format!(
+            let ready_chat = format!(
                 "&a[北辰] &f¡&e{target_server} &festá en línea! Reconectando..."
-            ));
-            let _ = send_formatted_system_chat(client, client_ver, &ready_chat).await;
+            );
+            let _ = send_formatted_system_chat(state, client, client_ver, &ready_chat).await;
             send_bossbar_remove(client, client_ver, bossbar_id).await?;
             send_clear_titles(client, client_ver, true).await?;
             transition_play_to_config(client, client_ver).await?;
@@ -2084,11 +2132,11 @@ pub async fn run_reconnect_limbo(
                                 &state.perms.user_groups(uuid, username),
                             )
                         {
-                            let _ = send_system_chat(
+                            let _ = send_formatted_system_chat(
                                 state,
                                 client,
                                 client_ver,
-                                "Unknown or incomplete command.",
+                                "&cUnknown or incomplete command.",
                             )
                             .await;
                             continue;
@@ -2102,11 +2150,11 @@ pub async fn run_reconnect_limbo(
                                     username,
                                     &["velocity.command.server", "beichen.proxy.server"],
                                 ) {
-                                    let _ = send_system_chat(
+                                    let _ = send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        "[北辰] No tienes permiso para /server.",
+                                        "&c[北辰] &7No tienes permiso para &e/server&7.",
                                     )
                                     .await;
                                     continue;
@@ -2126,11 +2174,11 @@ pub async fn run_reconnect_limbo(
                                         transition_play_to_config(client, client_ver).await?;
                                         return Ok(ReconnectLimboResult::SwitchRequested(exact));
                                     }
-                                    let _ = send_system_chat(
+                                    let _ = send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        &format!("[北辰] Servidor `{srv}` no encontrado."),
+                                        &format!("&c[北辰] &7Servidor &e{srv} &7no encontrado."),
                                     )
                                     .await;
                                 }
@@ -2140,11 +2188,11 @@ pub async fn run_reconnect_limbo(
                                     .perms
                                     .has_any_permission(uuid, username, &["beichen.proxy.hub"])
                                 {
-                                    let _ = send_system_chat(
+                                    let _ = send_formatted_system_chat(
                                         state,
                                         client,
                                         client_ver,
-                                        "[北辰] No tienes permiso para /hub.",
+                                        "&c[北辰] &7No tienes permiso para &e/hub&7.",
                                     )
                                     .await;
                                     continue;
@@ -2197,7 +2245,7 @@ async fn handle_limbo_control(
             Ok(None)
         }
         PlayerControl::SendFormattedChat(msg) => {
-            let _ = send_formatted_system_chat(client, client_ver, &msg).await;
+            let _ = send_formatted_system_chat(state, client, client_ver, &msg).await;
             Ok(None)
         }
         PlayerControl::SendRawJsonChat(raw) => {

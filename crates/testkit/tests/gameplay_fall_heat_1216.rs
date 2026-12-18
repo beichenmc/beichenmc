@@ -197,6 +197,132 @@ fn a_breeze_wind_charge_blast_arms_the_impulse_protection() {
     let _ = pos;
 }
 
+/// Chaining a second mid-air wind charge higher than the first must keep the
+/// lower launch impact Y so landing back at the original launch height deals
+/// zero fall damage.
+#[test]
+fn chained_midair_wind_charge_keeps_lower_impact_y() {
+    use beichen_server::gameplay::entities;
+    use beichen_server::level::LevelId;
+    use mc_rules::explosion::BlockInteraction;
+
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = joined(&mut srv, "DoubleWC");
+    srv.tp("DoubleWC", 8.5, 201.0, 8.5);
+    c.pos = Vec3::new(8.5, 201.0, 8.5);
+    c.sync(&mut srv, 4);
+
+    let pid = srv.eid("DoubleWC");
+
+    // First wind-charge blast at launch height y=201.
+    let wc1 = srv.summon_eid("minecraft:wind_charge", 8.5, 200.5, 8.5, "");
+    entities::explode_at_owned_fx(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        Vec3::new(8.5, 200.5, 8.5),
+        1.2,
+        "minecraft:explosion",
+        BlockInteraction::Keep,
+        Some(wc1),
+        Some(pid),
+        false,
+        mc_rules::explosion::WIND_CHARGE_CALCULATOR,
+        entities::WIND_CHARGE_FX,
+    );
+    assert_eq!(srv.player("DoubleWC").impulse_impact.map(|v| v.y), Some(201.0));
+
+    // Rise mid-air to y=208 and get hit by a second wind charge.
+    let mut y = 201.0_f64;
+    for _ in 0..7 {
+        y += 1.0;
+        step(&mut c, &mut srv, 8.5, y, 8.5, false);
+    }
+    let wc2 = srv.summon_eid("minecraft:wind_charge", 8.5, y - 0.5, 8.5, "");
+    entities::explode_at_owned_fx(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        Vec3::new(8.5, y - 0.5, 8.5),
+        1.2,
+        "minecraft:explosion",
+        BlockInteraction::Keep,
+        Some(wc2),
+        Some(pid),
+        false,
+        mc_rules::explosion::WIND_CHARGE_CALCULATOR,
+        entities::WIND_CHARGE_FX,
+    );
+    assert_eq!(
+        srv.player("DoubleWC").impulse_impact.map(|v| v.y),
+        Some(201.0),
+        "second mid-air wind charge must not raise the fall-damage floor"
+    );
+
+    // Fall back down to launch height y=201: zero fall damage.
+    while y > 201.0 {
+        y = (y - 1.5).max(201.0);
+        step(&mut c, &mut srv, 8.5, y, 8.5, y <= 201.0);
+    }
+    c.sync(&mut srv, 4);
+    assert_eq!(srv.health("DoubleWC"), 20.0, "chained mid-air wind charge deals no fall damage at launch Y");
+}
+
+/// A player's own thrown `WindCharge` hitting its owner after `left_owner` latches
+/// must deal 0.0 direct self-damage while still bursting for knockback.
+#[test]
+fn player_wind_charge_direct_self_hit_deals_no_damage() {
+    use beichen_player::entity::store::{EntData, ThrowableKind};
+    use beichen_server::gameplay::entities;
+    use beichen_server::level::LevelId;
+    use mc_protocol::item::ItemStack;
+
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = joined(&mut srv, "SelfWC");
+    srv.tp("SelfWC", 8.5, 201.0, 8.5);
+    c.pos = Vec3::new(8.5, 201.0, 8.5);
+    c.sync(&mut srv, 4);
+    let pid = srv.eid("SelfWC");
+
+    let wc = entities::spawn_entity(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        EntData::Throwable {
+            kind: ThrowableKind::WindCharge,
+            owner: Some(pid),
+            life: 1,
+            stack: ItemStack {
+                item: mc_data::item::Item::from_name("minecraft:wind_charge").expect("wc"),
+                count: 1,
+                patch: Default::default(),
+            },
+            accel: 0.0,
+        },
+        Vec3::new(7.5, 201.9, 8.5),
+        Vec3::new(1.5, 0.0, 0.0),
+        0.0,
+        0.0,
+        Some(pid),
+    );
+    if let Some(e) = srv.server.entity_of_mut(wc) {
+        e.owner = Some(pid);
+        e.left_owner = true;
+    }
+
+    srv.tick_n(3);
+
+    assert_eq!(srv.health("SelfWC"), 20.0, "player's own wind charge must deal 0.0 direct self-damage");
+    assert!(
+        srv.server.entity_of(wc).is_none_or(|e| e.removed),
+        "wind charge should still burst and remove itself on impact"
+    );
+    assert!(
+        srv.player("SelfWC").impulse_grace > 0,
+        "burst should still arm fall-damage grace (got {})",
+        srv.player("SelfWC").impulse_grace
+    );
+}
+
 /// Lava the player only dips the edge of its box into is lava contact
 /// (`EntityFluidInteraction`'s surface scan, `Entity`): the ignite and the
 /// per-tick lava damage apply immediately. The regression this pins: only

@@ -402,18 +402,23 @@ pub(super) fn tick_entity_kind(server: &mut beichen_state::ServerState, eid: i32
         // gravity (-0.04) applies BEFORE `Entity.move` multiplies by the cobweb
         // factor and zeroes deltaMovement afterwards (~-0.002/t in cobwebs).
         let mut falling_stuck = false;
+        // Only non-raycast movers (`Entity.move`) apply `stuckSpeedMultiplier`; flying
+        // projectiles raycast with `ShapeMode::Collider` (skipping cobwebs) and never
+        // slow down inside stuck blocks.
         if e.stuck_speed_multiplier.x * e.stuck_speed_multiplier.x
             + e.stuck_speed_multiplier.y * e.stuck_speed_multiplier.y
             + e.stuck_speed_multiplier.z * e.stuck_speed_multiplier.z
             > 1.0e-7
         {
             let m = e.stuck_speed_multiplier;
-            if matches!(&e.data, EntData::FallingBlock { .. }) && !e.no_gravity {
-                e.vel.y -= 0.04;
-                falling_stuck = true;
-            }
-            e.vel = Vec3::new(e.vel.x * m.x, e.vel.y * m.y, e.vel.z * m.z);
             e.stuck_speed_multiplier = Vec3::default();
+            if !raycast {
+                if matches!(&e.data, EntData::FallingBlock { .. }) && !e.no_gravity {
+                    e.vel.y -= 0.04;
+                    falling_stuck = true;
+                }
+                e.vel = Vec3::new(e.vel.x * m.x, e.vel.y * m.y, e.vel.z * m.z);
+            }
         }
         // Rebuild kinematics from the store entry each tick (store is the
         // source of truth; `Kinematics` is a transient stepping view).
@@ -1622,6 +1627,18 @@ pub(super) fn cobweb_entity_inside(server: &mut beichen_state::ServerState, eid:
             return;
         };
         match &e.data {
+            // `Spider.makeStuckInBlock`: spiders and cave spiders are immune to cobwebs.
+            EntData::Mob(m)
+                if matches!(m.variant, MobVariant::Spider { .. } | MobVariant::CaveSpider { .. }) =>
+            {
+                return;
+            }
+            // Flying projectiles bypass cobweb slowdown in vanilla (empty collider shape, no `Entity.move`).
+            EntData::Arrow { .. }
+            | EntData::Trident { .. }
+            | EntData::Throwable { .. }
+            | EntData::Firework { .. }
+            | EntData::LlamaSpit { .. } => return,
             EntData::Mob(m) => m
                 .living
                 .effects

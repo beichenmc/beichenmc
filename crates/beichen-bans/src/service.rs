@@ -421,10 +421,10 @@ impl BanService {
                     .map(|(_, v)| v.clone())
             };
             let Some(steps) = steps else {
-                return Err(anyhow!("TimeLayout `#{layout_name}` no encontrado."));
+                return Err(anyhow!("TimeLayout #{layout_name} no encontrado."));
             };
             if steps.is_empty() {
-                return Err(anyhow!("TimeLayout `#{layout_name}` está vacío."));
+                return Err(anyhow!("TimeLayout #{layout_name} está vacío."));
             }
             let prev = self.store.count_calculation(keys, layout_name).await?;
             let step = &steps[prev.min(steps.len() - 1)];
@@ -455,7 +455,7 @@ impl BanService {
             .any(|e| e.eq_ignore_ascii_case(target_name))
         {
             return Err(anyhow!(
-                "`{target_name}` está protegido contra sanciones (exempt)."
+                "{target_name} está protegido contra sanciones (exempt)."
             ));
         }
 
@@ -499,7 +499,7 @@ impl BanService {
         let broadcast_line = if cfg.broadcast_punishments && !silent && !saved.punishment_type.is_note()
         {
             Some(format!(
-                "{} {} recibió {} ({}) por {}: {}",
+                "&c{} &e{} &7recibió &c{} &8(&e{}&8) &7por &e{}&8: &f{}",
                 cfg.prefix, saved.name, saved.punishment_type, dur_label, saved.operator, saved.reason
             ))
         } else {
@@ -519,7 +519,7 @@ impl BanService {
                 )
             } else {
                 Some(format!(
-                    "北辰 — Expulsado / Kicked\n\nRazón / Reason: {}\nPor / By: {}",
+                    "&c&l北辰 &8» &cExpulsado / Kicked\n\n&cRazón / Reason &8» &7{}\n&cPor / By &8» &e{}",
                     saved.reason, saved.operator
                 ))
             }

@@ -132,15 +132,27 @@ fn show(
         ((dx * dx + dz * dz) as f32).sqrt().floor() as i32
     };
     let shown_y = if include_y { found.y.to_string() } else { "~".to_string() };
-    let coordinates = format!(
-        "[{}]",
-        lang_msg("chat.coordinates", &[&found.x.to_string(), &shown_y, &found.z.to_string()])
-    );
+    let tp_cmd = format!("/tp @s {} {shown_y} {}", found.x, found.z);
+    let coordinates = Text::literal("[")
+        .named("green")
+        .click(mc_protocol::text::ClickEvent::SuggestCommand(tp_cmd))
+        .hover(mc_protocol::text::HoverEvent::ShowText(Box::new(Text::translatable(
+            "chat.coordinates.tooltip",
+        ))))
+        .then(Text::translatable_with(
+            "chat.coordinates",
+            vec![
+                Text::literal(found.x.to_string()),
+                Text::literal(shown_y),
+                Text::literal(found.z.to_string()),
+            ],
+        ))
+        .then(Text::literal("]"));
     send_feedback(
         ctx,
         Text::translatable_with(
             key,
-            vec![Text::literal(name.to_string()), Text::literal(coordinates), Text::literal(distance.to_string())],
+            vec![Text::literal(name.to_string()), coordinates, Text::literal(distance.to_string())],
         ),
     );
     ctx.result = Some((true, distance));

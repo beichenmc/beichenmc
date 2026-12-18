@@ -52,7 +52,7 @@ use crate::limbo::{
     encode_formatted_system_chat_packet, encode_raw_json_system_chat_packet,
     encode_system_chat_packet, enqueue_formatted_system_chat, enqueue_raw_json_system_chat,
     enqueue_system_chat, run_auth_limbo, run_bot_verify_limbo, run_reconnect_limbo,
-    send_system_chat, transition_play_to_config, AuthLimboMode, AuthLimboResult,
+    transition_play_to_config, AuthLimboMode, AuthLimboResult,
     ReconnectLimboResult, RESTART_LIMBO_CHANNEL,
 };
 use crate::plhide::{filter_commands_packet_for, is_command_blocked_for};
@@ -609,7 +609,7 @@ async fn drive_session(
                             .bans_login_blocked
                             .fetch_add(1, Ordering::Relaxed);
                         let screen = state.brand_text(
-                            "北辰 — Error de seguridad / Security Check Unavailable\n\nNo se pudo verificar el estado de sanciones. Intenta de nuevo en unos instantes.",
+                            "&c&l北辰 &8» &cError de seguridad / Security Check Unavailable\n\n&7No se pudo verificar el estado de sanciones. Intenta de nuevo en unos instantes.",
                         );
                         send_login_disconnect(client, &screen).await?;
                         return Ok(());
@@ -640,12 +640,15 @@ async fn drive_session(
                                 "ab.check",
                             ],
                             &format!(
-                                "&c[北辰] &7Evasión de ban bloqueada: &f{username} &7comparte IP con cuenta baneada &c{alt} &7(#{})",
+                                "&c[北辰] &7Evasión de ban bloqueada: &f{username} &7comparte IP con cuenta baneada &c{alt} &8(&f#{}&8)",
                                 ban.id
                             ),
                         );
                         let screen = state.brand_text(&format!(
-                            "北辰 — Evasión de sanción / Ban Evasion\n\nCuenta relacionada baneada / Linked banned account: {alt}\nRazón / Reason: {}\nID: #{}",
+                            "&c&l北辰 &8» &cEvasión de sanción / Ban Evasion\n\n\
+                             &cCuenta relacionada baneada / Linked account &8» &e{alt}\n\
+                             &cRazón / Reason &8» &7{}\n\
+                             &cID &8» &8#&f{}",
                             ban.reason, ban.id
                         ));
                         send_login_disconnect(client, &screen).await?;
@@ -1206,7 +1209,7 @@ async fn run_backend_loop(
                     }
                     ReconnectLimboResult::TimedOut => {
                         let msg = state.brand_text(&format!(
-                            "[北辰] El servidor `{srv}` tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+                            "&c[北辰] &7El servidor &e{srv} &7tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
                         ));
                         let _ = send_play_disconnect(client, client_ver, &msg).await;
                         return Ok(());
@@ -1310,7 +1313,7 @@ async fn run_backend_loop(
                         }
                         ReconnectLimboResult::TimedOut => {
                             let msg = state.brand_text(&format!(
-                                "[北辰] El servidor `{srv}` tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+                                "&c[北辰] &7El servidor &e{srv} &7tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
                             ));
                             let _ = send_play_disconnect(client, client_ver, &msg).await;
                             return Ok(());
@@ -1513,7 +1516,7 @@ async fn run_backend_loop(
                         }
                         ReconnectLimboResult::TimedOut => {
                             let msg = state.brand_text(&format!(
-                                "[北辰] El servidor `{server}` tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+                                "&c[北辰] &7El servidor &e{server} &7tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
                             ));
                             let _ = send_play_disconnect(client, client_ver, &msg).await;
                             return Ok(());
@@ -1567,11 +1570,11 @@ async fn run_backend_loop(
                             .await
                             .is_ok_and(|r| r.is_ok())
                         {
-                            let _ = send_system_chat(
+                            let _ = crate::limbo::send_formatted_system_chat(
                                 state,
                                 client,
                                 client_ver,
-                                &format!("[北辰] `{server}` desconectado ({reason}). Moviéndote a `{fb}`..."),
+                                &format!("&e[北辰] &e{server} &7desconectado &8(&7{reason}&8). &7Moviéndote a &e{fb}&7..."),
                             )
                             .await;
                             clear_resource_packs_if_needed(
@@ -1636,7 +1639,7 @@ async fn run_backend_loop(
                         }
                         ReconnectLimboResult::TimedOut => {
                             let msg = state.brand_text(&format!(
-                                "[北辰] El servidor `{server}` tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
+                                "&c[北辰] &7El servidor &e{server} &7tardó demasiado en reiniciar. Intenta reconectar en unos segundos."
                             ));
                             let _ = send_play_disconnect(client, client_ver, &msg).await;
                             return Ok(());
@@ -1647,7 +1650,7 @@ async fn run_backend_loop(
                     let _ = send_play_disconnect(
                         client,
                         client_ver,
-                        &format!("Server `{server}` disconnected: {reason}"),
+                        &format!("&cServer &e{server} &cdisconnected: &7{reason}"),
                     )
                     .await;
                     return Ok(());
@@ -2478,7 +2481,7 @@ async fn bridge_play(
                     }
                     PlayerControl::SendFormattedChat(msg) => {
                         if seen_login {
-                            if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, &msg) {
+                            if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, &msg) {
                                 enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                             }
                         } else if deferred_pre_login_chat.len() < 64 {
@@ -3152,7 +3155,7 @@ async fn bridge_play(
                                 enqueue_system_chat(state, client, client_ver, &msg);
                             }
                             PlayerControl::SendFormattedChat(msg) => {
-                                enqueue_formatted_system_chat(client, client_ver, &msg);
+                                enqueue_formatted_system_chat(state, client, client_ver, &msg);
                             }
                             PlayerControl::SendRawJsonChat(raw_json) => {
                                 enqueue_raw_json_system_chat(client, client_ver, &raw_json);
@@ -3350,7 +3353,7 @@ async fn bridge_play(
                 {
                     state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
                     let notice = state.bans.format_mute_notice(&mute, now_millis());
-                    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &notice) {
+                    if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, &notice) {
                         enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                     }
                     continue;
@@ -3360,10 +3363,10 @@ async fn bridge_play(
                 if Some(pkt.id) == c_cmd || Some(pkt.id) == c_signed_cmd {
                     if !cmd_limiter.allow() {
                         if !client.write_backpressured()
-                            && let Some((id, body)) = encode_system_chat_packet(
+                            && let Some((id, body)) = encode_formatted_system_chat_packet(
                                 state,
                                 client_ver,
-                                "[北辰] Estás enviando comandos demasiado rápido / Sending commands too fast.",
+                                "&c[北辰] &7Estás enviando comandos demasiado rápido / Sending commands too fast.",
                             )
                         {
                             enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
@@ -3385,7 +3388,7 @@ async fn bridge_play(
                         {
                             state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
                             let notice = state.bans.format_mute_notice(&mute, now_millis());
-                            if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &notice) {
+                            if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, &notice) {
                                 enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                             }
                             continue;
@@ -3399,7 +3402,7 @@ async fn bridge_play(
                                 &state.perms.user_groups(uuid, username),
                             )
                         {
-                            if let Some((id, body)) = encode_system_chat_packet(state, client_ver, "Unknown or incomplete command.") {
+                            if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, "&cUnknown or incomplete command.") {
                                 enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                             }
                             continue;
@@ -3409,7 +3412,7 @@ async fn bridge_play(
                             CommandOutcome::PassToBackend => {}
                             CommandOutcome::Handled(lines) => {
                                 for line in lines {
-                                    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &line) {
+                                    if let Some((id, body)) = encode_formatted_system_chat_packet(state, client_ver, &line) {
                                         enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                                     }
                                 }
@@ -3417,7 +3420,7 @@ async fn bridge_play(
                             }
                             CommandOutcome::SwitchServer { target, message } => {
                                 close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
-                                enqueue_system_chat(state, client, client_ver, &message);
+                                enqueue_formatted_system_chat(state, client, client_ver, &message);
                                 let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::SwitchTo(target));
@@ -3425,7 +3428,7 @@ async fn bridge_play(
                             CommandOutcome::RefreshSkin { properties, messages } => {
                                 close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
-                                    enqueue_system_chat(state, client, client_ver, &line);
+                                    enqueue_formatted_system_chat(state, client, client_ver, &line);
                                 }
                                 let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
@@ -3434,7 +3437,7 @@ async fn bridge_play(
                             CommandOutcome::Kick { messages, reason } => {
                                 close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
-                                    enqueue_system_chat(state, client, client_ver, &line);
+                                    enqueue_formatted_system_chat(state, client, client_ver, &line);
                                 }
                                 let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
@@ -3443,7 +3446,7 @@ async fn bridge_play(
                             CommandOutcome::LogoutToLimbo { messages } => {
                                 close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
-                                    enqueue_system_chat(state, client, client_ver, &line);
+                                    enqueue_formatted_system_chat(state, client, client_ver, &line);
                                 }
                                 let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
@@ -3578,7 +3581,7 @@ fn deliver_welcome_messages(
         });
     } else if broadcast {
         for line in &lines {
-            enqueue_formatted_system_chat(client, client_ver, line);
+            enqueue_formatted_system_chat(state, client, client_ver, line);
         }
         for p in state.all_players() {
             if !p.username.eq_ignore_ascii_case(username) {
@@ -3591,13 +3594,13 @@ fn deliver_welcome_messages(
         }
     } else {
         for line in &lines {
-            enqueue_formatted_system_chat(client, client_ver, line);
+            enqueue_formatted_system_chat(state, client, client_ver, line);
         }
     }
 }
 
 async fn send_login_disconnect(client: &mut McConn, reason: &str) -> Result<()> {
-    let json = serde_json::json!({ "text": reason }).to_string();
+    let json = crate::status::minimessage_to_component_json(reason).to_string();
     let mut b = Vec::with_capacity(json.len() + 4);
     mc_protocol::write_utf8(&mut b, &json, 262_144);
     client.write_packet(0, &b).await
@@ -3613,8 +3616,9 @@ async fn send_config_disconnect(
     }
     let maps = ViaMappings::global();
     if let Some(id) = maps.config_s2c(ver, ConfigClientbound::Disconnect) {
-        let mut b = Vec::new();
-        beichen_via::text::write_plain_text_ver(&mut b, reason, ver);
+        let tag = crate::status::formatted_text_to_nbt(reason);
+        let mut b = Vec::with_capacity(reason.len() + 32);
+        beichen_via::text::write_normalized_text_ver(&mut b, &tag, ver);
         client.write_packet(id, &b).await?;
     }
     Ok(())
@@ -3627,8 +3631,9 @@ async fn send_play_disconnect(
 ) -> Result<()> {
     let maps = ViaMappings::global();
     if let Some(id) = maps.play_s2c(ver, PlayClientbound::Disconnect) {
-        let mut b = Vec::new();
-        beichen_via::text::write_plain_text_ver(&mut b, reason, ver);
+        let tag = crate::status::formatted_text_to_nbt(reason);
+        let mut b = Vec::with_capacity(reason.len() + 32);
+        beichen_via::text::write_normalized_text_ver(&mut b, &tag, ver);
         client.write_packet(id, &b).await?;
     }
     Ok(())

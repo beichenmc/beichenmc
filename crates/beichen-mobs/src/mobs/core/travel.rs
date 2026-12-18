@@ -273,7 +273,13 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
         let mut liquid_push = 0.0f64;
         let mut lava_vy = None;
         if !in_water_and_has_fluid_height || (e.on_ground && !(fluid_height > threshold)) {
-            if !in_lava || (e.on_ground && !(fluid_height > threshold)) {
+            let lava_height = if in_lava && !in_water && e.on_ground {
+                let feet_now = Vec3::new(e.pos.x, e.pos.y - half.y, e.pos.z);
+                lava_fluid_height(&getter, feet_now, (half.x * 2.0) as f32)
+            } else {
+                0.0
+            };
+            if !in_lava || (e.on_ground && !(lava_height > threshold)) {
                 if (e.on_ground || (in_water_and_has_fluid_height && fluid_height <= threshold))
                     && no_jump_delay == 0
                 {

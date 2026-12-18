@@ -13,8 +13,8 @@
 //! - The 1% skeleton-jockey roll in `finalizeSpawn` (`Spider`)
 //!   needs `startRiding` + a jockey skeleton; not ported. The hard-mode
 //!   effect roll lives in `spawning::finalize_spawn`.
-//! - `Spider.makeStuckInBlock`'s cobweb exemption (`Spider`)
-//!   needs the `makeStuckInBlock` hook, which the port does not model.
+//! - `Spider.makeStuckInBlock`'s cobweb exemption is applied in
+//!   `base_tick::cobweb_entity_inside` and `mobs::parallel`.
 
 use mc_ai::goals::{
     FloatGoal, HurtByTargetGoal, LeapAtTargetGoal, LookAtPlayerGoal, MeleeAttackGoal,

@@ -94,7 +94,8 @@ use crate::mobs::core::tick::{DEATH_DURATION, post_travel, pre_tick};
 use crate::mobs::core::travel::travel;
 use crate::mobs::core::world_view::{
     LiveEntitySync, MobAiScratch, MobRng, difficulty_of, eye_block_pos, lava_fluid_height,
-    magic_value_of, mob_is_baby, player_entity_ref, sample_mob_fluids, sky_darken_world,
+    magic_value_of, mob_is_baby, player_entity_ref, sample_mob_fluids, sample_mob_fluids_full,
+    sky_darken_world,
     villager_gift_table,
 };
 use crate::mobs::*;
@@ -2940,28 +2941,27 @@ fn tick_mob_parallel(
     // - A `NoAI` mob refreshes fluid state and skips AI & `travel`.
     let is_no_ai = matches!(&e.data, EntData::Mob(m) if m.no_ai);
     if dying {
-        let (feet, w) = match &e.data {
+        let (feet, w, h) = match &e.data {
             EntData::Mob(m) => {
                 let (w, h) = m.dims();
-                (Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w)
+                (Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w, h)
             }
             _ => return,
         };
-        let (in_water, fluid_height, feet_state) = {
-        let hw = w as f64 * 0.5;
-        let fx0 = (feet.x - hw).floor() as i32;
-        let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
-        let fz0 = (feet.z - hw).floor() as i32;
-        let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
-        let fy0 = feet.y.floor() as i32;
-        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
-            let center = BlockPos::new(feet.x.floor() as i32, fy0, feet.z.floor() as i32);
-            (false, 0.0, cached.block_state(center))
-        } else {
-            sample_mob_fluids(cached, feet, w)
-        }
-    };
-        let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+        let (in_water, fluid_height, in_lava) = {
+            let hw = w as f64 * 0.5;
+            let fx0 = (feet.x - hw).floor() as i32;
+            let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
+            let fz0 = (feet.z - hw).floor() as i32;
+            let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
+            let fy0 = feet.y.floor() as i32;
+            if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+                (false, 0.0, false)
+            } else {
+                let (in_w, fh, in_l, _) = sample_mob_fluids_full(cached, feet, w, h);
+                (in_w, fh, in_l)
+            }
+        };
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.zza = 0.0;
             mob.ai.state.xxa = 0.0;
@@ -2981,28 +2981,27 @@ fn tick_mob_parallel(
     sun_burn_parallel(e, cached, snap, &mut out.effects);
 
     if is_no_ai {
-        let (feet, w) = match &e.data {
+        let (feet, w, h) = match &e.data {
             EntData::Mob(m) => {
                 let (w, h) = m.dims();
-                (Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w)
+                (Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z), w, h)
             }
             _ => return,
         };
-        let (in_water, fluid_height, feet_state) = {
-        let hw = w as f64 * 0.5;
-        let fx0 = (feet.x - hw).floor() as i32;
-        let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
-        let fz0 = (feet.z - hw).floor() as i32;
-        let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
-        let fy0 = feet.y.floor() as i32;
-        if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
-            let center = BlockPos::new(feet.x.floor() as i32, fy0, feet.z.floor() as i32);
-            (false, 0.0, cached.block_state(center))
-        } else {
-            sample_mob_fluids(cached, feet, w)
-        }
-    };
-        let in_lava = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+        let (in_water, fluid_height, in_lava) = {
+            let hw = w as f64 * 0.5;
+            let fx0 = (feet.x - hw).floor() as i32;
+            let fx1 = (feet.x + hw - 1.0e-7).floor() as i32;
+            let fz0 = (feet.z - hw).floor() as i32;
+            let fz1 = (feet.z + hw - 1.0e-7).floor() as i32;
+            let fy0 = feet.y.floor() as i32;
+            if section_range_has_no_fluid(cached, fx0, fx1, fy0, fy0 + 1, fz0, fz1) {
+                (false, 0.0, false)
+            } else {
+                let (in_w, fh, in_l, _) = sample_mob_fluids_full(cached, feet, w, h);
+                (in_w, fh, in_l)
+            }
+        };
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.in_water = in_water;
             mob.ai.state.in_lava = in_lava;
@@ -4118,13 +4117,21 @@ fn entity_base_tick_parallel_inner(
 
     // Cobweb effect
     if let Some(state0) = first_web {
-        let weaving = matches!(
+        // `Spider.makeStuckInBlock`: spiders and cave spiders are immune to cobwebs.
+        let spider_immune = matches!(
             &e.data,
-            EntData::Mob(m) if m.living.effects.contains_key(&health::effect_id("minecraft:weaving"))
+            EntData::Mob(m)
+                if matches!(m.variant, MobVariant::Spider { .. } | MobVariant::CaveSpider { .. })
         );
-        if let Some(mult) = mc_physics::stuck_modifiers(state0, weaving, true) {
-            e.fall_distance = 0.0;
-            e.stuck_speed_multiplier = mult;
+        if !spider_immune {
+            let weaving = matches!(
+                &e.data,
+                EntData::Mob(m) if m.living.effects.contains_key(&health::effect_id("minecraft:weaving"))
+            );
+            if let Some(mult) = mc_physics::stuck_modifiers(state0, weaving, true) {
+                e.fall_distance = 0.0;
+                e.stuck_speed_multiplier = mult;
+            }
         }
     }
 
@@ -4827,8 +4834,7 @@ fn sync_mob_body_cached(
             };
             (false, 0.0, false, climb)
         } else {
-            let (in_w, fh, feet_state) = sample_mob_fluids(cached, feet, w);
-            let in_l = mc_ai::world::is_lava_fluid(feet_state.physics().fluid_type);
+            let (in_w, fh, in_l, feet_state) = sample_mob_fluids_full(cached, feet, w, h);
             let climb = match spider::on_climbable(mob) {
                 Some(climbing) => climbing,
                 None => feet_state.is_climbable(),
@@ -5733,7 +5739,13 @@ fn travel_and_post_parallel(
         let mut liquid_push = 0.0f64;
         let mut lava_vy = None;
         if !in_water_and_has_fluid_height || (e.on_ground && !(fluid_height > threshold)) {
-            if !in_lava || (e.on_ground && !(fluid_height > threshold)) {
+            let lava_height = if in_lava && !in_water && e.on_ground {
+                let feet_now = Vec3::new(e.pos.x, e.pos.y - half.y, e.pos.z);
+                lava_fluid_height(cached, feet_now, (half.x * 2.0) as f32)
+            } else {
+                0.0
+            };
+            if !in_lava || (e.on_ground && !(lava_height > threshold)) {
                 if (e.on_ground || (in_water_and_has_fluid_height && fluid_height <= threshold))
                     && no_jump_delay == 0
                 {

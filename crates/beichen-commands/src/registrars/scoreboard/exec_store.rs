@@ -165,7 +165,7 @@ pub fn plan(
             let targets_raw = rest.first().map(|(_, c)| c.clone()).unwrap_or_default();
             let objective = rest.get(1).map(|(_, c)| c.clone()).unwrap_or_default();
             if ctx.server.players().scoreboard.objective(&objective).is_none() {
-                return Err(format!("{}{}", crate::NO_CONTEXT_ERR, lang_msg("arguments.objective.notFound", &[&objective])));
+                return Err(format!("{}{}{}", crate::NO_CONTEXT_ERR, crate::ERROR_PREFIX, lang_msg("arguments.objective.notFound", &[&objective])));
             }
             Ok(StoreSink::Score { targets: score_holders(ctx, &targets_raw)?, objective, kind })
         }

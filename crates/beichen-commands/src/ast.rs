@@ -37,7 +37,7 @@ pub const CONTEXT_AMOUNT: usize = 10;
 /// (`Math.min(input.length(), cursor)`) and floored to a char boundary.
 pub(crate) fn syntax_error(input: &str, cursor: usize, message: String) -> String {
     if cursor == NO_CURSOR {
-        return format!("{NO_CONTEXT_ERR}{message}");
+        return format!("{NO_CONTEXT_ERR}{ERROR_PREFIX}{message}");
     }
     let mut cursor = cursor.min(input.len());
     while !input.is_char_boundary(cursor) {
@@ -79,21 +79,48 @@ pub(crate) const NO_CURSOR: usize = usize::MAX;
 /// chain bind.
 pub const NO_CONTEXT_ERR: char = '\u{1f}';
 
+/// First byte of each line of a command execution error (`Err(String)` without [`CONTEXT_SEP`]).
+/// Allows [`player_lines`] to render execution errors and [`NO_CONTEXT_ERR`] messages in vanilla
+/// red without turning `Ok(())` `ctx.output` lines (such as `/list` or plugin replies) red.
+/// Stripped by [`plain_reply`] for RCON and console output.
+pub const ERROR_PREFIX: char = '\u{1d}';
+
+/// Prefix each line of an execution error with [`ERROR_PREFIX`], leaving syntax errors
+/// ([`CONTEXT_SEP`]), [`NO_CONTEXT_ERR`] errors, [`UNKNOWN_COMMAND`], and already-prefixed errors
+/// unchanged.
+pub(crate) fn wrap_error(err: String) -> String {
+    if err == UNKNOWN_COMMAND
+        || err.contains(CONTEXT_SEP)
+        || err.starts_with(NO_CONTEXT_ERR)
+        || err.starts_with(ERROR_PREFIX)
+    {
+        return err;
+    }
+    err.split('\n')
+        .map(|line| format!("{ERROR_PREFIX}{line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A reply's plain text, as the RCON and console sources receive it: a syntax error's parts run together
-/// (`RconConsoleSource.sendSystemMessage` appends each `getString()`, `RconConsoleSource`).
+/// (`RconConsoleSource.sendSystemMessage` appends each `getString()`, `RconConsoleSource`), and internal
+/// error sentinels are stripped.
 pub fn plain_reply(raw: &str) -> String {
-    raw.split(CONTEXT_SEP).collect()
+    raw.chars()
+        .filter(|&c| c != CONTEXT_SEP && c != ERROR_PREFIX && c != NO_CONTEXT_ERR)
+        .collect()
 }
 
 /// A reply's lines as a player receives them: one system message per line. A syntax error is two of them,
 /// the message in red then the context (`Commands.finishParsing`, `Commands`): grey, suggesting
 /// the command on click, with the input from the cursor red and underlined and `<--[HERE]` red italic.
+/// Execution errors ([`ERROR_PREFIX`]) and contextless parse errors ([`NO_CONTEXT_ERR`]) render in red.
 pub fn player_lines(raw: &str, line: &str) -> Vec<mc_protocol::text::Text> {
     use mc_protocol::text::{ClickEvent, Text};
     raw.split('\n')
         .flat_map(|row| match row.split(CONTEXT_SEP).collect::<Vec<_>>().as_slice() {
             [message, before, rest, _here] => vec![
-                Text::literal(*message).named("red"),
+                Text::literal(message.trim_start_matches([ERROR_PREFIX, NO_CONTEXT_ERR])).named("red"),
                 Text::literal("")
                     .named("gray")
                     .click(ClickEvent::SuggestCommand(format!("/{line}")))
@@ -101,7 +128,16 @@ pub fn player_lines(raw: &str, line: &str) -> Vec<mc_protocol::text::Text> {
                     .then(Text::literal(*rest).named("red").underlined())
                     .then(Text::translatable("command.context.here").named("red").italic()),
             ],
-            _ => vec![Text::literal(row)],
+            _ => {
+                if let Some(msg) = row
+                    .strip_prefix(ERROR_PREFIX)
+                    .or_else(|| row.strip_prefix(NO_CONTEXT_ERR))
+                {
+                    vec![Text::literal(msg.trim_start_matches([ERROR_PREFIX, NO_CONTEXT_ERR])).named("red")]
+                } else {
+                    vec![Text::literal(row)]
+                }
+            }
         })
         .collect()
 }

@@ -71,21 +71,26 @@ pub fn spawn_console(
                                     match execute_command(&state, CommandSender::console(), line).await {
                                         CommandOutcome::Handled(out) => {
                                             for l in out {
-                                                println!("{l}");
+                                                println!("{}", crate::status::strip_formatting(&l));
                                             }
                                         }
                                         CommandOutcome::PassToBackend => {
-                                            println!("[北辰] Unknown console command `{line}` (try `help`).");
+                                            println!(
+                                                "{}",
+                                                state.brand_text(&format!(
+                                                    "[北辰] Unknown console command {line} (try help)."
+                                                ))
+                                            );
                                         }
                                         CommandOutcome::Kick { messages, .. }
                                         | CommandOutcome::LogoutToLimbo { messages }
                                         | CommandOutcome::RefreshSkin { messages, .. } => {
                                             for l in messages {
-                                                println!("{l}");
+                                                println!("{}", crate::status::strip_formatting(&l));
                                             }
                                         }
                                         CommandOutcome::SwitchServer { message, .. } => {
-                                            println!("{message}");
+                                            println!("{}", crate::status::strip_formatting(&message));
                                         }
                                     }
                                 }

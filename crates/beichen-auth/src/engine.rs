@@ -1056,8 +1056,8 @@ impl BeichenAuth {
                 }
                 pending.insert(lower, Instant::now());
                 return Ok(AuthCmdResult::Reply(vec![
-                    "[北辰] ¡ADVERTENCIA! Usa /premium solo si eres dueño de una cuenta oficial de Minecraft.".into(),
-                    "[北辰] Escribe /premium de nuevo en los próximos 60s para confirmar.".into(),
+                    "&e[北辰] &c¡ADVERTENCIA! &7Usa &e/premium &7solo si eres dueño de una cuenta oficial de Minecraft.".into(),
+                    "&e[北辰] &7Escribe &e/premium &7de nuevo en los próximos &e60s &7para confirmar.".into(),
                 ]));
             }
             pending.remove(&lower);
@@ -1067,12 +1067,12 @@ impl BeichenAuth {
             MojangLookup::Premium { uuid, .. } => uuid,
             MojangLookup::Cracked => {
                 return Ok(AuthCmdResult::Reply(vec![
-                    "[北辰] Tu nombre no corresponde a una cuenta Mojang premium.".into(),
+                    "&c[北辰] &7Tu nombre no corresponde a una cuenta Mojang premium.".into(),
                 ]));
             }
             MojangLookup::RateLimited | MojangLookup::Error(_) => {
                 return Ok(AuthCmdResult::Reply(vec![
-                    "[北辰] No se pudo consultar Mojang ahora. Intenta de nuevo en unos segundos.".into(),
+                    "&c[北辰] &7No se pudo consultar Mojang ahora. Intenta de nuevo en unos segundos.".into(),
                 ]));
             }
         };
@@ -1083,9 +1083,9 @@ impl BeichenAuth {
             .await?;
         Ok(AuthCmdResult::ReplyAndKick {
             messages: vec![
-                "[北辰] Modo premium activado. Reconecta con tu launcher oficial.".into(),
+                "&a[北辰] &7Modo &aPREMIUM &7activado. Reconecta con tu launcher oficial.".into(),
             ],
-            kick_reason: "Modo premium activado / Premium mode enabled. Reconecta con tu launcher oficial.".into(),
+            kick_reason: "&a&l北辰 &8» &aModo premium activado\n&7Reconecta con tu launcher oficial. / Reconnect with your official launcher.".into(),
         })
     }
 
@@ -1103,7 +1103,7 @@ impl BeichenAuth {
         };
         if !acc.is_premium {
             return Ok(AuthCmdResult::Reply(vec![
-                "[北辰] Tu cuenta ya está en modo no-premium (cracked).".into(),
+                "&e[北辰] &7Tu cuenta ya está en modo &eno-premium &7(cracked).".into(),
             ]));
         }
         let pw_hash = if let Some(pw) = new_password {
@@ -1129,8 +1129,8 @@ impl BeichenAuth {
             .await?;
         self.mojang.invalidate(username);
         Ok(AuthCmdResult::ReplyAndKick {
-            messages: vec!["[北辰] Modo no-premium activado. Reconecta para iniciar sesión.".into()],
-            kick_reason: "Modo no-premium activado / Cracked mode enabled. Please reconnect.".into(),
+            messages: vec!["&a[北辰] &7Modo &eno-premium &7activado. Reconecta para iniciar sesión.".into()],
+            kick_reason: "&e&l北辰 &8» &eModo no-premium activado\n&7Reconecta para iniciar sesión. / Please reconnect.".into(),
         })
     }
 
@@ -1145,7 +1145,7 @@ impl BeichenAuth {
                     && acc.has_totp()
                 {
                     return Ok(vec![
-                        "[北辰] Ya tienes 2FA activado. Usa /2fa remove <código> primero.".into(),
+                        "&e[北辰] &7Ya tienes &a2FA &7activado. Usa &e/2fa remove <código> &7primero.".into(),
                     ]);
                 }
                 let secret = totp::generate_secret();
@@ -1162,19 +1162,19 @@ impl BeichenAuth {
                     map.insert(lower, (secret.clone(), Instant::now()));
                 }
                 Ok(vec![
-                    format!("[北辰] Clave secreta 2FA (Base32): {secret}"),
-                    format!("[北辰] URI Authenticator: {uri}"),
-                    "[北辰] Escanea o pega la clave en tu app y confirma con: /2fa confirm <código 6 dígitos>".into(),
+                    format!("&6[北辰] &cClave secreta 2FA &8» &e{secret}"),
+                    format!("&6[北辰] &cURI Authenticator &8» &7{uri}"),
+                    "&6[北辰] &7Escanea o pega la clave en tu app y confirma con &e/2fa confirm <código 6 dígitos>&7.".into(),
                 ])
             }
             "confirm" | "verify" => {
                 if self.is_totp_cmd_rate_limited(&lower) {
                     return Ok(vec![
-                        "[北辰] Demasiados intentos 2FA fallidos. Espera unos minutos antes de reintentar.".into(),
+                        "&c[北辰] &7Demasiados intentos 2FA fallidos. Espera unos minutos antes de reintentar.".into(),
                     ]);
                 }
                 let Some(&code) = args.get(1) else {
-                    return Ok(vec!["[北辰] Uso: /2fa confirm <código>".into()]);
+                    return Ok(vec!["&cUso &8» &7&o/2fa confirm <código>".into()]);
                 };
                 let pending = {
                     let map = self.pending_totp_setup.lock();
@@ -1182,58 +1182,58 @@ impl BeichenAuth {
                 };
                 let Some((secret, ts)) = pending else {
                     return Ok(vec![
-                        "[北辰] No hay configuración 2FA pendiente. Ejecuta /2fa setup primero.".into(),
+                        "&c[北辰] &7No hay configuración 2FA pendiente. Ejecuta &e/2fa setup &7primero.".into(),
                     ]);
                 };
                 if Instant::now().duration_since(ts) > Duration::from_secs(300) {
                     self.pending_totp_setup.lock().remove(&lower);
-                    return Ok(vec!["[北辰] La solicitud 2FA expiró. Ejecuta /2fa setup de nuevo.".into()]);
+                    return Ok(vec!["&c[北辰] &7La solicitud 2FA expiró. Ejecuta &e/2fa setup &7de nuevo.".into()]);
                 }
                 if !self.verify_totp_no_replay(&lower, &secret, code) {
                     self.record_totp_cmd_failure(&lower);
-                    return Ok(vec!["[北辰] Código 2FA inválido o ya utilizado. Intenta con el código actual de tu app.".into()]);
+                    return Ok(vec!["&c[北辰] &7Código 2FA inválido o ya utilizado. Intenta con el código actual de tu app.".into()]);
                 }
                 self.clear_totp_cmd_failures(&lower);
                 self.store.update_totp(&lower, Some(&secret)).await?;
                 self.pending_totp_setup.lock().remove(&lower);
-                Ok(vec!["[北辰] ¡Autenticación en dos pasos (2FA/TOTP) activada!".into()])
+                Ok(vec!["&a[北辰] &7¡Autenticación en dos pasos (&a2FA/TOTP&7) activada!".into()])
             }
             "remove" | "disable" => {
                 if self.is_totp_cmd_rate_limited(&lower) {
                     return Ok(vec![
-                        "[北辰] Demasiados intentos 2FA fallidos. Espera unos minutos antes de reintentar.".into(),
+                        "&c[北辰] &7Demasiados intentos 2FA fallidos. Espera unos minutos antes de reintentar.".into(),
                     ]);
                 }
                 let Some(&code) = args.get(1) else {
-                    return Ok(vec!["[北辰] Uso: /2fa remove <código> [contraseña]".into()]);
+                    return Ok(vec!["&cUso &8» &7&o/2fa remove <código> [contraseña]".into()]);
                 };
                 let Some(acc) = self.store.get_by_name(username).await? else {
-                    return Ok(vec!["[北辰] Cuenta no encontrada.".into()]);
+                    return Ok(vec!["&c[北辰] &7Cuenta no encontrada.".into()]);
                 };
                 let Some(ref secret) = acc.totp_secret else {
-                    return Ok(vec!["[北辰] No tienes 2FA activado.".into()]);
+                    return Ok(vec!["&e[北辰] &7No tienes 2FA activado.".into()]);
                 };
                 if !acc.is_premium {
                     let Some(&pw) = args.get(2) else {
                         return Ok(vec![
-                            "[北辰] Uso: /2fa remove <código> <contraseña actual>".into(),
+                            "&cUso &8» &7&o/2fa remove <código> <contraseña actual>".into(),
                         ]);
                     };
                     if !Self::verify_password_async(pw.to_owned(), acc.hash.clone()).await {
                         self.record_totp_cmd_failure(&lower);
-                        return Ok(vec!["[北辰] Contraseña actual incorrecta.".into()]);
+                        return Ok(vec!["&c[北辰] &7Contraseña actual incorrecta.".into()]);
                     }
                 }
                 if !self.verify_totp_no_replay(&lower, secret, code) {
                     self.record_totp_cmd_failure(&lower);
-                    return Ok(vec!["[北辰] Código 2FA incorrecto o ya utilizado.".into()]);
+                    return Ok(vec!["&c[北辰] &7Código 2FA incorrecto o ya utilizado.".into()]);
                 }
                 self.clear_totp_cmd_failures(&lower);
                 self.store.update_totp(&lower, None).await?;
-                Ok(vec!["[北辰] 2FA/TOTP desactivado correctamente.".into()])
+                Ok(vec!["&a[北辰] &72FA/TOTP desactivado correctamente.".into()])
             }
             _ => Ok(vec![
-                "[北辰] Comandos 2FA: /2fa setup | /2fa confirm <código> | /2fa remove <código>".into(),
+                "&cUso &8» &7&o/2fa <setup | confirm <código> | remove <código>>".into(),
             ]),
         }
     }
@@ -1249,21 +1249,21 @@ impl BeichenAuth {
                     .get_by_name(username)
                     .await?
                     .and_then(|a| a.email)
-                    .unwrap_or_else(|| "(ninguno)".to_owned());
-                Ok(vec![format!("[北辰] Correo registrado: {email}")])
+                    .unwrap_or_else(|| "ninguno".to_owned());
+                Ok(vec![format!("&6[北辰] &cCorreo registrado &8» &e{email}")])
             }
             "add" | "set" => {
                 if args.len() < 3 || args[1] != args[2] {
-                    return Ok(vec!["[北辰] Uso: /email add <correo> <correo>".into()]);
+                    return Ok(vec!["&cUso &8» &7&o/email add <correo> <correo>".into()]);
                 }
                 let email = args[1];
                 if !email.contains('@') || !email.contains('.') || email.len() > 250 {
-                    return Ok(vec!["[北辰] Dirección de correo inválida.".into()]);
+                    return Ok(vec!["&c[北辰] &7Dirección de correo inválida.".into()]);
                 }
                 self.store.update_email(&lower, Some(email)).await?;
-                Ok(vec![format!("[北辰] Correo actualizado a {email}.")])
+                Ok(vec![format!("&a[北辰] &7Correo actualizado a &e{email}&7.")])
             }
-            _ => Ok(vec!["[北辰] Uso: /email show | /email add <correo> <correo>".into()]),
+            _ => Ok(vec!["&cUso &8» &7&o/email <show | add <correo> <correo>>".into()]),
         }
     }
 
@@ -1275,21 +1275,21 @@ impl BeichenAuth {
             "register" | "reg" => {
                 if args.len() < 3 {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth register <jugador> <contraseña>".into(),
+                        "&cUso &8» &7&o/beichenauth register <jugador> <contraseña>".into(),
                     ]));
                 }
                 match self.register_cracked(args[1], args[2], admin_ip, true).await {
                     Ok(acc) => Ok(AuthCmdResult::Reply(vec![format!(
-                        "[北辰] Cuenta `{}` registrada (UUID {}, schema {:?}).",
+                        "&a[北辰] &7Cuenta &e{} &7registrada &8(&7UUID &f{}&8, &7schema &e{:?}&8).",
                         acc.nickname, acc.uuid, acc.source_schema
                     )])),
-                    Err(e) => Ok(AuthCmdResult::Reply(vec![format!("[北辰] Error: {e}")])),
+                    Err(e) => Ok(AuthCmdResult::Reply(vec![format!("&c[北辰] &7Error &8» &c{e}")])),
                 }
             }
             "password" | "changepassword" | "cpw" => {
                 if args.len() < 3 {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth password <jugador> <nueva_contraseña>".into(),
+                        "&cUso &8» &7&o/beichenauth password <jugador> <nueva_contraseña>".into(),
                     ]));
                 }
                 let target = args[1];
@@ -1305,31 +1305,31 @@ impl BeichenAuth {
                     .update_password(&target.to_ascii_lowercase(), &hash)
                     .await?;
                 Ok(AuthCmdResult::Reply(vec![format!(
-                    "[北辰] Contraseña actualizada para `{target}`."
+                    "&a[北辰] &7Contraseña actualizada para &e{target}&7."
                 )]))
             }
             "unregister" | "unreg" | "delete" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth unregister <jugador>".into(),
+                        "&cUso &8» &7&o/beichenauth unregister <jugador>".into(),
                     ]));
                 };
                 let deleted = self.store.delete_account(&target.to_ascii_lowercase()).await?;
                 Ok(AuthCmdResult::Reply(vec![if deleted {
-                    format!("[北辰] Cuenta `{target}` eliminada.")
+                    format!("&a[北辰] &7Cuenta &e{target} &7eliminada.")
                 } else {
-                    format!("[北辰] Cuenta `{target}` no encontrada.")
+                    format!("&c[北辰] &7Cuenta &e{target} &7no encontrada.")
                 }]))
             }
             "premium" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth premium <jugador>".into(),
+                        "&cUso &8» &7&o/beichenauth premium <jugador>".into(),
                     ]));
                 };
                 let Some(uuid) = self.lookup_mojang_premium_uuid(target).await else {
                     return Ok(AuthCmdResult::Reply(vec![format!(
-                        "[北辰] `{target}` no existe como cuenta Mojang premium."
+                        "&c[北辰] &e{target} &7no existe como cuenta Mojang premium."
                     )]));
                 };
                 self.store
@@ -1342,13 +1342,13 @@ impl BeichenAuth {
                     )
                     .await?;
                 Ok(AuthCmdResult::Reply(vec![format!(
-                    "[北辰] `{target}` marcado como PREMIUM (UUID {uuid})."
+                    "&a[北辰] &e{target} &7marcado como &aPREMIUM &8(&7UUID &f{uuid}&8)."
                 )]))
             }
             "cracked" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth cracked <jugador> [contraseña]".into(),
+                        "&cUso &8» &7&o/beichenauth cracked <jugador> [contraseña]".into(),
                     ]));
                 };
                 let hash = if let Some(&pw) = args.get(2) {
@@ -1375,55 +1375,55 @@ impl BeichenAuth {
                     .await?;
                 self.mojang.invalidate(target);
                 Ok(AuthCmdResult::Reply(vec![format!(
-                    "[北辰] `{target}` marcado como NO-PREMIUM (cracked)."
+                    "&a[北辰] &e{target} &7marcado como &eNO-PREMIUM &7(cracked)."
                 )]))
             }
             "removetotp" | "cleartotp" | "unset2fa" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth removetotp <jugador>".into(),
+                        "&cUso &8» &7&o/beichenauth removetotp <jugador>".into(),
                     ]));
                 };
                 self.store
                     .update_totp(&target.to_ascii_lowercase(), None)
                     .await?;
                 Ok(AuthCmdResult::Reply(vec![format!(
-                    "[北辰] 2FA/TOTP eliminado para `{target}`."
+                    "&a[北辰] &72FA/TOTP eliminado para &e{target}&7."
                 )]))
             }
             "forcelogin" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth forcelogin <jugador>".into(),
+                        "&cUso &8» &7&o/beichenauth forcelogin <jugador>".into(),
                     ]));
                 };
                 Ok(AuthCmdResult::ForceLoginTarget {
                     target: target.to_owned(),
-                    messages: vec![format!("[北辰] Enviando forcelogin a `{target}`.")],
+                    messages: vec![format!("&6[北辰] &7Enviando forcelogin a &e{target}&7.")],
                 })
             }
             "unblock" | "clearbruteforce" => {
                 let Some(&raw_ip) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth unblock <ip>".into(),
+                        "&cUso &8» &7&o/beichenauth unblock <ip>".into(),
                     ]));
                 };
                 let Ok(ip) = raw_ip.parse::<IpAddr>().map(|a| a.to_canonical()) else {
                     return Ok(AuthCmdResult::Reply(vec![format!(
-                        "[北辰] IP inválida: `{raw_ip}`."
+                        "&c[北辰] &7IP inválida &8» &e{raw_ip}"
                     )]));
                 };
                 let cleared = self.unblock_bruteforce_ip(ip);
                 Ok(AuthCmdResult::Reply(vec![if cleared {
-                    format!("[北辰] Bloqueo brute-force eliminado para `{ip}`.")
+                    format!("&a[北辰] &7Bloqueo brute-force eliminado para &e{ip}&7.")
                 } else {
-                    format!("[北辰] `{ip}` no tenía un bloqueo brute-force activo.")
+                    format!("&e[北辰] &e{ip} &7no tenía un bloqueo brute-force activo.")
                 }]))
             }
             "accounts" | "alts" => {
                 let Some(&query) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] Uso: /beichenauth accounts <jugador|ip>".into(),
+                        "&cUso &8» &7&o/beichenauth accounts <jugador|ip>".into(),
                     ]));
                 };
                 let target_ip = if query.parse::<IpAddr>().is_ok() {
@@ -1436,64 +1436,68 @@ impl BeichenAuth {
                             .unwrap_or(acc.reg_ip),
                         None => {
                             return Ok(AuthCmdResult::Reply(vec![format!(
-                                "[北辰] Jugador `{query}` no encontrado."
+                                "&c[北辰] &7Jugador &e{query} &7no encontrado."
                             )]));
                         }
                     }
                 };
                 if target_ip.is_empty() {
                     return Ok(AuthCmdResult::Reply(vec![
-                        "[北辰] No hay IP registrada para esa cuenta.".into(),
+                        "&c[北辰] &7No hay IP registrada para esa cuenta.".into(),
                     ]));
                 }
                 let list = self.store.list_accounts_by_ip(&target_ip).await?;
                 Ok(AuthCmdResult::Reply(vec![format!(
-                    "[北辰] Cuentas en IP ({}): {}",
+                    "&6[北辰] &cCuentas en IP &8(&e{}&8) &8» &f{}",
                     list.len(),
                     if list.is_empty() {
-                        "(ninguna)".into()
+                        "&7ninguna".into()
                     } else {
-                        list.join(", ")
+                        list.join("&7, &f")
                     }
                 )]))
             }
             "info" | "status" => {
                 let Some(&target) = args.get(1) else {
                     return Ok(AuthCmdResult::Reply(vec![format!(
-                        "[北辰] beichen-auth mode={:?} schema={:?} ready={} write_hash={:?} reg={} kick_unreg={}",
+                        "&6[北辰] &cAuth &8» &7mode=&e{:?} &8| &7schema=&e{:?} &8| &7ready={} &8| &7hash=&e{:?} &8| &7reg={} &8| &7kick_unreg={}",
                         cfg.mode,
                         self.resolved_schema(),
-                        self.is_ready(),
+                        if self.is_ready() { "&atrue" } else { "&cfalse" },
                         crate::hash::resolve_write_hash(cfg.write_hash, self.resolved_schema()),
-                        cfg.registration_enabled,
-                        cfg.kick_non_registered,
+                        if cfg.registration_enabled { "&atrue" } else { "&cfalse" },
+                        if cfg.kick_non_registered { "&etrue" } else { "&7false" },
                     )]));
                 };
                 match self.store.get_by_name(target).await? {
                     Some(acc) => Ok(AuthCmdResult::Reply(vec![
                         format!(
-                            "[北辰] Cuenta `{}` (schema {:?}): tipo={} uuid={} totp={} session={}",
-                            acc.nickname,
-                            acc.source_schema,
-                            if acc.is_premium { "PREMIUM" } else { "CRACKED" },
-                            acc.uuid,
-                            if acc.has_totp() { "ON" } else { "OFF" },
-                            if acc.has_session { "active" } else { "none" }
+                            "&7Consultando cuenta &e&o{} &8(&7schema &e{:?}&8)",
+                            acc.nickname, acc.source_schema,
                         ),
                         format!(
-                            "  regdate={} lastlogin={:?} email={}",
-                            acc.reg_date,
-                            acc.login_date,
-                            acc.email.as_deref().unwrap_or("(none)")
+                            "&cTipo &8» {} &8| &cUUID &8» &7{}",
+                            if acc.is_premium { "&aPREMIUM" } else { "&eNO-PREMIUM" },
+                            acc.uuid,
+                        ),
+                        format!(
+                            "&c2FA &8» {} &8| &cSesión &8» {} &8| &cCorreo &8» &7{}",
+                            if acc.has_totp() { "&aON" } else { "&7OFF" },
+                            if acc.has_session { "&aactiva" } else { "&7ninguna" },
+                            acc.email.as_deref().unwrap_or("ninguno"),
+                        ),
+                        format!(
+                            "&cRegistro &8» &7{} &8| &cÚltimo login &8» &7{:?}",
+                            acc.reg_date, acc.login_date,
                         ),
                     ])),
                     None => Ok(AuthCmdResult::Reply(vec![format!(
-                        "[北辰] Cuenta `{target}` no encontrada."
+                        "&c[北辰] &7Cuenta &e{target} &7no encontrada."
                     )])),
                 }
             }
             _ => Ok(AuthCmdResult::Reply(vec![
-                "[北辰] Admin auth: /beichenauth <register|password|unregister|premium|cracked|removetotp|forcelogin|unblock|accounts|info> ...".into(),
+                "&cUso &8» &7&o/beichenauth <register|password|unregister|premium|cracked|removetotp|forcelogin|unblock|accounts|info> ...".into(),
             ])),
         }
     }
