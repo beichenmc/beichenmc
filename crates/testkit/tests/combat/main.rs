@@ -146,6 +146,8 @@ mod thrown_damage_source;
 mod tridents;
 #[path = "../use_item_guard.rs"]
 mod use_item_guard;
+#[path = "../w3_core_combat_regressions.rs"]
+mod w3_core_combat_regressions;
 #[path = "../wind_burst.rs"]
 mod wind_burst;
 #[path = "../wind_burst_position.rs"]

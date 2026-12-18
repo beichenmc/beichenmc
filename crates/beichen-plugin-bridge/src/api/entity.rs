@@ -72,37 +72,17 @@ impl Api<'_> {
                 );
                 SpawnOutcome::entity(Some(eid))
             }
-            // `ArmorStand` hologram ≈ invisible `area_effect_cloud` +
-            // custom-name metadata (radius 0 → nothing renders but the
-            // floating name — closest no-mob approximation).
+            // Billboard `TextDisplay` hologram: Java clients use `NoopRenderer` for
+            // `AreaEffectCloud` (hiding nametags completely), whereas `TextDisplay`
+            // with `billboard = Center (3)` renders the floating text directly and
+            // projects cleanly across Java, Via, and Bedrock clients. Also persist
+            // `custom_name` / `custom_name_visible` for late trackers and callers
+            // that inspect or update the hologram via `set_custom_name*`.
             SpawnReq::Hologram { pos, name } => {
-                let eid = self.server.spawn_entity(
-                    level,
-                    EntData::AreaCloud {
-                        effects: Vec::new(),
-                        radius: 0.0,
-                        duration: -1,
-                        age: 0,
-                        owner: None,
-                        wait_time: 20,
-                        reapplication_delay: 20,
-                        radius_on_use: 0.0,
-                        radius_per_tick: 0.0,
-                        duration_on_use: 0,
-                        victims: Vec::new(),
-                        // Meetups' hologram stand-in: it must never render as a
-                        // waiting cloud, so the flag is set as `serverTick` would
-                        // (`tickCount >= waitTime`, `AreaEffectCloud`).
-                        waiting: false,
-                        custom_particle: None,
-                    },
-                    pos,
-                    Vec3::default(),
-                    0.0,
-                    0.0,
-                    None,
-                );
+                let eid = self.spawn_text_display(level, pos, name.clone(), 0, 3);
                 if let Some(e) = self.server.entity_of_mut(eid) {
+                    e.custom_name = Some(Box::new(name.clone()));
+                    e.custom_name_visible = true;
                     e.push_meta(EntityDataItem::new(
                         2,
                         EntityDataValue::OptionalComponent(Some(Box::new(name))),
@@ -875,9 +855,9 @@ fn wit_bbox(b: wt::BoundingBox) -> BoundingBox {
 }
 
 /// `Entity.setCustomName(name)` on a non-player (`Entity`): the record and synched
-/// slot 2. `None` clears the name. Shared by the wasm API and the retired compiled adapter:
-/// the record is what a player who starts tracking the entity later reads, so the name must
-/// be written there and not only into the slot.
+/// slot 2. `None` clears the name. When the target is a `TextDisplay` (including
+/// `SpawnReq::Hologram` countdown/status labels), also updates `DisplayKind::Text.text`
+/// and pushes `DATA_TEXT_ID` (slot 23) so live viewers and late trackers see the new text.
 pub fn write_custom_name(
     e: &mut beichen_player::entity::store::NonPlayerEntity,
     name: Option<mc_protocol::text::Text>,
@@ -885,8 +865,18 @@ pub fn write_custom_name(
     e.custom_name = name.clone().map(Box::new);
     e.push_meta(EntityDataItem::new(
         2,
-        EntityDataValue::OptionalComponent(name.map(Box::new)),
+        EntityDataValue::OptionalComponent(name.clone().map(Box::new)),
     ));
+    if let EntData::Display { kind, .. } = &mut e.data
+        && let DisplayKind::Text { text, .. } = &mut **kind
+    {
+        let wire = name.clone().unwrap_or_default();
+        *text = name;
+        e.push_meta(EntityDataItem::new(
+            23,
+            EntityDataValue::Component(Box::new(wire)),
+        ));
+    }
 }
 
 /// `Entity.setCustomNameVisible(visible)` on a non-player (`Entity`): synched slot 3.
@@ -2239,6 +2229,121 @@ mod tests {
         assert_eq!(plugin_explosion_power(4.0), Some(4.0));
         assert_eq!(plugin_explosion_power(-3.0), Some(0.0));
         assert_eq!(plugin_explosion_power(1.0e9), Some(MAX_PLUGIN_EXPLOSION_POWER));
+    }
+
+    /// C8: `write_custom_name` on a `TextDisplay` updates both `custom_name` (slot 2)
+    /// and `DisplayKind::Text.text` + `DATA_TEXT_ID` (slot 23) so hologram countdowns
+    /// update live for viewers and late trackers.
+    #[test]
+    fn write_custom_name_updates_text_display_content_and_pushes_slot_23() {
+        use beichen_player::entity::store::{
+            DisplayKind, EntData, EntityKind, INITIAL_ACCELERATION_POWER, NonPlayerEntity,
+        };
+        use mc_protocol::text::Text;
+
+        let initial = Text::literal("Explodes in 30s");
+        let updated = Text::literal("Explodes in 29s");
+        let mut e = NonPlayerEntity {
+            eid: 42,
+            uuid: uuid::Uuid::from_u128(42),
+            kind: EntityKind::TextDisplay,
+            data: EntData::Display {
+                kind: Box::new(DisplayKind::Text {
+                    text: Some(initial.clone()),
+                    line_width: 200,
+                    background: 0x4000_0000,
+                    text_opacity: -1,
+                    style_flags: 0,
+                }),
+                translation: [0.0; 3],
+                scale: [1.0; 3],
+                right_rotation: [0.0, 0.0, 0.0, 1.0],
+                left_rotation: [0.0, 0.0, 0.0, 1.0],
+                billboard: 3,
+                brightness: -1,
+                view_range: 1.0,
+                shadow_radius: 0.0,
+                shadow_strength: 1.0,
+                width: 0.0,
+                height: 0.0,
+                glow_color: -1,
+                pos_rot_interpolation_duration: 0,
+                interpolation_start: 0,
+                interpolation_duration: 0,
+            },
+            random: mc_random::GameRng::stream(0, 42),
+            pos: Vec3::new(0.0, 64.0, 0.0),
+            vel: Vec3::default(),
+            level: beichen_state::level::LevelId(0),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            on_ground: false,
+            owner: None,
+            owner_uuid: None,
+            left_owner: false,
+            last_deflected_by: None,
+            acceleration_power: INITIAL_ACCELERATION_POWER,
+            passengers: Vec::new(),
+            passenger_save_order: Vec::new(),
+            vehicle: None,
+            meta_dirty: Vec::new(),
+            meta_rev: 0,
+            removed: false,
+            spawn_data: 0,
+            tick_count: 0,
+            remaining_fire_ticks: 0,
+            fire_bit_sent: false,
+            ticks_frozen: 0,
+            is_in_powder_snow: false,
+            stuck_speed_multiplier: Vec3::default(),
+            first_tick: true,
+            item_last_move: None,
+            last_known_speed: Vec3::ZERO,
+            last_known_position: None,
+            recent_kinetic_enemies: Default::default(),
+            fall_distance: 0.0,
+            step: beichen_world::game_event::StepTracker::default(),
+            experience_consumed: false,
+            custom_name: Some(Box::new(initial)),
+            custom_name_visible: true,
+            silent: false,
+            no_gravity: false,
+            glowing: false,
+            collidable: true,
+            permanently_invulnerable: false,
+            invulnerable_time: 0,
+            portal_cooldown: 0,
+            portal_process: None,
+            tags: Vec::new(),
+            check_interval: 0,
+        };
+
+        write_custom_name(&mut e, Some(updated.clone()));
+
+        assert_eq!(e.custom_name.as_deref(), Some(&updated));
+        match &e.data {
+            EntData::Display { kind, .. } => match &**kind {
+                DisplayKind::Text { text, .. } => assert_eq!(text.as_ref(), Some(&updated)),
+                _ => panic!("expected Text display"),
+            },
+            _ => panic!("expected Display entity"),
+        }
+        assert!(
+            e.meta_dirty.iter().any(|item| item.index == 23
+                && item.value == EntityDataValue::Component(Box::new(updated.clone()))),
+            "DATA_TEXT_ID (slot 23) must be queued for live viewers: {:?}",
+            e.meta_dirty
+        );
+        assert_eq!(
+            e.meta_value_at(23),
+            Some(EntityDataValue::Component(Box::new(updated.clone()))),
+            "late trackers reading full_meta/meta_value_at(23) must see updated text"
+        );
+        assert_eq!(
+            e.meta_value_at(15),
+            Some(EntityDataValue::Byte(3)),
+            "billboard remains Center (3)"
+        );
     }
 }
 

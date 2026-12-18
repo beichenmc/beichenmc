@@ -759,3 +759,24 @@ fn view_distance_max_defaults_to_12_and_validates_bounds() {
         );
     }
 }
+
+#[test]
+fn paper_delay_chunk_unloads_by_parses_durations_and_roundtrips() {
+    assert_eq!(Knobs::base(KnobBase::Vanilla).paper_world.delay_chunk_unloads_by_ticks, 0);
+    assert_eq!(Knobs::base(KnobBase::Paper).paper_world.delay_chunk_unloads_by_ticks, 200);
+    assert_eq!(Knobs::base(KnobBase::Purpur).paper_world.delay_chunk_unloads_by_ticks, 200);
+
+    for (raw, want_ticks) in [("0s", 0), ("10s", 200), ("5s", 100), ("45t", 45), ("2m", 2400)] {
+        let path = temp_file(
+            &format!("delay-unload-{raw}.yml"),
+            &format!("base: paper\npaper-world:\n  chunks:\n    delay-chunk-unloads-by: {raw}\n"),
+        );
+        let settings = load_settings(None, Some(&path)).expect("load delay-chunk-unloads-by");
+        assert_eq!(
+            settings.knobs.paper_world.delay_chunk_unloads_by_ticks,
+            want_ticks,
+            "duration {raw}"
+        );
+        assert!(settings.warnings.is_empty(), "warnings: {:?}", settings.warnings);
+    }
+}

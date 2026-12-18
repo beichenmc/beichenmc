@@ -48,5 +48,7 @@ mod region_job_bounds;
 mod tick_batch;
 #[path = "../untrusted_floats.rs"]
 mod untrusted_floats;
+#[path = "../w3_core_infra_fixes.rs"]
+mod w3_core_infra_fixes;
 #[path = "../whitelist_selector.rs"]
 mod whitelist_selector;

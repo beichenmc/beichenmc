@@ -2178,6 +2178,24 @@ pub fn do_hurt_target(server: &mut beichen_state::ServerState, eid: i32, target:
         direct_type_name: Some(attacker_type_name),
         location: None,
     };
+    let damage = if !weapon_components.is_empty() {
+        let reg = server.core().enchantments.clone();
+        let victim_query = beichen_gameplay_world::entity_core::throwables::entity_query(server, target)
+            .unwrap_or(enchant::EntityQuery {
+                is_player: server.players().players.contains_key(&target),
+                ..Default::default()
+            });
+        enchant::modify_damage(
+            &reg,
+            &weapon_components,
+            victim_query,
+            source.query(),
+            damage,
+            &mut health::McRand(server.game_rng()),
+        )
+    } else {
+        damage
+    };
     let hurt = hurt_target_with(server, eid, target, source, damage);
     if !hurt {
         return false;

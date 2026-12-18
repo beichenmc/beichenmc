@@ -112,6 +112,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         p.destroying = None;
                         p.last_sent_destroy_state = -1;
                     }
+                    server.services_mut().anticheat.engine.on_dig_abort(player_id as u64);
                     send_destroy_stage(server, player_id, old_pos, -1);
                 }
                 // Creative = insta-break (vanilla `destroyAndAck` for `instabuild`, no attack).
@@ -148,6 +149,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                             p.destroying = None;
                             p.last_sent_destroy_state = -1;
                         }
+                        server.services_mut().anticheat.engine.on_dig_abort(player_id as u64);
                         send_destroy_stage(server, player_id, old_pos, -1);
                     }
                     break_block(server, player_id, pos);
@@ -156,7 +158,15 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                     // the client of stage `(int)(progress * 10)`
                     // (`ServerPlayerGameMode`).
                     let stage = (progress * 10.0) as i32;
-                    let now = server.players().players.get(&player_id).map(|p| p.game_ticks).unwrap_or(0);
+                    let (now, eye) = server
+                        .players()
+                        .players
+                        .get(&player_id)
+                        .map(|p| {
+                            let eye_h = beichen_player::pose_eye_height(p.pose);
+                            (p.game_ticks, mc_data::math::Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z))
+                        })
+                        .unwrap_or((0, mc_data::math::Vec3::ZERO));
                     let old = server.players().players.get(&player_id).and_then(|p| p.destroying).filter(|o| *o != pos);
                     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                         p.destroying = Some(pos);
@@ -166,6 +176,15 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         // event's data value, and the break event's).
                         p.destroy_direction = face;
                     }
+                    let server_tick = server.core().tick_count;
+                    server.services_mut().anticheat.engine.on_dig_start(
+                        player_id as u64,
+                        pos,
+                        now,
+                        progress,
+                        server_tick,
+                        eye,
+                    );
                     // A different block aborts the previous destroy
                     // (`ServerPlayerGameMode`).
                     if let Some(old) = old {
@@ -193,11 +212,20 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                 if !state.is_air() {
                     let ticks = (now - start).max(0);
                     let per_tick = destroy_progress(server, player_id, pos, state);
-                    let expected_ticks = if per_tick > 0.0 { 1.0 / per_tick } else { 1000.0 };
+                    let inst_expected = if per_tick > 0.0 { 1.0 / per_tick } else { 1000.0 };
+                    let server_tick = server.core().tick_count;
+                    let pid = player_id as u64;
+                    let (best_expected, accum_progress) = server
+                        .services()
+                        .anticheat
+                        .engine
+                        .active_dig_snapshot(pid, pos, start, per_tick, server_tick);
+                    let expected_ticks = inst_expected.min(best_expected);
+                    let instant_break = per_tick >= 1.0 || expected_ticks <= 1.0;
                     let ac_ok = server.ac_check_block_break(
                         player_id,
                         pos,
-                        per_tick >= 1.0,
+                        instant_break,
                         expected_ticks,
                         ticks as u64,
                     );
@@ -207,16 +235,18 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                             p.destroying = None;
                             p.last_sent_destroy_state = -1;
                         }
+                        server.services_mut().anticheat.engine.on_dig_abort(pid);
                         send_destroy_stage(server, player_id, pos, -1);
                         sync_block(server, lvl, pos);
                         return;
                     }
-                    let progress = per_tick * (ticks + 1) as f32;
+                    let progress = (per_tick * (ticks + 1) as f32).max(accum_progress);
                     if progress >= 0.7 {
                         if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                             p.destroying = None;
                             p.last_sent_destroy_state = -1;
                         }
+                        server.services_mut().anticheat.engine.on_dig_abort(pid);
                         send_destroy_stage(server, player_id, pos, -1);
                         break_block(server, player_id, pos);
                         return;
@@ -228,6 +258,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                             p.delayed_destroy = Some((pos, start));
                         }
                     }
+                    server.services_mut().anticheat.engine.on_dig_abort(pid);
                 }
             }
         }
@@ -252,6 +283,11 @@ fn abort_destroy(server: &mut beichen_state::ServerState, player_id: i32, pos: B
         p.destroying = None;
         p.last_sent_destroy_state = -1;
     }
+    server
+        .services_mut()
+        .anticheat
+        .engine
+        .on_dig_abort(player_id as u64);
     if let Some(old) = current {
         send_destroy_stage(server, player_id, old, -1);
     }
@@ -503,12 +539,38 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
             p.destroying = None;
             p.last_sent_destroy_state = -1;
         }
+        server
+            .services_mut()
+            .anticheat
+            .engine
+            .on_dig_abort(player_id as u64);
         send_destroy_stage(server, player_id, pos, -1);
         return;
     }
-    let start = server.players().players.get(&player_id).map(|p| p.destroy_start_tick).unwrap_or(0);
-    let ticks = server.players().players.get(&player_id).map(|p| p.game_ticks - start).unwrap_or(0);
-    let progress = destroy_progress(server, player_id, pos, state) * (ticks + 1) as f32;
+    let (start, ticks, eye) = server
+        .players()
+        .players
+        .get(&player_id)
+        .map(|p| {
+            let eye_h = beichen_player::pose_eye_height(p.pose);
+            (
+                p.destroy_start_tick,
+                p.game_ticks - p.destroy_start_tick,
+                mc_data::math::Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
+            )
+        })
+        .unwrap_or((0, 0, mc_data::math::Vec3::ZERO));
+    let per_tick = destroy_progress(server, player_id, pos, state);
+    let server_tick = server.core().tick_count;
+    server.services_mut().anticheat.engine.on_dig_tick(
+        player_id as u64,
+        pos,
+        start,
+        per_tick,
+        server_tick,
+        eye,
+    );
+    let progress = per_tick * (ticks + 1) as f32;
     let stage = (progress * 10.0) as i32;
     let last = server.players().players.get(&player_id).map(|p| p.last_sent_destroy_state).unwrap_or(-1);
     if stage != last {

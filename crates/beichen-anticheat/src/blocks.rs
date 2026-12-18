@@ -16,6 +16,8 @@ use crate::{CheckKind, Finding, Findings, v_len, v_sub};
 
 const PLACE_HISTORY_CAP: usize = 16;
 const BREAK_HISTORY_CAP: usize = 32;
+const DIG_EYE_HISTORY_CAP: usize = 4;
+const DIG_EYE_MAX_AGE_TICKS: u64 = 4;
 
 /// Inbound block-placement attempt.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +68,20 @@ pub struct BlockVerifier {
     break_len: usize,
     last_break_tick: u64,
     same_tick_breaks: u32,
+
+    /// Active survival dig state from `START_DESTROY_BLOCK` through `tick_destroy` / `STOP`.
+    /// Prevents flipping `on_ground` or `eye_in_water` on the STOP tick from inflating
+    /// `expected_ticks` 5x and false-cancelling legitimate breaks, and tracks recent eye
+    /// samples so strafing around a corner on STOP does not false-flag wall occlusion.
+    active_dig_pos: Option<BlockPos>,
+    active_dig_start_tick: i32,
+    active_dig_min_expected_ticks: f32,
+    active_dig_instant: bool,
+    active_dig_accum_progress: f32,
+    active_dig_last_tick: u64,
+    active_dig_eyes: [(u64, Vec3); DIG_EYE_HISTORY_CAP],
+    active_dig_eye_head: usize,
+    active_dig_eye_len: usize,
 }
 
 impl Default for BlockVerifier {
@@ -87,6 +103,117 @@ impl BlockVerifier {
             break_len: 0,
             last_break_tick: u64::MAX,
             same_tick_breaks: 0,
+            active_dig_pos: None,
+            active_dig_start_tick: 0,
+            active_dig_min_expected_ticks: f32::INFINITY,
+            active_dig_instant: false,
+            active_dig_accum_progress: 0.0,
+            active_dig_last_tick: u64::MAX,
+            active_dig_eyes: [(0, Vec3::ZERO); DIG_EYE_HISTORY_CAP],
+            active_dig_eye_head: 0,
+            active_dig_eye_len: 0,
+        }
+    }
+
+    /// Record the start of a survival block dig (`START_DESTROY_BLOCK`).
+    pub fn on_dig_start(
+        &mut self,
+        pos: BlockPos,
+        start_tick: i32,
+        per_tick: f32,
+        server_tick: u64,
+        eye: Vec3,
+    ) {
+        let expected = if per_tick > 0.0 { 1.0 / per_tick } else { 1000.0 };
+        self.active_dig_pos = Some(pos);
+        self.active_dig_start_tick = start_tick;
+        self.active_dig_min_expected_ticks = expected;
+        self.active_dig_instant = per_tick >= 1.0;
+        self.active_dig_accum_progress = per_tick.max(0.0);
+        self.active_dig_last_tick = server_tick;
+        self.active_dig_eyes[0] = (server_tick, eye);
+        self.active_dig_eye_head = 1 % DIG_EYE_HISTORY_CAP;
+        self.active_dig_eye_len = 1;
+    }
+
+    /// Record a server tick sample while a survival block dig is active.
+    pub fn on_dig_tick(
+        &mut self,
+        pos: BlockPos,
+        start_tick: i32,
+        per_tick: f32,
+        server_tick: u64,
+        eye: Vec3,
+    ) {
+        if self.active_dig_pos != Some(pos) || self.active_dig_start_tick != start_tick {
+            self.on_dig_start(pos, start_tick, per_tick, server_tick, eye);
+            return;
+        }
+        let expected = if per_tick > 0.0 { 1.0 / per_tick } else { 1000.0 };
+        if expected < self.active_dig_min_expected_ticks {
+            self.active_dig_min_expected_ticks = expected;
+        }
+        if per_tick >= 1.0 {
+            self.active_dig_instant = true;
+        }
+        if self.active_dig_last_tick == u64::MAX || server_tick > self.active_dig_last_tick {
+            self.active_dig_accum_progress += per_tick.max(0.0);
+            self.active_dig_last_tick = server_tick;
+            self.active_dig_eyes[self.active_dig_eye_head] = (server_tick, eye);
+            self.active_dig_eye_head = (self.active_dig_eye_head + 1) % DIG_EYE_HISTORY_CAP;
+            if self.active_dig_eye_len < DIG_EYE_HISTORY_CAP {
+                self.active_dig_eye_len += 1;
+            }
+        } else if self.active_dig_eye_len > 0 {
+            let prev = (self.active_dig_eye_head + DIG_EYE_HISTORY_CAP - 1) % DIG_EYE_HISTORY_CAP;
+            self.active_dig_eyes[prev] = (server_tick, eye);
+        }
+    }
+
+    /// Clear active dig tracking (on abort, break, or cancel).
+    pub fn on_dig_abort(&mut self) {
+        self.active_dig_pos = None;
+        self.active_dig_min_expected_ticks = f32::INFINITY;
+        self.active_dig_instant = false;
+        self.active_dig_accum_progress = 0.0;
+        self.active_dig_last_tick = u64::MAX;
+        self.active_dig_eye_head = 0;
+        self.active_dig_eye_len = 0;
+    }
+
+    /// Returns `(min_expected_ticks, accumulated_progress_including_current_tick)` for the
+    /// active dig on `(pos, start_tick)`. Returns `(f32::INFINITY, 0.0)` when no dig matches.
+    pub fn active_dig_snapshot(
+        &self,
+        pos: BlockPos,
+        start_tick: i32,
+        current_per_tick: f32,
+        server_tick: u64,
+    ) -> (f32, f32) {
+        if self.active_dig_pos != Some(pos) || self.active_dig_start_tick != start_tick {
+            return (f32::INFINITY, 0.0);
+        }
+        let extra = if self.active_dig_last_tick == u64::MAX || server_tick > self.active_dig_last_tick {
+            current_per_tick.max(0.0)
+        } else {
+            0.0
+        };
+        (
+            self.active_dig_min_expected_ticks,
+            self.active_dig_accum_progress + extra,
+        )
+    }
+
+    /// Minimum `expected_ticks` and instant-break flag observed across the active dig on `pos`.
+    #[inline]
+    fn effective_dig_timing(&self, pos: BlockPos, current_expected: f32, current_instant: bool) -> (f32, bool) {
+        if self.active_dig_pos == Some(pos) {
+            (
+                current_expected.min(self.active_dig_min_expected_ticks),
+                current_instant || self.active_dig_instant,
+            )
+        } else {
+            (current_expected, current_instant)
         }
     }
 
@@ -331,7 +458,9 @@ impl BlockVerifier {
             });
         }
 
-        if !input.instant_break {
+        let (eff_expected_ticks, eff_instant) =
+            self.effective_dig_timing(input.pos, input.expected_ticks, input.instant_break);
+        if !eff_instant {
             self.break_times_us[self.break_head] = ts_us;
             self.break_head = (self.break_head + 1) % BREAK_HISTORY_CAP;
             if self.break_len < BREAK_HISTORY_CAP {
@@ -354,7 +483,7 @@ impl BlockVerifier {
             }
 
             // 2. FastBreak: STOP_DESTROY_BLOCK sent far before vanilla break time.
-            let exp = f64::from(input.expected_ticks);
+            let exp = f64::from(eff_expected_ticks);
             let min_allowed = exp * cfg.fast_break_ratio;
             if exp >= cfg.fast_break_min_ticks && (input.elapsed_ticks as f64 + 1.0) < min_allowed {
                 out.push(Finding {
@@ -387,52 +516,79 @@ impl BlockVerifier {
             });
         }
 
-        // 4. Through-wall occlusion (all 6 face centers + center occluded by solid blocks).
-        let center = block_center(input.pos);
-        if v_len(v_sub(center, input.eye)) > 1.25 {
-            let probes = [
-                center,
-                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.02, input.pos.z as f64 + 0.5),
-                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.98, input.pos.z as f64 + 0.5),
-                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.02),
-                Vec3::new(input.pos.x as f64 + 0.5, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.98),
-                Vec3::new(input.pos.x as f64 + 0.02, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.5),
-                Vec3::new(input.pos.x as f64 + 0.98, input.pos.y as f64 + 0.5, input.pos.z as f64 + 0.5),
-            ];
-            let mut any_clear = false;
-            for pt in probes {
-                let target_dist = v_len(v_sub(pt, input.eye));
-                match clip_blocks_dyn(input.eye, pt, world, ShapeMode::Collider, FluidMode::None) {
-                    None => {
-                        any_clear = true;
-                        break;
-                    }
-                    Some(hit) => {
-                        if hit.pos == input.pos {
-                            any_clear = true;
-                            break;
-                        }
-                        let hit_dist = v_len(v_sub(hit.location, input.eye));
-                        if hit_dist + cfg.wall_tolerance >= target_dist {
-                            any_clear = true;
-                            break;
-                        }
-                    }
+        // 4. Through-wall occlusion (center, 6 face centers, and 8 inset corners occluded by
+        // solid blocks). Also checks recent dig eye samples (within 4 ticks) so strafing around
+        // a corner on the STOP tick does not false-cancel a legitimate break.
+        let mut any_clear = has_block_los(input.eye, input.pos, world, cfg.wall_tolerance);
+        if !any_clear && self.active_dig_pos == Some(input.pos) {
+            for &(sample_tick, sample_eye) in &self.active_dig_eyes[..self.active_dig_eye_len] {
+                if input.tick.saturating_sub(sample_tick) <= DIG_EYE_MAX_AGE_TICKS
+                    && has_block_los(sample_eye, input.pos, world, cfg.wall_tolerance)
+                {
+                    any_clear = true;
+                    break;
                 }
             }
-            if !any_clear {
-                out.push(Finding {
-                    check: CheckKind::Nuker,
-                    severity: 2.5,
-                    expected: 0.0,
-                    actual: 1.0,
-                    note: "block broken through solid wall occlusion",
-                });
-            }
+        }
+        if !any_clear {
+            out.push(Finding {
+                check: CheckKind::Nuker,
+                severity: 2.5,
+                expected: 0.0,
+                actual: 1.0,
+                note: "block broken through solid wall occlusion",
+            });
         }
 
         out
     }
+}
+
+/// Returns true when `eye` has unobstructed line-of-sight to `pos` (testing center, 6 face
+/// centers first, then 8 inset corners only if all 7 face/center rays were occluded).
+fn has_block_los(eye: Vec3, pos: BlockPos, world: &dyn BlockGetter, wall_tolerance: f64) -> bool {
+    let center = block_center(pos);
+    if v_len(v_sub(center, eye)) <= 1.25 {
+        return true;
+    }
+    let (bx, by, bz) = (pos.x as f64, pos.y as f64, pos.z as f64);
+    let primary = [
+        center,
+        Vec3::new(bx + 0.5, by + 0.02, bz + 0.5),
+        Vec3::new(bx + 0.5, by + 0.98, bz + 0.5),
+        Vec3::new(bx + 0.5, by + 0.5, bz + 0.02),
+        Vec3::new(bx + 0.5, by + 0.5, bz + 0.98),
+        Vec3::new(bx + 0.02, by + 0.5, bz + 0.5),
+        Vec3::new(bx + 0.98, by + 0.5, bz + 0.5),
+    ];
+    let ray_clear = |pt: Vec3| -> bool {
+        let target_dist = v_len(v_sub(pt, eye));
+        match clip_blocks_dyn(eye, pt, world, ShapeMode::Collider, FluidMode::None) {
+            None => true,
+            Some(hit) => {
+                if hit.pos == pos {
+                    true
+                } else {
+                    let hit_dist = v_len(v_sub(hit.location, eye));
+                    hit_dist + wall_tolerance >= target_dist
+                }
+            }
+        }
+    };
+    if primary.into_iter().any(ray_clear) {
+        return true;
+    }
+    let corners = [
+        Vec3::new(bx + 0.04, by + 0.04, bz + 0.04),
+        Vec3::new(bx + 0.96, by + 0.04, bz + 0.04),
+        Vec3::new(bx + 0.04, by + 0.96, bz + 0.04),
+        Vec3::new(bx + 0.96, by + 0.96, bz + 0.04),
+        Vec3::new(bx + 0.04, by + 0.04, bz + 0.96),
+        Vec3::new(bx + 0.96, by + 0.04, bz + 0.96),
+        Vec3::new(bx + 0.04, by + 0.96, bz + 0.96),
+        Vec3::new(bx + 0.96, by + 0.96, bz + 0.96),
+    ];
+    corners.into_iter().any(ray_clear)
 }
 
 #[inline]
@@ -800,5 +956,136 @@ mod tests {
             }
         }
         assert!(caught, "7-block single-tick burst must flag Scaffold");
+    }
+
+    #[test]
+    fn c9_fastbreak_allows_on_ground_flip_on_stop_while_catching_airborne_fastbreak() {
+        let cfg = BlockConfig::default();
+        let world = WallWorld { wall_z: 2 };
+        let pos = BlockPos::new(0, 65, 2);
+        let eye = Vec3::new(0.5, 65.62, 0.5);
+
+        // 1. Player mines stone grounded (expected ~5.625 ticks -> per_tick ~0.1778)
+        // for ticks 10..=14, then jumps on STOP tick 15 (airborne expected_ticks = 28.125).
+        let mut bv = BlockVerifier::new();
+        bv.on_dig_start(pos, 10, 1.0 / 5.625, 10, eye);
+        for t in 11..=14u64 {
+            bv.on_dig_tick(pos, 10, 1.0 / 5.625, t, eye);
+        }
+        let stop_airborne = BlockBreakInput {
+            eye,
+            y_rot: 0.0,
+            x_rot: 0.0,
+            pos,
+            creative: false,
+            instant_break: false,
+            expected_ticks: 28.125, // 5x inflated on STOP tick due to !on_ground
+            elapsed_ticks: 5,
+            tick: 15,
+            max_reach: None,
+        };
+        let findings = bv.verify_break(&world, &stop_airborne, 1_000_000, &cfg);
+        assert!(
+            !findings.contains(CheckKind::FastBreak),
+            "jumping on STOP tick after grounded dig must NOT false-flag FastBreak: {findings:?}"
+        );
+
+        // 2. Genuine airborne FastBreak: airborne from START through STOP at elapsed=5.
+        let mut bv_cheat = BlockVerifier::new();
+        bv_cheat.on_dig_start(pos, 20, 1.0 / 28.125, 20, eye);
+        for t in 21..=24u64 {
+            bv_cheat.on_dig_tick(pos, 20, 1.0 / 28.125, t, eye);
+        }
+        let stop_cheat = BlockBreakInput {
+            tick: 25,
+            ..stop_airborne
+        };
+        let cheat_findings = bv_cheat.verify_break(&world, &stop_cheat, 1_500_000, &cfg);
+        assert!(
+            cheat_findings.contains(CheckKind::FastBreak),
+            "airborne FastBreak throughout the entire dig must still flag"
+        );
+    }
+
+    #[test]
+    fn c9_through_wall_allows_corner_peek_and_recent_strafe_while_blocking_solid_wall() {
+        struct PillarWorld;
+        impl BlockGetter for PillarWorld {
+            fn block_state(&self, pos: BlockPos) -> BlockState {
+                let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+                // Pillar at (0, 64..=66, 2) + target block at (0, 65, 3).
+                if pos.y <= 63
+                    || (pos.x == 0 && pos.z == 2 && (64..=66).contains(&pos.y))
+                    || pos == BlockPos::new(0, 65, 3)
+                {
+                    stone
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+
+        let cfg = BlockConfig::default();
+        let world = PillarWorld;
+        let target = BlockPos::new(0, 65, 3);
+
+        // 1. Corner-peek: eye at x=1.08, z=1.55 can see the +X corner of (0,65,3) past the
+        // pillar at (0,65,2), even though the block center (0.5,65.5,3.5) is behind the pillar.
+        let mut bv = BlockVerifier::new();
+        let peek = BlockBreakInput {
+            eye: Vec3::new(1.08, 65.62, 1.55),
+            y_rot: 0.0,
+            x_rot: 0.0,
+            pos: target,
+            creative: false,
+            instant_break: false,
+            expected_ticks: 6.0,
+            elapsed_ticks: 6,
+            tick: 20,
+            max_reach: None,
+        };
+        assert!(
+            !bv.verify_break(&world, &peek, 1_000_000, &cfg).contains(CheckKind::Nuker),
+            "peeking a visible block corner around a pillar must not flag wall occlusion"
+        );
+
+        // 2. Strafe around corner on STOP tick: clear LOS on ticks 30..=34, stepped behind
+        // pillar on tick 35 (STOP).
+        let mut bv_strafe = BlockVerifier::new();
+        let clear_eye = Vec3::new(1.8, 65.62, 1.5);
+        bv_strafe.on_dig_start(target, 30, 0.2, 30, clear_eye);
+        for t in 31..=34u64 {
+            bv_strafe.on_dig_tick(target, 30, 0.2, t, clear_eye);
+        }
+        let occluded_stop = BlockBreakInput {
+            eye: Vec3::new(0.5, 65.62, 0.5), // directly behind pillar at (0,65,2)
+            tick: 35,
+            ..peek
+        };
+        assert!(
+            !bv_strafe
+                .verify_break(&world, &occluded_stop, 1_500_000, &cfg)
+                .contains(CheckKind::Nuker),
+            "strafing behind a corner on STOP tick after clear LOS must not flag wall occlusion"
+        );
+
+        // 3. Solid wall break with NO LOS during the dig still flags Nuker.
+        let wall_world = WallWorld { wall_z: 2 };
+        let mut bv_wall = BlockVerifier::new();
+        let behind_wall_eye = Vec3::new(0.5, 65.62, 0.5);
+        let behind_wall_target = BlockPos::new(0, 65, 4);
+        bv_wall.on_dig_start(behind_wall_target, 40, 0.2, 40, behind_wall_eye);
+        let wall_stop = BlockBreakInput {
+            eye: behind_wall_eye,
+            pos: behind_wall_target,
+            tick: 45,
+            ..peek
+        };
+        assert!(
+            bv_wall
+                .verify_break(&wall_world, &wall_stop, 2_000_000, &cfg)
+                .contains(CheckKind::Nuker),
+            "true through-wall break with no LOS must still flag Nuker"
+        );
     }
 }

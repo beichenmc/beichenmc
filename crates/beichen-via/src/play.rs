@@ -110,6 +110,10 @@ pub struct PlayState {
     /// Monotonic last chat/command timestamp (epoch ms) sent to `<=1.20.4` servers so unsigned
     /// commands synthesized from `>=1.20.5` clients never trigger "out-of-order chat" kicks.
     pub last_chat_timestamp_ms: i64,
+    /// Player's current gamemode (`0` = survival, `1` = creative, `2` = adventure, `3` = spectator),
+    /// tracked from `Login`, `Respawn`, and `GameEvent(CHANGE_GAME_MODE = 3)` so `<=1.21.11`
+    /// spectator left-clicks (`Interact(mode=1)`) route to `SpectatorAction` / `SpectateEntity`.
+    pub gamemode: u8,
 }
 
 impl PlayState {
@@ -129,6 +133,7 @@ impl PlayState {
         self.forward_next_main_swing = false;
         self.is_mining = false;
         self.last_chat_timestamp_ms = 0;
+        self.gamemode = 0;
     }
 
     pub fn sections(&self) -> usize {
@@ -873,6 +878,8 @@ pub fn translate_play_clientbound(
                 )
             };
 
+            play.gamemode = spawn.gamemode.clamp(0, 3) as u8;
+
             // Encode target Login
             player_eid.encode(&mut out);
             write_bool(&mut out, hardcore);
@@ -983,6 +990,7 @@ pub fn translate_play_clientbound(
                 let data_to_keep = read_u8(&mut r)?;
                 (spawn, data_to_keep)
             };
+            play.gamemode = spawn.gamemode.clamp(0, 3) as u8;
 
             if dst == ProtocolVersion::V1_20 {
                 write_str(&mut out, &spawn.dim_type_name);
@@ -1075,6 +1083,12 @@ pub fn translate_play_clientbound(
         }
 
         PlayClientbound::GameEvent => {
+            if !body.is_empty() && body[0] == 3 && body.len() >= 5 {
+                let gm = f32::from_be_bytes([body[1], body[2], body[3], body[4]]);
+                if gm.is_finite() {
+                    play.gamemode = (gm.round() as i32).clamp(0, 3) as u8;
+                }
+            }
             if src == dst || body.is_empty() {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
@@ -3102,13 +3116,18 @@ pub fn translate_play_serverbound(
                 play.suppress_next_main_swing = false;
             }
             PlayServerbound::Interact => {
-                // `<=1.21.11` wire: `target | mode | …`; mode 1 is ATTACK.
+                // `<=1.21.11` wire: `target | mode | …`; mode 1 is ATTACK (or spectator click in gamemode 3).
                 // (26.1+ clients send attacks as the separate `Attack` packet.)
                 let mut peek = body;
                 let _ = read_varint(&mut peek);
                 if src < ProtocolVersion::V26_1 && matches!(read_varint(&mut peek), Ok(1)) {
-                    play.forward_next_main_swing = true;
-                    play.suppress_next_main_swing = false;
+                    if play.gamemode == 3 {
+                        play.suppress_next_main_swing = true;
+                        play.forward_next_main_swing = false;
+                    } else {
+                        play.forward_next_main_swing = true;
+                        play.suppress_next_main_swing = false;
+                    }
                 } else {
                     play.suppress_next_main_swing = true;
                 }
@@ -3202,8 +3221,28 @@ pub fn translate_play_serverbound(
                 let mode = read_varint(&mut r)?;
                 match mode {
                     1 => {
-                        // Attack
+                        // Attack (or Spectator left-click on <=1.21.11, which has no separate
+                        // SpectateEntity / SpectatorAction packet).
                         let _sneaking = read_bool(&mut r)?;
+                        if play.gamemode == 3 {
+                            if dst >= ProtocolVersion::V26_2 {
+                                let wire = target
+                                    .checked_add(1)
+                                    .filter(|&v| v > 0)
+                                    .ok_or(DecodeError::InvalidLength {
+                                        len: target,
+                                        max: i32::MAX - 1,
+                                    })?;
+                                if let Some(sid) = maps.play_c2s(dst, PlayServerbound::SpectatorAction) {
+                                    write_varint(&mut out, wire); // OptionalVarInt
+                                    return Ok(vec![(sid, out)]);
+                                }
+                            } else if let Some(sid) = maps.play_c2s(dst, PlayServerbound::SpectateEntity) {
+                                write_varint(&mut out, target);
+                                return Ok(vec![(sid, out)]);
+                            }
+                            return Ok(Vec::new());
+                        }
                         if let Some(aid) = maps.play_c2s(dst, PlayServerbound::Attack) {
                             write_varint(&mut out, target);
                             return Ok(vec![(aid, out)]);
@@ -4829,5 +4868,99 @@ mod play_translation_tests {
         assert_eq!(read_i16(&mut r).unwrap(), 150);
         assert_eq!(read_i16(&mut r).unwrap(), -20);
         assert_eq!(read_i16(&mut r).unwrap(), 0);
+    }
+
+    #[test]
+    fn c2_legacy_spectator_left_click_routes_to_spectator_action() {
+        let maps = ViaMappings::global();
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState::default();
+
+        // 1. Backend switches player to Spectator via GameEvent(CHANGE_GAME_MODE = 3, param = 3.0).
+        let ge_id = maps.play_s2c(ProtocolVersion::V26_4, PlayClientbound::GameEvent).unwrap();
+        let mut ge_body = vec![3u8];
+        ge_body.extend_from_slice(&3.0f32.to_be_bytes());
+        translate_play_clientbound(
+            ge_id,
+            &ge_body,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("game event");
+        assert_eq!(play.gamemode, 3, "PlayState tracks Spectator gamemode");
+
+        // 2. 1.21.11 spectator left-clicks entity 42 -> Interact(target=42, mode=1, sneaking=false).
+        let interact_id = maps
+            .play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::Interact)
+            .unwrap();
+        let mut body = Vec::new();
+        write_varint(&mut body, 42);
+        write_varint(&mut body, 1); // ATTACK
+        write_bool(&mut body, false);
+
+        let out = translate_play_serverbound(
+            interact_id,
+            &body,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_4,
+            &mut play,
+        )
+        .expect("translate spectator click to 26.4");
+        assert_eq!(out.len(), 1);
+        let spec_action_id = maps
+            .play_c2s(ProtocolVersion::V26_4, PlayServerbound::SpectatorAction)
+            .unwrap();
+        assert_eq!(out[0].0, spec_action_id, "must emit SpectatorAction, not Attack");
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 43, "OptionalVarInt(42 + 1)");
+        assert!(play.suppress_next_main_swing);
+        assert!(!play.forward_next_main_swing);
+
+        // 3. Same click toward 26.1 backend emits SpectateEntity(42).
+        let out_261 = translate_play_serverbound(
+            interact_id,
+            &body,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_1,
+            &mut play,
+        )
+        .expect("translate spectator click to 26.1");
+        assert_eq!(out_261.len(), 1);
+        let spec_ent_id = maps
+            .play_c2s(ProtocolVersion::V26_1, PlayServerbound::SpectateEntity)
+            .unwrap();
+        assert_eq!(out_261[0].0, spec_ent_id);
+        let mut r = out_261[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+
+        // 4. Switching back to Survival via GameEvent(3, 0.0) restores Attack translation.
+        let mut ge_surv = vec![3u8];
+        ge_surv.extend_from_slice(&0.0f32.to_be_bytes());
+        translate_play_clientbound(
+            ge_id,
+            &ge_surv,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("survival game event");
+        assert_eq!(play.gamemode, 0);
+
+        let out_atk = translate_play_serverbound(
+            interact_id,
+            &body,
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_4,
+            &mut play,
+        )
+        .expect("translate survival attack");
+        let atk_id = maps
+            .play_c2s(ProtocolVersion::V26_4, PlayServerbound::Attack)
+            .unwrap();
+        assert_eq!(out_atk[0].0, atk_id);
+        assert!(play.forward_next_main_swing);
     }
 }

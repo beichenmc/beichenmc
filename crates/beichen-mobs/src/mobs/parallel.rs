@@ -652,6 +652,9 @@ pub(crate) struct LevelParallelSnapshots {
     pub arrow_despawn_rate: i32,
     pub max_arrow_despawn_invuln: i32,
     pub despawn_ranges: beichen_paper::DespawnRanges,
+    /// Active Paper `delay-chunk-unloads-by` quit-grace tickets `(center, entity_ticking_radius)`
+    /// snapshotted once per level per tick (empty when no player recently quit).
+    pub unload_delay_tickets: Vec<(mc_data::math::ChunkPos, i32)>,
     pub feature_mobs: bool,
     pub feature_mob_ai: bool,
     pub adult_villager_schedule: Option<Activity>,
@@ -708,6 +711,7 @@ impl Default for LevelParallelSnapshots {
             arrow_despawn_rate: 1200,
             max_arrow_despawn_invuln: -1,
             despawn_ranges: beichen_paper::DespawnRanges::default(),
+            unload_delay_tickets: Vec::new(),
             feature_mobs: true,
             feature_mob_ai: true,
             adult_villager_schedule: None,
@@ -1840,6 +1844,15 @@ pub fn tick_level_entities_parallel(
             -1
         };
         snapshots.despawn_ranges = lk.paper_world.despawn_ranges;
+        snapshots.unload_delay_tickets.clear();
+        if !lvl.world.unload_delay_tickets().is_empty() {
+            for (cp, base_level) in lvl.world.unload_delay_tickets().entries() {
+                let r = beichen_world::tickets::ENTITY_TICKING_LEVEL - base_level;
+                if r >= 0 {
+                    snapshots.unload_delay_tickets.push((cp, r));
+                }
+            }
+        }
         snapshots.feature_mobs = core.features.contains(Feature::Mobs);
         snapshots.feature_mob_ai = core.features.contains(Feature::MobAi);
         snapshots.adult_villager_schedule = villager_schedule_at(day_time, false);
@@ -3149,7 +3162,26 @@ fn evaluate_despawn_parallel(
         }
         return false;
     }
-    let Some(d2) = nearest else { return false };
+    let Some(d2) = nearest else {
+        if !snap.unload_delay_tickets.is_empty()
+            && !persist
+            && remove_far
+            && e.custom_name.is_none()
+        {
+            let cx = e.pos.x.floor() as i32 >> 4;
+            let cz = e.pos.z.floor() as i32 >> 4;
+            let covered = snap
+                .unload_delay_tickets
+                .iter()
+                .any(|&(c, r)| (cx - c.x).abs().max((cz - c.z).abs()) <= r);
+            if covered {
+                e.removed = true;
+                effects.push_removal(snap.level_id, e.eid, RemovalCause::Despawn);
+                return true;
+            }
+        }
+        return false;
+    };
     let despawn_sqr = hard_dist * hard_dist;
     let no_despawn_sqr = soft_dist * soft_dist;
     if !persist && d2 > despawn_sqr && remove_far {

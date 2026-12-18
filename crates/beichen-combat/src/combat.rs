@@ -558,7 +558,13 @@ pub fn handle_attack(server: &mut ServerState, player_id: i32, target: i32) {
     health::refresh_attributes(server, target);
 
     let Some(att) = attacker_snapshot(server, player_id) else { return };
-    if !att.loaded || att.dead || att.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+    if att.gamemode == beichen_player::GAMEMODE_SPECTATOR {
+        if att.loaded && !att.dead {
+            crate::spectator::handle_spectator_action(server, player_id, Some(target));
+        }
+        return;
+    }
+    if !att.loaded || att.dead {
         return;
     }
 
@@ -702,6 +708,8 @@ fn knockback_player(server: &mut ServerState, eid: i32, power: f64, dir: (f64, f
         p.delta.y
     };
     p.delta = Vec3::new(p.delta.x / 2.0 - dx, y, p.delta.z / 2.0 - dz);
+    p.hurt_marked = true;
+    p.velocity_sync = true;
     if let Some(tr) = server.players_mut().tracker.tracked.get_mut(&eid) {
         tr.needs_sync = true;
     }
@@ -945,6 +953,12 @@ fn attack_core(
             .unwrap_or(false)
         {
             melee_hit_crystal(server, player_id, target, att);
+        } else if server
+            .entity_of(target)
+            .map(|e| e.kind == EntityKind::ShulkerBullet)
+            .unwrap_or(false)
+        {
+            melee_hit_shulker_bullet(server, player_id, target, att);
         } else {
             melee_hit_entity(server, target);
         }
@@ -1203,7 +1217,12 @@ fn attack_core(
             &mut rng,
         );
         if let Some(p) = server.players_mut().players.get_mut(&target) {
-            p.delta = Vec3::new(vx, vy, vz);
+            let next = Vec3::new(vx, vy, vz);
+            if next.x != p.delta.x || next.y != p.delta.y || next.z != p.delta.z {
+                p.delta = next;
+                p.hurt_marked = true;
+                p.velocity_sync = true;
+            }
         }
         if let Some(p) = server.players_mut().players.get_mut(&player_id) {
             p.delta.x = ax;
@@ -2255,6 +2274,96 @@ fn melee_hit_vehicle(server: &mut ServerState, player_id: i32, target: i32, att:
             crate::health::set_sprinting(server, player_id, false);
         }
     }
+}
+
+/// Destroy a shulker bullet on any valid damage hit, playing its hurt sound,
+/// emitting a `minecraft:crit` particle burst, and posting `ENTITY_DAMAGE`.
+pub fn hurt_shulker_bullet(
+    server: &mut ServerState,
+    target: i32,
+    source: &mc_rules::damage::DamageSource<'_>,
+    owner: Option<i32>,
+) -> bool {
+    let (level, pos) = {
+        let Some(e) = server.entity_of(target) else { return false };
+        if e.removed || e.kind != EntityKind::ShulkerBullet {
+            return false;
+        }
+        let creative_attacker = owner
+            .and_then(|o| server.players().players.get(&o))
+            .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+        if e.is_invulnerable() && !source.is("bypasses_invulnerability") && !creative_attacker {
+            return false;
+        }
+        (e.level, e.pos)
+    };
+    if let Some(e) = server.entity_of_mut(target) {
+        e.removed = true;
+    }
+    server.broadcast_sound(
+        level,
+        "minecraft:entity.shulker_bullet.hurt",
+        pos,
+        SoundSource::Hostile,
+        1.0,
+        1.0,
+    );
+    server.send_particles_at(
+        level,
+        pos,
+        mc_protocol::metadata::ParticleOptions::named(
+            "minecraft:crit",
+            mc_protocol::metadata::ParticleData::None,
+        ),
+        2,
+        Vec3::new(0.2, 0.2, 0.2),
+        0.0,
+        false,
+        None,
+    );
+    server.emit_game_event(
+        level,
+        beichen_world::game_event::GameEvent::ENTITY_DAMAGE,
+        pos,
+        beichen_world::game_event::GameEventCtx::of_source(Some(target)),
+    );
+    true
+}
+
+fn melee_hit_shulker_bullet(server: &mut ServerState, player_id: i32, target: i32, att: &Attacker) {
+    let Some((v_pos, v_vel, v_yaw)) = server.entity_of(target).map(|e| (e.feet_pos(), e.vel, e.y_rot)) else { return };
+    let target_box = living_box(server, target);
+    let victim = bare_victim("minecraft:shulker_bullet", false, v_pos, v_vel, v_yaw);
+    let attacker = attacker_input(att);
+    let source = player_attack_source(att, target, server);
+    let mut rng = health::McRand(server.game_rng());
+    let weapon_guard = WeaponGuard::new(&server.core().enchantments, att);
+    let attack = attack::player_attack(&attacker, &victim, &weapon_guard.input(att), &source, &server.core().enchantments, &mut rng);
+    if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+        p.attack_strength_ticks = 0;
+    }
+    if !attack.hit {
+        return;
+    }
+    play_knockback_cue(server, att.level, att.pos, attack.knockback_attack);
+    if !hurt_shulker_bullet(server, target, &source, Some(player_id)) {
+        server.broadcast_sound(att.level, "minecraft:entity.player.attack.nodamage", att.pos, SoundSource::Players, 1.0, 1.0);
+        return;
+    }
+    if attack.knockback_amount > 0.0 {
+        if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+            p.delta = Vec3::new(p.delta.x * 0.6, p.delta.y, p.delta.z * 0.6);
+        }
+        crate::health::set_sprinting(server, player_id, false);
+    }
+    if attack.sweep && attack.sweep_damage > 0.0 {
+        if let Some(b) = target_box {
+            do_sweep_attack(server, player_id, target, b, att, attack.sweep_damage);
+        }
+    }
+    attack_visual_effects(server, att.level, target, att.pos, false, attack.sweep, attack.full_strength, 0.0);
+    server.set_last_hurt_mob(player_id, target);
+    health::cause_exhaustion(server, player_id, 0.1);
 }
 
 fn melee_hit_entity(server: &mut ServerState, target: i32) {

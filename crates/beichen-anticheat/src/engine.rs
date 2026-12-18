@@ -860,6 +860,58 @@ impl AnticheatEngine {
         events
     }
 
+    /// Record the start of a survival block dig for FastBreak ground/water-flip tracking.
+    pub fn on_dig_start(
+        &mut self,
+        id: impl Into<PlayerId>,
+        pos: BlockPos,
+        start_tick: i32,
+        per_tick: f32,
+        server_tick: u64,
+        eye: Vec3,
+    ) {
+        if let Some(p) = self.players.get_mut(&id.into()) {
+            p.blocks.on_dig_start(pos, start_tick, per_tick, server_tick, eye);
+        }
+    }
+
+    /// Record a tick sample during an active survival block dig.
+    pub fn on_dig_tick(
+        &mut self,
+        id: impl Into<PlayerId>,
+        pos: BlockPos,
+        start_tick: i32,
+        per_tick: f32,
+        server_tick: u64,
+        eye: Vec3,
+    ) {
+        if let Some(p) = self.players.get_mut(&id.into()) {
+            p.blocks.on_dig_tick(pos, start_tick, per_tick, server_tick, eye);
+        }
+    }
+
+    /// Clear active dig tracking for `id`.
+    pub fn on_dig_abort(&mut self, id: impl Into<PlayerId>) {
+        if let Some(p) = self.players.get_mut(&id.into()) {
+            p.blocks.on_dig_abort();
+        }
+    }
+
+    /// Read `(min_expected_ticks, accumulated_progress)` for the active dig on `(pos, start_tick)`.
+    pub fn active_dig_snapshot(
+        &self,
+        id: impl Into<PlayerId>,
+        pos: BlockPos,
+        start_tick: i32,
+        current_per_tick: f32,
+        server_tick: u64,
+    ) -> (f32, f32) {
+        self.players
+            .get(&id.into())
+            .map(|p| p.blocks.active_dig_snapshot(pos, start_tick, current_per_tick, server_tick))
+            .unwrap_or((f32::INFINITY, 0.0))
+    }
+
     /// Verify a block break / premature STOP (`MH-096`: Nuker / FastBreak / Reach / Wall Break).
     #[inline(always)]
     pub fn on_block_break_check<G: BlockGetter>(

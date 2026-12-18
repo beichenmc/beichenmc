@@ -4372,6 +4372,22 @@ impl Server {
         let Some(player) = self.0.players.players.remove(&eid) else { return };
         if player.is_bot {
             self.0.players.bot_count = self.0.players.bot_count.saturating_sub(1);
+        } else {
+            // Honor Paper's `chunks.delay-chunk-unloads-by`: keep the departing
+            // player's simulation radius entity-ticking for the grace window so
+            // hostile mobs run `checkDespawn` after disconnect (PvE-logging)
+            // and chunks do not drop immediately.
+            let delay_ticks = self
+                .level_knobs(player.level)
+                .paper_world
+                .delay_chunk_unloads_by_ticks;
+            if delay_ticks > 0 {
+                let sim_dist = self.0.core.config.simulation_distance;
+                let lvl = self.level_mut(player.level);
+                lvl.world
+                    .place_unload_delay_ticket(player.chunk_pos(), sim_dist, delay_ticks);
+                lvl.reset_empty_time();
+            }
         }
         self.0.players.inventory_baseline.remove(&eid);
         self.0.players.ender_baseline.remove(&eid);

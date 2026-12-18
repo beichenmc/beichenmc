@@ -734,14 +734,70 @@ pub fn diff_pre_match_capture_against_seed(
     all_diffs
 }
 
+/// Priority budget reserved for tick-0 pre-match diffs in seed-only replays so
+/// long multi-dimension matches can never starve spawn/pre-match world edits to 0.
+pub const MAX_TICK0_DIFFS: usize = 262_144;
+
+/// Merge seed-only tick-0 pre-match diffs with match deltas while keeping the
+/// combined delta stream within [`beichen_replay::MAX_DELTAS`].
+///
+/// Coalesces `match_deltas` first (dropping same-tick cascades and `A -> B -> A`
+/// no-ops), guarantees `tick0_diffs` priority reservation up to at least
+/// [`MAX_TICK0_DIFFS`] (or more if space remains under `MAX_DELTAS`), and trims
+/// only tail `match_deltas` when the combined coalesced total still exceeds
+/// `MAX_DELTAS`.
+pub fn merge_seed_only_tick0_deltas(
+    mut tick0_diffs: Vec<BlockDelta>,
+    mut match_deltas: Vec<BlockDelta>,
+) -> Vec<BlockDelta> {
+    if !match_deltas.windows(2).all(|w| w[0].tick <= w[1].tick) {
+        match_deltas.sort_by_key(|d| d.tick);
+    }
+    let mut match_deltas = coalesce_block_deltas(match_deltas);
+    if tick0_diffs.is_empty() {
+        if match_deltas.len() > beichen_replay::MAX_DELTAS {
+            match_deltas.truncate(beichen_replay::MAX_DELTAS);
+        }
+        return match_deltas;
+    }
+    let tick0_cap = beichen_replay::MAX_DELTAS
+        .saturating_sub(match_deltas.len())
+        .max(MAX_TICK0_DIFFS)
+        .min(beichen_replay::MAX_DELTAS);
+    if tick0_diffs.len() > tick0_cap {
+        tracing::warn!(
+            tick0_diffs = tick0_diffs.len(),
+            budget = tick0_cap,
+            "truncating tick-0 pre-match diffs to MAX_DELTAS budget"
+        );
+        tick0_diffs.truncate(tick0_cap);
+    }
+    let match_budget = beichen_replay::MAX_DELTAS.saturating_sub(tick0_diffs.len());
+    if match_deltas.len() > match_budget {
+        tracing::warn!(
+            match_deltas = match_deltas.len(),
+            match_budget,
+            tick0_diffs = tick0_diffs.len(),
+            "trimming tail match deltas to preserve tick-0 pre-match diffs within MAX_DELTAS"
+        );
+        match_deltas.truncate(match_budget);
+    }
+    tick0_diffs.append(&mut match_deltas);
+    coalesce_block_deltas(tick0_diffs)
+}
+
 pub fn write_and_upload_run(
     mut job: WriteRunJob,
     arena_cache: &mut FxHashMap<u64, ([u8; 32], Vec<u8>)>,
     uploaded_arenas: &mut FxHashSet<(String, [u8; 32])>,
     last_written: &Arc<Mutex<Option<PathBuf>>>,
 ) -> anyhow::Result<()> {
-    // Coalesce same-tick A->B->C block cascades and drop A->B->A transient no-ops
-    // off-thread before arena rewind and gzip compression.
+    // Ensure multi-level deltas are tick-ordered off-thread, then coalesce
+    // same-tick A->B->C block cascades and drop A->B->A transient no-ops
+    // before arena rewind, tick-0 merging, and gzip compression.
+    if !job.replay.deltas.windows(2).all(|w| w[0].tick <= w[1].tick) {
+        job.replay.deltas.sort_by_key(|d| d.tick);
+    }
     job.replay.deltas = coalesce_block_deltas(std::mem::take(&mut job.replay.deltas));
 
     let arena_bundle: Option<([u8; 32], Vec<u8>, usize)> = match job.arena_source {
@@ -777,21 +833,11 @@ pub fn write_and_upload_run(
         ArenaBuildSource::SeedOnly { seeds, pre_match_capture } => {
             let t0 = std::time::Instant::now();
             let pre_chunks = pre_match_capture.chunks.len();
-            let mut tick0_diffs = diff_pre_match_capture_against_seed(seeds, &pre_match_capture);
+            let tick0_diffs = diff_pre_match_capture_against_seed(seeds, &pre_match_capture);
             let tick0_count = tick0_diffs.len();
             if !tick0_diffs.is_empty() {
-                let mut match_deltas = std::mem::take(&mut job.replay.deltas);
-                let budget = beichen_replay::MAX_DELTAS.saturating_sub(match_deltas.len());
-                if tick0_diffs.len() > budget {
-                    tracing::warn!(
-                        tick0_diffs = tick0_diffs.len(),
-                        budget,
-                        "truncating tick-0 pre-match diffs to MAX_DELTAS budget"
-                    );
-                    tick0_diffs.truncate(budget);
-                }
-                tick0_diffs.append(&mut match_deltas);
-                job.replay.deltas = coalesce_block_deltas(tick0_diffs);
+                let match_deltas = std::mem::take(&mut job.replay.deltas);
+                job.replay.deltas = merge_seed_only_tick0_deltas(tick0_diffs, match_deltas);
             }
             tracing::info!(
                 pre_chunks,
@@ -1012,5 +1058,72 @@ mod delete_tests {
     #[test]
     fn live_capture_radius_is_two_chunks() {
         assert_eq!(LIVE_CAPTURE_RADIUS, 2);
+    }
+
+    fn mk_delta(tick: u32, dim: u8, x: i32, y: i16, z: i32, old_state: u16, new_state: u16) -> BlockDelta {
+        BlockDelta { tick, dim, x, y, z, old_state, new_state }
+    }
+
+    #[test]
+    fn merge_seed_only_tick0_coalesces_match_deltas_before_budget() {
+        // 1,200,000 raw match deltas that collapse to 0 after coalescing (A->B->A
+        // transient same-tick no-ops). Previously `MAX_DELTAS.saturating_sub(len)`
+        // gave `budget = 0` and wiped 100% of tick-0 diffs.
+        let mut raw_match = Vec::with_capacity(1_200_000);
+        for i in 0..600_000i32 {
+            let tick = (i / 100) as u32 + 1;
+            let x = i % 100;
+            raw_match.push(mk_delta(tick, 0, x, 64, 0, 1, 2));
+            raw_match.push(mk_delta(tick, 0, x, 64, 0, 2, 1));
+        }
+        let tick0: Vec<BlockDelta> = (0..12_782i32)
+            .map(|i| mk_delta(0, 0, i, 63, 0, 1, 9))
+            .collect();
+
+        let merged = merge_seed_only_tick0_deltas(tick0, raw_match);
+        assert_eq!(merged.len(), 12_782, "all tick-0 diffs must survive");
+        assert!(merged.iter().all(|d| d.tick == 0));
+    }
+
+    #[test]
+    fn merge_seed_only_tick0_preserves_pre_match_diffs_when_coalesced_match_exceeds_cap() {
+        // Multi-dimension match whose ALREADY-coalesced deltas exceed MAX_DELTAS.
+        // Tick-0 diffs must keep priority reservation while trimming only tail match deltas.
+        let match_count = beichen_replay::MAX_DELTAS + 5_000;
+        let mut match_deltas = Vec::with_capacity(match_count);
+        for i in 0..match_count {
+            let tick = (i as u32) + 1;
+            match_deltas.push(mk_delta(tick, (i % 3) as u8, i as i32, 64, 0, 1, 2));
+        }
+        let tick0_count = 10_483usize;
+        let tick0: Vec<BlockDelta> = (0..tick0_count as i32)
+            .map(|i| mk_delta(0, 0, i, 60, 0, 0, 7))
+            .collect();
+
+        let merged = merge_seed_only_tick0_deltas(tick0, match_deltas);
+        assert_eq!(merged.len(), beichen_replay::MAX_DELTAS);
+        let kept_tick0 = merged.iter().filter(|d| d.tick == 0).count();
+        assert_eq!(kept_tick0, tick0_count, "zero tick-0 diffs may be dropped");
+        // Chronological order preserved.
+        assert!(merged.windows(2).all(|w| w[0].tick <= w[1].tick));
+        // Tail match deltas trimmed rather than head match deltas.
+        assert_eq!(merged[tick0_count].tick, 1);
+    }
+
+    #[test]
+    fn merge_seed_only_tick0_sorts_unsorted_multi_level_deltas_before_coalescing() {
+        let tick0 = vec![mk_delta(0, 0, 0, 64, 0, 1, 2)];
+        let match_deltas = vec![
+            mk_delta(10, 1, 5, 70, 5, 1, 3),
+            mk_delta(5, 0, 1, 64, 1, 1, 4),
+            mk_delta(5, 0, 1, 64, 1, 4, 5),
+        ];
+        let merged = merge_seed_only_tick0_deltas(tick0, match_deltas);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].tick, 0);
+        assert_eq!(merged[1].tick, 5);
+        assert_eq!(merged[1].old_state, 1);
+        assert_eq!(merged[1].new_state, 5);
+        assert_eq!(merged[2].tick, 10);
     }
 }

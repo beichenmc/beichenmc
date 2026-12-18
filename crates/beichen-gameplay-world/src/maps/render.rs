@@ -529,6 +529,9 @@ fn send_update(server: &mut beichen_state::ServerState, eid: i32, map_id: i32) {
 /// map's pending update (`ServerPlayer.synchronizeSpecialItemUpdates`,
 /// `ServerPlayer`).
 pub fn tick_player(server: &mut beichen_state::ServerState, eid: i32) {
+    // O(1) atomic check: drain completed off-thread explorer/treasure map jobs
+    // before syncing maps to players so newly finished maps deliver immediately.
+    super::explorer::drain_completed(server);
     // Fast single-pass scan over the 41 container slots: 0 HashMap lookups and
     // 0 allocations when the player holds no filled/explorer maps (99%+ of ticks).
     let (selected, has_any_map) = {

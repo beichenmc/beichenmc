@@ -169,6 +169,23 @@ pub fn evaluate_despawn(
     nearest: Option<f64>,
     effects: &mut beichen_state::domains::EffectQueue,
 ) -> bool {
+    evaluate_despawn_with_unload_delay(sim, level, e, nearest, false, effects)
+}
+
+/// Like [`evaluate_despawn`], additionally honoring Paper's `delay-chunk-unloads-by`
+/// quit-grace window: when `nearest` is `None` (zero non-spectator players remain in
+/// the dimension) while the mob's chunk is still entity-ticking under an active
+/// player-quit grace ticket (`unload_delay_active`), non-persistent despawnable mobs
+/// (excluding named, persistent, riding, leashed, raid, boss, and passive mobs) are
+/// immediately despawned.
+pub(crate) fn evaluate_despawn_with_unload_delay(
+    sim: &beichen_state::player_view::TickContext<'_>,
+    level: LevelId,
+    e: &mut NonPlayerEntity,
+    nearest: Option<f64>,
+    unload_delay_active: bool,
+    effects: &mut beichen_state::domains::EffectQueue,
+) -> bool {
     let (persist, remove_far, no_action, peaceful_purge, soft_dist, hard_dist) = {
         let EntData::Mob(mob) = &e.data else { return false };
         let peaceful_purge = sim.difficulty_damage() == damage::Difficulty::Peaceful
@@ -193,7 +210,14 @@ pub fn evaluate_despawn(
         effects.push_removal(level, e.eid, beichen_player::entity::store::RemovalCause::Despawn);
         return true;
     }
-    let Some(d2) = nearest else { return false };
+    let Some(d2) = nearest else {
+        if unload_delay_active && !persist && remove_far && e.custom_name.is_none() {
+            e.removed = true;
+            effects.push_removal(level, e.eid, beichen_player::entity::store::RemovalCause::Despawn);
+            return true;
+        }
+        return false;
+    };
     let despawn_sqr = hard_dist * hard_dist;
     let no_despawn_sqr = soft_dist * soft_dist;
     if !persist && d2 > despawn_sqr && remove_far {
@@ -238,15 +262,23 @@ pub(crate) fn check_despawn(server: &mut beichen_state::ServerState, eid: i32) {
             lvl.world_ticks.game_time(),
             lvl.spec,
         );
-        let nearest = {
+        let (nearest, unload_delay_active) = {
             let Some(e) = lvl.entities.get(eid) else { return };
             let EntData::Mob(mob) = &e.data else { return };
             let (_w, h) = mob.dims();
             let feet_y = e.pos.y - h as f64 / 2.0;
-            lvl.entities.nearest_player_dist_sqr(e.pos.x, feet_y, e.pos.z)
+            let nearest = lvl.entities.nearest_player_dist_sqr(e.pos.x, feet_y, e.pos.z);
+            let unload_delay_active = nearest.is_none() && {
+                let cp = mc_data::math::ChunkPos::new(
+                    e.pos.x.floor() as i32 >> 4,
+                    e.pos.z.floor() as i32 >> 4,
+                );
+                lvl.world.unload_delay_tickets().covers_entity_ticking(cp)
+            };
+            (nearest, unload_delay_active)
         };
         let Some(e) = lvl.entities.get_mut(eid) else { return };
-        evaluate_despawn(&sim, level, e, nearest, effects)
+        evaluate_despawn_with_unload_delay(&sim, level, e, nearest, unload_delay_active, effects)
     };
     if despawned {
         server.flush_removal_causes();

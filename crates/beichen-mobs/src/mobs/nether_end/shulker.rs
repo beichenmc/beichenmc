@@ -660,6 +660,9 @@ fn empty_relative(world: &beichen_world::World, current: BlockPos, dir: u8) -> b
 pub fn tick_bullet(server: &mut beichen_state::ServerState, eid: i32) {
     let (level, pos, owner, target, move_dir, flight_steps, td, tick_count) = {
         let Some(e) = server.entity_of(eid) else { return };
+        if e.removed {
+            return;
+        }
         let EntData::ShulkerBullet { owner, target, move_dir, flight_steps, td_x, td_y, td_z } =
             &e.data
         else {

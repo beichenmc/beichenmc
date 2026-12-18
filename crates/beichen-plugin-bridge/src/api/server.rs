@@ -154,12 +154,14 @@ impl ApiR<'_> {
 impl ApiR<'_> {
     // ------------------------------------------------------------ 0.2 lookups
 
-    /// 0.2 `server.online-players` — `PlayerInfo` rows in join order.
+    /// 0.2 `server.online-players` — `PlayerInfo` rows in join order (real players only;
+    /// server-side virtual bots are excluded).
     pub fn player_infos(&self) -> Vec<wt::PlayerInfo> {
         let mut rows: Vec<(i32, wt::PlayerInfo)> = self
             .server
             .players().players
             .iter()
+            .filter(|(_, p)| !p.is_bot)
             .map(|(eid, p)| (*eid, self.player_info_of(*eid, p)))
             .collect();
         rows.sort_by_key(|(eid, _)| *eid);

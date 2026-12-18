@@ -50,6 +50,10 @@ pub const MAX_ROWS: usize = 10_000;
 pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 /// Wall-clock bound on one query, connection acquisition included.
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle connection eviction TTL (well below MariaDB/MySQL default `wait_timeout`).
+pub const IDLE_CONNECTION_TTL: Duration = Duration::from_secs(300);
+/// Interval between idle connection TTL sweeps in the MySQL pool.
+pub const TTL_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One bound parameter or result cell (the WIT `db-value`).
 #[derive(Clone, Debug, PartialEq)]
@@ -128,6 +132,84 @@ pub trait DbConnection: Send + Sync {
     fn run(&self, sql: String, params: Vec<DbValue>) -> RunFuture;
 }
 
+/// Build `mysql_async::Opts` with idle-connection eviction configured below
+/// MariaDB's `wait_timeout` so idle sockets are recycled instead of lingering
+/// until the database server closes them.
+pub(crate) fn build_mysql_opts(url: &str) -> Result<mysql_async::Opts, mysql_async::UrlError> {
+    let parsed = mysql_async::Opts::from_url(url)?;
+    let mut pool_opts = parsed.pool_opts().clone();
+    // `inactive_connection_ttl` only evicts connections above `constraints.min`,
+    // and `mysql_async`'s default `min` is 10; drop `min` to 0 so idle sockets
+    // actually close when quiet, while preserving `max`.
+    let max_conns = pool_opts.constraints().max().max(1);
+    if let Some(constraints) = mysql_async::PoolConstraints::new(0, max_conns) {
+        pool_opts = pool_opts.with_constraints(constraints);
+    }
+    if pool_opts.inactive_connection_ttl().is_zero() {
+        pool_opts = pool_opts
+            .with_inactive_connection_ttl(IDLE_CONNECTION_TTL)
+            .with_ttl_check_interval(TTL_CHECK_INTERVAL);
+    }
+    let conn_ttl = parsed.conn_ttl().or(Some(IDLE_CONNECTION_TTL));
+    let builder = mysql_async::OptsBuilder::from_opts(parsed)
+        .pool_opts(pool_opts)
+        .conn_ttl(conn_ttl);
+    Ok(mysql_async::Opts::from(builder))
+}
+
+/// True when `err` indicates a pooled socket went stale or was closed by the
+/// peer before the statement could execute, making a single retry on a fresh
+/// pooled connection safe and useful.
+fn is_stale_connection_error(err: &mysql_async::Error) -> bool {
+    matches!(
+        err,
+        mysql_async::Error::Io(_)
+            | mysql_async::Error::Driver(mysql_async::DriverError::ConnectionClosed)
+    )
+}
+
+/// Outcome of one pooled query attempt, separating connect/exec/stream/sink
+/// failures so only stale-socket failures during `exec_iter` trigger a single
+/// retry on a fresh pooled connection.
+enum QueryAttemptError {
+    Connect(mysql_async::Error),
+    Exec(mysql_async::Error),
+    Stream(mysql_async::Error),
+    Sink(String),
+}
+
+impl QueryAttemptError {
+    fn into_guest_error(self) -> String {
+        match self {
+            Self::Connect(e) => {
+                tracing::warn!("db: connect failed: {e}");
+                "database unavailable".to_string()
+            }
+            Self::Exec(e) | Self::Stream(e) => statement_error(e),
+            Self::Sink(msg) => msg,
+        }
+    }
+}
+
+/// Run an async query attempt with at most one retry when the first attempt's
+/// `exec_iter` fails with a stale/closed socket (`is_stale_connection_error`).
+async fn run_with_stale_retry<T, F, Fut>(mut attempt: F) -> Result<T, QueryAttemptError>
+where
+    F: FnMut(bool) -> Fut,
+    Fut: Future<Output = Result<T, QueryAttemptError>>,
+{
+    match attempt(false).await {
+        Ok(val) => Ok(val),
+        Err(QueryAttemptError::Exec(err)) if is_stale_connection_error(&err) => {
+            tracing::debug!(
+                "db: stale pooled socket on exec_iter ({err}); retrying once on fresh connection"
+            );
+            attempt(true).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// A `mysql_async` pool over one `mysql://` URL.
 pub struct MysqlConnection {
     pool: mysql_async::Pool,
@@ -135,7 +217,8 @@ pub struct MysqlConnection {
 
 impl MysqlConnection {
     pub fn new(url: &str) -> anyhow::Result<Self> {
-        let pool = mysql_async::Pool::from_url(url).map_err(|_| anyhow::anyhow!("not a valid mysql:// URL"))?;
+        let opts = build_mysql_opts(url).map_err(|_| anyhow::anyhow!("not a valid mysql:// URL"))?;
+        let pool = mysql_async::Pool::new(opts);
         Ok(Self { pool })
     }
 }
@@ -144,22 +227,33 @@ impl DbConnection for MysqlConnection {
     fn run(&self, sql: String, params: Vec<DbValue>) -> RunFuture {
         let pool = self.pool.clone();
         Box::pin(async move {
-            let mut conn = pool.get_conn().await.map_err(|e| {
-                tracing::warn!("db: connect failed: {e}");
-                "database unavailable".to_string()
-            })?;
-            let params = mysql_async::Params::Positional(params.into_iter().map(to_mysql).collect());
-            let mut result = conn.exec_iter(sql.as_str(), params).await.map_err(statement_error)?;
-            let mut sink = RowSink::default();
-            result
-                .for_each(|row| match from_mysql(row) {
-                    Ok(row) => sink.push(row),
-                    Err(message) => sink.fail(message),
-                })
-                .await
-                .map_err(statement_error)?;
-            drop(result);
-            sink.finish()
+            let sql_ref = sql.as_str();
+            let params_ref = params.as_slice();
+            run_with_stale_retry(|_is_retry| {
+                let pool = pool.clone();
+                async move {
+                    let mut conn = pool.get_conn().await.map_err(QueryAttemptError::Connect)?;
+                    let bound = mysql_async::Params::Positional(
+                        params_ref.iter().cloned().map(to_mysql).collect(),
+                    );
+                    let mut result = conn
+                        .exec_iter(sql_ref, bound)
+                        .await
+                        .map_err(QueryAttemptError::Exec)?;
+                    let mut sink = RowSink::default();
+                    result
+                        .for_each(|row| match from_mysql(row) {
+                            Ok(row) => sink.push(row),
+                            Err(message) => sink.fail(message),
+                        })
+                        .await
+                        .map_err(QueryAttemptError::Stream)?;
+                    drop(result);
+                    sink.finish().map_err(QueryAttemptError::Sink)
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
         })
     }
 }
@@ -629,6 +723,111 @@ mod tests {
         cfg.insert("lp".to_string(), DbConnectionConfig { url_file: dir.join("missing.url"), ..Default::default() });
         assert!(DbService::from_config(&cfg).err().expect("refused").to_string().contains("cannot read url_file"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mysql_pool_opts_configure_idle_ttl_eviction_and_zero_min_idle() {
+        let opts = build_mysql_opts("mysql://user:pass@127.0.0.1:3306/lp_db").expect("valid URL");
+        assert_eq!(opts.pool_opts().inactive_connection_ttl(), IDLE_CONNECTION_TTL);
+        assert_eq!(opts.pool_opts().ttl_check_interval(), TTL_CHECK_INTERVAL);
+        assert_eq!(opts.pool_opts().constraints().min(), 0);
+        assert_eq!(opts.conn_ttl(), Some(IDLE_CONNECTION_TTL));
+
+        // Explicit URL overrides are respected while still keeping min idle = 0.
+        let custom = build_mysql_opts(
+            "mysql://user:pass@127.0.0.1:3306/lp_db?inactive_connection_ttl=120&ttl_check_interval=30&conn_ttl=180",
+        )
+        .expect("custom URL");
+        assert_eq!(custom.pool_opts().inactive_connection_ttl(), Duration::from_secs(120));
+        assert_eq!(custom.pool_opts().ttl_check_interval(), Duration::from_secs(30));
+        assert_eq!(custom.pool_opts().constraints().min(), 0);
+        assert_eq!(custom.conn_ttl(), Some(Duration::from_secs(180)));
+    }
+
+    #[test]
+    fn stale_connection_retry_retries_once_on_io_or_closed_socket_and_never_on_server_error() {
+        assert!(is_stale_connection_error(&mysql_async::Error::Io(
+            mysql_async::IoError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed",
+            ))
+        )));
+        assert!(is_stale_connection_error(&mysql_async::Error::Driver(
+            mysql_async::DriverError::ConnectionClosed
+        )));
+        assert!(!is_stale_connection_error(&mysql_async::Error::Server(
+            mysql_async::ServerError {
+                code: 1064,
+                message: "syntax error".into(),
+                state: "42000".into(),
+            }
+        )));
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+        // 1. Stale socket on attempt 1 succeeds on retry attempt 2.
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|is_retry| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        assert!(!is_retry);
+                        Err(QueryAttemptError::Exec(mysql_async::Error::Driver(
+                            mysql_async::DriverError::ConnectionClosed,
+                        )))
+                    } else {
+                        assert!(is_retry);
+                        Ok(vec![vec![DbValue::Int(42)]])
+                    }
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res, Ok(vec![vec![DbValue::Int(42)]]));
+
+        // 2. Server SQL error does NOT retry.
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(QueryAttemptError::Exec(mysql_async::Error::Server(
+                        mysql_async::ServerError {
+                            code: 1146,
+                            message: "table missing".into(),
+                            state: "42S02".into(),
+                        },
+                    )))
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(res.unwrap_err().contains("server error"));
+
+        // 3. Two consecutive stale-socket Io errors stop after one retry and surface error.
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(QueryAttemptError::Exec(mysql_async::Error::Io(
+                        mysql_async::IoError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "broken pipe",
+                        )),
+                    )))
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res, Err("statement failed".to_string()));
     }
 
     /// Run against a disposable loopback database with the permission procedures installed.

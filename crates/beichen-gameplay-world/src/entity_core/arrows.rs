@@ -290,7 +290,7 @@ pub fn tick_arrow(
     if hit_entity {
         return;
     }
-    if let Some(cart) = arrow_minecart_hit(server, eid) {
+    if let Some(cart) = arrow_minecart_hit(server, eid, pre_pos) {
         notify_projectile_impact(server, eid, Some(cart), None);
         let on_fire = server
             .entity_of(eid)
@@ -552,6 +552,17 @@ pub(super) fn arrow_entity_hits(
             EntData::Crystal(_) if !excluded(e.eid) => {
                 (beichen_state::entity_util::store_box(e), e.feet_pos())
             }
+            // `ShulkerBullet.isPickable` is true: arrows and tridents destroy the bullet.
+            EntData::ShulkerBullet { .. } if !excluded(e.eid) => {
+                (beichen_state::entity_util::store_box(e), e.feet_pos())
+            }
+            // Pickable vehicles (TNT minecarts, minecarts, boats): swept on `[from, block_loc]`
+            // before `arrow_hit_block` embeds the arrow into the rail or support block beneath.
+            EntData::MinecartTnt { .. } | EntData::Minecart(_) | EntData::Boat(_)
+                if !excluded(e.eid) =>
+            {
+                (beichen_state::entity_util::store_box(e), e.feet_pos())
+            }
             // The dragon is hit through its `EnderDragonPart` boxes (`EnderDragon.getSubEntities`),
             // never the root box: clip every part and keep the nearest hit.
             EntData::Dragon(d) if !d.dead && !excluded(e.eid) => {
@@ -785,18 +796,22 @@ pub(super) fn push_stuck_meta(server: &mut beichen_state::ServerState, eid: i32,
 }
 
 
-pub(super) fn arrow_minecart_hit(server: &beichen_state::ServerState, eid: i32) -> Option<i32> {
+pub(super) fn arrow_minecart_hit(
+    server: &beichen_state::ServerState,
+    eid: i32,
+    pre_pos: Vec3,
+) -> Option<i32> {
     let level = server.entity_level(eid);
     let entities = &server.level(level).entities;
     let tnt_carts = entities.tnt_minecart_eids();
     if tnt_carts.is_empty() {
         return None;
     }
-    let (pos, vel, tick_count) = {
+    let (pos, tick_count) = {
         let e = server.entity_of(eid)?;
-        (e.pos, e.vel, e.tick_count())
+        (e.pos, e.tick_count())
     };
-    let prev = Vec3::new(pos.x - vel.x, pos.y - vel.y, pos.z - vel.z);
+    let prev = pre_pos;
     let margin = mc_physics::spawn_margin(tick_count) as f64;
     let mut best: Option<(i32, f64)> = None;
     for &cart_eid in tnt_carts {
@@ -1040,7 +1055,28 @@ pub(super) fn arrow_hit_entity(
     if let Some(o) = owner {
         server.set_last_hurt_mob( o, victim);
     }
-    let hit = hurt_projectile_victim(server, victim, &source, damage as f32, owner);
+    let hit = if matches!(
+        server.entity_of(victim).map(|e| e.kind),
+        Some(EntityKind::TntMinecart)
+    ) {
+        let on_fire = server
+            .entity_of(eid)
+            .map(|e| e.remaining_fire_ticks > 0)
+            .unwrap_or(false);
+        let speed_sqr = hit_vel.x * hit_vel.x + hit_vel.y * hit_vel.y + hit_vel.z * hit_vel.z;
+        if on_fire {
+            // Flaming arrow hitting a TNT minecart triggers immediate detonation.
+            hurt_minecart_tnt(server, victim, &source, Some(speed_sqr), owner);
+            true
+        } else {
+            let creative = owner
+                .and_then(|o| server.players().players.get(&o))
+                .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+            crate::vehicle::minecart::hurt_minecart(server, victim, damage as f32, creative, owner)
+        }
+    } else {
+        hurt_projectile_victim(server, victim, &source, damage as f32, owner)
+    };
     if hit {
         // `if (entity instanceof LivingEntity mob) { if (!this.level().isClientSide() && this.getPierceLevel() <= 0)
         // mob.setArrowCount(mob.getArrowCount() + 1); … }` (`AbstractArrow`): a landed non-piercing hit
@@ -1427,6 +1463,34 @@ pub fn hurt_projectile_victim(
         server.hurt_dragon(victim, part, source, damage, owner)
     } else if matches!(kind, Some(EntityKind::EndCrystal)) {
         server.hurt_crystal( victim, source, damage, owner)
+    } else if matches!(kind, Some(EntityKind::ShulkerBullet)) {
+        beichen_combat::combat::hurt_shulker_bullet(server, victim, source, owner)
+    } else if matches!(kind, Some(EntityKind::TntMinecart)) {
+        if source.is("is_fire") || source.is("is_explosion") {
+            hurt_minecart_tnt(server, victim, source, None, owner);
+            true
+        } else {
+            let creative = owner
+                .and_then(|o| server.players().players.get(&o))
+                .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+            crate::vehicle::minecart::hurt_minecart(server, victim, damage, creative, owner)
+        }
+    } else if server
+        .entity_of(victim)
+        .is_some_and(|e| matches!(e.data, EntData::Minecart(_)))
+    {
+        let creative = owner
+            .and_then(|o| server.players().players.get(&o))
+            .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+        crate::vehicle::minecart::hurt_minecart(server, victim, damage, creative, owner)
+    } else if server
+        .entity_of(victim)
+        .is_some_and(|e| matches!(e.data, EntData::Boat(_)))
+    {
+        let creative = owner
+            .and_then(|o| server.players().players.get(&o))
+            .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+        crate::vehicle::boat::hurt_boat(server, victim, damage, creative)
     } else if victim_is_mob {
         server.hurt_mob( victim, source, damage, owner)
     } else if matches!(kind, Some(EntityKind::ArmorStand)) {

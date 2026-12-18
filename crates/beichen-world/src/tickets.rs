@@ -229,6 +229,96 @@ impl TimedTickets {
     }
 }
 
+/// Timed player-quit chunk unload delay tickets (`paper-world/chunks/delay-chunk-unloads-by`).
+///
+/// Each entry pins a departing player's chunk centre at the player's simulation
+/// ticket level (`player_ticket_level(sim_distance)`) for `delay_ticks` ticks,
+/// keeping those chunks entity-ticking so hostile mobs run `checkDespawn` after
+/// disconnect without per-tick O(players²) scans.
+#[derive(Default)]
+pub struct UnloadDelayTickets {
+    /// Ticket chunk centre -> `(ticks_left, base_level)`.
+    ticks: FxHashMap<ChunkPos, (i32, i32)>,
+}
+
+impl UnloadDelayTickets {
+    /// Place or refresh a quit-grace ticket at `cp` with simulation `base_level`
+    /// and `timeout` ticks. Returns `true` when the ticket map gained a new chunk
+    /// or lowered an existing chunk's level.
+    pub fn place(&mut self, cp: ChunkPos, base_level: i32, timeout: i32) -> bool {
+        if timeout <= 0 {
+            return false;
+        }
+        match self.ticks.entry(cp) {
+            Entry::Occupied(mut e) => {
+                let (left, lvl) = e.get_mut();
+                let lowered = base_level < *lvl;
+                if lowered {
+                    *lvl = base_level;
+                }
+                if timeout > *left {
+                    *left = timeout;
+                }
+                lowered
+            }
+            Entry::Vacant(v) => {
+                v.insert((timeout, base_level));
+                true
+            }
+        }
+    }
+
+    /// Decrement every active quit-grace ticket by one tick and drop expired ones.
+    pub fn purge(&mut self) {
+        self.ticks.retain(|_, (left, _)| {
+            *left -= 1;
+            *left >= 0
+        });
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ticks.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ticks.len()
+    }
+
+    #[inline]
+    pub fn entries(&self) -> impl Iterator<Item = (ChunkPos, i32)> + '_ {
+        self.ticks.iter().map(|(&cp, &(_, level))| (cp, level))
+    }
+
+    #[inline]
+    pub fn ticks_left(&self, cp: ChunkPos) -> Option<i32> {
+        self.ticks.get(&cp).map(|&(left, _)| left)
+    }
+
+    /// Whether `pos` lies inside any active quit-grace ticket's loaded (`FULL`) radius.
+    pub fn covers(&self, pos: ChunkPos) -> bool {
+        if self.ticks.is_empty() {
+            return false;
+        }
+        self.ticks.iter().any(|(c, &(_, level))| {
+            let r = FULL_CHUNK_LEVEL - level;
+            r >= 0 && (pos.x - c.x).abs().max((pos.z - c.z).abs()) <= r
+        })
+    }
+
+    /// Whether `pos` lies inside any active quit-grace ticket's `ENTITY_TICKING` radius.
+    pub fn covers_entity_ticking(&self, pos: ChunkPos) -> bool {
+        if self.ticks.is_empty() {
+            return false;
+        }
+        self.ticks.iter().any(|(c, &(_, level))| {
+            let r = ENTITY_TICKING_LEVEL - level;
+            r >= 0 && (pos.x - c.x).abs().max((pos.z - c.z).abs()) <= r
+        })
+    }
+}
+
 /// `DistanceManager.getPlayerTicketLevel` (`DistanceManager`):
 /// `max(0, ENTITY_TICKING − simulationDistance)`.
 #[inline]
@@ -261,6 +351,8 @@ pub struct TicketSources<'a> {
     pub portal: &'a TimedTickets,
     /// `TicketType.ENDER_PEARL` — level 31 (`World::ender_pearl_tickets`).
     pub ender_pearl: &'a TimedTickets,
+    /// Paper `delay-chunk-unloads-by` quit-grace tickets (`World::unload_delay_tickets`).
+    pub unload_delay: &'a UnloadDelayTickets,
 }
 
 static NEXT_TICKET_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -485,7 +577,8 @@ impl TicketLevels {
             && src.plugin.is_empty()
             && src.dragon.is_empty()
             && src.portal.is_empty()
-            && src.ender_pearl.is_empty();
+            && src.ender_pearl.is_empty()
+            && src.unload_delay.is_empty();
         if !(self.built
             && self.last_players_only
             && players_only
@@ -657,6 +750,9 @@ impl TicketLevels {
         for cp in src.ender_pearl.chunks() {
             self.stamp(cp, pearl_level);
         }
+        for (cp, level) in src.unload_delay.entries() {
+            self.stamp(cp, level);
+        }
         self.entity_ticking.clear();
         self.block_ticking.clear();
         for (&cp, &level) in &self.levels {
@@ -720,7 +816,18 @@ fn fingerprint(src: &TicketSources<'_>, players: &[ChunkPos], simulation_distanc
     h = mix(h, src.dragon_center.map_or(0, chunk_hash));
     h = mix(h, timed_hash(src.portal));
     h = mix(h, timed_hash(src.ender_pearl));
+    h = mix(h, unload_delay_hash(src.unload_delay));
     h
+}
+
+fn unload_delay_hash(t: &UnloadDelayTickets) -> u64 {
+    let mut acc = 0u64;
+    let mut n = 0u64;
+    for (&cp, &(_, level)) in &t.ticks {
+        acc = acc.wrapping_add(mix(chunk_hash(cp), u64::from(level as u32)));
+        n += 1;
+    }
+    mix(acc, n)
 }
 
 /// Order-independent hash of a timed ticket map's *chunk set*. The
@@ -769,6 +876,7 @@ mod tests {
     fn levels_for(players: &[ChunkPos], sim: i32) -> TicketLevels {
         let (f, p, d) = empty_sets();
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -776,6 +884,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, players.iter().copied(), sim);
@@ -826,6 +935,7 @@ mod tests {
         let mut f = f;
         f.insert(ChunkPos::new(40, 40));
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -833,6 +943,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, std::iter::empty(), 10);
@@ -852,6 +963,7 @@ mod tests {
         let mut p = p;
         p.insert(ChunkPos::new(-3, 5));
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -859,6 +971,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, std::iter::empty(), 2);
@@ -877,6 +990,7 @@ mod tests {
             }
         }
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -884,6 +998,7 @@ mod tests {
             dragon_center: Some(ChunkPos::new(0, 0)),
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, std::iter::empty(), 10);
@@ -900,6 +1015,7 @@ mod tests {
     fn refresh_is_fingerprint_guarded() {
         let (f, p, d) = empty_sets();
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -907,6 +1023,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, [ChunkPos::new(0, 0)].into_iter(), 2);
@@ -926,6 +1043,7 @@ mod tests {
         let mut t = TicketLevels::default();
         {
             let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -933,6 +1051,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
             t.refresh(&src, std::iter::empty(), 2);
         }
@@ -940,6 +1059,7 @@ mod tests {
         f.insert(ChunkPos::new(9, 9));
         {
             let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -947,6 +1067,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
             t.refresh(&src, std::iter::empty(), 2);
         }
@@ -954,6 +1075,7 @@ mod tests {
         f.clear();
         {
             let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -961,6 +1083,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
             t.refresh(&src, std::iter::empty(), 2);
         }
@@ -977,6 +1100,7 @@ mod tests {
         assert_eq!(portal.level(), 30, "FULL(33) − radius(3)");
         assert_eq!(portal.radius(), 3);
         portal.place(ChunkPos::new(100, 100));
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -984,6 +1108,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, std::iter::empty(), 10);
@@ -1006,6 +1131,7 @@ mod tests {
         assert_eq!(pearl.level(), 31, "FULL(33) − radius(2)");
         assert_eq!(pearl.radius(), 2);
         pearl.place(ChunkPos::new(-7, 12));
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -1013,6 +1139,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         let mut t = TicketLevels::default();
         t.refresh(&src, std::iter::empty(), 10);
@@ -1087,6 +1214,7 @@ mod tests {
         let mut portal = TimedTickets::portal();
         let pearl = TimedTickets::ender_pearl();
         portal.place(cp);
+        let unload_delay = UnloadDelayTickets::default();
         let mut t = TicketLevels::default();
         {
             let src = TicketSources {
@@ -1096,6 +1224,7 @@ mod tests {
                 dragon_center: None,
                 portal: &portal,
                 ender_pearl: &pearl,
+                unload_delay: &unload_delay,
             };
             t.refresh(&src, std::iter::empty(), 2);
         }
@@ -1112,6 +1241,7 @@ mod tests {
                 dragon_center: None,
                 portal: &portal,
                 ender_pearl: &pearl,
+                unload_delay: &unload_delay,
             };
             t.refresh(&src, std::iter::empty(), 2);
         }
@@ -1150,6 +1280,7 @@ mod tests {
         // Move player to (10, 10): cached miss at (10, 10) must become 29 and old (2, 2) must become 33.
         let (f, p, d) = empty_sets();
         let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let unload_delay = UnloadDelayTickets::default();
         let src = TicketSources {
             forced: &f,
             plugin: &p,
@@ -1157,6 +1288,7 @@ mod tests {
             dragon_center: None,
             portal: &portal,
             ender_pearl: &pearl,
+            unload_delay: &unload_delay,
         };
         t.refresh(&src, [ChunkPos::new(10, 10), ChunkPos::new(10, 10)].into_iter(), 2);
         assert_eq!(t.level(ChunkPos::new(10, 10)), 29);
@@ -1182,5 +1314,48 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn unload_delay_ticket_keeps_entity_ticking_until_expiry() {
+        let (f, p, d) = empty_sets();
+        let (portal, pearl) = (TimedTickets::portal(), TimedTickets::ender_pearl());
+        let mut unload_delay = UnloadDelayTickets::default();
+        let center = ChunkPos::new(12, -8);
+        let sim = 4;
+        assert!(unload_delay.place(center, player_ticket_level(sim), 3));
+        assert!(unload_delay.covers_entity_ticking(ChunkPos::new(16, -4)));
+        assert!(!unload_delay.covers_entity_ticking(ChunkPos::new(17, -8)));
+
+        let mut t = TicketLevels::default();
+        for _ in 0..3 {
+            unload_delay.purge();
+            let src = TicketSources {
+                forced: &f,
+                plugin: &p,
+                dragon: &d,
+                dragon_center: None,
+                portal: &portal,
+                ender_pearl: &pearl,
+                unload_delay: &unload_delay,
+            };
+            t.refresh(&src, std::iter::empty(), sim);
+            assert!(t.is_entity_ticking(center), "must stay entity-ticking during grace");
+            assert!(t.is_entity_ticking(ChunkPos::new(16, -4)));
+        }
+        // 4th purge drops the ticket (ticks_left: 0 -> -1).
+        unload_delay.purge();
+        assert!(unload_delay.is_empty());
+        let src = TicketSources {
+            forced: &f,
+            plugin: &p,
+            dragon: &d,
+            dragon_center: None,
+            portal: &portal,
+            ender_pearl: &pearl,
+            unload_delay: &unload_delay,
+        };
+        t.refresh(&src, std::iter::empty(), sim);
+        assert!(!t.is_entity_ticking(center), "must drop entity-ticking after expiry");
     }
 }

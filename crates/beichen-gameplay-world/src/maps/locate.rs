@@ -25,10 +25,48 @@
 //! test and returns the ones it took in [`MapLocate::references`]; the caller records each on
 //! its chunk (`StructureManager.addReference`), so a restart still sees them.
 
-use beichen_world::chunkgen::ChunkGenerator;
+use beichen_world::chunkgen::{ChunkGenerator, LocatorHandle};
 use mc_data::math::{BlockPos, ChunkPos};
 use mc_worldgen::structure::assets::structure_tag;
 use mc_worldgen::structure::placement::StructurePlacement;
+use mc_worldgen::structure::set::StructureState;
+use std::sync::Arc;
+
+/// Common read interface shared by `&ChunkGenerator` (tick-thread callers) and
+/// `&LocatorHandle` (off-thread explorer-map workers).
+trait StructureSource {
+    fn world_seed(&self) -> i64;
+    fn structure_state(&self) -> Option<Arc<StructureState>>;
+    fn structure_start_present(&self, chunk: ChunkPos, set_index: usize, structure: &str) -> bool;
+}
+
+impl StructureSource for ChunkGenerator {
+    fn world_seed(&self) -> i64 {
+        self.cache.seed
+    }
+
+    fn structure_state(&self) -> Option<Arc<StructureState>> {
+        ChunkGenerator::structure_state(self)
+    }
+
+    fn structure_start_present(&self, chunk: ChunkPos, set_index: usize, structure: &str) -> bool {
+        ChunkGenerator::structure_start_present(self, chunk, set_index, structure)
+    }
+}
+
+impl StructureSource for LocatorHandle {
+    fn world_seed(&self) -> i64 {
+        LocatorHandle::seed(self)
+    }
+
+    fn structure_state(&self) -> Option<Arc<StructureState>> {
+        LocatorHandle::structure_state(self)
+    }
+
+    fn structure_start_present(&self, chunk: ChunkPos, set_index: usize, structure: &str) -> bool {
+        LocatorHandle::structure_start_present(self, chunk, set_index, structure)
+    }
+}
 
 /// `Vec3i.distSqr` (`Vec3i`) over block positions: exact integer differences, squared
 /// in double precision as Java does.
@@ -68,10 +106,48 @@ pub fn find_nearest_map_structure(
     find_nearest_structures(generator, referenced, from, structure_tag(tag), max_search_radius, create_reference)
 }
 
+/// Off-thread counterpart of [`find_nearest_map_structure`] operating on a cloned
+/// [`LocatorHandle`] so structure searches never stall the tick thread.
+pub fn find_nearest_map_structure_with_locator(
+    locator: &LocatorHandle,
+    referenced: &dyn Fn(ChunkPos, &str) -> bool,
+    from: BlockPos,
+    tag: &str,
+    max_search_radius: i32,
+    create_reference: bool,
+) -> Option<MapLocate> {
+    find_nearest_structures_inner(
+        locator,
+        referenced,
+        from,
+        structure_tag(tag),
+        max_search_radius,
+        create_reference,
+    )
+}
+
 /// [`find_nearest_map_structure`] for an already resolved `HolderSet` of structure ids: the one
 /// structure `/locate structure <id>` names, or a tag's members (`LocateCommand.getHolders`).
 pub fn find_nearest_structures(
     generator: &ChunkGenerator,
+    referenced: &dyn Fn(ChunkPos, &str) -> bool,
+    from: BlockPos,
+    wanted: Vec<String>,
+    max_search_radius: i32,
+    create_reference: bool,
+) -> Option<MapLocate> {
+    find_nearest_structures_inner(
+        generator,
+        referenced,
+        from,
+        wanted,
+        max_search_radius,
+        create_reference,
+    )
+}
+
+fn find_nearest_structures_inner<S: StructureSource>(
+    generator: &S,
     referenced: &dyn Fn(ChunkPos, &str) -> bool,
     from: BlockPos,
     wanted: Vec<String>,
@@ -149,15 +225,15 @@ pub fn find_nearest_structures(
 }
 
 /// One search: the references it takes.
-struct Probe<'a> {
-    generator: &'a ChunkGenerator,
+struct Probe<'a, S: StructureSource> {
+    generator: &'a S,
     referenced: &'a dyn Fn(ChunkPos, &str) -> bool,
     /// The references this search took, `(structure id, start chunk)`.
     added: Vec<(String, ChunkPos)>,
     create_reference: bool,
 }
 
-impl Probe<'_> {
+impl<S: StructureSource> Probe<'_, S> {
     /// The search result with the references it took (`ChunkGenerator.findNearestMapStructure`'s
     /// `nearest` pair; the references are the `tryAddReference` successes).
     fn finish(self, nearest: Option<(BlockPos, String)>) -> Option<MapLocate> {
@@ -226,7 +302,7 @@ impl Probe<'_> {
         radius: i32,
     ) -> Option<(BlockPos, String)> {
         let StructurePlacement::RandomSpread(p) = placement else { return None };
-        let seed = self.generator.cache.seed;
+        let seed = self.generator.world_seed();
         let spacing = p.spacing;
         for x in -radius..=radius {
             let x_edge = x == -radius || x == radius;

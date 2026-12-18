@@ -34,7 +34,7 @@ use mc_random::RandomSource;
 
 use crate::advancements;
 use crate::brushable::VanillaRng;
-use crate::maps::explorer::TraderExplorer;
+use crate::maps::explorer::AsyncLootExplorer;
 use beichen_state::level::LevelId;
 use beichen_player::conn::ConnExt;
 use beichen_state::misc_state::SoundSource;
@@ -503,13 +503,13 @@ fn fill_pending_for(
             Some(stream) => PendingRng::Stream(stream.rng()),
             None => PendingRng::Seeded(VanillaRng(&mut seeded)),
         };
-        // `ExplorationMapFunction.run` needs the level (`findNearestMapStructure`
-        // + `MapItem.create`): the `ORIGIN` is the container, not a trader.
-        let explorer = RefCell::new(TraderExplorer {
+        // `ExplorationMapFunction.run` offloads structure location + 128×128 biome
+        // preview onto the background explorer-map worker pool so opening a loot
+        // chest never stalls the tick thread; the MapId is allocated immediately.
+        let explorer = RefCell::new(AsyncLootExplorer {
             server,
             level,
             origin,
-            source: crate::maps::explorer::ExplorerMapSource::LootTable,
         });
         let make = |spec: &ExplorationMap, item| explorer.borrow_mut().explorer_map(spec, item);
         let ctx = LootContext {

@@ -76,11 +76,12 @@ pub enum EntitySpawnRequest {
     GhastlingHatch { pos: BlockPos, yaw: f32 },
 }
 
-/// Queue a falling-block spawn (block code side; drained in tick) — the
-/// host's falling-block damage default (`hurt_entities = true`,
-/// `fallDamagePerDistance = 2.0`, `damageMax = 40`).
+/// Queue a falling-block spawn (block code side; drained in tick) — anvils
+/// carry crush damage (`hurt_entities = true`, `(2.0, 40)`), while sand,
+/// gravel, concrete powder, dragon eggs, and suspicious blocks deal no damage.
 pub fn request_falling_block(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) {
-    request_falling_block_params(server, pos, state, true, (2.0, 40), false);
+    let (hurt_entities, damage) = crate::blocks::falling::falling_damage_for(state.block());
+    request_falling_block_params(server, pos, state, hurt_entities, damage, false);
 }
 
 /// [`request_falling_block`] with explicit `hurtsEntities`/

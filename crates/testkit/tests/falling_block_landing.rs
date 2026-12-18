@@ -89,3 +89,111 @@ fn a_falling_block_cannot_replace_a_waterlogged_slab_it_lands_on() {
         .any(|e| matches!(&e.data, EntData::Item { stack, .. } if stack.item.name() == "minecraft:sand"));
     assert!(dropped, "the refused falling block did not pop as a sand item");
 }
+
+/// C1 regression: falling sand, red sand, gravel, concrete powder, dragon egg,
+/// and suspicious sand/gravel must NOT deal anvil crush damage when falling onto
+/// a survival player, whereas anvils (`anvil`, `chipped_anvil`, `damaged_anvil`)
+/// MUST deal crush damage.
+#[test]
+fn non_anvil_falling_blocks_deal_zero_crush_damage_while_anvils_hurt() {
+    let (mut srv, mut c) = boot();
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 4);
+
+    for block in [
+        "minecraft:sand",
+        "minecraft:red_sand",
+        "minecraft:gravel",
+        "minecraft:white_concrete_powder",
+        "minecraft:dragon_egg",
+        "minecraft:suspicious_sand",
+        "minecraft:suspicious_gravel",
+    ] {
+        // Place player at (2.5, 201, 0.5) and clear landing cell before each drop.
+        srv.cmd("setblock 2 201 0 minecraft:air");
+        srv.cmd("setblock 2 202 0 minecraft:air");
+        srv.tp(N, 2.5, 201.0, 0.5);
+        srv.player_mut(N).health = 20.0;
+        srv.player_mut(N).damage_cooldown_time = 0;
+        c.sync(&mut srv, 2);
+
+        // Drop from 10 blocks above — would deal 18 HP if misclassified as anvil!
+        srv.cmd(&format!("setblock 2 211 0 {block}"));
+        srv.tick_until("block starts falling", 20, |s| {
+            s.overworld()
+                .entities
+                .iter()
+                .any(|e| matches!(e.data, EntData::FallingBlock { .. }))
+        });
+        // Verify the spawned FallingBlockEntity itself has hurt_entities == false.
+        let hurt_flag = srv
+            .server
+            .overworld()
+            .entities
+            .iter()
+            .find_map(|e| match e.data {
+                EntData::FallingBlock { hurt_entities, .. } => Some(hurt_entities),
+                _ => None,
+            })
+            .expect("falling block entity");
+        assert!(!hurt_flag, "{block} must spawn with hurt_entities=false");
+
+        srv.tick_until("falling block finishes", 120, |s| {
+            s.overworld()
+                .entities
+                .iter()
+                .all(|e| !matches!(e.data, EntData::FallingBlock { .. }))
+        });
+        assert_eq!(
+            srv.health(N),
+            20.0,
+            "falling {block} must deal 0 crush damage, got health {}",
+            srv.health(N)
+        );
+    }
+
+    // Anvil variants MUST still spawn with hurt_entities=true and deal crush damage.
+    for anvil in [
+        "minecraft:anvil",
+        "minecraft:chipped_anvil",
+        "minecraft:damaged_anvil",
+    ] {
+        srv.cmd("setblock 2 201 0 minecraft:air");
+        srv.cmd("setblock 2 202 0 minecraft:air");
+        srv.tp(N, 2.5, 201.0, 0.5);
+        srv.player_mut(N).health = 20.0;
+        srv.player_mut(N).damage_cooldown_time = 0;
+        c.sync(&mut srv, 2);
+
+        srv.cmd(&format!("setblock 2 211 0 {anvil}"));
+        srv.tick_until("anvil starts falling", 20, |s| {
+            s.overworld()
+                .entities
+                .iter()
+                .any(|e| matches!(e.data, EntData::FallingBlock { .. }))
+        });
+        let hurt_flag = srv
+            .server
+            .overworld()
+            .entities
+            .iter()
+            .find_map(|e| match e.data {
+                EntData::FallingBlock { hurt_entities, .. } => Some(hurt_entities),
+                _ => None,
+            })
+            .expect("falling anvil entity");
+        assert!(hurt_flag, "{anvil} must spawn with hurt_entities=true");
+
+        srv.tick_until("anvil lands", 120, |s| {
+            s.overworld()
+                .entities
+                .iter()
+                .all(|e| !matches!(e.data, EntData::FallingBlock { .. }))
+        });
+        assert!(
+            srv.health(N) < 20.0,
+            "falling {anvil} must deal crush damage, got health {}",
+            srv.health(N)
+        );
+    }
+}

@@ -683,6 +683,8 @@ pub struct World {
     /// flies over terrain nobody is otherwise loading, and keeps the level
     /// active.
     ender_pearl_tickets: crate::tickets::TimedTickets,
+    /// Paper `delay-chunk-unloads-by` quit-grace simulation tickets.
+    unload_delay_tickets: crate::tickets::UnloadDelayTickets,
     /// Resident chunks that carry post-processing marks and have not been
     /// promoted yet (`LevelChunk.postProcessGeneration` has not run).
     post_process_pending: std::collections::BTreeSet<ChunkPos>,
@@ -1520,6 +1522,7 @@ impl World {
             dragon_center: None,
             portal_tickets: crate::tickets::TimedTickets::portal(),
             ender_pearl_tickets: crate::tickets::TimedTickets::ender_pearl(),
+            unload_delay_tickets: crate::tickets::UnloadDelayTickets::default(),
             halo: FxHashSet::default(),
             cold_chunks: crate::cold_chunk::ColdChunkStore::new(),
             pregen_probes: FxHashSet::default(),
@@ -1703,6 +1706,7 @@ impl World {
             dragon_center: None,
             portal_tickets: crate::tickets::TimedTickets::portal(),
             ender_pearl_tickets: crate::tickets::TimedTickets::ender_pearl(),
+            unload_delay_tickets: crate::tickets::UnloadDelayTickets::default(),
             halo: FxHashSet::default(),
             cold_chunks: crate::cold_chunk::ColdChunkStore::new(),
             pregen_probes: FxHashSet::default(),
@@ -1945,6 +1949,23 @@ impl World {
         }
     }
 
+    /// Place a Paper `delay-chunk-unloads-by` quit-grace ticket at a departing
+    /// player's chunk centre so their simulation radius stays `ENTITY_TICKING`
+    /// (and chunks remain resident) for `timeout_ticks` ticks after disconnect.
+    /// Does not trigger new chunk loads for already-unloaded chunks.
+    pub fn place_unload_delay_ticket(
+        &mut self,
+        center: ChunkPos,
+        simulation_distance: i32,
+        timeout_ticks: i32,
+    ) {
+        if timeout_ticks <= 0 {
+            return;
+        }
+        let level = crate::tickets::player_ticket_level(simulation_distance);
+        self.unload_delay_tickets.place(center, level, timeout_ticks);
+    }
+
     /// `TicketStorage.purgeStaleTickets`, run inside
     /// `ServerChunkCache.tick`'s `purge` section (`ServerChunkCache`):
     /// every live timed ticket loses one tick and expires at `ticksLeft < 0`
@@ -1952,6 +1973,7 @@ impl World {
     pub fn purge_stale_tickets(&mut self) {
         self.portal_tickets.purge();
         self.ender_pearl_tickets.purge();
+        self.unload_delay_tickets.purge();
     }
 
     /// The live `PORTAL` tickets (`TicketType.PORTAL`).
@@ -1966,13 +1988,21 @@ impl World {
         &self.ender_pearl_tickets
     }
 
+    /// The live Paper `delay-chunk-unloads-by` quit-grace tickets.
+    #[inline]
+    pub fn unload_delay_tickets(&self) -> &crate::tickets::UnloadDelayTickets {
+        &self.unload_delay_tickets
+    }
+
     /// `ChunkMap.getDistanceManager().inBlockTickingRange` for a chunk a
     /// ticket loads but no player is near: `PORTAL` and `ENDER_PEARL` cover
     /// `FULL − level` chunks around their ticket chunk
     /// (`TicketStorage.addTicketWithRadius`). Used by the unload
     /// sweep so a ticket's chunks stay resident for the ticket's lifetime.
     fn timed_tickets_cover(&self, pos: ChunkPos) -> bool {
-        self.portal_tickets.covers(pos) || self.ender_pearl_tickets.covers(pos)
+        self.portal_tickets.covers(pos)
+            || self.ender_pearl_tickets.covers(pos)
+            || self.unload_delay_tickets.covers(pos)
     }
 
     /// The level's simulation ticket snapshot — which chunks are
@@ -2039,6 +2069,7 @@ impl World {
             dragon_center: self.dragon_center,
             portal: &self.portal_tickets,
             ender_pearl: &self.ender_pearl_tickets,
+            unload_delay: &self.unload_delay_tickets,
         };
         self.tickets
             .refresh(&src, self.cold_guard_players.iter().copied(), simulation_distance);
@@ -2658,6 +2689,19 @@ impl World {
                 0
             }
         }
+    }
+
+    /// Snapshot the session's recorded structure references plus the world's region
+    /// store coordinates (`dir`, `range`) so a background explorer-map worker can check
+    /// `structure_referenced` off the tick thread without blocking gameplay.
+    pub fn structure_ref_snapshot(
+        &self,
+    ) -> (
+        FxHashMap<ChunkPos, Vec<String>>,
+        std::path::PathBuf,
+        mc_world::chunk::HeightRange,
+    ) {
+        (self.recorded_structure_refs.clone(), self.dir.clone(), self.range)
     }
 
     /// `StructureManager.addReference` (`StructureManager`): one more map was handed
@@ -6301,6 +6345,7 @@ impl World {
         let has_dragon = !self.dragon_ticket.is_empty();
         let has_portal = !self.portal_tickets.is_empty();
         let has_pearl = !self.ender_pearl_tickets.is_empty();
+        let has_unload_delay = !self.unload_delay_tickets.is_empty();
         let mut max_unpinned_age = 0u32;
         // Dense slot walk: zero Vec<Option<&mut LoadedChunk>> allocation and sequential
         // memory prefetching (order-independent max-age reduction).
@@ -6311,7 +6356,8 @@ impl World {
                 || (has_dragon && self.dragon_ticket.contains(pos))
                 || self.tickets.holds(*pos)
                 || (has_portal && self.portal_tickets.covers(*pos))
-                || (has_pearl && self.ender_pearl_tickets.covers(*pos));
+                || (has_pearl && self.ender_pearl_tickets.covers(*pos))
+                || (has_unload_delay && self.unload_delay_tickets.covers(*pos));
             if !pinned {
                 lc.unviewed_ticks = lc.unviewed_ticks.saturating_add(delta).min(201);
                 if lc.unviewed_ticks > max_unpinned_age {
@@ -6327,7 +6373,8 @@ impl World {
                     || (has_dragon && self.dragon_ticket.contains(pos))
                     || self.tickets.holds(*pos)
                     || (has_portal && self.portal_tickets.covers(*pos))
-                    || (has_pearl && self.ender_pearl_tickets.covers(*pos));
+                    || (has_pearl && self.ender_pearl_tickets.covers(*pos))
+                    || (has_unload_delay && self.unload_delay_tickets.covers(*pos));
                 if !pinned {
                     cold.unviewed_ticks = cold.unviewed_ticks.saturating_add(delta).min(201);
                     if cold.unviewed_ticks > max_unpinned_age {
@@ -6469,6 +6516,11 @@ impl World {
                 self.ender_pearl_tickets
                     .chunks()
                     .map(|c| (c, crate::tickets::ENDER_PEARL_TICKET_RADIUS)),
+            )
+            .chain(
+                self.unload_delay_tickets
+                    .entries()
+                    .map(|(c, lvl)| (c, crate::tickets::FULL_CHUNK_LEVEL - lvl)),
             )
             .collect();
         let age_step = std::mem::take(&mut self.housekeeping_age_accum).saturating_add(1);

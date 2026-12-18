@@ -54,6 +54,7 @@ impl ApiR<'_> {
             .server
             .players().players
             .iter()
+            .filter(|(_, p)| !p.is_bot)
             .map(|(eid, p)| {
                 (
                     *eid,
@@ -123,6 +124,7 @@ impl ApiR<'_> {
             .server
             .players().players
             .iter()
+            .filter(|(_, p)| !p.is_bot)
             .map(|(&eid, p)| (eid, p))
             .collect();
         rows.sort_unstable_by_key(|(eid, _)| *eid);

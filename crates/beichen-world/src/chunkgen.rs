@@ -576,6 +576,53 @@ impl LocatorHandle {
         f(driver)
     }
 
+    /// World seed of the generator cache backing this locator.
+    #[inline]
+    pub fn seed(&self) -> i64 {
+        self.cache.seed
+    }
+
+    /// Whether this locator belongs to a superflat generator (no structures).
+    #[inline]
+    pub fn is_flat(&self) -> bool {
+        self.flat_biome.is_some()
+    }
+
+    /// The shared `StructureState` for this locator's world, initialized on first use.
+    pub fn structure_state(&self) -> Option<Arc<mc_worldgen::structure::set::StructureState>> {
+        if self.flat_biome.is_some() {
+            return None;
+        }
+        self.with(|_| ());
+        self.cache.cached_structure_state()
+    }
+
+    /// Structure start presence check for a background locator task (mirrors
+    /// [`ChunkGenerator::structure_start_present`]).
+    pub fn structure_start_present(
+        &self,
+        pos: ChunkPos,
+        set_index: usize,
+        structure_id: &str,
+    ) -> bool {
+        if self.flat_biome.is_some() {
+            return false;
+        }
+        self.with(|driver| driver.structure_start_present(pos, set_index, structure_id))
+    }
+
+    /// Run `f` once while holding the `BiomeProbe` lock (or passing `flat_biome` for
+    /// superflat worlds), amortizing mutex overhead across batch biome preview sampling.
+    pub fn with_biome_probe_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&mc_worldgen::chunkgen::driver::BiomeProbe>, Option<u16>) -> R,
+    ) -> R {
+        if let Some(flat_biome) = self.flat_biome {
+            return f(None, Some(flat_biome));
+        }
+        self.with_biome_probe(|probe| f(Some(probe), None))
+    }
+
     /// `ServerLevel.getUncachedNoiseBiome` (`ServerLevel`): the quart's biome through the biome
     /// source and climate sampler only. Going through [`Self::with`] would build the whole driver, including
     /// the structure state, on the tick thread; no biome lookup reads that state.

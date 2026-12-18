@@ -14,6 +14,28 @@ pub fn is_free(state: BlockState) -> bool {
         || state.physics().replaceable
 }
 
+/// Whether `block` is an anvil variant that deals crush damage on landing.
+#[inline]
+pub fn is_anvil_block(block: Block) -> bool {
+    matches!(
+        block.name(),
+        "minecraft:anvil" | "minecraft:chipped_anvil" | "minecraft:damaged_anvil"
+    )
+}
+
+/// Vanilla falling-block damage parameters (`hurtsEntities`, `(damagePerDistance, maxDamage)`):
+/// only anvils hurt entities by default (`2.0` per block fallen, max `40`); sand, red sand,
+/// gravel, concrete powder, dragon egg, and suspicious sand/gravel deal no crush damage.
+/// Pointed dripstone sets its own stalactite parameters in `dripstone.rs`.
+#[inline]
+pub fn falling_damage_for(block: Block) -> (bool, (f32, i32)) {
+    if is_anvil_block(block) {
+        (true, (2.0, 40))
+    } else {
+        (false, (0.0, 0))
+    }
+}
+
 /// `FallingBlock.tick` → fall when free below and above min build height:
 /// clear to the fluid-legacy block and push the spawn request (the entity
 /// slice's falling-block tick performs the actual fall).
@@ -25,7 +47,8 @@ pub fn falling_tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockSt
     if !is_free(at(server, below)) {
         return;
     }
-    fall_column_cell(server, pos, state, true, (2.0, 40), false);
+    let (hurt_entities, damage) = falling_damage_for(state.block());
+    fall_column_cell(server, pos, state, hurt_entities, damage, false);
 }
 
 /// `ConcretePowderBlock` tick: `FallingBlock.tick` with the hardening checks
@@ -40,7 +63,7 @@ pub fn concrete_powder_tick(server: &mut impl LevelAccess, pos: BlockPos, state:
     }
     // `ConcretePowderBlock extends FallingBlock`: no `disableDrop()`
     // (that is `BrushableBlock` only), so the powder places on landing.
-    fall_column_cell(server, pos, state, true, (2.0, 40), false);
+    fall_column_cell(server, pos, state, false, (0.0, 0), false);
 }
 
 /// `BrushableBlock.tick` (`BrushableBlock`): `checkReset` on the
@@ -65,7 +88,7 @@ pub fn brushable_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Block
     if !is_free(at(server, below)) || pos.y < server.min_y() {
         return;
     }
-    fall_column_cell(server, pos, state, true, (2.0, 40), true);
+    fall_column_cell(server, pos, state, false, (0.0, 0), true);
 }
 
 /// `FallingBlockEntity.fall(level, pos, state)`
@@ -73,10 +96,9 @@ pub fn brushable_tick(server: &mut impl LevelAccess, pos: BlockPos, state: Block
 /// spawned entity, the cell is cleared to its fluid legacy.
 /// `(hurt_entities, damage)` carries the `hurtsEntities`/
 /// `fallDamagePerDistance`/`damageMax` entity fields
-/// (`setHurtsEntities`): the speleothem vein tip sets
-/// `(true, size)` (`SpeleothemBlock`), its shaft cells the
-/// vanilla default `(false, 2.0)`; plain `FallingBlock.tick` keeps the
-/// host's `(true, 2.0)` falling default.
+/// (`setHurtsEntities`): anvils set `(true, (2.0, 40))`, speleothem vein tips
+/// set `(true, (size, 40))`, and non-damaging gravity blocks (sand, gravel,
+/// concrete powder, dragon egg, suspicious sand/gravel) set `(false, (0.0, 0))`.
 pub fn fall_column_cell(
     server: &mut impl LevelAccess,
     pos: BlockPos,

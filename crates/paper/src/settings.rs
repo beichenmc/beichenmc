@@ -1321,6 +1321,9 @@ pub static WIRED: &[Wired] = &[
     w("paper-world", &["environment", "treasure-maps", "find-already-discovered", "villager-trade"], LeafType::Bool,
       |k| boolean(k.paper_world.treasure_maps_find_already_discovered_villager_trade),
       |k, v| set_bool(v, &mut k.paper_world.treasure_maps_find_already_discovered_villager_trade, "paper_world.treasure_maps.find_already_discovered.villager_trade")),
+    w("paper-world", &["chunks", "delay-chunk-unloads-by"], LeafType::String,
+      |k| string(format_duration_ticks(k.paper_world.delay_chunk_unloads_by_ticks)),
+      |k, v| set_duration_ticks(v, &mut k.paper_world.delay_chunk_unloads_by_ticks, "paper_world.chunks.delay_chunk_unloads_by")),
     w("paper-world", &["chunks", "max-auto-save-chunks-per-tick"], LeafType::Int,
       |k| int(k.paper_world.max_auto_save_chunks_per_tick as i64),
       |k, v| set_i32(v, &mut k.paper_world.max_auto_save_chunks_per_tick, "paper_world.chunks.max_auto_save_chunks_per_tick")),
@@ -1889,6 +1892,49 @@ pub static WIRED: &[Wired] = &[
 // ---------------------------------------------------------------------------
 
 static SCHEMA: OnceLock<Vec<SchemaEntry>> = OnceLock::new();
+
+/// Format a tick count as Paper's `Duration` string (`"10s"`, `"0s"`, or `"<n>t"`).
+fn format_duration_ticks(ticks: i32) -> String {
+    let ticks = ticks.max(0);
+    if ticks % 20 == 0 {
+        format!("{}s", ticks / 20)
+    } else {
+        format!("{ticks}t")
+    }
+}
+
+/// Parse a Paper `Duration` string (`"10s"`, `"0s"`, `"200t"`, `"1m"`, `"1h"`, `"1d"`, or bare seconds)
+/// into non-negative server ticks.
+fn set_duration_ticks(v: &Value, dst: &mut i32, name: &str) -> Result<(), String> {
+    let raw = as_string(v).map_err(|_| format!("{name}: expected duration string (e.g. \"10s\")"))?;
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("{name}: empty duration string"));
+    }
+    let lower = s.to_ascii_lowercase();
+    let (num_str, mult): (&str, i64) = if let Some(n) = lower.strip_suffix('t') {
+        (n, 1)
+    } else if let Some(n) = lower.strip_suffix('s') {
+        (n, 20)
+    } else if let Some(n) = lower.strip_suffix('m') {
+        (n, 20 * 60)
+    } else if let Some(n) = lower.strip_suffix('h') {
+        (n, 20 * 60 * 60)
+    } else if let Some(n) = lower.strip_suffix('d') {
+        (n, 20 * 60 * 60 * 24)
+    } else {
+        (lower.as_str(), 20)
+    };
+    let n: i64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("{name}: invalid duration \"{raw}\""))?;
+    if n < 0 {
+        return Err(format!("{name}: duration must be non-negative (got \"{raw}\")"));
+    }
+    *dst = n.saturating_mul(mult).min(i32::MAX as i64) as i32;
+    Ok(())
+}
 
 fn parse_schema() -> Vec<SchemaEntry> {
     serde_json::from_str(include_str!("../assets/schema.json"))

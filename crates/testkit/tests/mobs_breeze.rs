@@ -497,11 +497,12 @@ fn breeze_fires_its_charge_from_the_firing_point() {
     c.sync(&mut srv, 4);
     srv.cmd(r#"summon minecraft:breeze 8.5 201.0 0.5 {Tags:["t"]}"#);
     c.sync(&mut srv, 2);
-    // Pin the jump's cooldown so the breeze stays put: `LongJump` needs `BREEZE_JUMP_COOLDOWN` absent. Only the shot is measured.
+    // Pin the jump's cooldown and arm `BREEZE_SHOOT` so the breeze stays put and only the shot is measured.
     let breeze = breeze_eid(&srv);
     if let Some(EntData::Mob(m)) = srv.server.overworld_mut().entities.iter_mut().find(|e| e.eid == breeze).map(|e| &mut e.data) {
         if let beichen_player::entity::living::MobVariant::Breeze { jump, .. } = &mut m.variant {
             jump.cooldown = 10_000;
+            jump.shoot = 10_000;
         }
     }
     let mut y = None;
@@ -592,11 +593,12 @@ fn breeze_fires_every_thirty_ticks_with_the_shooting_pose() {
     c.sync(&mut srv, 4);
     srv.cmd(r#"summon minecraft:breeze 8.5 201.0 0.5 {Tags:["t"]}"#);
     let breeze = breeze_eid(&srv);
-    // Keep the jump machine idle so only the `Shoot` cycle runs and the
-    // pose/metadata sequence is clean.
+    // Keep the jump machine idle and arm `BREEZE_SHOOT` so only the `Shoot` cycle runs
+    // and the pose/metadata sequence is clean.
     if let Some(EntData::Mob(m)) = srv.server.overworld_mut().entities.iter_mut().find(|e| e.eid == breeze).map(|e| &mut e.data) {
         if let beichen_player::entity::living::MobVariant::Breeze { jump, .. } = &mut m.variant {
             jump.cooldown = 100_000;
+            jump.shoot = 100_000;
         }
     }
     c.clear_journal();
@@ -678,4 +680,89 @@ fn the_breeze_shot_sound_is_at_volume_1_5() {
         assert!((s.volume - 1.5).abs() < 1e-4, "the shot is at volume 1.5, got {}", s.volume);
         assert_eq!(s.source, 5, "a breeze is a Monster: HOSTILE source (Monster)");
     }
+}
+
+/// C7 regression: a Breeze must NOT act as a nonstop 30-tick turret. Without
+/// `BREEZE_SHOOT` (`jump.shoot > 0`) or while in a non-standing pose (`Inhaling`,
+/// `LongJumping`, `Sliding`), it must not fire — following the vanilla jump/slide
+/// → shoot window → jump/slide rhythm.
+#[test]
+fn breeze_gates_shooting_on_shoot_memory_and_standing_pose() {
+    use beichen_player::entity::living::BreezePose;
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    srv.cmd(r#"summon minecraft:breeze 8.5 201.0 0.5 {Tags:["t"]}"#);
+    c.sync(&mut srv, 2);
+    let breeze = breeze_eid(&srv);
+
+    // 1. While `jump.shoot == 0` and jumping is disabled (`cooldown` pinned),
+    // the breeze must NEVER fire.
+    if let Some(EntData::Mob(m)) = srv
+        .server
+        .overworld_mut()
+        .entities
+        .iter_mut()
+        .find(|e| e.eid == breeze)
+        .map(|e| &mut e.data)
+    {
+        if let beichen_player::entity::living::MobVariant::Breeze { jump, .. } = &mut m.variant {
+            jump.cooldown = 10_000;
+            jump.shoot = 0;
+        }
+    }
+    for _ in 0..60 {
+        srv.tick();
+        assert!(
+            wind_charge_y(&srv).is_none(),
+            "breeze must not shoot when BREEZE_SHOOT memory is 0"
+        );
+    }
+
+    // 2. Release jump cooldown: breeze must LongJump first, NEVER fire mid-jump
+    // or while inhaling, then fire only after landing arms `BREEZE_SHOOT`.
+    if let Some(EntData::Mob(m)) = srv
+        .server
+        .overworld_mut()
+        .entities
+        .iter_mut()
+        .find(|e| e.eid == breeze)
+        .map(|e| &mut e.data)
+    {
+        if let beichen_player::entity::living::MobVariant::Breeze { jump, .. } = &mut m.variant {
+            jump.cooldown = 0;
+        }
+    }
+    let mut saw_jump = false;
+    let mut saw_shot_after_land = false;
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..160 {
+        srv.tick();
+        let j = jump_of(&srv, breeze);
+        if matches!(j.pose, BreezePose::Inhaling | BreezePose::LongJumping) {
+            saw_jump = true;
+        }
+        for e in srv.server.overworld().entities.iter() {
+            if !e.removed
+                && matches!(
+                    &e.data,
+                    EntData::Throwable { kind: ThrowableKind::BreezeWindCharge, .. }
+                )
+                && seen.insert(e.eid)
+            {
+                assert_eq!(
+                    j.pose,
+                    BreezePose::Standing,
+                    "breeze must never fire mid-jump/inhale/slide (pose={:?})",
+                    j.pose
+                );
+                assert!(saw_jump, "breeze must complete a jump before firing");
+                saw_shot_after_land = true;
+            }
+        }
+        if saw_shot_after_land {
+            break;
+        }
+    }
+    assert!(saw_jump, "breeze should long-jump first");
+    assert!(saw_shot_after_land, "breeze should fire during BREEZE_SHOOT window after landing");
 }

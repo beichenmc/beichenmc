@@ -319,6 +319,25 @@ pub fn ray_hits(server: &mut ServerState, att: &SpearAttacker, reach: spear_rule
             candidates.push(eid);
         }
     });
+    // Pickable shulker bullets along the spear ray (spatial grid lookup).
+    let bullet_query = Aabb::new(
+        candidate_box.0.x,
+        candidate_box.0.y,
+        candidate_box.0.z,
+        candidate_box.1.x,
+        candidate_box.1.y,
+        candidate_box.1.z,
+    );
+    let nearby_eids = server.level_mut(att.level).entities.nearby_entity_eids_in_order(bullet_query);
+    for eid in nearby_eids {
+        if eid != att.id
+            && server
+                .entity_of(eid)
+                .is_some_and(|e| !e.removed && matches!(e.data, EntData::ShulkerBullet { .. }))
+        {
+            candidates.push(eid);
+        }
+    }
     let getter = beichen_player::entity::store::PhysicsWorld { world: &server.level(att.level).world };
     let block_clip = |a: Vec3, b: Vec3| {
         mc_physics::clip_blocks(a, b, &getter, mc_physics::ShapeMode::Collider, mc_physics::FluidMode::None)
@@ -468,6 +487,7 @@ fn can_hit_entity(server: &ServerState, att: &SpearAttacker, target: i32, is_pla
         // `ArmorStand.isPickable` = `super && !isMarker` (`ArmorStand`).
         EntData::ArmorStand { marker, .. } => !*marker && !same_vehicle(server, att.id, target),
         EntData::Crystal(_) => true,
+        EntData::ShulkerBullet { .. } => true,
         _ => false,
     }
 }
@@ -515,6 +535,25 @@ fn stab_attack(
     // go through the shared path below.
     let target_is_living = is_player_target
         || matches!(server.entity_of(target).map(|e| &e.data), Some(EntData::Mob(_) | EntData::ArmorStand { .. }));
+    if matches!(server.entity_of(target).map(|e| &e.data), Some(EntData::ShulkerBullet { .. })) {
+        let source = spear_damage_source(att, target, server);
+        let hurt = deals_damage
+            && crate::combat::hurt_shulker_bullet(server, target, &source, Some(att.id));
+        if !hurt && !deals_knockback {
+            return false;
+        }
+        if deals_knockback {
+            apply_knockback(server, att, target, 0.4, false, Vec3::default(), 0.0);
+            let attr = att.attack_knockback / 2.0;
+            if attr > 0.0 {
+                apply_knockback(server, att, target, attr, true, Vec3::default(), 0.0);
+            }
+        }
+        if att.is_player {
+            health::cause_exhaustion(server, att.id, 0.1);
+        }
+        return true;
+    }
     if matches!(server.entity_of(target).map(|e| &e.data), Some(EntData::Crystal(_))) {
         // `EndCrystal.hurtServer` (`mobs/crystal.rs`), the same call the melee path makes. The crystal is not a
         // `LivingEntity`, so `itemAttackInteraction` skips `hurtEnemy`, but `Player.stabAttack` (`Player`)

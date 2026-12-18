@@ -36,12 +36,14 @@ pub fn create(
 }
 
 pub fn data(server: &mut beichen_state::ServerState, id: i32) -> Option<&MapItemSavedData> {
+    explorer::drain_completed(server);
     let (core, worlds, _, _) = server.state_split_mut();
     let dir = &worlds.levels[0].world.dir;
     core.maps.data(dir, id)
 }
 
 pub fn data_mut(server: &mut beichen_state::ServerState, id: i32) -> Option<&mut MapItemSavedData> {
+    explorer::drain_completed(server);
     let (core, worlds, _, _) = server.state_split_mut();
     let dir = &worlds.levels[0].world.dir;
     core.maps.data_mut(dir, id)
@@ -54,5 +56,6 @@ pub fn set_new(server: &mut beichen_state::ServerState, data: MapItemSavedData) 
 }
 
 pub fn save_dirty(server: &mut beichen_state::ServerState) {
+    explorer::drain_completed(server);
     server.core_mut().maps.save_dirty();
 }

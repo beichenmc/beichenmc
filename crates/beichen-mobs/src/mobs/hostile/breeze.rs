@@ -9,11 +9,11 @@
 //!   then 10 ticks of cooldown), `PROJECTILE_MOVEMENT_SCALE` 0.7 and
 //!   `Pose.SHOOTING` synced while the shooting window runs.
 //! - `LongJump`/`Slide` (`LongJump`, `Slide`): [`super::breeze_jump`],
-//!   run after the shoot cycle. Documented gaps: the `Shoot` gate on
-//!   `BREEZE_SHOOT` (`Shoot`) is not applied, because the IDLE
-//!   `SlideToTargetSink` and `ShootWhenStuck` that set that memory are not
-//!   ported, and enabling the gate alone would stop the breeze shooting at all.
-//!   IDLE's `RunOne`/`RandomStroll` are not ported.
+//!   run after the shoot cycle. `Shoot` is gated on `BREEZE_SHOOT` (`jump.shoot > 0`)
+//!   and `BreezePose::Standing`, so the breeze follows the vanilla jump/slide →
+//!   shoot window → cooldown → jump/slide rhythm instead of firing continuously
+//!   or mid-jump. `Slide` completion arms `BREEZE_SHOOT` for 100 ticks (matching
+//!   `SlideToTargetSink.stop`). IDLE's `RunOne`/`RandomStroll` are not ported.
 //! - `Breeze.deflection` (`Breeze`) and `PROJECTILE_DEFLECTION`
 //!   (`Breeze`): a breeze turns arrows, tridents, fireballs, throwables, shulker
 //!   bullets, llama spit and firework rockets around through `deflect_entity_hit`, called from
@@ -44,6 +44,10 @@ const SHOOT_DURATION_TICKS: i32 = SHOOT_INITIAL_DELAY_TICKS + 1 + SHOOT_RECOVER_
 const SHOOT_COOLDOWN: i32 = 10;
 /// `Shoot.PROJECTILE_MOVEMENT_SCALE` (`Shoot`).
 const PROJECTILE_MOVEMENT_SCALE: f64 = 0.7;
+/// `BREEZE_SHOOT` memory duration armed after completing a slide (`SlideToTargetSink`).
+const SHOOT_MEMORY_AFTER_SLIDE_TICKS: i32 = 100;
+/// Jump cooldown armed when a slide finishes into a shoot window.
+const SLIDE_FINISH_JUMP_COOLDOWN_TICKS: i32 = 10;
 
 /// `Breeze.deflection` (`Breeze`): the breeze turns a projectile around when it is in
 /// `#minecraft:deflects_projectiles` (`EntityTypeTags.DEFLECTS_PROJECTILES`; the tag holds only the
@@ -130,27 +134,36 @@ fn sync_shoot_pose(server: &mut beichen_state::ServerState, eid: i32, shooting: 
     }
 }
 
-/// The shoot cycle: nearest player in range → 15 charge ticks + 1 fire tick +
-/// 4 recovery ticks → 10-tick cooldown (`Shoot`). `charge_ticks` counts the
-/// remaining ticks of the 20-tick shooting window while it runs (0 = idle).
+/// The shoot cycle: gated on `BREEZE_SHOOT` (`jump.shoot > 0`, or stuck as a
+/// passenger) and `BreezePose::Standing`, with nearest player in range →
+/// 15 charge ticks + 1 fire tick + 4 recovery ticks → 10-tick cooldown (`Shoot`).
+/// `charge_ticks` counts the remaining ticks of the 20-tick shooting window while
+/// it runs (0 = idle).
 pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let Some((mut charge, mut cooldown)) = server.entity_of(eid).and_then(|e| match &e.data {
-        EntData::Mob(mob) => match mob.variant {
-            MobVariant::Breeze { charge_ticks, cooldown, .. } => Some((charge_ticks, cooldown)),
+    let Some((mut charge, mut cooldown, jump_shoot, jump_pose, is_stuck)) =
+        server.entity_of(eid).and_then(|e| match &e.data {
+            EntData::Mob(mob) => match mob.variant {
+                MobVariant::Breeze { charge_ticks, cooldown, jump } => {
+                    let is_stuck = e.vehicle.is_some();
+                    Some((charge_ticks, cooldown, jump.shoot, jump.pose, is_stuck))
+                }
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
-    }) else {
+        })
+    else {
         return;
     };
     // `Shoot`'s target is `ATTACK_TARGET`, the nearest attackable player (`attack_target`), aimed at `getY(0.3)`.
     let target: Option<(i32, Vec3)> = attack_target(server, eid).map(|t| (t.eid, t.aim()));
     let was_shooting = charge > 0;
     let was_cooling = cooldown > 0;
+    let was_sliding = jump_pose == BreezePose::Sliding;
+    let can_shoot = jump_pose == BreezePose::Standing && (jump_shoot > 0 || is_stuck);
     if was_cooling {
         cooldown -= 1;
     }
-    if let Some((_tid, tpos)) = target {
+    if can_shoot && let Some((_tid, tpos)) = target {
         if charge > 0 {
             charge -= 1;
             // The fire tick: 15 charge ticks have elapsed; 4 recovery ticks remain.
@@ -200,6 +213,20 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     }
     // `BreezeAi` FIGHT's `LongJump`/`Slide` (after `Shoot`, `BreezeAi`).
     crate::mobs::breeze_jump::tick(server, eid);
+    // `SlideToTargetSink.stop`: completing a slide with an active target arms
+    // `BREEZE_SHOOT` so close-range breezes enter a shoot window after sliding.
+    if was_sliding && target.is_some() {
+        if let Some(e) = server.entity_of_mut(eid) {
+            if let EntData::Mob(mob) = &mut e.data {
+                if let MobVariant::Breeze { jump, .. } = &mut mob.variant {
+                    if jump.pose == BreezePose::Standing && jump.shoot == 0 {
+                        jump.shoot = SHOOT_MEMORY_AFTER_SLIDE_TICKS;
+                        jump.cooldown = jump.cooldown.max(SLIDE_FINISH_JUMP_COOLDOWN_TICKS);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `Breeze.getFiringYPosition`'s eye height: `EntityTypes.BREEZE` `eyeHeight(1.3452F)` (`EntityTypes`).

@@ -48,6 +48,21 @@ fn resolve_level(server: &dyn HostOps, key: &str) -> Option<LevelId> {
     })
 }
 
+/// Force `PersistenceRequired = true` on a restored schematic/blueprint entity
+/// tag (and any nested `Passengers`) so pre-warmed CoW arena mobs (e.g. Bastion
+/// piglins/brutes) never despawn while waiting for a player. Non-mob entities
+/// ignore `PersistenceRequired` during NBT decode.
+pub(crate) fn force_arena_entity_persistence(tag: &mut Compound) {
+    tag.put_bool("PersistenceRequired", true);
+    if let Some(Tag::List(passengers)) = tag.get_mut("Passengers") {
+        for p in &mut passengers.0 {
+            if let Tag::Compound(ptag) = p {
+                force_arena_entity_persistence(ptag);
+            }
+        }
+    }
+}
+
 /// Items disallowed in custom kits (`4.25.1-B` `CreativeItems`: Operator
 /// Utilities tab, hidden/unobtainable items, and `ender_chest` so duelists
 /// cannot stash duel kit items into their real ender chest). `MH-007`: keep
@@ -354,6 +369,7 @@ impl Api<'_> {
                 tag.put_str("id", &ent.id);
                 tag.insert("Pos", vec3_tag(Vec3::new(wx, wy, wz)));
                 tag.insert("UUID", uuid_tag(Uuid::new_v4()));
+                force_arena_entity_persistence(&mut tag);
                 by_chunk.entry(cp).or_default().push(tag);
             }
             for (cp, payload) in by_chunk {
@@ -1046,5 +1062,38 @@ mod tests {
         assert_eq!(shared_flags(&mob) & beichen_player::shared_flags::GLOWING, 0);
         assert_eq!(mob.meta_dirty.len(), 1);
         assert_eq!(mob.meta_dirty[0].index, 0);
+    }
+
+    #[test]
+    fn force_arena_entity_persistence_sets_flag_recursively_for_mobs_and_passengers() {
+        let mut passenger = Compound::new();
+        passenger.put_str("id", "minecraft:piglin");
+        passenger.put_bool("PersistenceRequired", false);
+
+        let mut root = Compound::new();
+        root.put_str("id", "minecraft:hoglin");
+        root.put_bool("PersistenceRequired", false);
+        root.insert(
+            "Passengers",
+            Tag::List(mc_nbt::List::from_vec(vec![Tag::Compound(passenger)])),
+        );
+
+        force_arena_entity_persistence(&mut root);
+
+        assert_eq!(root.get("PersistenceRequired"), Some(&Tag::Byte(1)));
+        let loaded_root = beichen_player::entity::living::mob_from_nbt("minecraft:hoglin", &root)
+            .expect("hoglin decoded");
+        assert!(loaded_root.persistence_required);
+
+        let Tag::List(passengers) = root.get("Passengers").expect("passengers") else {
+            panic!("expected passengers list");
+        };
+        let Tag::Compound(ptag) = &passengers.0[0] else {
+            panic!("expected passenger compound");
+        };
+        assert_eq!(ptag.get("PersistenceRequired"), Some(&Tag::Byte(1)));
+        let loaded_pass = beichen_player::entity::living::mob_from_nbt("minecraft:piglin", ptag)
+            .expect("piglin decoded");
+        assert!(loaded_pass.persistence_required);
     }
 }

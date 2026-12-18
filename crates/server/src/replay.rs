@@ -91,9 +91,9 @@ fn disarm_run_sinks(server: &mut Server, run: &ActiveRunReplay) -> Vec<BlockDelt
             all.append(&mut d);
         }
     }
-    if run.levels.len() > 1 {
-        all.sort_by_key(|d| d.tick);
-    }
+    // Sorting & coalescing across multi-dimension sinks happen off the tick thread
+    // inside `beichen_state::replay::write_and_upload_run` so finishing or
+    // discarding a long multi-dimension match never stalls the tick loop.
     all
 }
 

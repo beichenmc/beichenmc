@@ -469,17 +469,18 @@ pub fn hurt_player_full(
     }
 
     // `hurtServer` commits the invulnerability window + `lastHurt` on every
-    // hit that passed the early-outs — fully blocked hits included
-    // (LivingEntity run even when `damage` nets 0).
-    // `markHurt` (LivingEntity) sets `syncVelocity` (`Entity`): the victim's velocity leaves on
-    // the tracker pass's velocity tail for ANY hurt that marked, knockback direction or not (`ServerEntity`).
+    // hit that passed the early-outs — fully blocked hits included.
+    // Only set `velocity_sync` when knockback/impulse actually changes `p.delta`
+    // below (`new_delta.is_some()` or `blocked_by_item`): zero-knockback ticks
+    // (`on_fire`, `in_fire`, `lava`, `hot_floor`, `drown`, `starve`, `poison`,
+    // `wither`) must NOT push stale/downward `p.delta` via `SetEntityMotion`,
+    // which otherwise cancels client jumps and traps players in lava.
     {
         let p = server.players_mut().players.get_mut(&eid)?;
         p.damage_cooldown_time = result.damage_cooldown_time_written;
         p.last_hurt = result.last_hurt_written;
         if result.mark_hurt {
             p.hurt_marked = true;
-            p.velocity_sync = true;
         }
     }
 
@@ -1022,6 +1023,7 @@ pub(super) fn blocked_by_item(
                 let p = server.players_mut().players.get_mut(&victim_eid).unwrap();
                 p.delta = Vec3::new(dx, dy, dz);
                 p.hurt_marked = true;
+                p.velocity_sync = true;
                 // `LivingEntity.knockback` sets `needsSync` (LivingEntity): viewers get the push.
                 if let Some(tr) = server.players_mut().tracker.tracked.get_mut(&victim_eid) {
                     tr.needs_sync = true;

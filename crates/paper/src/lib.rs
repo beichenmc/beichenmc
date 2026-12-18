@@ -892,6 +892,12 @@ pub struct PaperWorld {
     pub treasure_maps_find_already_discovered_loot_tables: Option<bool>,
     /// YAML: paper-world/environment/treasure-maps/find-already-discovered/villager-trade
     pub treasure_maps_find_already_discovered_villager_trade: bool,
+    /// YAML: paper-world/chunks/delay-chunk-unloads-by
+    /// Paper `chunks.delay-chunk-unloads-by` (vanilla: `0s` = `0` ticks,
+    /// Paper default: `10s` = `200` ticks): keeps a departing player's
+    /// simulation radius entity-ticking for this many ticks after disconnect
+    /// so hostile mobs can despawn cleanly and chunks do not drop immediately.
+    pub delay_chunk_unloads_by_ticks: i32,
     /// YAML: paper-world/chunks/max-auto-save-chunks-per-tick
     pub max_auto_save_chunks_per_tick: i32,
     /// YAML: paper-world/chunks/prevent-moving-into-unloaded-chunks
@@ -953,6 +959,7 @@ impl PaperWorld {
             fix_climbing_bypassing_cramming_rule: false,
             treasure_maps_find_already_discovered_loot_tables: None,
             treasure_maps_find_already_discovered_villager_trade: false,
+            delay_chunk_unloads_by_ticks: 0,
             max_auto_save_chunks_per_tick: 24,
             prevent_moving_into_unloaded_chunks: false,
             entity_per_chunk_save_limit: default_entity_per_chunk_save_limit(),
@@ -983,6 +990,7 @@ impl PaperWorld {
             fix_climbing_bypassing_cramming_rule: false,
             treasure_maps_find_already_discovered_loot_tables: None,
             treasure_maps_find_already_discovered_villager_trade: false,
+            delay_chunk_unloads_by_ticks: 200,
             max_auto_save_chunks_per_tick: 24,
             prevent_moving_into_unloaded_chunks: false,
             entity_per_chunk_save_limit: default_entity_per_chunk_save_limit(),

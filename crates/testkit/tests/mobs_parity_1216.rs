@@ -554,10 +554,11 @@ fn breeze_plays_the_inhale_sound_when_entering_the_shoot_window() {
         0.5,
         r#"{Tags:["t"]}"#,
     );
-    // Keep the jump machine idle so only the Shoot cycle runs.
+    // Keep the jump machine idle and arm `BREEZE_SHOOT` so only the Shoot cycle runs.
     if let Some(EntData::Mob(mob)) = srv.server.entity_of_mut(breeze).map(|e| &mut e.data) {
         if let MobVariant::Breeze { jump, .. } = &mut mob.variant {
             jump.cooldown = 100_000;
+            jump.shoot = 100_000;
         }
     }
     c.sync(&mut srv, 2);

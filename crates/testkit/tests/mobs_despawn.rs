@@ -305,3 +305,158 @@ fn a_nearby_rider_is_seated_by_the_next_tick() {
     let dxz = ((rp.x - bp.x).powi(2) + (rp.z - bp.z).powi(2)).sqrt();
     assert!(dxz < 2.0, "the rider is seated on the boat, dxz={dxz}");
 }
+
+/// C6 regression: Paper's `delay-chunk-unloads-by` keeps a departing player's
+/// simulation radius entity-ticking for the grace window after disconnect so
+/// PvE-logging despawns non-persistent hostile mobs (both when another player
+/// is >128 blocks away and when zero players remain in the dimension), while
+/// strictly preserving persistent, named, leashed, passive, and boss mobs.
+#[test]
+fn pve_logging_despawns_hostile_mobs_during_unload_delay_and_preserves_persistent() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.cmd("difficulty normal");
+    // Configure Paper's `chunks.delay-chunk-unloads-by` (10s = 200 ticks).
+    srv.server.core_mut().knobs.paper_world.delay_chunk_unloads_by_ticks = 200;
+
+    // Platform at origin (NO force_loaded_mode pins — chunks are ticked ONLY by the
+    // player's simulation ticket and, after disconnect, by the quit-grace ticket!).
+    srv.ensure_chunks(BlockPos::new(0, 200, 0), 2);
+    srv.cmd("fill -15 200 -15 15 200 15 minecraft:stone");
+    srv.cmd("fill -15 201 -15 15 215 15 minecraft:air");
+
+    let c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.tick_n(3);
+
+    // Spawn a hostile mob, plus protected mobs that MUST NOT despawn.
+    let hostile = srv.summon_eid("minecraft:zombie", 4.5, 201.0, 0.5, "{}");
+    let persistent = srv.summon_eid("minecraft:zombie", 5.5, 201.0, 0.5, "{PersistenceRequired:1b}");
+    let named = srv.summon_eid("minecraft:skeleton", 6.5, 201.0, 0.5, r#"{CustomName:'"Guard"'}"#);
+    let passive = srv.summon_eid("minecraft:cow", 7.5, 201.0, 0.5, "{}");
+    let boss = srv.summon_eid("minecraft:wither", 8.5, 201.0, 0.5, "{NoAI:1b}");
+    srv.tick_n(3);
+    assert!(srv.server.entity_of(hostile).is_some(), "hostile alive while player online");
+
+    // Player disconnects (sole player in the dimension).
+    let (conn_id, eid) = {
+        let p = srv.player(N);
+        (p.conn_id, p.eid)
+    };
+    drop(c);
+    srv.server.remove_player(conn_id, eid);
+
+    assert!(
+        !srv.server.overworld().world.unload_delay_tickets().is_empty(),
+        "disconnect with delay-chunk-unloads-by > 0 must post a quit-grace ticket"
+    );
+
+    srv.tick_n(2);
+    assert!(
+        srv.server.overworld().world.is_entity_ticking(ChunkPos::new(0, 0)),
+        "departing player's chunk must remain entity-ticking during unload-delay grace"
+    );
+    assert!(
+        srv.server.entity_of(hostile).is_none(),
+        "non-persistent hostile mob must despawn on disconnect during unload-delay grace"
+    );
+    assert!(
+        srv.server.entity_of(persistent).is_some(),
+        "PersistenceRequired mob must NEVER despawn on disconnect"
+    );
+    assert!(
+        srv.server.entity_of(named).is_some(),
+        "named mob must NEVER despawn on disconnect"
+    );
+    assert!(
+        srv.server.entity_of(passive).is_some(),
+        "passive animal must NEVER despawn on disconnect"
+    );
+    assert!(
+        srv.server.entity_of(boss).is_some(),
+        "boss mob must NEVER despawn on disconnect"
+    );
+}
+
+/// C6 multiplayer case: when Player A disconnects next to a hostile mob while
+/// Player B is >128 blocks away in the same dimension, the unload-delay ticket
+/// keeps Player A's chunks entity-ticking so the hostile mob despawns immediately.
+#[test]
+fn pve_logging_with_distant_player_online_despawns_hostile_mob() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.cmd("difficulty normal");
+    srv.server.core_mut().knobs.paper_world.delay_chunk_unloads_by_ticks = 200;
+
+    srv.ensure_chunks(BlockPos::new(0, 200, 0), 2);
+    srv.cmd("fill -15 200 -15 15 200 15 minecraft:stone");
+    srv.cmd("fill -15 201 -15 15 215 15 minecraft:air");
+    srv.ensure_chunks(BlockPos::new(200, 200, 0), 2);
+    srv.cmd("fill 185 200 -15 215 200 15 minecraft:stone");
+    srv.cmd("fill 185 201 -15 215 215 15 minecraft:air");
+
+    let c1 = FakeClient::connect(&mut srv, "QuitP");
+    let _c2 = FakeClient::connect(&mut srv, "FarP");
+    srv.tp("QuitP", 0.5, 201.0, 0.5);
+    srv.tp("FarP", 200.5, 201.0, 0.5);
+    srv.player_mut("QuitP").gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.player_mut("FarP").gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.tick_n(3);
+
+    let hostile = srv.summon_eid("minecraft:creeper", 4.5, 201.0, 0.5, "{}");
+    srv.tick_n(3);
+    assert!(srv.server.entity_of(hostile).is_some(), "creeper alive while QuitP is nearby");
+
+    let (conn_id, eid) = {
+        let p = srv.player("QuitP");
+        (p.conn_id, p.eid)
+    };
+    drop(c1);
+    srv.server.remove_player(conn_id, eid);
+    srv.tick_n(2);
+
+    assert!(
+        srv.server.entity_of(hostile).is_none(),
+        "creeper near QuitP must despawn immediately once QuitP disconnects and FarP is >128 blocks away"
+    );
+}
+
+/// Bonus parity regression: `Mob.doHurtTarget` applies weapon enchantments
+/// (e.g. Sharpness V = +3.0 damage) for enchanted mob melee weapons.
+#[test]
+fn mob_melee_applies_sharpness_weapon_enchantment() {
+    let (mut srv, mut c) = boot_with_player();
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 2);
+
+    let plain_zombie = srv.summon_eid(
+        "minecraft:zombie",
+        1.5,
+        201.0,
+        0.5,
+        r#"{NoAI:1b,equipment:{mainhand:{id:"minecraft:iron_sword",count:1}}}"#,
+    );
+    let sharp_zombie = srv.summon_eid(
+        "minecraft:zombie",
+        2.5,
+        201.0,
+        0.5,
+        r#"{NoAI:1b,equipment:{mainhand:{id:"minecraft:iron_sword",count:1,components:{"minecraft:enchantments":{"minecraft:sharpness":5}}}}}"#,
+    );
+    srv.tick_n(2);
+
+    let pid = srv.player(N).eid;
+    srv.player_mut(N).health = 20.0;
+    srv.player_mut(N).damage_cooldown_time = 0;
+    assert!(beichen_server::gameplay::mobs::do_hurt_target(&mut srv.server, plain_zombie, pid));
+    let dmg_plain = 20.0 - srv.health(N);
+
+    srv.player_mut(N).health = 20.0;
+    srv.player_mut(N).damage_cooldown_time = 0;
+    assert!(beichen_server::gameplay::mobs::do_hurt_target(&mut srv.server, sharp_zombie, pid));
+    let dmg_sharp = 20.0 - srv.health(N);
+
+    assert!(
+        dmg_sharp >= dmg_plain + 2.9,
+        "Sharpness V mob sword should add +3.0 damage (plain={dmg_plain}, sharp={dmg_sharp})"
+    );
+}
