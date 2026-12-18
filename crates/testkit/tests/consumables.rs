@@ -93,3 +93,65 @@ fn cooked_beef_restores_hunger() {
     assert_eq!(c.food, 20, "client mirror after beef");
     assert_eq!(srv.count_item(N, "cooked_beef"), 2, "ate exactly one");
 }
+
+/// Regression: `complete_use` → `stop_using_item` clears `DATA_LIVING_ENTITY_FLAGS`
+/// inside `HealthTick` (after `PlayersTick`). `flush_post_health_player_metadata`
+/// must ship `SetEntityData(LIVING_FLAGS = 0)` on the **same** tick as
+/// `EntityEvent(9)` (`USE_ITEM_COMPLETE`) so continuous right-click re-eating on
+/// `RTT >= 50 ms` clients is never cancelled 1 tick later.
+#[test]
+fn golden_apple_complete_flushes_living_flags_in_same_tick() {
+    use mc_protocol::metadata::EntityDataValue;
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 8);
+    srv.give(N, "golden_apple", 2);
+    c.until(&mut srv, "golden apples in mirror", 3000, |c| c.inv_count("golden_apple") == 2);
+    c.hold(&mut srv, "golden_apple");
+    let eid = srv.eid(N);
+
+    c.begin_use_item(0);
+    let mut saw_complete_and_flags_same_tick = false;
+    for _ in 0..45 {
+        c.clear_journal();
+        c.sync(&mut srv, 1);
+        let mut saw_event_9 = false;
+        let mut saw_living_flags_zero = false;
+        for (id, body) in c.packets() {
+            if id == wp::EntityEvent::ID {
+                let mut cur = body.as_ref();
+                if let Ok(ev) = <wp::EntityEvent as mc_protocol::Decode>::decode(&mut cur)
+                    && ev.entity_id == eid
+                    && ev.event_id == mc_data::entity_event::USE_ITEM_COMPLETE
+                {
+                    saw_event_9 = true;
+                }
+            } else if id == wp::SetEntityData::ID {
+                let mut cur = body.as_ref();
+                if let Ok(ent) = <mc_protocol::VarInt as mc_protocol::Decode>::decode(&mut cur)
+                    && ent.0 == eid
+                    && let Ok(items) = mc_protocol::metadata::decode_packed(&mut cur)
+                {
+                    for item in items {
+                        if item.index == 8 && matches!(item.value, EntityDataValue::Byte(0)) {
+                            saw_living_flags_zero = true;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_event_9 {
+            assert!(
+                saw_living_flags_zero,
+                "EntityEvent(9) fired without same-tick SetEntityData(LIVING_FLAGS = 0)"
+            );
+            saw_complete_and_flags_same_tick = true;
+            break;
+        }
+    }
+    assert!(saw_complete_and_flags_same_tick, "golden apple never completed");
+}

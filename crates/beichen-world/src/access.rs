@@ -199,7 +199,11 @@ pub trait LevelAccess {
             return;
         }
         let loaded = chunk.is_some();
-        self.world_ticks_mut().schedule_block(pos, block, delay, priority, loaded);
+        if self.world_ticks_mut().schedule_block(pos, block, delay, priority, loaded)
+            && let Some(lc) = self.world_mut().chunks.get_mut(&cp)
+        {
+            lc.chunk.set_dirty(true);
+        }
     }
     /// `ScheduledTickAccess.scheduleTick(pos, Fluid, delay)` — NORMAL
     /// priority (vanilla never schedules fluids at another priority).
@@ -216,7 +220,11 @@ pub trait LevelAccess {
             return;
         }
         let loaded = chunk.is_some();
-        self.world_ticks_mut().schedule_fluid(pos, fluid, delay, loaded);
+        if self.world_ticks_mut().schedule_fluid(pos, fluid, delay, loaded)
+            && let Some(lc) = self.world_mut().chunks.get_mut(&cp)
+        {
+            lc.chunk.set_dirty(true);
+        }
     }
 
     /// `ServerLevel.levelEvent` — queued on the level's `level_events`

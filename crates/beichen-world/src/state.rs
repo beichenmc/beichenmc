@@ -6609,7 +6609,7 @@ impl World {
                     // resident until the `Saved` answer arrives.
                     if has_saves_in_flight && self.saves_in_flight.contains_key(pos) {
                         any_deferred_expired = true;
-                    } else if lc.chunk.is_dirty() {
+                    } else if lc.chunk.is_dirty() || ticks.has_chunk_ticks(*pos) {
                         dirty_candidates.push(lc.unviewed_ticks, true, *pos);
                     } else {
                         clean_candidates.push(lc.unviewed_ticks, true, *pos);
@@ -6715,7 +6715,7 @@ impl World {
                 let saved_light = if !self.ephemeral_void
                     && !self.terrain_quarantine.contains_key(&pos)
                     && let Some(lc) = self.chunks.get(&pos)
-                    && lc.chunk.is_dirty()
+                    && (lc.chunk.is_dirty() || ticks.has_chunk_ticks(pos))
                     && !lc.chunk.replaceable
                 {
                     Some(lc.chunk.light.clone())
@@ -6742,9 +6742,28 @@ impl World {
                     self.io.save_owned(pos, Box::new(lc.chunk));
                 }
             } else {
-                // Direct cold-chunk unload (EM3): drop clean expired LZ4 chunks without
-                // thawing while still clearing light engine status and caches.
-                self.cold_chunks.remove(pos);
+                // Direct cold-chunk unload (EM3): if live scheduled ticks exist for this
+                // cold chunk, thaw and persist them so pending fluid/block ticks are never
+                // lost across unload/reload; otherwise drop without thawing.
+                if !self.ephemeral_void
+                    && !self.terrain_quarantine.contains_key(&pos)
+                    && ticks.has_chunk_ticks(pos)
+                    && let Ok(Some(mut lc)) = self.cold_chunks.take_thawed(pos)
+                {
+                    if !lc.chunk.replaceable {
+                        self.region_presence.mark_present(pos);
+                        lc.chunk.set_dirty(false);
+                        ticks.append_saved_ticks_into(
+                            pos,
+                            &mut lc.chunk.block_ticks,
+                            &mut lc.chunk.fluid_ticks,
+                        );
+                        self.note_save_queued(pos);
+                        self.io.save_owned(pos, Box::new(lc.chunk));
+                    }
+                } else {
+                    self.cold_chunks.remove(pos);
+                }
                 {
                     let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
                     let mut world = EngineWorld { chunks };
@@ -7362,7 +7381,10 @@ impl World {
         let dirty: Vec<ChunkPos> = self
             .chunks
             .iter()
-            .filter(|(p, c)| c.chunk.is_dirty() && !self.terrain_quarantine.contains_key(p))
+            .filter(|(p, c)| {
+                (c.chunk.is_dirty() || ticks.has_chunk_ticks(**p))
+                    && !self.terrain_quarantine.contains_key(p)
+            })
             .map(|(p, _)| *p)
             .collect();
         for pos in dirty {
@@ -7393,7 +7415,7 @@ impl World {
             .chunks
             .iter()
             .filter(|(p, c)| {
-                c.chunk.is_dirty()
+                (c.chunk.is_dirty() || ticks.has_chunk_ticks(**p))
                     && !c.chunk.replaceable
                     && !self.terrain_quarantine.contains_key(p)
             })

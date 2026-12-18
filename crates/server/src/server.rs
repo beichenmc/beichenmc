@@ -4732,7 +4732,10 @@ impl Server {
                 crate::region_jobs::light_flush(self)
             }
             SystemId::NaturalSpawn => crate::gameplay::spawning::natural_spawn_tick(self),
-            SystemId::HealthTick => crate::gameplay::health::tick_player_shim(self),
+            SystemId::HealthTick => {
+                crate::gameplay::health::tick_player_shim(self);
+                self.flush_post_health_player_metadata();
+            }
             SystemId::EntitiesTick => {
                 crate::gameplay::entities::tick(self);
                 // EntitiesTick is the final Tier-2 parallel phase of the tick;
@@ -7078,6 +7081,159 @@ impl Server {
         // the attributes the tick reads through `getAttribute` exist on every player
         // that has ticked — this is what a pairing packet reports for a fresh player.
         crate::gameplay::health::tick_player_attributes(self, id);
+    }
+
+    /// Flush player metadata dirtied during `HealthTick` (`complete_use` →
+    /// `stop_using_item` clearing `DATA_LIVING_ENTITY_FLAGS`, golden-apple
+    /// `ABSORPTION`, health/air updates) in the **same tick** as `EntityEvent(9)`
+    /// (`USE_ITEM_COMPLETE`). Deferring `SetEntityData(LIVING_FLAGS = 0)` to the
+    /// next tick's `PlayersTick` cancels continuous right-click re-eating on
+    /// clients with `RTT >= 50 ms`.
+    fn flush_post_health_player_metadata(&mut self) {
+        use mc_protocol::metadata::{EntityDataItem, EntityDataValue};
+        use mc_protocol::packets::play_clientbound_world as wp;
+        use mc_protocol::{Encode as _, VarInt};
+
+        let dirty_ids: Vec<i32> = self
+            .0
+            .players
+            .players
+            .iter()
+            .filter_map(|(&id, p)| (p.meta_dirty || !p.meta_queue.is_empty()).then_some(id))
+            .collect();
+        if dirty_ids.is_empty() {
+            return;
+        }
+
+        let threshold = self.play_threshold();
+        let antiesp_on = self.0.services.anticheat.engine.config.enabled
+            && self.0.services.anticheat.engine.config.antiesp.enabled;
+        let redact_health_cfg =
+            antiesp_on && self.0.services.anticheat.engine.config.antiesp.redact_enemy_health;
+
+        for id in dirty_ids {
+            let meta_items = {
+                let Some(p) = self.0.players.players.get_mut(&id) else {
+                    continue;
+                };
+                let shadow = p.meta_shadow;
+                let flags = p.shared_flag_bits as i8;
+                let mut items: Vec<EntityDataItem> = Vec::new();
+                if !shadow.sent || shadow.flags != flags {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::SHARED_FLAGS,
+                        EntityDataValue::Byte(flags),
+                    ));
+                }
+                if !shadow.sent || shadow.pose != p.pose {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::POSE,
+                        EntityDataValue::Pose(p.pose),
+                    ));
+                }
+                if !shadow.sent || shadow.health != p.health {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::HEALTH,
+                        EntityDataValue::Float(p.health),
+                    ));
+                }
+                if !shadow.sent || shadow.absorption != p.absorption {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::ABSORPTION,
+                        EntityDataValue::Float(p.absorption),
+                    ));
+                }
+                if !shadow.sent || shadow.air != p.air_supply {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::AIR_SUPPLY,
+                        EntityDataValue::Int(p.air_supply),
+                    ));
+                }
+                if shadow.living_flags != p.living_flags {
+                    items.push(EntityDataItem::new(
+                        crate::player::meta::LIVING_FLAGS,
+                        EntityDataValue::Byte(p.living_flags),
+                    ));
+                }
+                items.extend(std::mem::take(&mut p.meta_queue));
+                p.meta_dirty = false;
+                if items.is_empty() {
+                    None
+                } else {
+                    p.meta_shadow = crate::player::MetaShadow {
+                        flags,
+                        living_flags: p.living_flags,
+                        pose: p.pose,
+                        health: p.health,
+                        absorption: p.absorption,
+                        air: p.air_supply,
+                        sent: true,
+                    };
+                    Some(items)
+                }
+            };
+
+            let Some(items) = meta_items else {
+                continue;
+            };
+            let mut body = Vec::with_capacity(32);
+            VarInt(id).encode(&mut body);
+            mc_protocol::metadata::encode_packed(&items, &mut body);
+            let meta_frame = crate::net::frame_one(wp::SetEntityData::ID, &body, threshold);
+
+            if let Some(p2) = self.0.players.players.get(&id) {
+                p2.conn.send_frame(&meta_frame);
+            }
+
+            let redacted_meta_frame = if redact_health_cfg {
+                let touches_health = items.iter().any(|i| {
+                    i.index == crate::player::meta::HEALTH
+                        || i.index == crate::player::meta::ABSORPTION
+                });
+                if touches_health {
+                    let mut redacted = items;
+                    crate::anticheat_bridge::redact_player_metadata(
+                        &mut redacted,
+                        beichen_anticheat::VisibilityDecision::Visible {
+                            redact_equipment: false,
+                            redact_health: true,
+                        },
+                    );
+                    let mut rbody = Vec::with_capacity(32);
+                    VarInt(id).encode(&mut rbody);
+                    mc_protocol::metadata::encode_packed(&redacted, &mut rbody);
+                    Some(crate::net::frame_one(wp::SetEntityData::ID, &rbody, threshold))
+                } else {
+                    Some(meta_frame.clone())
+                }
+            } else {
+                Some(meta_frame.clone())
+            };
+
+            let seen: Vec<i32> = self
+                .players
+                .tracker
+                .tracked
+                .get(&id)
+                .map(|t| t.seen_by.iter().copied().filter(|&cid| cid != id).collect())
+                .unwrap_or_default();
+            for cid in seen {
+                let red_h = if antiesp_on {
+                    crate::anticheat_bridge::viewer_gets_redacted(self, cid, id).0
+                } else {
+                    false
+                };
+                if let Some(o) = self.0.players.players.get(&cid) {
+                    if let Some(f) = if red_h {
+                        redacted_meta_frame.as_ref()
+                    } else {
+                        Some(&meta_frame)
+                    } {
+                        o.conn.send_frame(f);
+                    }
+                }
+            }
+        }
     }
 
     /// `ServerEntity.sendChanges` for every tracked entity + incremental

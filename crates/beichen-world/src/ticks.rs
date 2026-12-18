@@ -520,9 +520,13 @@ fn filter_and_push_rt_hit(
 /// The fluid named `name` (`minecraft:water`, `minecraft:flowing_lava`, …), if this build has it.
 fn fluid_from_name(name: &str) -> Option<crate::fluid::FluidKind> {
     use crate::fluid::FluidKind;
-    [FluidKind::WATER, FluidKind::FLOWING_WATER, FluidKind::LAVA, FluidKind::FLOWING_LAVA]
-        .into_iter()
-        .find(|f| f.name() == Some(name))
+    match name {
+        "minecraft:water" | "minecraft:flowing_water" => Some(FluidKind::WATER),
+        "minecraft:lava" | "minecraft:flowing_lava" => Some(FluidKind::LAVA),
+        _ => [FluidKind::WATER, FluidKind::LAVA]
+            .into_iter()
+            .find(|f| f.name() == Some(name)),
+    }
 }
 
 /// Block/tick flag constants live in `crate::update::flags`.
@@ -705,17 +709,17 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
         self.due_heap.push(Reverse((trigger, cp)));
     }
 
-    fn schedule(&mut self, tick: Sched<K>, loaded: bool) {
-        self.schedule_with_extra(tick, loaded, None);
+    fn schedule(&mut self, tick: Sched<K>, loaded: bool) -> bool {
+        self.schedule_with_extra(tick, loaded, None)
     }
 
-    fn schedule_with_extra(&mut self, tick: Sched<K>, loaded: bool, extra: Option<&std::sync::Arc<mc_nbt::Compound>>) {
+    fn schedule_with_extra(&mut self, tick: Sched<K>, loaded: bool, extra: Option<&std::sync::Arc<mc_nbt::Compound>>) -> bool {
         let cp = ChunkPos::new(tick.pos.x >> 4, tick.pos.z >> 4);
         let container = match self.containers.get_mut(&cp) {
             Some(c) => c,
             None => {
                 if !loaded {
-                    return;
+                    return false;
                 }
                 self.containers.insert(cp, ChunkTicks::default());
                 self.containers.get_mut(&cp).unwrap()
@@ -733,7 +737,15 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
             }) {
                 self.record_next_tick(cp, tick.trigger);
             }
+            true
+        } else {
+            false
         }
+    }
+
+    #[inline]
+    fn has_chunk_ticks(&self, cp: ChunkPos) -> bool {
+        self.containers.get(&cp).is_some_and(|c| !c.queue.is_empty())
     }
 
     /// `LevelChunkTicks` and
@@ -1424,12 +1436,19 @@ impl WorldTicks {
         self.fluids.saved_into(cp, now, fluids, fluid_prefix, |key| key.name());
     }
 
+    /// True when `cp` currently holds at least one queued block or fluid tick.
+    #[inline]
+    pub fn has_chunk_ticks(&self, cp: ChunkPos) -> bool {
+        self.blocks.has_chunk_ticks(cp) || self.fluids.has_chunk_ticks(cp)
+    }
+
     /// `ScheduledTickAccess.scheduleTick(pos, Block, delay, priority)` —
     /// builds + enqueues one `Sched` (`LevelAccessor.createTick` uses
     /// `getGameTime() + delay` as the trigger tick). `loaded` is the
     /// resident-chunk check the host performs (`LevelTicks.schedule`
-    /// refuses unloaded chunks' first container).
-    pub fn schedule_block(&mut self, pos: BlockPos, block: Block, delay: i32, priority: i32, loaded: bool) {
+    /// refuses unloaded chunks' first container). Returns `true` if a new
+    /// tick entry was inserted.
+    pub fn schedule_block(&mut self, pos: BlockPos, block: Block, delay: i32, priority: i32, loaded: bool) -> bool {
         let tick = Sched {
             pos,
             key: block,
@@ -1438,12 +1457,13 @@ impl WorldTicks {
             sub: self.sub_tick,
         };
         self.sub_tick += 1;
-        self.blocks.schedule(tick, loaded);
+        self.blocks.schedule(tick, loaded)
     }
 
     /// `ScheduledTickAccess.scheduleTick(pos, Fluid, delay)` — NORMAL
     /// priority (vanilla never schedules fluids at another priority).
-    pub fn schedule_fluid(&mut self, pos: BlockPos, fluid: crate::fluid::FluidKind, delay: i32, loaded: bool) {
+    /// Returns `true` if a new tick entry was inserted.
+    pub fn schedule_fluid(&mut self, pos: BlockPos, fluid: crate::fluid::FluidKind, delay: i32, loaded: bool) -> bool {
         let tick = Sched {
             pos,
             key: fluid,
@@ -1452,7 +1472,7 @@ impl WorldTicks {
             sub: self.sub_tick,
         };
         self.sub_tick += 1;
-        self.fluids.schedule(tick, loaded);
+        self.fluids.schedule(tick, loaded)
     }
     /// `Level.getBlockRandomPos` — Level.
     pub fn block_random_pos(&mut self, xo: i32, yo: i32, zo: i32, y_mask: i32) -> BlockPos {
@@ -3533,5 +3553,22 @@ mod pending_tick_key_tests {
         assert_eq!(c1, c2);
         assert_eq!(c2, c4);
         assert!(c1 > 0);
+    }
+
+    #[test]
+    fn legacy_flowing_fluid_names_parse_and_schedule_marks_chunk_dirty() {
+        assert_eq!(fluid_from_name("minecraft:water"), Some(crate::fluid::FluidKind::WATER));
+        assert_eq!(fluid_from_name("minecraft:flowing_water"), Some(crate::fluid::FluidKind::WATER));
+        assert_eq!(fluid_from_name("minecraft:lava"), Some(crate::fluid::FluidKind::LAVA));
+        assert_eq!(fluid_from_name("minecraft:flowing_lava"), Some(crate::fluid::FluidKind::LAVA));
+        assert_eq!(fluid_from_name("minecraft:unknown_fluid"), None);
+
+        let cp = ChunkPos::new(2, -3);
+        let pos = BlockPos::new(cp.x * 16 + 4, 80, cp.z * 16 + 5);
+        let mut wt = WorldTicks::new();
+        assert!(!wt.has_chunk_ticks(cp));
+        assert!(wt.schedule_fluid(pos, crate::fluid::FluidKind::LAVA, 30, true));
+        assert!(!wt.schedule_fluid(pos, crate::fluid::FluidKind::LAVA, 30, true), "duplicate key ignored");
+        assert!(wt.has_chunk_ticks(cp));
     }
 }
