@@ -99,8 +99,14 @@ pub fn player_chat_to_disguised_chat(body: &[u8], ver: ProtocolVersion) -> Optio
             return None;
         }
         2 => {
-            let n_longs = read_varint(&mut r).ok()?.max(0) as usize;
-            let bytes_needed = n_longs.checked_mul(8)?;
+            // BitSet wire encoding changed in 26.3 (777): byte[] (`VarInt byte_len | bytes`)
+            // instead of `VarInt long_len | i64[long_len]`.
+            let bytes_needed = if ver >= ProtocolVersion::V26_3 {
+                read_varint(&mut r).ok()?.max(0) as usize
+            } else {
+                let n_longs = read_varint(&mut r).ok()?.max(0) as usize;
+                n_longs.checked_mul(8)?
+            };
             if r.len() < bytes_needed {
                 return None;
             }
@@ -252,5 +258,47 @@ mod tests {
         let login = vec![0x01, 0x02, 0x01];
         assert_eq!(strip_login_enforces_secure_chat(&login), Some(vec![0x01, 0x02, 0x00]));
         assert_eq!(strip_login_enforces_secure_chat(&[0x01, 0x00]), None);
+    }
+
+    #[test]
+    fn converts_partially_filtered_player_chat_bitset_across_26_3_boundary() {
+        for ver in [
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_3,
+            ProtocolVersion::V26_4,
+        ] {
+            let mut pkt = Vec::new();
+            write_varint(&mut pkt, 1); // global_index
+            Uuid::new_v4().encode(&mut pkt);
+            write_varint(&mut pkt, 2); // index
+            write_bool(&mut pkt, false); // no signature
+            write_str(&mut pkt, "filtered chat");
+            1_700_000_000_000i64.encode(&mut pkt);
+            12345i64.encode(&mut pkt);
+            write_varint(&mut pkt, 0); // 0 prev
+            write_bool(&mut pkt, false); // no unsigned_content
+            write_varint(&mut pkt, 2); // FilterMask::PartiallyFiltered
+            if ver >= ProtocolVersion::V26_3 {
+                // 26.3+: byte-array BitSet (e.g. 3 bytes, not a multiple of 8!)
+                write_varint(&mut pkt, 3);
+                pkt.extend_from_slice(&[0x01, 0x02, 0x04]);
+            } else {
+                // <=26.2: long-array BitSet (1 long = 8 bytes)
+                write_varint(&mut pkt, 1);
+                pkt.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            let mut chat_type = Vec::new();
+            write_varint(&mut chat_type, 1);
+            write_nbt(&mut chat_type, &Tag::String("Alex".into()));
+            write_bool(&mut chat_type, false);
+            pkt.extend_from_slice(&chat_type);
+
+            let disguised = player_chat_to_disguised_chat(&pkt, ver)
+                .expect("PartiallyFiltered PlayerChat must convert cleanly");
+            let mut r = disguised.as_slice();
+            let msg = mc_nbt::read_network(&mut r).unwrap();
+            assert_eq!(msg, Tag::String("filtered chat".into()));
+            assert_eq!(r, chat_type.as_slice());
+        }
     }
 }

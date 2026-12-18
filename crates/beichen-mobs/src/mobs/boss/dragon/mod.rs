@@ -652,6 +652,15 @@ fn steer(server: &mut beichen_state::ServerState, eid: i32) {
     let mut vel = e.vel;
     let mut y_rot = e.y_rot;
     let phase = Phase::from_id(dragon_data(server, eid).map(|d| d.phase).unwrap_or(0));
+    if phase.is_sitting() {
+        if vel != Vec3::ZERO {
+            if let Some(e) = server.entity_of_mut(eid) {
+                e.vel = Vec3::ZERO;
+            }
+            server.players_mut().tracker.mark_dirty(eid);
+        }
+        return;
+    }
     let in_wall = with_data(server, eid, |d| d.in_wall).unwrap_or(false);
     let Some(target) = with_data(server, eid, |d| d.phase_state.target).flatten() else {
         return;

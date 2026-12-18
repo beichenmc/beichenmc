@@ -130,11 +130,18 @@ pub fn begin(phase: Phase, d: &mut beichen_player::entity::dragon::DragonData) {
             st.target = None;
         }
         Phase::SittingFlaming => {
+            st.target = None;
             st.flame_ticks = 0;
             st.flame_count += 1;
         }
-        Phase::SittingScanning => st.scanning_time = 0,
-        Phase::SittingAttacking => st.attacking_ticks = 0,
+        Phase::SittingScanning => {
+            st.target = None;
+            st.scanning_time = 0;
+        }
+        Phase::SittingAttacking => {
+            st.target = None;
+            st.attacking_ticks = 0;
+        }
         Phase::ChargingPlayer => {
             st.target = None;
             st.time_since_charge = 0;
@@ -329,7 +336,7 @@ fn holding_find_new_target(server: &mut beichen_state::ServerState, eid: i32, le
         } else {
             target -= 1;
         }
-        if has_fight(server, eid) {
+        if has_fight(server, eid) && alive_crystals_of(server, eid) > 0 {
             target %= 12;
             if target < 0 {
                 target += 12;

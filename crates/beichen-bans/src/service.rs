@@ -337,7 +337,7 @@ impl BanService {
         false
     }
 
-    /// Count active (unexpired) warnings for a player.
+    /// Count active (unexpired) warnings for a player (deduplicated across primary + LibertyBans).
     pub async fn active_warnings(&self, username: &str, uuid: Option<Uuid>) -> Result<Vec<Punishment>> {
         let keys = Self::keys_for(username, uuid, None);
         let rows = self.store.find_active_for_keys(&keys).await?;
@@ -352,6 +352,15 @@ impl BanService {
                 continue;
             }
             active.push(p);
+        }
+        if let Some(ref lb) = self.libertybans
+            && let Ok(lb_rows) = lb.find_active_for(username, uuid, None, now / 1000).await
+        {
+            let lb_warns: Vec<Punishment> = lb_rows
+                .into_iter()
+                .filter(|p| p.punishment_type.is_warning() && !p.is_expired(now))
+                .collect();
+            active = merge_dedup_punishments(active, lb_warns, false);
         }
         Ok(active)
     }
@@ -668,7 +677,7 @@ impl BanService {
         if let Some(ref lb) = self.libertybans
             && let Ok(lb_hist) = lb.history(target, uuid, limit).await
         {
-            list.extend(lb_hist);
+            list = merge_dedup_punishments(list, lb_hist, false);
             list.sort_by_key(|a| std::cmp::Reverse(a.start));
             list.truncate(limit);
         }
@@ -686,6 +695,9 @@ impl BanService {
         let now = now_millis();
         let mut active = Vec::new();
         for p in rows {
+            if p.punishment_type.is_note() {
+                continue;
+            }
             if p.is_expired(now) {
                 let _ = self.store.delete_active_by_id(p.id).await;
             } else {
@@ -696,7 +708,8 @@ impl BanService {
             && let Ok(cidrs) = self.store.find_active_cidr_bans().await
         {
             for p in cidrs {
-                if !p.is_expired(now)
+                if !p.punishment_type.is_note()
+                    && !p.is_expired(now)
                     && ip_matches_cidr_or_exact(addr, &p.uuid)
                     && !active.iter().any(|x| x.id == p.id)
                 {
@@ -707,7 +720,11 @@ impl BanService {
         if let Some(ref lb) = self.libertybans
             && let Ok(lb_rows) = lb.find_active_for(target, uuid, ip, now / 1000).await
         {
-            active.extend(lb_rows);
+            let lb_sanctions: Vec<Punishment> = lb_rows
+                .into_iter()
+                .filter(|p| !p.punishment_type.is_note() && !p.is_expired(now))
+                .collect();
+            active = merge_dedup_punishments(active, lb_sanctions, false);
         }
         Ok(active)
     }
@@ -722,7 +739,7 @@ impl BanService {
         if let Some(ref lb) = self.libertybans
             && let Ok(lb_bans) = lb.list_active_bans(limit, now / 1000).await
         {
-            out.extend(lb_bans);
+            out = merge_dedup_punishments(out, lb_bans, true);
             out.sort_by_key(|a| std::cmp::Reverse(a.start));
             out.truncate(limit);
         }
@@ -896,9 +913,104 @@ fn parse_redis_url(raw: &str) -> Result<(String, Option<String>)> {
 }
 
 
+/// Normalize a punishment text field for cross-store deduplication (trim, collapse whitespace, lowercase).
+fn norm_punishment_field(s: &str) -> String {
+    s.split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// True when `sec` (secondary LibertyBans store) mirrors `pri` (primary AdvancedBan store).
+/// Accounts for LibertyBans storing whole-second timestamps (`start_s * 1000`) vs AdvancedBan's
+/// millisecond timestamps, plus case/whitespace normalization in reason/operator/target.
+fn punishments_mirror(pri: &Punishment, sec: &Punishment, include_target_identity: bool) -> bool {
+    if pri.punishment_type != sec.punishment_type || pri.is_permanent() != sec.is_permanent() {
+        return false;
+    }
+    if include_target_identity {
+        let same_name = !pri.name.is_empty() && pri.name.eq_ignore_ascii_case(&sec.name);
+        let same_uuid = !pri.uuid.is_empty() && pri.uuid.eq_ignore_ascii_case(&sec.uuid);
+        if !same_name && !same_uuid {
+            return false;
+        }
+    }
+    if norm_punishment_field(&pri.reason) != norm_punishment_field(&sec.reason) {
+        return false;
+    }
+    let pri_op = norm_punishment_field(&pri.operator);
+    let sec_op = norm_punishment_field(&sec.operator);
+    if pri_op != sec_op && pri_op != "staff" && sec_op != "staff" {
+        return false;
+    }
+    let start_close = pri.start == 0
+        || sec.start == 0
+        || pri.start.saturating_sub(sec.start).abs() <= 60_000;
+    if !start_close {
+        return false;
+    }
+    if !pri.is_permanent() {
+        let end_close = pri.end <= 0
+            || sec.end <= 0
+            || pri.end.saturating_sub(sec.end).abs() <= 60_000;
+        if !end_close {
+            return false;
+        }
+    }
+    true
+}
+
+/// Merge primary (AdvancedBan) and secondary (LibertyBans) punishments, keeping all primary rows
+/// and skipping secondary rows that mirror a primary row (1-to-1 matching so legitimate repeated
+/// sanctions at distinct times are preserved).
+pub fn merge_dedup_punishments(
+    primary: Vec<Punishment>,
+    secondary: Vec<Punishment>,
+    include_target_identity: bool,
+) -> Vec<Punishment> {
+    let mut matched_primary = vec![false; primary.len()];
+    let mut out = primary;
+    for sec in secondary {
+        let mut is_mirror = false;
+        for (i, used) in matched_primary.iter_mut().enumerate() {
+            if !*used && punishments_mirror(&out[i], &sec, include_target_identity) {
+                *used = true;
+                is_mirror = true;
+                break;
+            }
+        }
+        if !is_mirror {
+            out.push(sec);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod security_tests {
     use super::*;
+
+    fn mk_pun(
+        id: i32,
+        name: &str,
+        ptype: PunishmentType,
+        reason: &str,
+        operator: &str,
+        start: i64,
+        end: i64,
+    ) -> Punishment {
+        Punishment {
+            id,
+            name: name.to_owned(),
+            uuid: "00112233445566778899aabbccddeeff".to_owned(),
+            reason: reason.to_owned(),
+            operator: operator.to_owned(),
+            punishment_type: ptype,
+            start,
+            end,
+            calculation: None,
+        }
+    }
 
     #[test]
     fn rejects_rediss_plaintext_downgrade() {
@@ -906,5 +1018,61 @@ mod security_tests {
         let (addr, pw) = parse_redis_url("redis://:secret@127.0.0.1:6379").unwrap();
         assert_eq!(addr, "127.0.0.1:6379");
         assert_eq!(pw.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn merge_dedup_removes_mirrored_libertybans_warnings_and_preserves_distinct_ones() {
+        // Primary AdvancedBan has 2 warnings (ms timestamps); secondary LibertyBans mirrors
+        // both (second-aligned timestamps, different IDs) plus has 1 unique LibertyBans-only mute.
+        let primary = vec![
+            mk_pun(946, "PlayerA", PunishmentType::Warning, "Flood", "ModOne", 1_700_000_123_456, -1),
+            mk_pun(944, "PlayerA", PunishmentType::Warning, "Flood", "ModOne", 1_700_000_000_789, -1),
+        ];
+        let secondary = vec![
+            mk_pun(3221, "PlayerA", PunishmentType::Warning, "  flood ", "modone", 1_700_000_123_000, -1),
+            mk_pun(3220, "PlayerA", PunishmentType::Warning, "Flood", "Staff", 1_700_000_000_000, -1),
+            mk_pun(3250, "PlayerA", PunishmentType::TempMute, "Insultos", "ModTwo", 1_700_005_000_000, 1_700_008_600_000),
+        ];
+        let merged = merge_dedup_punishments(primary, secondary, false);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].id, 946);
+        assert_eq!(merged[1].id, 944);
+        assert_eq!(merged[2].id, 3250);
+    }
+
+    #[test]
+    fn merge_dedup_respects_target_identity_for_banlist() {
+        let primary = vec![mk_pun(
+            10,
+            "Alice",
+            PunishmentType::Ban,
+            "Hacks",
+            "Admin",
+            1_700_000_000_100,
+            -1,
+        )];
+        let mut bob_ban = mk_pun(
+            20,
+            "Bob",
+            PunishmentType::Ban,
+            "Hacks",
+            "Admin",
+            1_700_000_000_000,
+            -1,
+        );
+        bob_ban.uuid = "ffeeddccbbaa99887766554433221100".to_owned();
+        let alice_mirror = mk_pun(
+            21,
+            "alice",
+            PunishmentType::Ban,
+            "Hacks",
+            "Admin",
+            1_700_000_000_000,
+            -1,
+        );
+        let merged = merge_dedup_punishments(primary, vec![bob_ban, alice_mirror], true);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].name, "Alice");
+        assert_eq!(merged[1].name, "Bob");
     }
 }

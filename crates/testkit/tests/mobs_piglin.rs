@@ -442,3 +442,44 @@ fn piglin_equips_non_loved_gear_and_becomes_persistent() {
         "equipItemIfPossible sets persistenceRequired (Mob)"
     );
 }
+
+#[test]
+fn hitting_piglin_or_brute_broadcasts_anger_to_nearby_adults_immediately() {
+    use mc_ai::brain::MemoryModuleType;
+
+    let (mut srv, mut c) = boot();
+    // Wear gold helmet so piglins are neutral until attacked.
+    srv.cmd(&format!("item replace entity {N} armor.head with minecraft:golden_helmet"));
+    c.sync(&mut srv, 4);
+    let player = srv.eid(N);
+    let src = beichen_server::gameplay::health::mk_simple_source("minecraft:player_attack");
+
+    // Summon two adult piglins and a brute within 16 blocks and hit the first
+    // immediately (before the 20-tick sensor scan can populate NearbyAdultPiglins).
+    let p1 = summon_nbt(&mut srv, "piglin", "{IsBaby:0b,IsImmuneToZombification:1b}", 4.5, 201.0, 0.5);
+    let p2 = summon_nbt(&mut srv, "piglin", "{IsBaby:0b,IsImmuneToZombification:1b}", 8.5, 201.0, 0.5);
+    let brute = summon_nbt(&mut srv, "piglin_brute", "{IsImmuneToZombification:1b}", 6.5, 201.0, 2.5);
+
+    beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, p1, &src, 2.0, Some(player));
+
+    let angry_at = |s: &Server, eid: i32| {
+        s.entity_of(eid).and_then(|e| match &e.data {
+            EntData::Mob(m) => m.ai.brain.as_ref().and_then(|b| b.get_entity(MemoryModuleType::AngryAt)),
+            _ => None,
+        })
+    };
+    assert_eq!(angry_at(&srv.server, p1), Some(player), "struck piglin angers at attacker");
+    assert_eq!(angry_at(&srv.server, p2), Some(player), "nearby adult piglin angers on group broadcast");
+    assert_eq!(angry_at(&srv.server, brute), Some(player), "nearby brute angers on group broadcast");
+
+    // Hitting a Piglin Brute must also broadcast anger to a nearby adult piglin.
+    let (mut srv2, mut c2) = boot();
+    srv2.cmd(&format!("item replace entity {N} armor.head with minecraft:golden_helmet"));
+    c2.sync(&mut srv2, 4);
+    let player2 = srv2.eid(N);
+    let brute2 = summon_nbt(&mut srv2, "piglin_brute", "{IsImmuneToZombification:1b}", 4.5, 201.0, 0.5);
+    let buddy = summon_nbt(&mut srv2, "piglin", "{IsBaby:0b,IsImmuneToZombification:1b}", 9.5, 201.0, 0.5);
+    beichen_server::gameplay::mobs::hurt_mob(&mut srv2.server, brute2, &src, 2.0, Some(player2));
+    assert_eq!(angry_at(&srv2.server, brute2), Some(player2), "struck brute angers at attacker");
+    assert_eq!(angry_at(&srv2.server, buddy), Some(player2), "nearby adult piglin angers when brute is struck");
+}

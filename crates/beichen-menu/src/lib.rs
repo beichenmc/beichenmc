@@ -897,6 +897,9 @@ pub struct Menu {
     /// Set by a cartography result take (`resultSlot.onTake`); the server glue plays the take sound
     /// and clears it.
     pub cartography_take_pending: bool,
+    /// Set by a grindstone result take (`GrindstoneMenu.resultSlot.onTake`); the server glue emits
+    /// `LevelEvent(1042)` and clears it (removing an item from input slots 0/1 does not set this).
+    pub grindstone_take_pending: bool,
 }
 
 /// `MerchantMenu`'s trader-facing state (`MerchantContainer` +
@@ -1027,6 +1030,7 @@ impl Menu {
             merchant: None,
             cartography_sound_time: i64::MIN,
             cartography_take_pending: false,
+            grindstone_take_pending: false,
         }
     }
 

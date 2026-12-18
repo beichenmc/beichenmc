@@ -116,9 +116,9 @@ pub fn hanging_use_on(
         x_rot,
         Some(player_id),
     );
-    // `itemInHand.shrink(1)` (`HangingEntityItem`) — the direct
-    // `shrink` call, which does NOT skip creative.
-    shrink_hand(server, player_id, hand, 1);
+    // Consume 1 item in Survival/Adventure only; Creative mode keeps infinite
+    // stacks (`ItemStack.consume(1, player)` / `ServerPlayerGameMode.useItemOn`).
+    crate::items::consume_one(server, player_id, hand);
     InteractionResult::Success // `HangingEntityItem`
 }
 
@@ -357,20 +357,6 @@ fn placement_sound(server: &beichen_state::ServerState, level: LevelId, data: &E
     crate::entities::broadcast_sound(server, level, key, pos, SoundSource::Neutral, 1.0, 1.0);
 }
 
-/// `ItemStack.shrink(n)` — unconditional (creative included),
-/// `HangingEntityItem`.
-fn shrink_hand(server: &mut beichen_state::ServerState, player_id: i32, hand: u8, n: i32) {
-    let Some(p) = server.players_mut().players.get_mut(&player_id) else { return };
-    let slot = crate::items::hand_slot(p, hand);
-    if let Some(s) = p.inventory.slots.get_mut(slot).and_then(|s| s.0.as_mut()) {
-        s.count -= n;
-        if s.count <= 0 {
-            p.inventory.slots[slot] = mc_protocol::item::Slot(None);
-        }
-        p.inventory.dirty.insert(slot);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // ItemFrame interaction (`ItemFrame.interact`)
 // ---------------------------------------------------------------------------
@@ -413,13 +399,21 @@ pub fn frame_interact(
             .and_then(|s| s.0.clone())
     };
     if item.is_none() {
-        let Some(stack) = held else { return FrameInteract::Pass };
-        // `setItem(itemStack)` — count clamped to 1 inside.
-        if let Some(e) = server.entity_of_mut(entity_id) {
+        let Some(stack) = held.filter(|s| !s.is_empty()) else { return FrameInteract::Pass };
+        // `setItem(itemStack)` — count clamped to 1 inside, and sync `DATA_ITEM`
+        // (index 9) to tracking clients via `push_meta_if_changed`.
+        let placed_at = if let Some(e) = server.entity_of_mut(entity_id) {
             let pos = e.pos;
+            let before = e.meta_value_at(9);
             if let EntData::ItemFrame { item, .. } = &mut e.data {
                 *item = Some(ItemStack { item: stack.item, count: 1, patch: stack.patch.clone() });
             }
+            e.push_meta_if_changed(9, before);
+            Some(pos)
+        } else {
+            None
+        };
+        if let Some(pos) = placed_at {
             add_item_sound(server, server.entity_level(entity_id), glow, pos);
         }
         output_signal_changed(server, entity_id);
@@ -448,11 +442,16 @@ fn output_signal_changed(server: &mut beichen_state::ServerState, entity_id: i32
 /// `ItemFrame.setRotation(rotation + 1)` + the rotate
 /// sound.
 fn rotate(server: &mut beichen_state::ServerState, entity_id: i32, glow: bool) {
-    let Some(e) = server.entity_of_mut(entity_id) else { return };
-    let pos = e.pos;
-    if let EntData::ItemFrame { rotation, .. } = &mut e.data {
-        *rotation = (*rotation + 1) % 8;
-    }
+    let pos = {
+        let Some(e) = server.entity_of_mut(entity_id) else { return };
+        let pos = e.pos;
+        let before = e.meta_value_at(10);
+        if let EntData::ItemFrame { rotation, .. } = &mut e.data {
+            *rotation = (*rotation + 1) % 8;
+        }
+        e.push_meta_if_changed(10, before);
+        pos
+    };
     output_signal_changed(server, entity_id);
     let key = if glow {
         "minecraft:entity.glow_item_frame.rotate_item"
@@ -776,9 +775,11 @@ fn drop_frame_contents(
         return;
     }
     if let Some(e) = server.entity_of_mut(entity_id) {
+        let before = e.meta_value_at(9);
         if let EntData::ItemFrame { item, .. } = &mut e.data {
             *item = None;
         }
+        e.push_meta_if_changed(9, before);
     }
     // `ItemFrame.dropItem`'s `setItem(ItemStack.EMPTY)` (`ItemFrame`) updates neighbours.
     output_signal_changed(server, entity_id);

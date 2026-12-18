@@ -2892,6 +2892,7 @@ fn execute_request_inner(
                         &mut |bound| if bound > 0 { rng.next_int_bound(bound) } else { 0 },
                     );
                     ctx.xp_award += award;
+                    menu.grindstone_take_pending = true;
                     slot_set(menu, ctx.inv, result_idx, empty_stack());
                     created_output = Some(out);
                 } else {

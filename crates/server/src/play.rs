@@ -606,10 +606,10 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
             // ticks above ground. The port's per-tick check is the same (`client_is_floating`).
             // mayfly ≈ creative/spectator here (no separate abilities tracking).
             if let Some(pl) = server.0.players.players.get_mut(&eid) {
-                let may = pl.may_fly.unwrap_or(
-                    pl.gamemode == crate::player::GAMEMODE_CREATIVE || pl.gamemode == GAMEMODE_SPECTATOR,
-                );
-                pl.is_flying = p.is_flying && may;
+                let spectator = pl.gamemode == GAMEMODE_SPECTATOR;
+                let may = spectator
+                    || pl.may_fly.unwrap_or(pl.gamemode == crate::player::GAMEMODE_CREATIVE);
+                pl.is_flying = spectator || (p.is_flying && may);
             }
         }
         ServerboundPlay::ClientInformation(p) => {
@@ -1580,23 +1580,21 @@ pub(crate) fn move_player(
     if !p.client_is_floating {
         p.above_ground_tick_count = 0;
     }
-    if in_water || in_cobweb || on_climbable {
+    static SLOW_FALLING_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let slow_falling_id =
+        *SLOW_FALLING_ID.get_or_init(|| crate::gameplay::health::effect_id("minecraft:slow_falling"));
+    let slow_falling = !p.effects.is_empty() && p.effects.contains_key(&slow_falling_id);
+    if in_water || in_cobweb || on_climbable || (slow_falling && delta.y <= 0.0) {
         // `LivingEntity.handleOnClimbable` (`LivingEntity`) opens with
-        // `resetFallDistance()` for any climber: descending a ladder, vine or
-        // scaffolding banks nothing, and a fall banked before grabbing the
-        // climbable is erased exactly as water erases it.
+        // `resetFallDistance()` for any climber, and `LivingEntity.travelInAir`
+        // calls `resetFallDistance()` whenever falling (`delta.y <= 0`) under
+        // `SLOW_FALLING`, so fall distance stays 0 (preventing both fall damage
+        // and critical/smash hits while slow-falling).
         p.fall_distance = 0.0;
         p.last_fall_distance = 0.0;
     } else if delta.y < 0.0 {
         // `Entity.checkFallDamage` accumulation (`Entity`), through the rules path with its `(float)` cast.
-        // `LivingEntity.travelInAir` (`LivingEntity`): while the player is falling (`deltaMovement.y <= 0`) under
-        // `SLOW_FALLING`, `resetFallDistance()` runs every tick, so only this move's own descent is ever banked and a
-        // slow-falling landing never reaches the fall damage threshold. An effect that ends mid-fall accumulates again.
-        static SLOW_FALLING_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-        let slow_falling_id = *SLOW_FALLING_ID.get_or_init(|| crate::gameplay::health::effect_id("minecraft:slow_falling"));
-        let slow_falling = !p.effects.is_empty() && p.effects.contains_key(&slow_falling_id);
-        let banked = if slow_falling { 0.0 } else { p.fall_distance };
-        p.fall_distance = mc_rules::fall::accumulate_fall_distance(banked, delta.y, false);
+        p.fall_distance = mc_rules::fall::accumulate_fall_distance(p.fall_distance, delta.y, false);
         // `Entity.checkFallDistanceAccumulation` (`Entity`): a descent slower
         // than 0.5 per tick caps the banked distance at one block. Vanilla runs
         // it for the glide of `updateFallFlying` (`LivingEntity`) and leash

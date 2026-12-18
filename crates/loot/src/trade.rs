@@ -840,7 +840,11 @@ fn flatten_tag_into(
     };
     for member in list.clone() {
         match member.strip_prefix('#') {
-            None => out.push(member),
+            None => {
+                if !out.contains(&member) {
+                    out.push(member);
+                }
+            }
             Some(ref_name) => {
                 let ref_name = norm_name(ref_name);
                 if stack.contains(&ref_name) {
@@ -1366,5 +1370,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn flatten_tag_refs_deduplicates_preserving_order() {
+        let mut tags: HashMap<String, Vec<String>> = HashMap::new();
+        tags.insert(
+            "minecraft:farmer/level_1".to_string(),
+            vec![
+                "minecraft:farmer/1/wheat_emerald".to_string(),
+                "#minecraft:farmer/shared".to_string(),
+                "minecraft:farmer/1/wheat_emerald".to_string(),
+                "minecraft:farmer/1/carrot_emerald".to_string(),
+            ],
+        );
+        tags.insert(
+            "minecraft:farmer/shared".to_string(),
+            vec![
+                "minecraft:farmer/1/wheat_emerald".to_string(),
+                "minecraft:farmer/1/potato_emerald".to_string(),
+                "minecraft:farmer/1/potato_emerald".to_string(),
+            ],
+        );
+        let mut out = Vec::new();
+        let mut stack = vec!["minecraft:farmer/level_1".to_string()];
+        flatten_tag_into(&tags, "minecraft:farmer/level_1", &mut out, &mut stack)
+            .expect("tag flattening succeeds");
+        assert_eq!(
+            out,
+            vec![
+                "minecraft:farmer/1/wheat_emerald".to_string(),
+                "minecraft:farmer/1/potato_emerald".to_string(),
+                "minecraft:farmer/1/carrot_emerald".to_string(),
+            ]
+        );
     }
 }

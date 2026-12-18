@@ -321,6 +321,10 @@ pub(crate) fn apply_ai_actions(server: &mut beichen_state::ServerState, eid: i32
             AiAction::ShootArrow { target, power } => shoot_arrow(server, eid, target, power),
             // `RangedAttackGoal` → `Drowned.performRangedAttack` (`Drowned`).
             AiAction::ThrowTrident { target } => throw_trident(server, eid, target),
+            // `RangedCrossbowAttackGoal` / `CrossbowAttack` charge completion:
+            // populate `minecraft:charged_projectiles` on the held crossbow so
+            // clients switch to the loaded-crossbow arm pose and render the bolt.
+            AiAction::LoadCrossbow => illager::set_crossbow_charged(server, eid, true),
             // `RangedCrossbowAttackGoal` → `performCrossbowAttack(this, 1.6F)` (`Pillager`, `Piglin`):
             // the bolt at `MOB_ARROW_POWER` (`CrossbowItem`), base damage 2.0.
             AiAction::ShootCrossbow { target } => illager::shoot_crossbow(server, eid, target),

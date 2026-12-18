@@ -56,3 +56,74 @@ fn a_crossbow_piglin_fires_repeatedly_with_a_charge_and_delay_between_shots() {
         );
     }
 }
+
+#[test]
+fn crossbow_piglin_emits_loading_sounds_use_flags_and_charged_projectiles() {
+    use beichen_player::entity::living::{MobVariant, SLOT_MAINHAND};
+    use beichen_player::entity::store::EntData;
+    use mc_protocol::item::{DataComponent, SoundEvent};
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let piglin = srv.summon_eid(
+        "minecraft:piglin",
+        5.5,
+        201.0,
+        0.5,
+        r#"{IsImmuneToZombification:1b,equipment:{mainhand:{id:"minecraft:crossbow",count:1}}}"#,
+    );
+    srv.tick_n(2);
+    c.pump(&mut srv);
+
+    let mut saw_charging_meta = false;
+    let mut saw_hand_active = false;
+    let mut saw_loaded_projectile = false;
+    let mut saw_cleared_after_shot = false;
+    let mut arrows_before = arrows(&srv);
+
+    for _ in 0..160 {
+        srv.tick_n(1);
+        c.pump(&mut srv);
+        if let Some(e) = srv.server.entity_of(piglin) {
+            if let EntData::Mob(m) = &e.data {
+                if matches!(m.variant, MobVariant::Piglin { charging_crossbow: true, .. }) {
+                    saw_charging_meta = true;
+                }
+                if (m.living.living_flags & 1) != 0 {
+                    saw_hand_active = true;
+                }
+                let stack = &m.living.equipment[SLOT_MAINHAND];
+                let loaded = matches!(
+                    stack.patch.get(mc_data::components::CHARGED_PROJECTILES),
+                    Some(DataComponent::ItemStackTemplates(t)) if !t.is_empty()
+                );
+                if loaded {
+                    saw_loaded_projectile = true;
+                }
+                let now_arrows = arrows(&srv);
+                if now_arrows.len() > arrows_before.len() {
+                    arrows_before = now_arrows;
+                    if !loaded {
+                        saw_cleared_after_shot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let heard = |name: &str| {
+        let want = SoundEvent::named(name);
+        assert_ne!(want, SoundEvent::Reference(0), "{name} resolves in sound_event registry");
+        c.all::<wp::Sound>().iter().any(|p| p.sound == want)
+    };
+
+    assert!(saw_charging_meta, "piglin must set DATA_IS_CHARGING_CROSSBOW while pulling");
+    assert!(saw_hand_active, "piglin must set DATA_LIVING_ENTITY_FLAGS hand-active bit while pulling");
+    assert!(saw_loaded_projectile, "piglin crossbow must carry minecraft:charged_projectiles when loaded");
+    assert!(saw_cleared_after_shot, "piglin crossbow must clear minecraft:charged_projectiles after firing");
+    assert!(heard("minecraft:item.crossbow.loading_start"), "expected loading_start sound");
+    assert!(heard("minecraft:item.crossbow.loading_middle"), "expected loading_middle sound");
+    assert!(heard("minecraft:item.crossbow.loading_end"), "expected loading_end sound");
+    assert!(heard("minecraft:item.crossbow.shoot"), "expected crossbow shoot sound");
+}

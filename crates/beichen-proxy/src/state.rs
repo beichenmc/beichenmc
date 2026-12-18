@@ -350,6 +350,19 @@ impl ProxyState {
             .collect()
     }
 
+    pub fn players_on_servers(&self, servers: &[String]) -> Vec<ConnectedPlayerInfo> {
+        self.players
+            .read()
+            .values()
+            .filter(|p| {
+                servers
+                    .iter()
+                    .any(|s| p.current_server.eq_ignore_ascii_case(s))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn players_by_ip(&self, ip: IpAddr) -> Vec<ConnectedPlayerInfo> {
         let ip = ip.to_canonical();
         self.players

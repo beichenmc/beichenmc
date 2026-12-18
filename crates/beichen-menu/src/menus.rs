@@ -924,6 +924,7 @@ fn combiner_on_take(ctx: &mut MenuCtx, menu: &mut Menu, taken: &ItemStack) -> (i
             (0, 0)
         }
         MenuKind::Grindstone { .. } => {
+            menu.grindstone_take_pending = true;
             let top = crate::slot_get(menu, ctx.inv, 0);
             let bottom = crate::slot_get(menu, ctx.inv, 1);
             for i in [0usize, 1] {

@@ -2,8 +2,9 @@
 
 use mc_protocol::{DecodeError, Encode};
 
+use crate::config_phase::ConfigState;
 use crate::generated::{ProtocolVersion, RegistryKind};
-use crate::items::{translate_item_template_or_slot, SlotForm};
+use crate::items::{translate_item_template_or_slot_with_cfg, SlotForm};
 use crate::mappings::ViaMappings;
 use crate::wire::*;
 
@@ -30,8 +31,20 @@ pub fn translate_particle(
     src: ProtocolVersion,
     dst: ProtocolVersion,
 ) -> WireResult<()> {
+    translate_particle_with_cfg(r, out, src, dst, None)
+}
+
+/// Translate one `Particle` (`VarInt particle_id | extra_data`) from `src` to `dst`,
+/// forwarding `cfg` so `minecraft:item` particle components remap synced dynamic registries.
+pub fn translate_particle_with_cfg(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
+) -> WireResult<()> {
     let src_id = read_varint(r)?;
-    let (dst_id, extra_bytes) = translate_particle_split(src_id, r, src, dst)?;
+    let (dst_id, extra_bytes) = translate_particle_split_with_cfg(src_id, r, src, dst, cfg)?;
     write_varint(out, dst_id);
     out.extend_from_slice(&extra_bytes);
     Ok(())
@@ -45,6 +58,18 @@ pub fn translate_particle_split(
     r: &mut &[u8],
     src: ProtocolVersion,
     dst: ProtocolVersion,
+) -> WireResult<(i32, Vec<u8>)> {
+    translate_particle_split_with_cfg(src_id, r, src, dst, None)
+}
+
+/// Translate a split particle (`src_id` + `extra_data`) with optional [`ConfigState`] for
+/// dynamic registry remapping inside `minecraft:item` particle data components.
+pub fn translate_particle_split_with_cfg(
+    src_id: i32,
+    r: &mut &[u8],
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<&ConfigState>,
 ) -> WireResult<(i32, Vec<u8>)> {
     let maps = ViaMappings::global();
     let src_name = maps
@@ -186,7 +211,7 @@ pub fn translate_particle_split(
                 SlotForm::Slot
             };
             let mut item_out = Vec::with_capacity(32);
-            translate_item_template_or_slot(r, &mut item_out, src, dst, src_form, dst_form)?;
+            translate_item_template_or_slot_with_cfg(r, &mut item_out, src, dst, src_form, dst_form, cfg)?;
             Extra::Item(item_out)
         }
         "vibration" => {
@@ -414,4 +439,89 @@ pub fn translate_particle_split(
     }
 
     Ok((dst_id, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_particle_remaps_dynamic_enchantment_ids_using_config_state() {
+        let maps = ViaMappings::global();
+        if !ViaMappings::has_multi_version() {
+            return;
+        }
+        let src = ProtocolVersion::V26_4;
+        let item_particle_src = maps
+            .registry_id_by_name(RegistryKind::ParticleType, src, "minecraft:item")
+            .expect("26.4 item particle");
+        let diamond_sword_src = maps
+            .registry_id_by_name(RegistryKind::Item, src, "minecraft:diamond_sword")
+            .expect("26.4 diamond_sword");
+        let ench_comp_src = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, src, "minecraft:enchantments")
+            .expect("26.4 enchantments component");
+
+        // Build a 26.4 `minecraft:item` particle carrying a diamond sword with dynamic
+        // enchantment backend ID 42 (level 5) that must remap to client ID 3 via ConfigState.
+        let mut src_wire = Vec::new();
+        write_varint(&mut src_wire, item_particle_src);
+        // ItemStackTemplate (26.1+): item_id | count | added_count | removed_count | components
+        write_varint(&mut src_wire, diamond_sword_src);
+        write_varint(&mut src_wire, 1);
+        write_varint(&mut src_wire, 1); // 1 added component
+        write_varint(&mut src_wire, 0); // 0 removed components
+        write_varint(&mut src_wire, ench_comp_src);
+        // Enchantments (1.21.5+): VarInt(count) | (VarInt(ench_id) | VarInt(level))
+        write_varint(&mut src_wire, 1);
+        write_varint(&mut src_wire, 42);
+        write_varint(&mut src_wire, 5);
+
+        let mut cfg = ConfigState::default();
+        let mut ench_map = vec![0i32; 43];
+        ench_map[42] = 3;
+        cfg.dynamic_maps
+            .insert("minecraft:enchantment".to_owned(), ench_map.clone());
+        cfg.tag_dynamic_maps
+            .insert("minecraft:enchantment".to_owned(), ench_map);
+
+        for dst in [ProtocolVersion::V1_21_11, ProtocolVersion::V26_3] {
+            let mut r = src_wire.as_slice();
+            let mut dst_wire = Vec::new();
+            translate_particle_with_cfg(&mut r, &mut dst_wire, src, dst, Some(&cfg))
+                .expect("item particle translation with ConfigState");
+            assert!(r.is_empty(), "must consume all source bytes for {dst}");
+
+            let mut dr = dst_wire.as_slice();
+            let dst_pid = read_varint(&mut dr).unwrap();
+            assert_eq!(
+                maps.registry_name(RegistryKind::ParticleType, dst, dst_pid),
+                Some("minecraft:item")
+            );
+            if dst >= ProtocolVersion::V26_1 {
+                // ItemStackTemplate: item_id | count | added | removed | comp_id | ench_count | ench_id | lvl
+                let _item_id = read_varint(&mut dr).unwrap();
+                let count = read_varint(&mut dr).unwrap();
+                assert_eq!(count, 1);
+            } else {
+                // Slot (<=1.21.11): count | item_id | added | removed | comp_id | ench_count | ench_id | lvl
+                let count = read_varint(&mut dr).unwrap();
+                assert_eq!(count, 1);
+                let _item_id = read_varint(&mut dr).unwrap();
+            }
+            let added = read_varint(&mut dr).unwrap();
+            let removed = read_varint(&mut dr).unwrap();
+            assert_eq!((added, removed), (1, 0));
+            let dst_cid = read_varint(&mut dr).unwrap();
+            assert_eq!(
+                maps.registry_name(RegistryKind::DataComponentType, dst, dst_cid),
+                Some("minecraft:enchantments")
+            );
+            let n_ench = read_varint(&mut dr).unwrap();
+            let remapped_ench_id = read_varint(&mut dr).unwrap();
+            let lvl = read_varint(&mut dr).unwrap();
+            assert_eq!((n_ench, remapped_ench_id, lvl), (1, 3, 5));
+            assert!(dr.is_empty());
+        }
+    }
 }

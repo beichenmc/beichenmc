@@ -468,6 +468,9 @@ pub fn shoot_crossbow(server: &mut beichen_state::ServerState, eid: i32, target:
             pitch,
         )
     });
+    // Clear `minecraft:charged_projectiles` on the held crossbow and broadcast
+    // the updated hand stack so watching clients drop the loaded-crossbow pose.
+    set_crossbow_charged(server, eid, false);
     // `CROSSBOW_SHOOT` at the shooter (`CrossbowItem`) —
     // `getShotPitch(livingEntity.getRandom(), index)`, the shooter's own
     // `Entity.random` stream.
@@ -476,6 +479,54 @@ pub fn shoot_crossbow(server: &mut beichen_state::ServerState, eid: i32, target:
         .map(|rng| 1.0 / (rng.next_f32() * 0.5 + 1.8) + 0.63)
         .unwrap_or(1.0);
     broadcast_sound(server, level, "minecraft:item.crossbow.shoot", eye, SoundSource::Hostile, 1.0, pitch);
+}
+
+/// Populate or clear `minecraft:charged_projectiles` on a mob's held crossbow
+/// and broadcast the updated equipment slot to viewers.
+pub fn set_crossbow_charged(server: &mut beichen_state::ServerState, eid: i32, charged: bool) {
+    let hand = {
+        let Some(e) = server.entity_of_mut(eid) else { return };
+        let EntData::Mob(mob) = &mut e.data else { return };
+        let main = &mob.living.equipment[beichen_player::entity::living::SLOT_MAINHAND];
+        let off = &mob.living.equipment[beichen_player::entity::living::SLOT_OFFHAND];
+        let (slot_idx, hand) = if main.item.name() == "minecraft:crossbow" {
+            (beichen_player::entity::living::SLOT_MAINHAND, mc_ai::Hand::MainHand)
+        } else if off.item.name() == "minecraft:crossbow" {
+            (beichen_player::entity::living::SLOT_OFFHAND, mc_ai::Hand::OffHand)
+        } else {
+            return;
+        };
+        let templates = if charged {
+            let arrow_id = mc_data::item::Item::from_name("minecraft:arrow")
+                .map(|i| i.0 as i32)
+                .unwrap_or(0);
+            if arrow_id == 0 {
+                Vec::new()
+            } else {
+                vec![mc_protocol::item::ItemStackTemplate {
+                    item: arrow_id,
+                    count: 1,
+                    patch: Default::default(),
+                }]
+            }
+        } else {
+            Vec::new()
+        };
+        let stack = &mut mob.living.equipment[slot_idx];
+        let already = matches!(
+            stack.patch.get(mc_data::components::CHARGED_PROJECTILES),
+            Some(mc_protocol::item::DataComponent::ItemStackTemplates(cur)) if cur == &templates
+        );
+        if already {
+            return;
+        }
+        stack.patch.set(
+            mc_data::components::CHARGED_PROJECTILES,
+            mc_protocol::item::DataComponent::ItemStackTemplates(templates),
+        );
+        hand
+    };
+    crate::mobs::core::ai_actions::broadcast_mob_use_equipment(server, eid, hand);
 }
 
 /// `Vex.setIsCharging` — `DATA_FLAGS_ID` bit 0 (`Vex`).

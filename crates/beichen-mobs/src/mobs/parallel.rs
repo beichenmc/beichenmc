@@ -2077,14 +2077,12 @@ pub fn tick_level_entities_parallel(
     }
 
     // Run EAR 1-in-20 wake-up budget probes sequentially so per-level wakeup
-    // token counters decrement in exact ascending store order.
+    // token counters decrement in exact ascending store order. `ear_budget_eids`
+    // is gated on `e.tick_count() + 1 >= 200`, so evaluate with the post-bump
+    // tick count to match serial `tick_mob` on the exact grace-exit tick too.
     for eid in ear_budget_eids {
-        // Temporarily bump tick_count semantics? `ear_check_if_active` reads
-        // `e.tick_count()`; we already gated on `e.tick_count() + 1 >= 200` and
-        // `ear_decide` checks `< 200` — if `e.tick_count() == 199` it will bump
-        // to 200 in Pass 1 before calling EAR, so only pre-run when `>= 200`!
-        if server.entity_of(eid).is_some_and(|e| e.tick_count() >= 200) {
-            let _ = ear_check_if_active(server, eid, lid);
+        if server.entity_of(eid).is_some_and(|e| e.tick_count() + 1 >= 200) {
+            let _ = ear_check_if_active_pre_bump(server, eid, lid);
         }
     }
 

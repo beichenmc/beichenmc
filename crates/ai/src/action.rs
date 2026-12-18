@@ -72,6 +72,11 @@ pub enum AiAction {
     /// `RangedAttackMob.performRangedAttack(target, BowItem.getPowerForTime(pullTime))`
     /// — `RangedBowAttackGoal`.
     ShootArrow { target: i32, power: f32 },
+    /// `RangedCrossbowAttackGoal` / `CrossbowAttack` charge completion:
+    /// populate `minecraft:charged_projectiles` on the held crossbow and
+    /// broadcast the updated equipment so watching clients switch to the
+    /// loaded-crossbow pose.
+    LoadCrossbow,
     /// `RangedCrossbowAttackGoal` charge release — `RangedCrossbowAttackGoal`.
     ShootCrossbow { target: i32 },
     /// `RangedAttackMob` trident throw (`ThrowTrident`). Power is derived by the

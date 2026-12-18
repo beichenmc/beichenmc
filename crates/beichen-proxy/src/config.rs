@@ -863,19 +863,69 @@ impl ProxyConfig {
             .to_vec()
     }
 
-    /// Resolve the ordered list of candidate backend server names for an incoming hostname.
-    pub fn route_for_host(&self, host: &str) -> Vec<String> {
-        // Strip trailing dot, lowercase, strip FML / BungeeCord NUL suffixes
-        let clean = host
+    /// Normalize a Minecraft Handshake `server_address` / forced-host key:
+    /// strips FML/BungeeCord NUL suffixes (`\0...`), proxy-header suffixes (`///...`),
+    /// surrounding whitespace, optional `:port` (preserving IPv6 brackets), trailing DNS dots,
+    /// and lowercases ASCII.
+    pub fn normalize_handshake_host(host: &str) -> String {
+        let mut s = host
             .split('\0')
             .next()
             .unwrap_or(host)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if let Some(list) = self.forced_hosts.get(&clean)
-            && !list.is_empty() {
-                return list.clone();
+            .split("///")
+            .next()
+            .unwrap_or(host)
+            .trim();
+        if let Some(rest) = s.strip_prefix('[') {
+            if let Some(end) = rest.find(']') {
+                s = &rest[..end];
             }
+        } else if let Some((h, port)) = s.rsplit_once(':')
+            && !h.contains(':')
+            && !port.is_empty()
+            && port.chars().all(|c| c.is_ascii_digit())
+        {
+            s = h;
+        }
+        s.trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    /// Return the configured forced-host backend list if `host` matches an entry in `[forced-hosts]`.
+    pub fn forced_route_for_host(&self, host: &str) -> Option<Vec<String>> {
+        let clean = Self::normalize_handshake_host(host);
+        if clean.is_empty() {
+            return None;
+        }
+        if let Some(list) = self.forced_hosts.get(&clean)
+            && !list.is_empty()
+        {
+            return Some(list.clone());
+        }
+        for (k, list) in &self.forced_hosts {
+            if !list.is_empty() && Self::normalize_handshake_host(k) == clean {
+                return Some(list.clone());
+            }
+        }
+        None
+    }
+
+    /// Look up a backend address by server name (exact match, then case-insensitive fallback).
+    pub fn backend_addr(&self, server_name: &str) -> Option<String> {
+        if let Some(addr) = self.servers.backends.get(server_name) {
+            return Some(addr.clone());
+        }
+        self.servers
+            .backends
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(server_name))
+            .map(|(_, v)| v.clone())
+    }
+
+    /// Resolve the ordered list of candidate backend server names for an incoming hostname.
+    pub fn route_for_host(&self, host: &str) -> Vec<String> {
+        if let Some(list) = self.forced_route_for_host(host) {
+            return list;
+        }
         if !self.servers.try_order.is_empty() {
             return self.servers.try_order.clone();
         }
@@ -1051,5 +1101,31 @@ mod security_tests {
             .backends
             .insert("standalone".to_owned(), "192.0.2.10:25566".to_owned());
         assert!(cfg.validate_security().is_ok());
+    }
+
+    #[test]
+    fn forced_route_for_host_normalizes_port_suffixes_and_case() {
+        let mut cfg = ProxyConfig::default();
+        cfg.servers.try_order = vec!["main".to_owned()];
+        cfg.forced_hosts
+            .insert("24H.Example.Test.".to_owned(), vec!["meetups".to_owned()]);
+
+        for raw in [
+            "24h.example.test",
+            "24H.EXAMPLE.TEST.",
+            "24h.example.test:25565",
+            "24h.example.test\0FML3\0",
+            "24h.example.test///1.2.3.4///12345",
+            "  24h.example.test.:25565  ",
+        ] {
+            assert_eq!(
+                cfg.forced_route_for_host(raw),
+                Some(vec!["meetups".to_owned()]),
+                "failed to match forced host for {raw:?}"
+            );
+            assert_eq!(cfg.route_for_host(raw), vec!["meetups".to_owned()]);
+        }
+        assert_eq!(cfg.forced_route_for_host("play.example.test"), None);
+        assert_eq!(cfg.route_for_host("play.example.test"), vec!["main".to_owned()]);
     }
 }

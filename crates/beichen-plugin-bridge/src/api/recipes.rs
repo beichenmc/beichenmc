@@ -98,6 +98,7 @@ pub(crate) type RecipeIds = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 pub(crate) fn cleanup_plugin_recipes(plugin: &str, custom: &RecipeIds) {
     release_all_vanilla_owned(plugin);
     for id in std::mem::take(&mut *custom.lock().expect("recipe ids lock poisoned")) {
+        let _ = beichen_menu::recipebook::remove_custom_displays(&id);
         beichen_menu::recipes::remove_recipe(&id);
     }
 }
@@ -202,14 +203,39 @@ fn shapeless_of(r: &wit::recipes::ShapelessRecipe) -> Option<Recipe> {
 impl<'a> Api<'a> {
     /// `Server.addRecipe` — replace-by-id then push, so re-registering the
     /// same key swaps the definition (vanilla `RecipeManager.replaceRecipes`
-    /// dedupes by id). Returns whether the recipe stuck.
+    /// dedupes by id). Registers recipe-book display entries and broadcasts
+    /// `RecipeBookAdd` (plus `RecipeBookRemove` for any replaced display ids)
+    /// to online players so custom recipes appear craftable in the crafting
+    /// table recipe book immediately. Returns whether the recipe stuck.
     pub fn add_custom_recipe(&mut self, recipe: Recipe) -> bool {
         let id = recipe.id().to_string();
         if !self.owns_recipe(&id) {
             return false;
         }
+        let replaced_display_ids = beichen_menu::recipebook::remove_custom_displays(&id);
         beichen_menu::recipes::remove_recipe(&id);
         beichen_menu::recipes::add_recipe(recipe);
+        let new_displays = beichen_menu::recipebook::custom_displays(&id);
+        {
+            use beichen_player::conn::ConnExt;
+            use mc_protocol::packets::play_clientbound_ui as cbui;
+            if !replaced_display_ids.is_empty() {
+                let rm = cbui::RecipeBookRemove { recipes: replaced_display_ids };
+                for p in self.server.players().players.values() {
+                    p.conn.send(cbui::RecipeBookRemove::ID, &rm);
+                }
+            }
+            if !new_displays.is_empty() {
+                let entries: Vec<cbui::RecipeBookAddEntry> = new_displays
+                    .into_iter()
+                    .map(|info| cbui::RecipeBookAddEntry::new(info.display, false, false))
+                    .collect();
+                let add = cbui::RecipeBookAdd { entries, replace: false };
+                for p in self.server.players().players.values() {
+                    p.conn.send(cbui::RecipeBookAdd::ID, &add);
+                }
+            }
+        }
         true
     }
 
@@ -222,8 +248,17 @@ impl<'a> Api<'a> {
             .iter()
             .any(|r| r.id() == id);
         if had {
+            let removed_ids = beichen_menu::recipebook::remove_custom_displays(id);
             beichen_menu::recipes::remove_recipe(id);
             self.shared.recipe_ids.lock().expect("recipe ids lock poisoned").retain(|r| r != id);
+            if !removed_ids.is_empty() {
+                use beichen_player::conn::ConnExt;
+                use mc_protocol::packets::play_clientbound_ui as cbui;
+                let rm = cbui::RecipeBookRemove { recipes: removed_ids };
+                for p in self.server.players().players.values() {
+                    p.conn.send(cbui::RecipeBookRemove::ID, &rm);
+                }
+            }
         }
         had
     }
@@ -233,8 +268,18 @@ impl<'a> Api<'a> {
     pub fn clear_custom_recipes(&mut self) -> u32 {
         let ids = std::mem::take(&mut *self.shared.recipe_ids.lock().expect("recipe ids lock poisoned"));
         release_all_vanilla_owned(self.plugin);
+        let mut removed_ids = Vec::new();
         for id in &ids {
+            removed_ids.extend(beichen_menu::recipebook::remove_custom_displays(id));
             beichen_menu::recipes::remove_recipe(id);
+        }
+        if !removed_ids.is_empty() {
+            use beichen_player::conn::ConnExt;
+            use mc_protocol::packets::play_clientbound_ui as cbui;
+            let rm = cbui::RecipeBookRemove { recipes: removed_ids };
+            for p in self.server.players().players.values() {
+                p.conn.send(cbui::RecipeBookRemove::ID, &rm);
+            }
         }
         ids.len() as u32
     }

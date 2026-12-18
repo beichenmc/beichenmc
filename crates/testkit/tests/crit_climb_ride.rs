@@ -71,3 +71,33 @@ fn falling_hit_from_a_ladder_is_not_a_critical_hit() {
         "a falling hit from a ladder must not crit (vanilla canCriticalAttack reads onClimbable): ground {ground}, ladder {climb}"
     );
 }
+
+/// P3 regression: falling under `minecraft:slow_falling` resets `fall_distance`
+/// to 0 on every downward move AND cannot land critical melee hits.
+#[test]
+fn falling_hit_under_slow_falling_is_not_a_critical_hit() {
+    let (mut srv, mut a, mut v) = boot();
+    let ground = swing(&mut srv, &mut a, &mut v, false);
+    srv.cmd(&format!("effect give {A} minecraft:slow_falling 600 0 true"));
+    a.sync(&mut srv, 2);
+
+    // Real downward movement under Slow Falling must keep fall_distance == 0.0.
+    srv.tp(A, 0.5, 203.0, 0.5);
+    a.sync(&mut srv, 2);
+    a.move_to(&mut srv, 0.5, 202.7, 0.5, false);
+    a.sync(&mut srv, 1);
+    assert_eq!(
+        srv.player(A).fall_distance,
+        0.0,
+        "slow falling must not bank fall_distance during downward movement"
+    );
+
+    // Attacking while falling under Slow Falling deals plain base damage, never 1.5x crit.
+    srv.tp(A, 0.5, 201.0, 0.5);
+    a.sync(&mut srv, 2);
+    let slow_hit = swing(&mut srv, &mut a, &mut v, true);
+    assert!(
+        (slow_hit - ground).abs() < 1e-3,
+        "a falling hit under slow_falling must not crit: ground {ground}, slow_falling {slow_hit}"
+    );
+}

@@ -296,6 +296,17 @@ pub fn send_initial_recipe_book(server: &beichen_state::ServerState, eid: i32) {
             entries.push(up::RecipeBookAddEntry::new(info.display, false, st.recipe_highlight.contains(id)));
         }
     }
+    // Include active plugin custom recipes so they appear craftable in the
+    // crafting-table recipe book immediately on join (even before any explicit
+    // `/recipe give` or advancement unlock).
+    for recipe in beichen_menu::recipes::custom_recipes() {
+        if recipe.is_special() || st.recipes.contains(recipe.id()) {
+            continue;
+        }
+        for info in beichen_menu::recipebook::custom_displays(recipe.id()) {
+            entries.push(up::RecipeBookAddEntry::new(info.display, false, false));
+        }
+    }
     p.conn.send(up::RecipeBookAdd::ID, &up::RecipeBookAdd { entries, replace: true });
 }
 

@@ -72,16 +72,27 @@ fn heightmap_no_leaves_y(server: &beichen_state::ServerState, level: LevelId, x:
     Some(lc.chunk.heightmaps[hm].first_available((x & 15) as usize, (z & 15) as usize))
 }
 
-/// Build the whole ring, or `None` when any column is not resident
-/// (`EnderDragon` lazily fills `nodes`).
-fn build_nodes(server: &beichen_state::ServerState, level: LevelId) -> Option<[Option<[i32; 3]>; 24]> {
+/// Build the 24-node flight ring, falling back to `base_y + y_adjustment` for
+/// any column whose chunk is not yet resident (where `base_y` is the center
+/// podium heightmap clamped to at least 73). Returns `(nodes, all_resident)` so
+/// callers can cache permanently only once all 24 columns resolve from loaded
+/// chunks while still allowing pathing and perching in the meantime.
+fn build_nodes(server: &beichen_state::ServerState, level: LevelId) -> ([Option<[i32; 3]>; 24], bool) {
+    let fallback_y = heightmap_no_leaves_y(server, level, 0, 0).unwrap_or(73).max(73);
     let mut nodes = [None; 24];
+    let mut all_resident = true;
     for (i, slot) in nodes.iter_mut().enumerate() {
         let (x, z, y_adjustment) = ring_node(i as i32);
-        let y = heightmap_no_leaves_y(server, level, x, z)?;
+        let y = match heightmap_no_leaves_y(server, level, x, z) {
+            Some(h) => h,
+            None => {
+                all_resident = false;
+                fallback_y
+            }
+        };
         *slot = Some([x, y.max(73) + y_adjustment, z]);
     }
-    Some(nodes)
+    (nodes, all_resident)
 }
 
 /// `EnderDragon.findClosestNode()` (`EnderDragon`): resolve the
@@ -103,7 +114,8 @@ pub fn find_closest_node_at(
     t_z: f64,
 ) -> i32 {
     let start_index = if alive_crystals_no_dragon(server, eid) == 0 { 12 } else { 0 };
-    // Resolve the ring once (vanilla `nodes[0] == null` guard).
+    // Resolve the ring once all 24 ring columns are resident; while some outer
+    // columns are unloaded, use the fallback height without latching `built`.
     let resolved = with_nodes(server, eid, |nodes, built| {
         if *built {
             return Some(nodes.clone());
@@ -113,22 +125,20 @@ pub fn find_closest_node_at(
     .flatten();
     let nodes = match resolved {
         Some(n) => n,
-        None => match build_nodes(server, level) {
-            Some(n) => {
-                with_nodes(server, eid, |slot, built| {
-                    *slot = n;
-                    *built = true;
-                });
-                n
-            }
-            None => return 0,
-        },
+        None => {
+            let (n, all_resident) = build_nodes(server, level);
+            with_nodes(server, eid, |slot, built| {
+                *slot = n;
+                *built = all_resident;
+            });
+            n
+        }
     };
     let cx = floor_f64_i32(t_x);
     let cy = floor_f64_i32(t_y);
     let cz = floor_f64_i32(t_z);
-    let mut closest_dist = 10000.0f32;
-    let mut closest_index = 0i32;
+    let mut closest_dist = f32::MAX;
+    let mut closest_index = start_index;
     for (i, node) in nodes.iter().enumerate().skip(start_index as usize) {
         let Some(n) = node else { continue };
         let dx = (n[0] - cx) as f32;
@@ -170,16 +180,14 @@ pub fn find_path(
     .flatten();
     let ring = match resolved {
         Some(n) => n,
-        None => match build_nodes(server, level) {
-            Some(n) => {
-                with_nodes(server, eid, |slot, built| {
-                    *slot = n;
-                    *built = true;
-                });
-                n
-            }
-            None => return None,
-        },
+        None => {
+            let (n, all_resident) = build_nodes(server, level);
+            with_nodes(server, eid, |slot, built| {
+                *slot = n;
+                *built = all_resident;
+            });
+            n
+        }
     };
     // Scratch `Node` table over the ring (`EnderDragon` resets
     // closed/f/g/h/cameFrom/heapIdx on every node).

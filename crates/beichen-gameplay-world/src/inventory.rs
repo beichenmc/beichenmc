@@ -1201,8 +1201,6 @@ pub fn handle_container_click(
                 beichen_menu::MenuKind::Grindstone { pos } => Some(pos),
                 _ => None,
             };
-            let grindstone_had_result = grindstone_pos.is_some()
-                && menu.locals.get(2).and_then(|slot| slot.0.as_ref()).is_some_and(|stack| !stack.is_empty());
             let mut ctx = MenuCtx {
                 inv: &mut p.inventory,
                 world,
@@ -1297,17 +1295,11 @@ pub fn handle_container_click(
             // `CraftingMenu`: the slot-0 packets go out during the
             // click, in order, BEFORE the `broadcastChanges` diff below.
             flush_open_result_sends(p, &mut menu);
-            // `GrindstoneMenu.onTake` runs on every successful result take:
-            // the result goes from present to cleared after `slots_changed`
-            // recomputes from the consumed inputs. A failed quick move leaves
-            // the recomputed result present, so it leaks no feedback.
-            if let Some(pos) = grindstone_pos {
-                let result_cleared = menu
-                    .locals
-                    .get(2)
-                    .and_then(|slot| slot.0.as_ref())
-                    .is_none_or(|stack| stack.is_empty());
-                if grindstone_had_result && result_cleared {
+            // `GrindstoneMenu.onTake` runs ONLY on a successful result-slot (slot 2)
+            // take — taking an item back out of input slots 0 or 1 clears the computed
+            // result without calling `on_take`, so it must not emit `LevelEvent(1042)`.
+            if std::mem::take(&mut menu.grindstone_take_pending) {
+                if let Some(pos) = grindstone_pos {
                     grindstone_take = Some((lid, pos, click_xp_award));
                 }
             }

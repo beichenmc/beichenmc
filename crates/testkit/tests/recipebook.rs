@@ -490,3 +490,79 @@ fn crafting_unlocks_the_used_recipe() {
         "the planks display is added"
     );
 }
+
+/// P12 regression: plugin custom recipes (e.g. a custom shaped crafting recipe)
+/// generate `CUSTOM_DISPLAYS`, appear in `learnable_recipe_ids` and
+/// `displays_for_recipe`, and are sent in `send_initial_recipe_book` to joining
+/// clients so they show up as craftable in the crafting-table recipe book.
+#[test]
+fn custom_shaped_recipe_appears_in_initial_recipe_book_and_cleans_up() {
+    use beichen_menu::recipes::{Ingredient, Recipe, ResultSpec};
+    use mc_data::item::Item;
+
+    const CUSTOM_ID: &str = "testkit:custom_golden_snack";
+    let _ = beichen_menu::recipebook::remove_custom_displays(CUSTOM_ID);
+    beichen_menu::recipes::remove_recipe(CUSTOM_ID);
+
+    let gold = Item::from_name("minecraft:gold_ingot").expect("gold_ingot");
+    let apple = Item::from_name("minecraft:apple").expect("apple");
+    let gap = Item::from_name("minecraft:golden_apple").expect("golden_apple");
+    let ing_gold = Some(Ingredient::Items(vec![gold]));
+    let ing_apple = Some(Ingredient::Items(vec![apple]));
+    let recipe = Recipe::Shaped {
+        id: CUSTOM_ID.to_string(),
+        width: 3,
+        height: 3,
+        ingredients: vec![
+            ing_gold.clone(),
+            ing_gold.clone(),
+            ing_gold.clone(),
+            ing_gold.clone(),
+            ing_apple,
+            ing_gold.clone(),
+            ing_gold.clone(),
+            ing_gold.clone(),
+            ing_gold,
+        ],
+        ingredient_count: 9,
+        symmetrical: false,
+        result: ResultSpec {
+            item: gap,
+            count: 1,
+            patch: Default::default(),
+        },
+    };
+    beichen_menu::recipes::add_recipe(recipe);
+
+    // 1. learnable_recipe_ids and displays_for_recipe expose the custom recipe.
+    assert!(
+        beichen_menu::recipebook::learnable_recipe_ids().iter().any(|id| id == CUSTOM_ID),
+        "custom recipe must appear in learnable_recipe_ids"
+    );
+    let displays = beichen_menu::recipebook::displays_for_recipe(CUSTOM_ID);
+    assert!(
+        !displays.is_empty(),
+        "displays_for_recipe must populate CUSTOM_DISPLAYS for custom recipes"
+    );
+    let custom_display_id = displays[0].display.id;
+
+    // 2. A newly joining client receives the custom recipe display in its initial RecipeBookAdd.
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut joiner = FakeClient::connect(&mut srv, "CustomRecJoin");
+    joiner.sync(&mut srv, 4);
+    let saw_custom = joiner
+        .all::<up::RecipeBookAdd>()
+        .into_iter()
+        .any(|pkt| pkt.replace && pkt.entries.iter().any(|e| e.contents.id == custom_display_id));
+    assert!(
+        saw_custom,
+        "initial RecipeBookAdd on join must include active custom recipe display {custom_display_id}"
+    );
+
+    // 3. Removing custom displays returns the display id and clears it from lookup.
+    let removed = beichen_menu::recipebook::remove_custom_displays(CUSTOM_ID);
+    assert_eq!(removed, vec![custom_display_id]);
+    beichen_menu::recipes::remove_recipe(CUSTOM_ID);
+    assert!(beichen_menu::recipebook::displays_for_recipe(CUSTOM_ID).is_empty());
+}

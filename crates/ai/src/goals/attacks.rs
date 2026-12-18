@@ -578,6 +578,12 @@ impl Goal for RangedCrossbowAttackGoal {
                 let pull_time = ctx.mob.use_item_ticks;
                 if pull_time >= Self::CROSSBOW_CHARGE_TICKS {
                     ctx.stop_using_item();
+                    ctx.actions.push(AiAction::LoadCrossbow);
+                    ctx.actions.push(AiAction::MobSound {
+                        name: "minecraft:item.crossbow.loading_end",
+                        volume: 1.0,
+                        pitch: 1.0,
+                    });
                     self.crossbow_state = CrossbowState::Charged;
                     self.attack_delay = 20 + ctx.random.next_int(20);
                 }

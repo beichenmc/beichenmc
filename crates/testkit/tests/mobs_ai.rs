@@ -841,3 +841,124 @@ fn the_new_26_3_boat_types_resolve_through_the_generic_boat_path() {
     assert_eq!(cushion.kind(), beichen_player::entity::store::EntityKind::Cushion);
     assert_eq!(cushion.kind().type_name(), "minecraft:cushion");
 }
+
+/// Regression test for Ender Dragon perching:
+/// - With a dragon fight active (`fight = true`), 0 alive crystals, and only
+///   central chunks resident (outer ring chunks unloaded), `HoldingPattern` must
+///   still path on the inner ring, roll `LandingApproach`, converge to the
+///   center fountain in `Landing`, and enter `SittingScanning`.
+/// - Throughout all sitting phases (`SittingScanning`, `SittingAttacking`,
+///   `SittingFlaming`), the dragon must remain parked at the center fountain
+///   with zero velocity instead of drifting away under flight thrust.
+#[test]
+fn ender_dragon_perches_reliably_at_center_fountain_and_stays_parked() {
+    use beichen_server::gameplay::mobs::dragon;
+    use beichen_server::gameplay::mobs::dragon::phases::Phase;
+    use beichen_server::level::LevelId;
+    use mc_data::math::Vec3;
+    use mc_world::heightmap::HeightmapKind;
+
+    let mut srv = TestServer::new().expect("boot");
+    // Load and forceload the arena chunks (-4..=4) so the dragon's flight arcs
+    // stay entity-ticking.
+    srv.ensure_chunks(BlockPos::new(0, 70, 0), 4);
+    srv.cmd("forceload add -64 -64 64 64");
+    let mut c = FakeClient::connect(&mut srv, N);
+    let egg = dragon::egg_height(&srv.server, LevelId::OVERWORLD, HeightmapKind::MotionBlockingNoLeaves)
+        .expect("center chunk (0,0) resident");
+    let fountain = Vec3::new(egg.x as f64 + 0.5, egg.y as f64, egg.z as f64 + 0.5);
+    // Stand near the center fountain in survival so the perched dragon scans and flames.
+    srv.cmd(&format!("gamemode survival {N}"));
+    srv.tp(N, fountain.x + 6.0, fountain.y + 1.0, fountain.z);
+    c.sync(&mut srv, 4);
+
+    // Spawn a fight dragon with 0 alive crystals near the inner ring altitude.
+    let eid = dragon::spawn_dragon(&mut srv.server, LevelId::OVERWORLD, true, 0.0)
+        .expect("spawn fight dragon");
+    if let Some(e) = srv.server.entity_of_mut(eid) {
+        e.pos = Vec3::new(20.5, fountain.y.max(73.0) + 15.0 + 4.0, 0.5);
+        e.vel = Vec3::ZERO;
+    }
+
+    let mut saw_approach = false;
+    let mut saw_landing = false;
+    let mut saw_sitting = false;
+    let mut saw_flaming = false;
+    let mut sitting_ticks = 0u32;
+    let mut max_sitting_drift = 0.0f64;
+    let mut min_landing_dist = f64::MAX;
+    let mut last_phase = Phase::HoldingPattern;
+    let mut last_feet = Vec3::ZERO;
+
+    for _ in 0..6000 {
+        srv.tick_n(1);
+        let Some(e) = srv.server.entity_of(eid) else {
+            panic!("dragon vanished");
+        };
+        let EntData::Dragon(d) = &e.data else {
+            panic!("not a dragon");
+        };
+        let phase = Phase::from_id(d.phase);
+        last_phase = phase;
+        last_feet = e.feet_pos();
+        match phase {
+            Phase::LandingApproach => saw_approach = true,
+            Phase::Landing => {
+                saw_landing = true;
+                let dist = ((last_feet.x - fountain.x).powi(2)
+                    + (last_feet.y - fountain.y).powi(2)
+                    + (last_feet.z - fountain.z).powi(2))
+                .sqrt();
+                if dist < min_landing_dist {
+                    min_landing_dist = dist;
+                }
+            }
+            Phase::SittingScanning | Phase::SittingAttacking | Phase::SittingFlaming => {
+                saw_sitting = true;
+                if phase == Phase::SittingFlaming {
+                    saw_flaming = true;
+                }
+                sitting_ticks += 1;
+                let feet = e.feet_pos();
+                let drift = ((feet.x - fountain.x).powi(2)
+                    + (feet.y - fountain.y).powi(2)
+                    + (feet.z - fountain.z).powi(2))
+                .sqrt();
+                if drift > max_sitting_drift {
+                    max_sitting_drift = drift;
+                }
+                assert_eq!(
+                    e.vel,
+                    Vec3::ZERO,
+                    "sitting dragon must have zero velocity in phase {phase:?}, got {:?}",
+                    e.vel
+                );
+                if sitting_ticks >= 40 && saw_flaming {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        saw_approach,
+        "dragon must enter LandingApproach with 0 crystals and unloaded outer chunks (last_phase={last_phase:?}, last_feet={last_feet:?}, fountain={fountain:?})"
+    );
+    assert!(
+        saw_landing,
+        "dragon must enter Landing from LandingApproach (last_phase={last_phase:?}, last_feet={last_feet:?}, fountain={fountain:?})"
+    );
+    assert!(
+        saw_sitting,
+        "dragon must reach SittingScanning at the center fountain (last_phase={last_phase:?}, last_feet={last_feet:?}, fountain={fountain:?}, min_landing_dist={min_landing_dist:.2})"
+    );
+    assert!(
+        sitting_ticks >= 40,
+        "dragon must remain perched on the fountain (sitting_ticks={sitting_ticks})"
+    );
+    assert!(
+        max_sitting_drift < 1.5,
+        "dragon drifted {max_sitting_drift:.2} blocks from fountain {fountain:?} while perched"
+    );
+}

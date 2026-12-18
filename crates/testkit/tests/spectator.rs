@@ -522,3 +522,145 @@ fn a_spectator_cannot_reach_a_player_hidden_from_it() {
     watcher.sync(&mut srv, 3);
     assert_eq!(srv.player(SPECTATOR).camera, None, "the camera is released when its target vanishes");
 }
+
+/// R1 regression: disconnecting and reconnecting while in Spectator mode must
+/// send `Login(game_type=Spectator)`, `PlayerAbilities(flying=true, can_fly=true,
+/// invulnerable=true, instabuild=false)`, `PlayerInfoUpdate` WITH `UpdateGameMode`
+/// = `Spectator` to BOTH the reconnecting player AND existing observers, and keep
+/// spectator noclip/teleport intact (even when a `GameMode::on_join` hook also
+/// calls `set_gamemode(Spectator)`).
+#[test]
+fn reconnecting_spectator_receives_full_spectator_login_abilities_and_player_info_gamemode() {
+    use beichen_server::gameplay::{EventKind, EventMask, GameMode};
+    use beichen_server::server::Server;
+
+    struct ReapplySpectatorOnJoin;
+    impl GameMode for ReapplySpectatorOnJoin {
+        fn listens(&self) -> EventMask {
+            EventMask::EMPTY.with(EventKind::Join)
+        }
+        fn on_join(&mut self, server: &mut Server, player: i32) {
+            if server
+                .players
+                .players
+                .get(&player)
+                .is_some_and(|p| p.identity.name == SPECTATOR)
+            {
+                server.set_gamemode(player, GAMEMODE_SPECTATOR);
+            }
+        }
+    }
+
+    let (mut srv, mut watcher, mut prey) = boot();
+    srv.server.set_game(Box::new(ReapplySpectatorOnJoin));
+    srv.cmd(&format!("gamemode spectator {SPECTATOR}"));
+    watcher.sync(&mut srv, 4);
+    prey.sync(&mut srv, 4);
+    let spec_uuid = srv.player(SPECTATOR).identity.uuid;
+    let target_uuid = srv.player(TARGET).identity.uuid;
+
+    // Disconnect and reconnect while saved as Spectator.
+    watcher.quit(&mut srv);
+    srv.tick_n(2);
+    prey.clear_journal();
+
+    let mut rejoined = FakeClient::connect(&mut srv, SPECTATOR);
+    rejoined.sync(&mut srv, 4);
+    prey.sync(&mut srv, 4);
+
+    // 1. Server restored Spectator gamemode from playerdata before sending Login.
+    assert_eq!(
+        srv.player(SPECTATOR).gamemode,
+        GAMEMODE_SPECTATOR,
+        "reconnecting spectator must restore Spectator gamemode"
+    );
+
+    // 2. PlayerAbilities enforces invulnerable + flying + can_fly + !instabuild
+    //    (wire byte 0: bit 0 invulnerable, bit 1 flying, bit 2 can_fly, bit 3 instabuild).
+    let abilities_flags = rejoined
+        .packets()
+        .iter()
+        .rev()
+        .find(|(id, body)| *id == wp::PlayerAbilities::ID && !body.is_empty())
+        .map(|(_, body)| body[0])
+        .expect("PlayerAbilities packet on reconnect");
+    assert_ne!(abilities_flags & 1, 0, "spectator must be invulnerable (flags={abilities_flags:#x})");
+    assert_ne!(abilities_flags & 2, 0, "spectator must be flying on reconnect (flags={abilities_flags:#x})");
+    assert_ne!(abilities_flags & 4, 0, "spectator must have can_fly on reconnect (flags={abilities_flags:#x})");
+    assert_eq!(abilities_flags & 8, 0, "spectator must not have Creative instabuild (flags={abilities_flags:#x})");
+
+    // 3. PlayerInfoUpdate to SELF and to OBSERVER must include UpdateGameMode = Spectator
+    //    so client `AbstractClientPlayer.isSpectator()` (which drives noclip & tablist) is true.
+    let latest_tab_mode = |c: &FakeClient| -> Option<i32> {
+        c.all::<wp::PlayerInfoUpdate>()
+            .into_iter()
+            .filter(|pkt| pkt.actions.contains(&wp::PlayerInfoAction::UpdateGameMode))
+            .flat_map(|pkt| pkt.entries)
+            .filter(|e| e.profile_id == spec_uuid)
+            .filter_map(|e| e.game_mode)
+            .map(|g| g.0)
+            .next_back()
+    };
+    assert_eq!(
+        latest_tab_mode(&rejoined),
+        Some(GAMEMODE_SPECTATOR),
+        "reconnecting spectator's own PlayerInfoUpdate must carry UpdateGameMode=Spectator"
+    );
+    assert_eq!(
+        latest_tab_mode(&prey),
+        Some(GAMEMODE_SPECTATOR),
+        "existing observer's PlayerInfoUpdate for reconnecting spectator must carry UpdateGameMode=Spectator"
+    );
+
+    // 4. Self metadata carries the INVISIBLE shared flag (bit 5).
+    let self_eid = rejoined.eid;
+    let saw_self_invisible = rejoined
+        .all::<wp::SetEntityData>()
+        .into_iter()
+        .filter(|m| m.id == self_eid)
+        .flat_map(|m| m.items)
+        .any(|it| {
+            it.index == 0
+                && matches!(
+                    it.value,
+                    mc_protocol::metadata::EntityDataValue::Byte(b)
+                        if (b as u8 & beichen_player::shared_flags::INVISIBLE) != 0
+                )
+        });
+    assert!(
+        saw_self_invisible,
+        "reconnecting spectator must receive its own INVISIBLE shared flag"
+    );
+
+    // 5. Spectator teleport still works immediately after reconnect.
+    rejoined.send(sb::TeleportToEntity::ID, &sb::TeleportToEntity { uuid: target_uuid });
+    rejoined.sync_settled(&mut srv, 4);
+    let p = srv.player(SPECTATOR);
+    assert!(
+        (p.pos.x - 3.5).abs() < 1.0e-6 && (p.pos.z - 0.5).abs() < 1.0e-6,
+        "reconnected spectator must be able to teleport to target: {:?}",
+        p.pos
+    );
+
+    // 6. Plugin hook converting a Survival-persisted player to Spectator during on_join
+    //    also leaves clean Spectator PlayerAbilities + UpdateGameMode=Spectator.
+    srv.cmd(&format!("gamemode survival {SPECTATOR}"));
+    rejoined.sync(&mut srv, 3);
+    rejoined.quit(&mut srv);
+    srv.tick_n(2);
+    prey.clear_journal();
+    let mut hooked = FakeClient::connect(&mut srv, SPECTATOR);
+    hooked.sync(&mut srv, 4);
+    prey.sync(&mut srv, 4);
+    assert_eq!(srv.player(SPECTATOR).gamemode, GAMEMODE_SPECTATOR);
+    assert_eq!(latest_tab_mode(&hooked), Some(GAMEMODE_SPECTATOR));
+    assert_eq!(latest_tab_mode(&prey), Some(GAMEMODE_SPECTATOR));
+    let hooked_flags = hooked
+        .packets()
+        .iter()
+        .rev()
+        .find(|(id, body)| *id == wp::PlayerAbilities::ID && !body.is_empty())
+        .map(|(_, body)| body[0])
+        .expect("PlayerAbilities packet after plugin hook");
+    assert_eq!(hooked_flags & 0b1111, 0b0111, "plugin-hook spectator abilities must be invuln+fly+can_fly+!instabuild");
+}

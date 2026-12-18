@@ -49,10 +49,11 @@ use crate::crypto::{
 use crate::framing::{McConn, PacketLimiter, RawPacket, encode_packet_pre_cipher};
 use crate::haproxy::read_proxy_protocol;
 use crate::limbo::{
-    enqueue_formatted_system_chat, enqueue_raw_json_system_chat, enqueue_system_chat,
-    run_auth_limbo, run_bot_verify_limbo, run_reconnect_limbo, send_system_chat,
-    transition_play_to_config, AuthLimboMode, AuthLimboResult, ReconnectLimboResult,
-    RESTART_LIMBO_CHANNEL,
+    encode_formatted_system_chat_packet, encode_raw_json_system_chat_packet,
+    encode_system_chat_packet, enqueue_formatted_system_chat, enqueue_raw_json_system_chat,
+    enqueue_system_chat, run_auth_limbo, run_bot_verify_limbo, run_reconnect_limbo,
+    send_system_chat, transition_play_to_config, AuthLimboMode, AuthLimboResult,
+    ReconnectLimboResult, RESTART_LIMBO_CHANNEL,
 };
 use crate::plhide::{filter_commands_packet_for, is_command_blocked_for};
 use crate::state::{
@@ -416,11 +417,7 @@ async fn drive_session(
                 state.auth.note_failed_online_attempt(&username, peer.ip());
                 bail!("expected Login Key response (26.4+)");
             }
-            let mut kr = key_pkt.body.as_ref();
-            let client_pub_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
-            let client_pub = mc_protocol::take(&mut kr, client_pub_len)?;
-            let sig_len = VarInt::decode(&mut kr)?.0.max(0) as usize;
-            let client_sig = mc_protocol::take(&mut kr, sig_len)?;
+            let (client_pub, client_sig) = decode_key_response_26_4(&key_pkt.body)?;
 
             let sk = match SessionKeys264::derive_server(
                 &server_kp,
@@ -2142,9 +2139,35 @@ struct DigTrace {
     last: Option<(Instant, i32, i32)>,
     ack: Option<i32>,
     last_backend_id: Option<i32>,
+    recent_backend_ids: [i32; 8],
+    recent_len: u8,
+    recent_pos: u8,
 }
 
 impl DigTrace {
+    fn note_backend_id(&mut self, id: i32) {
+        self.last_backend_id = Some(id);
+        let idx = (self.recent_pos as usize) % self.recent_backend_ids.len();
+        self.recent_backend_ids[idx] = id;
+        self.recent_pos = self.recent_pos.wrapping_add(1);
+        if (self.recent_len as usize) < self.recent_backend_ids.len() {
+            self.recent_len += 1;
+        }
+    }
+
+    fn recent_ids(&self) -> Vec<i32> {
+        let len = self.recent_len as usize;
+        let cap = self.recent_backend_ids.len();
+        let start = if len < cap {
+            0
+        } else {
+            (self.recent_pos as usize) % cap
+        };
+        (0..len)
+            .map(|i| self.recent_backend_ids[(start + i) % cap])
+            .collect()
+    }
+
     fn action(&mut self, now: Instant, mut body: &[u8], version: ProtocolVersion) {
         use beichen_via::wire::{read_i64, read_u8, read_varint};
         let Ok(action) = read_varint(&mut body) else { return };
@@ -2160,19 +2183,77 @@ impl DigTrace {
             self.last = Some((now, action, sequence));
             self.ack = None;
             self.last_backend_id = None;
+            self.recent_len = 0;
+            self.recent_pos = 0;
         }
     }
 
     fn closed(&self, side: &'static str, version: ProtocolVersion) {
+        self.closed_with_err(side, version, None);
+    }
+
+    fn closed_with_err(
+        &self,
+        side: &'static str,
+        version: ProtocolVersion,
+        err: Option<&anyhow::Error>,
+    ) {
         let Some((at, action, sequence)) = self.last else { return };
         let elapsed = at.elapsed();
         if elapsed <= Duration::from_secs(5) {
+            let recent = self.recent_ids();
             tracing::info!(
-                side, protocol = version.protocol(), action, sequence, ack = ?self.ack,
-                last_backend_id = ?self.last_backend_id, dig_age_ms = elapsed.as_millis() as u64,
+                side,
+                protocol = version.protocol(),
+                action,
+                sequence,
+                ack = ?self.ack,
+                last_backend_id = ?self.last_backend_id,
+                recent_backend_ids = ?recent,
+                err = ?err.map(|e| e.to_string()),
+                dig_age_ms = elapsed.as_millis() as u64,
                 "translated session closed shortly after mining"
             );
         }
+    }
+}
+
+/// Queue a proxy-injected S2C packet safely so it never interleaves inside an open
+/// backend `BundleDelimiter` window.
+#[inline]
+fn enqueue_proxy_s2c_bundle_safe(
+    client: &mut McConn,
+    deferred_bundle_s2c: &mut Vec<(i32, Vec<u8>)>,
+    in_s2c_bundle: bool,
+    id: i32,
+    body: Vec<u8>,
+) {
+    if in_s2c_bundle {
+        if deferred_bundle_s2c.len() < 64 {
+            deferred_bundle_s2c.push((id, body));
+        }
+    } else {
+        client.enqueue_packet(id, &body);
+    }
+}
+
+/// Close an open S2C `BundleDelimiter` (if any) and drain any deferred proxy-injected
+/// S2C packets before transitioning out of Play (e.g. `StartConfiguration` or `Disconnect`).
+#[inline]
+fn close_s2c_bundle_if_open(
+    client: &mut McConn,
+    c_bundle: Option<i32>,
+    in_s2c_bundle: &mut bool,
+    deferred_bundle_s2c: &mut Vec<(i32, Vec<u8>)>,
+) {
+    if *in_s2c_bundle {
+        if let Some(cid) = c_bundle {
+            client.enqueue_packet(cid, &[]);
+        }
+        *in_s2c_bundle = false;
+    }
+    for (pid, pbody) in deferred_bundle_s2c.drain(..) {
+        client.enqueue_packet(pid, &pbody);
     }
 }
 
@@ -2222,6 +2303,8 @@ async fn bridge_play(
     let b_transfer = maps.play_s2c(backend_ver, PlayClientbound::Transfer);
     let b_rp_push = maps.play_s2c(backend_ver, PlayClientbound::ResourcePackPush);
     let b_rp_pop = maps.play_s2c(backend_ver, PlayClientbound::ResourcePackPop);
+    let b_bundle = maps.play_s2c(backend_ver, PlayClientbound::BundleDelimiter);
+    let c_bundle = maps.play_s2c(client_ver, PlayClientbound::BundleDelimiter);
     // Raw backend ids of the provably pure broadcast kinds eligible for the S2C frame cache
     // (disjoint from every intercepted id above). Native-passthrough sessions never consult
     // this table (their packets take the passthrough branch), so skip even the one-time
@@ -2316,6 +2399,11 @@ async fn bridge_play(
     let mut backend = backend;
     let mut seen_login = false;
     let mut deferred_pre_login_chat: Vec<PlayerControl> = Vec::new();
+    // Track whether the backend has an open Play `BundleDelimiter` window on the client stream.
+    // Proxy-injected S2C packets (chat, command refresh, tab suggestions) are deferred until
+    // the closing `BundleDelimiter` so they never interleave mid-bundle.
+    let mut in_s2c_bundle = false;
+    let mut deferred_bundle_s2c: Vec<(i32, Vec<u8>)> = Vec::new();
     let raw_passthrough = passthrough && client.compression_threshold() == backend.compression_threshold();
 
     let is_s2c_intercepted = |id: i32| -> bool {
@@ -2374,41 +2462,51 @@ async fn bridge_play(
             Some(ctrl) = ctrl_rx.recv() => {
                 match ctrl {
                     PlayerControl::SwitchServer(target) => {
+                        close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                         let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::SwitchTo(target));
                     }
                     PlayerControl::SendSystemChat(msg) => {
                         if seen_login {
-                            enqueue_system_chat(state, client, client_ver, &msg);
+                            if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &msg) {
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                            }
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendSystemChat(msg));
                         }
                     }
                     PlayerControl::SendFormattedChat(msg) => {
                         if seen_login {
-                            enqueue_formatted_system_chat(client, client_ver, &msg);
+                            if let Some((id, body)) = encode_formatted_system_chat_packet(client_ver, &msg) {
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                            }
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendFormattedChat(msg));
                         }
                     }
                     PlayerControl::SendRawJsonChat(raw_json) => {
                         if seen_login {
-                            enqueue_raw_json_system_chat(client, client_ver, &raw_json);
+                            if let Some((id, body)) = encode_raw_json_system_chat_packet(client_ver, &raw_json) {
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                            }
                         } else if deferred_pre_login_chat.len() < 64 {
                             deferred_pre_login_chat.push(PlayerControl::SendRawJsonChat(raw_json));
                         }
                     }
                     PlayerControl::Kick(reason) => {
+                        close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::Kicked(reason));
                     }
                     PlayerControl::LogoutToLimbo => {
+                        close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                         let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::LogoutToLimbo);
                     }
                     PlayerControl::RefreshSkin(props) => {
+                        close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                         let _ = client.flush_all_pending().await;
                         backend.shutdown().await;
                         return Ok(PlayLoopExit::RefreshSkin(props));
@@ -2484,7 +2582,13 @@ async fn bridge_play(
                             // pending), and a write failure there still
                             // surfaces as a client disconnect.
                             for (tid, body) in &refreshed {
-                                client.enqueue_packet(*tid, body);
+                                enqueue_proxy_s2c_bundle_safe(
+                                    client,
+                                    &mut deferred_bundle_s2c,
+                                    in_s2c_bundle,
+                                    *tid,
+                                    body.to_vec(),
+                                );
                             }
                             last_commands_sent = Some(refreshed);
                         }
@@ -2604,8 +2708,17 @@ async fn bridge_play(
                 if raw_passthrough {
                     let mut burst_count = 0u64;
                     while let Some(frame) = pending_frame.take() {
-                        if !is_s2c_intercepted(frame.id.expect("raw_passthrough peeks S2C packet id")) {
+                        let fid = frame.id.expect("raw_passthrough peeks S2C packet id");
+                        if !is_s2c_intercepted(fid) {
                             client.enqueue_raw_wire_frame(&frame.wire_frame);
+                            if Some(fid) == b_bundle {
+                                in_s2c_bundle = !in_s2c_bundle;
+                                if !in_s2c_bundle && !deferred_bundle_s2c.is_empty() {
+                                    for (pid, pbody) in deferred_bundle_s2c.drain(..) {
+                                        client.enqueue_packet(pid, &pbody);
+                                    }
+                                }
+                            }
                             burst_count += 1;
                             if burst_count < 32 && !client.write_backpressured() {
                                 match backend.try_read_raw_frame() {
@@ -2647,7 +2760,7 @@ async fn bridge_play(
                 };
                 let pkt = frame.into_raw_packet()?;
                 if !passthrough {
-                    dig.last_backend_id = Some(pkt.id);
+                    dig.note_backend_id(pkt.id);
                     if Some(pkt.id) == b_block_ack {
                         dig.ack = beichen_via::wire::read_varint(&mut pkt.body.as_ref()).ok();
                     }
@@ -2729,6 +2842,7 @@ async fn bridge_play(
                                             server = %server_name,
                                             "backend triggered immediate Restart-Limbo handoff"
                                         );
+                                        close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                         let _ = client.flush_all_pending().await;
                                         backend.shutdown().await;
                                         return Ok(PlayLoopExit::EnterRestartLimbo {
@@ -2779,11 +2893,13 @@ async fn bridge_play(
                             match handle_bungee_plugin_message(state, username, uuid, peer, server_name, r) {
                                 BungeeAction::None => {}
                                 BungeeAction::SwitchSelf(target) => {
+                                    close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                     let _ = client.flush_all_pending().await;
                                     backend.shutdown().await;
                                     return Ok(PlayLoopExit::SwitchTo(target));
                                 }
                                 BungeeAction::KickSelf(reason) => {
+                                    close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                     backend.shutdown().await;
                                     return Ok(PlayLoopExit::Kicked(reason));
                                 }
@@ -3015,6 +3131,17 @@ async fn bridge_play(
                     }
                 }
 
+                // Track S2C BundleDelimiter boundaries on non-raw-passthrough packets and flush
+                // any deferred proxy-injected S2C packets right after a closing delimiter.
+                if Some(pkt.id) == b_bundle {
+                    in_s2c_bundle = !in_s2c_bundle;
+                    if !in_s2c_bundle && !deferred_bundle_s2c.is_empty() {
+                        for (pid, pbody) in deferred_bundle_s2c.drain(..) {
+                            client.enqueue_packet(pid, &pbody);
+                        }
+                    }
+                }
+
                 // Flush any proxy chat notices queued during Configuration (e.g. displayOtherAccounts, /alert)
                 // ONLY AFTER `PlayClientbound::Login` has initialized the client's Play state.
                 if is_backend_login && !seen_login {
@@ -3051,8 +3178,14 @@ async fn bridge_play(
                         dig.closed("client_eof", client_ver);
                         return Ok(PlayLoopExit::ClientDisconnected);
                     }
-                    Err(_) => {
-                        dig.closed("client_io", client_ver);
+                    Err(e) => {
+                        dig.closed_with_err("client_io", client_ver, Some(&e));
+                        tracing::debug!(
+                            player = %username,
+                            protocol = client_ver.protocol(),
+                            err = %e,
+                            "client socket I/O closed during play"
+                        );
                         return Ok(PlayLoopExit::ClientDisconnected);
                     }
                 };
@@ -3151,7 +3284,7 @@ async fn bridge_play(
                                 };
                                 let mut out = Vec::with_capacity(16);
                                 resp.encode(&mut out);
-                                client.enqueue_packet(sugg_id, &out);
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, sugg_id, out);
                             }
                             continue;
                         }
@@ -3177,7 +3310,7 @@ async fn bridge_play(
                                 };
                                 let mut out = Vec::with_capacity(16);
                                 resp.encode(&mut out);
-                                client.enqueue_packet(sugg_id, &out);
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, sugg_id, out);
                             }
                             continue;
                         }
@@ -3203,7 +3336,7 @@ async fn bridge_play(
                                 };
                                 let mut out = Vec::with_capacity(64);
                                 resp.encode(&mut out);
-                                client.enqueue_packet(sugg_id, &out);
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, sugg_id, out);
                             }
                             continue;
                         }
@@ -3216,25 +3349,24 @@ async fn bridge_play(
                     && let Ok(Some(mute)) = state.bans.check_active_mute(username, uuid).await
                 {
                     state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
-                    enqueue_system_chat(
-                        state,
-                        client,
-                        client_ver,
-                        &state.bans.format_mute_notice(&mute, now_millis()),
-                    );
+                    let notice = state.bans.format_mute_notice(&mute, now_millis());
+                    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &notice) {
+                        enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                    }
                     continue;
                 }
 
                 // Intercept commands: rate-limit -> mute command check -> PlHide -> proxy/auth/ban commands!
                 if Some(pkt.id) == c_cmd || Some(pkt.id) == c_signed_cmd {
                     if !cmd_limiter.allow() {
-                        if !client.write_backpressured() {
-                            enqueue_system_chat(
+                        if !client.write_backpressured()
+                            && let Some((id, body)) = encode_system_chat_packet(
                                 state,
-                                client,
                                 client_ver,
                                 "[北辰] Estás enviando comandos demasiado rápido / Sending commands too fast.",
-                            );
+                            )
+                        {
+                            enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
                         }
                         continue;
                     }
@@ -3252,12 +3384,10 @@ async fn bridge_play(
                             && let Ok(Some(mute)) = state.bans.check_active_mute(username, uuid).await
                         {
                             state.metrics.mutes_messages_blocked.fetch_add(1, Ordering::Relaxed);
-                            enqueue_system_chat(
-                                state,
-                                client,
-                                client_ver,
-                                &state.bans.format_mute_notice(&mute, now_millis()),
-                            );
+                            let notice = state.bans.format_mute_notice(&mute, now_millis());
+                            if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &notice) {
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                            }
                             continue;
                         }
 
@@ -3269,7 +3399,9 @@ async fn bridge_play(
                                 &state.perms.user_groups(uuid, username),
                             )
                         {
-                            enqueue_system_chat(state, client, client_ver, "Unknown or incomplete command.");
+                            if let Some((id, body)) = encode_system_chat_packet(state, client_ver, "Unknown or incomplete command.") {
+                                enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                            }
                             continue;
                         }
 
@@ -3277,17 +3409,21 @@ async fn bridge_play(
                             CommandOutcome::PassToBackend => {}
                             CommandOutcome::Handled(lines) => {
                                 for line in lines {
-                                    enqueue_system_chat(state, client, client_ver, &line);
+                                    if let Some((id, body)) = encode_system_chat_packet(state, client_ver, &line) {
+                                        enqueue_proxy_s2c_bundle_safe(client, &mut deferred_bundle_s2c, in_s2c_bundle, id, body);
+                                    }
                                 }
                                 continue;
                             }
                             CommandOutcome::SwitchServer { target, message } => {
+                                close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 enqueue_system_chat(state, client, client_ver, &message);
                                 let _ = client.flush_all_pending().await;
                                 backend.shutdown().await;
                                 return Ok(PlayLoopExit::SwitchTo(target));
                             }
                             CommandOutcome::RefreshSkin { properties, messages } => {
+                                close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
                                     enqueue_system_chat(state, client, client_ver, &line);
                                 }
@@ -3296,6 +3432,7 @@ async fn bridge_play(
                                 return Ok(PlayLoopExit::RefreshSkin(properties));
                             }
                             CommandOutcome::Kick { messages, reason } => {
+                                close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
                                     enqueue_system_chat(state, client, client_ver, &line);
                                 }
@@ -3304,6 +3441,7 @@ async fn bridge_play(
                                 return Ok(PlayLoopExit::Kicked(reason));
                             }
                             CommandOutcome::LogoutToLimbo { messages } => {
+                                close_s2c_bundle_if_open(client, c_bundle, &mut in_s2c_bundle, &mut deferred_bundle_s2c);
                                 for line in messages {
                                     enqueue_system_chat(state, client, client_ver, &line);
                                 }
@@ -3602,11 +3740,19 @@ mod tests {
         dig.action(now, &body[..11], ProtocolVersion::V26_4);
         assert_eq!(dig.last, Some((now, 2, 128)));
         dig.ack = Some(128);
-        dig.last_backend_id = Some(7);
+        dig.note_backend_id(7);
+        dig.note_backend_id(55);
+        dig.note_backend_id(86);
+        assert_eq!(dig.recent_ids(), vec![7, 55, 86]);
         body[10] = 0x81;
         dig.action(now, &body, ProtocolVersion::V26_4);
         assert_eq!(dig.last, Some((now, 3, 129)));
         assert_eq!((dig.ack, dig.last_backend_id), (None, None));
+        assert!(dig.recent_ids().is_empty());
+        for id in 0..12 {
+            dig.note_backend_id(id);
+        }
+        assert_eq!(dig.recent_ids(), vec![4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -4874,6 +5020,98 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn decode_key_response_26_4_reads_fixed_32_byte_signature_without_varint_prefix() {
+        let server_kp = X25519Keypair::generate();
+        let client_kp = X25519Keypair::generate();
+        let salt: i64 = 0x1234_5678_9abc_def0;
+        let client_sk = SessionKeys264::derive_client(
+            &client_kp,
+            server_kp.public_key_spki(),
+            "Steve",
+            ProtocolVersion::V26_4.protocol(),
+            salt,
+            true,
+        )
+        .expect("derive client keys");
+        let sig = client_sk.compute_integrity_digest();
+
+        // Exact 26.4/26.4.1 (proto 778) wire format: VarInt(pub_len) | pub_spki[44] | sig[32]
+        let mut wire = Vec::with_capacity(1 + 44 + 32);
+        VarInt(client_kp.public_key_spki().len() as i32).encode(&mut wire);
+        wire.extend_from_slice(client_kp.public_key_spki());
+        wire.extend_from_slice(&sig);
+
+        let (parsed_pub, parsed_sig) =
+            decode_key_response_26_4(&wire).expect("valid 26.4 ServerboundKeyPacket");
+        assert_eq!(parsed_pub, client_kp.public_key_spki());
+        assert_eq!(parsed_sig, &sig);
+
+        // Full server-side verification & split cipher roundtrip must succeed
+        let server_sk = SessionKeys264::derive_server(
+            &server_kp,
+            parsed_pub,
+            "Steve",
+            ProtocolVersion::V26_4.protocol(),
+            salt,
+            true,
+        )
+        .expect("derive server keys");
+        let expected_sig = server_sk.compute_integrity_digest();
+        assert!(ct_eq(&expected_sig, parsed_sig));
+        assert_eq!(server_sk.compute_auth_digest(), client_sk.compute_auth_digest());
+
+        // Regression: signatures whose leading bytes decode as large VarInts (e.g. 110, 8632,
+        // 957376) used to trigger "buffer underrun: needed N bytes, only 29..31 remaining".
+        for first_bytes in [
+            [110u8, 0, 0],
+            [0x80 | 0x38, 0x43, 0], // VarInt 8632 (2 bytes)
+            [0x80 | 0x40, 0x80 | 0x77, 0x3a], // VarInt 957376 (3 bytes)
+        ] {
+            let mut crafted_sig = [0x5Au8; KEY_RESPONSE_26_4_SIG_LEN];
+            crafted_sig[..3].copy_from_slice(&first_bytes);
+            let mut crafted_wire = Vec::with_capacity(1 + 44 + 32);
+            VarInt(44).encode(&mut crafted_wire);
+            crafted_wire.extend_from_slice(client_kp.public_key_spki());
+            crafted_wire.extend_from_slice(&crafted_sig);
+            let (_, got_sig) = decode_key_response_26_4(&crafted_wire)
+                .expect("fixed 32-byte signature must never be parsed as VarInt length");
+            assert_eq!(got_sig, &crafted_sig);
+        }
+
+        // Truncated signature (31 bytes) and trailing bytes (33 bytes) must be rejected.
+        assert!(decode_key_response_26_4(&wire[..wire.len() - 1]).is_err());
+        let mut trailing = wire.clone();
+        trailing.push(0);
+        assert!(decode_key_response_26_4(&trailing).is_err());
+    }
+}
+
+/// Exact byte length of the MC 26.4+ (`778+`) `ServerboundKeyPacket` HMAC-SHA256 integrity signature.
+pub(crate) const KEY_RESPONSE_26_4_SIG_LEN: usize = 32;
+/// Maximum byte length accepted for the client X25519 SPKI public key in `ServerboundKeyPacket`.
+pub(crate) const KEY_RESPONSE_26_4_MAX_PUB_LEN: usize = 512;
+
+/// Decode MC 26.4+ (`778+`) `ServerboundKeyPacket`:
+/// `VarInt(client_pub_len) | client_pub | signature[32]` (fixed 32-byte HMAC-SHA256, no length prefix).
+pub(crate) fn decode_key_response_26_4(
+    body: &[u8],
+) -> Result<(&[u8], &[u8; KEY_RESPONSE_26_4_SIG_LEN])> {
+    let mut kr = body;
+    let client_pub_len = VarInt::decode(&mut kr)?.0;
+    if client_pub_len <= 0 || (client_pub_len as usize) > KEY_RESPONSE_26_4_MAX_PUB_LEN {
+        bail!("invalid 26.4 client public key length: {client_pub_len}");
+    }
+    let client_pub = mc_protocol::take(&mut kr, client_pub_len as usize)?;
+    let sig_slice = mc_protocol::take(&mut kr, KEY_RESPONSE_26_4_SIG_LEN)?;
+    if !kr.is_empty() {
+        bail!("trailing {} bytes in 26.4 Login Key response", kr.len());
+    }
+    let sig: &[u8; KEY_RESPONSE_26_4_SIG_LEN] = sig_slice
+        .try_into()
+        .expect("take(32) always returns 32 bytes");
+    Ok((client_pub, sig))
 }
 
 /// Vanilla Minecraft C2S `CustomPayload` maximum payload size (32 KiB - 1).

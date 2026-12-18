@@ -23,6 +23,56 @@ use crate::wire::*;
 
 const MAX_UNTRUSTED_COMPONENT_BYTES: i32 = 262_144;
 
+const LEGACY_MAP_DECORATIONS: [&str; 27] = [
+    "minecraft:player",
+    "minecraft:frame",
+    "minecraft:red_marker",
+    "minecraft:blue_marker",
+    "minecraft:target_x",
+    "minecraft:target_point",
+    "minecraft:player_off_map",
+    "minecraft:player_off_limits",
+    "minecraft:mansion",
+    "minecraft:monument",
+    "minecraft:banner_white",
+    "minecraft:banner_orange",
+    "minecraft:banner_magenta",
+    "minecraft:banner_light_blue",
+    "minecraft:banner_yellow",
+    "minecraft:banner_lime",
+    "minecraft:banner_pink",
+    "minecraft:banner_gray",
+    "minecraft:banner_light_gray",
+    "minecraft:banner_cyan",
+    "minecraft:banner_purple",
+    "minecraft:banner_blue",
+    "minecraft:banner_brown",
+    "minecraft:banner_green",
+    "minecraft:banner_red",
+    "minecraft:banner_black",
+    "minecraft:red_x",
+];
+
+fn map_decoration_name_to_legacy_byte(name: &str) -> i8 {
+    let normalized = if name.contains(':') {
+        name.to_owned()
+    } else {
+        format!("minecraft:{name}")
+    };
+    LEGACY_MAP_DECORATIONS
+        .iter()
+        .position(|&s| s == normalized)
+        .map(|i| i as i8)
+        .unwrap_or(26) // `minecraft:red_x` fallback for newer explorer icons
+}
+
+fn legacy_byte_to_map_decoration_name(id: i8) -> &'static str {
+    LEGACY_MAP_DECORATIONS
+        .get(id as usize)
+        .copied()
+        .unwrap_or("minecraft:red_x")
+}
+
 /// Translate a legacy `763..=765` Slot to another legacy `763..=765` Slot.
 pub fn translate_legacy_to_legacy(
     r: &mut &[u8],
@@ -571,6 +621,33 @@ fn read_one_component_into_nbt(
         "map_color" => {
             let rgb = read_i32(cur)?;
             get_or_insert_compound(nbt, "display").put_int("MapColor", rgb & 0x00FF_FFFF);
+        }
+        "map_decorations" => {
+            if let Tag::Compound(decos) = read_nbt(cur)? {
+                let mut list = Vec::with_capacity(decos.len());
+                for (id, entry) in decos.iter() {
+                    if let Tag::Compound(ec) = entry {
+                        let ty_name = ec.get_str("type").unwrap_or("minecraft:red_x");
+                        let x = ec.get_double("x").unwrap_or(0.0);
+                        let z = ec.get_double("z").unwrap_or(0.0);
+                        let rot = ec
+                            .get_float("rotation")
+                            .map(f64::from)
+                            .or_else(|| ec.get_double("rotation"))
+                            .unwrap_or(0.0);
+                        let mut leg = Compound::new();
+                        leg.put_str("id", id);
+                        leg.put_byte("type", map_decoration_name_to_legacy_byte(ty_name));
+                        leg.put_double("x", x);
+                        leg.put_double("z", z);
+                        leg.put_double("rot", rot);
+                        list.push(Tag::Compound(leg));
+                    }
+                }
+                if !list.is_empty() {
+                    nbt.insert("Decorations", Tag::List(List(list)));
+                }
+            }
         }
         "enchantments" | "stored_enchantments" => {
             let n = read_count(cur, 256)?;
@@ -1133,12 +1210,46 @@ fn legacy_nbt_to_component_entries(
         push_comp("minecraft:custom_model_data", buf);
     }
 
-    // 6. map
+    // 6. map & legacy map Decorations
     if let Some(mid) = c.get_int("map") {
         consumed_keys.insert("map");
         let mut buf = Vec::new();
         write_varint(&mut buf, mid);
         push_comp("minecraft:map_id", buf);
+    }
+    if let Some(list) = c.get_list("Decorations") {
+        consumed_keys.insert("Decorations");
+        let mut decos = Compound::new();
+        for (idx, item) in list.0.iter().enumerate() {
+            if let Tag::Compound(leg) = item {
+                let id = leg
+                    .get_str("id")
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("deco_{idx}"));
+                let ty_byte = leg
+                    .get_byte("type")
+                    .or_else(|| leg.get_int("type").map(|v| v as i8))
+                    .unwrap_or(26);
+                let x = leg.get_double("x").unwrap_or(0.0);
+                let z = leg.get_double("z").unwrap_or(0.0);
+                let rot = leg
+                    .get_double("rot")
+                    .map(|v| v as f32)
+                    .or_else(|| leg.get_float("rot"))
+                    .unwrap_or(0.0);
+                let mut entry = Compound::new();
+                entry.put_str("type", legacy_byte_to_map_decoration_name(ty_byte));
+                entry.put_double("x", x);
+                entry.put_double("z", z);
+                entry.put_float("rotation", rot);
+                decos.insert(id, Tag::Compound(entry));
+            }
+        }
+        if !decos.is_empty() {
+            let mut buf = Vec::new();
+            try_write_nbt(&mut buf, &Tag::Compound(decos))?;
+            push_comp("minecraft:map_decorations", buf);
+        }
     }
 
     // 7. Enchantments & StoredEnchantments
@@ -1828,4 +1939,137 @@ fn unpack_block_pos(val: i64) -> (i32, i32, i32) {
     let y = ((val << 52) >> 52) as i32;
     let z = ((val << 26) >> 38) as i32;
     (x, y, z)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_map_decorations_roundtrip_and_unknown_icon_fallback() {
+        let maps = ViaMappings::global();
+        let modern = ProtocolVersion::V26_4;
+        let legacy = ProtocolVersion::V1_20_2;
+
+        let map_modern = maps
+            .registry_id_by_name(RegistryKind::Item, modern, "minecraft:filled_map")
+            .expect("modern filled_map");
+        let deco_comp_id = maps
+            .registry_id_by_name(
+                RegistryKind::DataComponentType,
+                modern,
+                "minecraft:map_decorations",
+            )
+            .expect("map_decorations component");
+
+        // Build a 26.4 filled_map slot with one known decoration (mansion) and one newer icon.
+        let mut decos = Compound::new();
+        let mut mansion = Compound::new();
+        mansion.put_str("type", "minecraft:mansion");
+        mansion.put_double("x", 128.5);
+        mansion.put_double("z", -64.25);
+        mansion.put_float("rotation", 90.0);
+        decos.insert("+", Tag::Compound(mansion));
+
+        let mut newer = Compound::new();
+        newer.put_str("type", "minecraft:trial_chambers");
+        newer.put_double("x", 300.0);
+        newer.put_double("z", 400.0);
+        newer.put_float("rotation", 180.0);
+        decos.insert("tc", Tag::Compound(newer));
+
+        let mut modern_slot = Vec::new();
+        write_varint(&mut modern_slot, 1); // count
+        write_varint(&mut modern_slot, map_modern);
+        write_varint(&mut modern_slot, 1); // 1 added component
+        write_varint(&mut modern_slot, 0); // 0 removed components
+        write_varint(&mut modern_slot, deco_comp_id);
+        try_write_nbt(&mut modern_slot, &Tag::Compound(decos)).unwrap();
+
+        // Downgrade 26.4 -> 1.20.4 legacy NBT
+        let mut legacy_slot = Vec::new();
+        let mut r = modern_slot.as_slice();
+        translate_components_to_legacy(
+            &mut r,
+            &mut legacy_slot,
+            modern,
+            legacy,
+            SlotForm::Slot,
+            false,
+            false,
+            0,
+            None,
+        )
+        .expect("26.4 -> 1.20.4 filled_map");
+        assert!(r.is_empty());
+
+        // Inspect legacy NBT
+        let mut lr = legacy_slot.as_slice();
+        assert!(read_bool(&mut lr).unwrap());
+        let _leg_item = read_varint(&mut lr).unwrap();
+        assert_eq!(read_i8(&mut lr).unwrap(), 1);
+        let Tag::Compound(leg_nbt) = read_nbt_ver(&mut lr, legacy).unwrap() else {
+            panic!("expected legacy compound");
+        };
+        let list = leg_nbt.get_list("Decorations").expect("Decorations list");
+        assert_eq!(list.0.len(), 2);
+        let mut saw_mansion = false;
+        let mut saw_fallback = false;
+        for entry in &list.0 {
+            let Tag::Compound(ec) = entry else { panic!("expected compound") };
+            match ec.get_str("id") {
+                Some("+") => {
+                    assert_eq!(ec.get_byte("type"), Some(8)); // mansion
+                    assert_eq!(ec.get_double("x"), Some(128.5));
+                    assert_eq!(ec.get_double("z"), Some(-64.25));
+                    assert_eq!(ec.get_double("rot"), Some(90.0));
+                    saw_mansion = true;
+                }
+                Some("tc") => {
+                    assert_eq!(ec.get_byte("type"), Some(26)); // red_x fallback
+                    saw_fallback = true;
+                }
+                other => panic!("unexpected id {other:?}"),
+            }
+        }
+        assert!(saw_mansion && saw_fallback);
+
+        // Upgrade 1.20.4 legacy NBT -> 26.4 component slot
+        let mut roundtripped = Vec::new();
+        let mut ur = legacy_slot.as_slice();
+        translate_legacy_to_components(
+            &mut ur,
+            &mut roundtripped,
+            legacy,
+            modern,
+            SlotForm::Slot,
+            false,
+            false,
+            0,
+            None,
+        )
+        .expect("1.20.4 -> 26.4 filled_map");
+        assert!(ur.is_empty());
+
+        let mut rr = roundtripped.as_slice();
+        assert_eq!(read_varint(&mut rr).unwrap(), 1);
+        assert_eq!(read_varint(&mut rr).unwrap(), map_modern);
+        let added = read_varint(&mut rr).unwrap();
+        let _removed = read_varint(&mut rr).unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(read_varint(&mut rr).unwrap(), deco_comp_id);
+        let Tag::Compound(rt_decos) = read_nbt(&mut rr).unwrap() else {
+            panic!("expected map_decorations compound");
+        };
+        let Tag::Compound(rt_mansion) = rt_decos.get("+").expect("+ deco") else {
+            panic!("expected + compound");
+        };
+        assert_eq!(rt_mansion.get_str("type"), Some("minecraft:mansion"));
+        assert_eq!(rt_mansion.get_double("x"), Some(128.5));
+        assert_eq!(rt_mansion.get_float("rotation"), Some(90.0));
+        let Tag::Compound(rt_tc) = rt_decos.get("tc").expect("tc deco") else {
+            panic!("expected tc compound");
+        };
+        assert_eq!(rt_tc.get_str("type"), Some("minecraft:red_x"));
+    }
 }

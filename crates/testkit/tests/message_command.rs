@@ -185,3 +185,59 @@ fn a_clean_chat_line_keeps_the_sender_connected() {
     assert!(a.kicked.is_none());
     assert!(srv.server.find_player(A).is_some());
 }
+
+/// N5 regression: incoming player whispers (`/msg`, `/tell`, `/w`, `/r`) carry
+/// a `SuggestCommand("/msg <sender> ")` click event and hover tooltip on both
+/// the sender name and message body so clicking anywhere on the whisper opens
+/// a reply.
+#[test]
+fn incoming_whisper_carries_suggest_command_reply_click_event() {
+    use mc_protocol::text::{ClickEvent, HoverEvent};
+
+    let (mut srv, mut a, mut b) = boot();
+    let a_eid = a.eid;
+    let b_eid = b.eid;
+
+    // 1. `/msg` from player A to player B.
+    assert_eq!(srv.server.run_command(Some(a_eid), A, "msg MsgB hey there", 0), "");
+    b.until(&mut srv, "msg incoming", 60, |c| last_disguised(c).is_some());
+    let incoming = last_disguised(&b).expect("incoming whisper");
+    let expected_click = Some(ClickEvent::SuggestCommand(format!("/msg {A} ")));
+    assert_eq!(
+        incoming.message.style.click_event, expected_click,
+        "incoming whisper message must suggest `/msg {A} `"
+    );
+    assert_eq!(
+        incoming.chat_type.name.style.click_event, expected_click,
+        "incoming whisper sender name must suggest `/msg {A} `"
+    );
+    assert!(
+        matches!(incoming.message.style.hover_event, Some(HoverEvent::ShowText(_))),
+        "incoming whisper message must carry a hover tooltip"
+    );
+
+    // 2. `/r` reply from player B back to player A.
+    a.clear_journal();
+    assert_eq!(srv.server.run_command(Some(b_eid), B, "r got it", 0), "");
+    a.until(&mut srv, "reply incoming", 60, |c| last_disguised(c).is_some());
+    let reply = last_disguised(&a).expect("incoming reply");
+    let expected_reply_click = Some(ClickEvent::SuggestCommand(format!("/msg {B} ")));
+    assert_eq!(
+        reply.message.style.click_event, expected_reply_click,
+        "incoming `/r` message must suggest `/msg {B} `"
+    );
+    assert_eq!(
+        reply.chat_type.name.style.click_event, expected_reply_click,
+        "incoming `/r` sender name must suggest `/msg {B} `"
+    );
+
+    // 3. Console whisper must NOT attach `/msg testkit `.
+    b.clear_journal();
+    assert_eq!(srv.cmd("msg MsgB from console"), "You whisper to MsgB: from console");
+    b.until(&mut srv, "console incoming", 60, |c| last_disguised(c).is_some());
+    let from_console = last_disguised(&b).expect("console whisper");
+    assert_eq!(
+        from_console.message.style.click_event, None,
+        "console whisper must not attach a player reply click event"
+    );
+}

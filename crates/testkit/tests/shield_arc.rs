@@ -292,3 +292,65 @@ fn zero_compensation_keeps_the_full_five_tick_delay_despite_latency() {
 fn paper_zero_delay_blocks_on_the_raise_tick() {
     assert_timed_hit("test-shield-instant", 0, true);
 }
+
+/// P6 regression: an arrow descending from in front of a shield-blocking player
+/// that clips the top-back half of the player's head box (a "headshot" arc)
+/// must still be 100% blocked, must not bypass the frontal shield, and must
+/// bounce cleanly away so the shield loses durability ONLY ONCE (not on
+/// repeated ticks).
+#[test]
+fn descending_headshot_arrow_from_front_is_blocked_once_by_shield() {
+    let (mut srv, mut a, mut v) = setup();
+    // Victim at (2.5, 201.0, 0.5) facing WEST (-X) with shield raised.
+    raise(&mut srv, &mut v, Vec3::new(-5.0, 201.0, 0.5));
+    let before_hp = victim_health(&srv);
+    let before_dur = shield_damage(&srv);
+    let owner = srv.eid(A);
+
+    // Fire an arrow from in front (WEST, x = 1.1) descending in a steep arc
+    // so the ray enters the TOP of the victim's head box (y = 202.8) at x = 2.65
+    // (past victim's x = 2.5 centre!).
+    spawn_arrow(
+        &mut srv,
+        owner,
+        Vec3::new(1.1, 203.15 + 0.25, 0.5),
+        Vec3::new(1.8, -0.4, 0.0),
+    );
+    a.sync(&mut srv, 12);
+
+    assert_eq!(
+        victim_health(&srv),
+        before_hp,
+        "descending frontal headshot arrow must be blocked by raised shield"
+    );
+    let dur_loss = shield_damage(&srv) - before_dur;
+    assert!(
+        dur_loss > 0 && dur_loss <= 6,
+        "single blocked arrow must cost shield durability once (got {dur_loss})"
+    );
+}
+
+/// P6 control: an arrow flying from BEHIND a shield-blocking player still
+/// bypasses the frontal shield and deals damage.
+#[test]
+fn arrow_from_behind_bypasses_frontal_shield() {
+    let (mut srv, mut a, mut v) = setup();
+    // Victim at (2.5, 201.0, 0.5) facing WEST (-X).
+    raise(&mut srv, &mut v, Vec3::new(-5.0, 201.0, 0.5));
+    let before_hp = victim_health(&srv);
+    let owner = srv.eid(A);
+
+    // Arrow approaches from EAST (x = 4.5, behind the victim) flying WEST (-X).
+    spawn_arrow(
+        &mut srv,
+        owner,
+        Vec3::new(4.5, 201.9 + 0.25, 0.5),
+        Vec3::new(-2.5, 0.0, 0.0),
+    );
+    a.sync(&mut srv, 8);
+
+    assert!(
+        victim_health(&srv) < before_hp,
+        "an arrow from behind must bypass the frontal shield"
+    );
+}

@@ -237,22 +237,44 @@ pub fn draw_trade_sets(
     acquire_trade_seam(server, entity_id, out)
 }
 
+/// Two offers are duplicates when they share identical cost slots and result
+/// stack (including component patches such as enchantments or potions).
+fn offers_equivalent(
+    a: &mc_protocol::item::MerchantOffer,
+    b: &mc_protocol::item::MerchantOffer,
+) -> bool {
+    a.base_cost_a == b.base_cost_a && a.cost_b == b.cost_b && a.result == b.result
+}
+
 /// Paper `VillagerAcquireTradeEvent` — one event per generated offer, fired
 /// between `VillagerTrade.getOffer` and `merchantOffers.add`
 /// (`AbstractVillager.tryAcquireTrade`, `AbstractVillager` #5; the
 /// vanilla `addOffersFromItemListings[WithoutDuplicates]` loops it calls are
 /// `AbstractVillager`). `event.setRecipe(...)` swaps the offer and
 /// `event.setCancelled(true)` drops it, so the returned list is what the
-/// trader actually acquires. Masked on
-/// [`EventKind::VillagerAcquireTrade`](beichen_state::hooks::EventKind), so a
-/// vanilla server pays one bitset test per generated list and no allocation.
+/// trader actually acquires. Deduplicates against both the trader's existing
+/// offers and earlier offers in the same batch; when a listener replaces an
+/// offer with a duplicate, retries the listener up to a small bound before
+/// dropping the colliding entry.
 fn acquire_trade_seam(
     server: &mut beichen_state::ServerState,
     entity_id: i32,
     offers: mc_protocol::item::MerchantOffers,
 ) -> mc_protocol::item::MerchantOffers {
+    const MAX_DEDUP_RETRIES: usize = 8;
+    let existing = trader_info(server, entity_id)
+        .map(|t| t.offers)
+        .unwrap_or_else(mc_protocol::item::MerchantOffers::new);
     if !server.listens(beichen_state::hooks::EventKind::VillagerAcquireTrade) {
-        return offers;
+        let mut kept = mc_protocol::item::MerchantOffers::new();
+        for offer in offers.0 {
+            let dup = existing.iter().any(|o| offers_equivalent(o, &offer))
+                || kept.iter().any(|o| offers_equivalent(o, &offer));
+            if !dup {
+                kept.push(offer);
+            }
+        }
+        return kept;
     }
     let Some(trader) = trader_info(server, entity_id) else { return offers };
     let mut kept = mc_protocol::item::MerchantOffers::new();
@@ -261,20 +283,34 @@ fn acquire_trade_seam(
     let mut g = server.take_game_slot();
     if let Some(mode) = g.as_mut() {
         for offer in offers.iter() {
-            // `event.getRecipe()` starts as the vanilla offer.
-            let mut event_offer = Some(offer.copy_offer());
-            let info = beichen_state::hooks::AcquireTradeInfo {
-                profession: trader.profession.as_str(),
-                villager_level: trader.level,
-                offer: &mut event_offer,
-            };
-            mode.on_villager_acquire_trade(server.as_host_ops_mut(), entity_id, info);
-            if let Some(offer) = event_offer {
-                kept.push(offer);
+            for _attempt in 0..MAX_DEDUP_RETRIES {
+                // `event.getRecipe()` starts as the vanilla offer.
+                let mut event_offer = Some(offer.copy_offer());
+                let info = beichen_state::hooks::AcquireTradeInfo {
+                    profession: trader.profession.as_str(),
+                    villager_level: trader.level,
+                    offer: &mut event_offer,
+                };
+                mode.on_villager_acquire_trade(server.as_host_ops_mut(), entity_id, info);
+                let Some(candidate) = event_offer else {
+                    break;
+                };
+                let dup = existing.iter().any(|o| offers_equivalent(o, &candidate))
+                    || kept.iter().any(|o| offers_equivalent(o, &candidate));
+                if !dup {
+                    kept.push(candidate);
+                    break;
+                }
             }
         }
     } else {
-        kept = offers;
+        for offer in offers.0 {
+            let dup = existing.iter().any(|o| offers_equivalent(o, &offer))
+                || kept.iter().any(|o| offers_equivalent(o, &offer));
+            if !dup {
+                kept.push(offer);
+            }
+        }
     }
     let _ = server.swap_game_slot(g);
     kept
@@ -770,7 +806,7 @@ fn short_profession(profession: &str) -> &str {
 /// (`addOffersFromTradeSet` → `addOffersFromItemListings[WithoutDuplicates]`,
 /// `AbstractVillager`), keeping the traded offers and their
 /// `uses` in place.
-fn increase_merchant_career(server: &mut beichen_state::ServerState, entity_id: i32) {
+pub fn increase_merchant_career(server: &mut beichen_state::ServerState, entity_id: i32) {
     let new_level = {
         let Some(e) = server.entity_of_mut(entity_id) else { return };
         let EntData::Mob(mob) = &mut e.data else { return };

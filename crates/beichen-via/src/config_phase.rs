@@ -130,11 +130,13 @@ impl ConfigState {
         if backend_id < 0 {
             return 0;
         }
-        self.dynamic_maps
-            .get(reg_name)
-            .and_then(|v| v.get(backend_id as usize).copied())
+        let Some(v) = self.dynamic_maps.get(reg_name) else {
+            return backend_id;
+        };
+        v.get(backend_id as usize)
+            .copied()
             .map(|m| m.max(0))
-            .unwrap_or(backend_id)
+            .unwrap_or(0)
     }
 
     pub fn section_count_for_dim(&self, backend_dim_type_id: i32) -> usize {
@@ -178,6 +180,7 @@ fn core_pack_versions(ver: ProtocolVersion) -> &'static [&'static str] {
         ProtocolVersion::V1_21_7 => &["1.21.8", "1.21.7"],
         ProtocolVersion::V1_21_9 => &["1.21.10", "1.21.9"],
         ProtocolVersion::V26_1 => &["26.1.2", "26.1.1", "26.1"],
+        ProtocolVersion::V26_4 => &["26.4.1", "26.4"],
         _ => std::slice::from_ref(match ver {
             ProtocolVersion::V1_20 => &"1.20.1",
             ProtocolVersion::V1_20_2 => &"1.20.2",
@@ -188,7 +191,6 @@ fn core_pack_versions(ver: ProtocolVersion) -> &'static [&'static str] {
             ProtocolVersion::V1_21_11 => &"1.21.11",
             ProtocolVersion::V26_2 => &"26.2",
             ProtocolVersion::V26_3 => &"26.3",
-            ProtocolVersion::V26_4 => &"26.4",
             _ => unreachable!(),
         }),
     }
@@ -3248,5 +3250,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn map_dynamic_clamps_out_of_bounds_backend_id_to_zero() {
+        let mut cfg = ConfigState::default();
+        cfg.dynamic_maps
+            .insert("minecraft:damage_type".to_owned(), vec![2, 0, -1]);
+        assert_eq!(cfg.map_dynamic("minecraft:damage_type", 0), 2);
+        assert_eq!(cfg.map_dynamic("minecraft:damage_type", 1), 0);
+        // Dropped entry (-1) clamps to 0
+        assert_eq!(cfg.map_dynamic("minecraft:damage_type", 2), 0);
+        // Out-of-bounds backend ID must clamp to 0 instead of leaking raw ID 99
+        assert_eq!(cfg.map_dynamic("minecraft:damage_type", 99), 0);
+        assert_eq!(cfg.map_dynamic("minecraft:damage_type", -5), 0);
+        // Unmapped registry passes through unchanged
+        assert_eq!(cfg.map_dynamic("minecraft:untracked", 7), 7);
+    }
+
+    #[test]
+    fn core_pack_versions_includes_26_4_1_and_26_4() {
+        let vers = core_pack_versions(ProtocolVersion::V26_4);
+        assert!(vers.contains(&"26.4.1"));
+        assert!(vers.contains(&"26.4"));
     }
 }

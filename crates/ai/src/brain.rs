@@ -1127,7 +1127,8 @@ pub fn is_entity_targetable(world: &dyn MobWorld, brain: &Brain, mob: &PathMob, 
         TargetingConditions::for_non_combat()
     };
     cond.range = mob.follow_range;
-    let los = !cond.check_line_of_sight || world.has_line_of_sight(mob_pos(mob), target.pos);
+    let target_eye = Vec3::new(target.pos.x, target.eye_y, target.pos.z);
+    let los = !cond.check_line_of_sight || world.has_line_of_sight(mob_pos(mob), target_eye);
     cond.test(Some(&mob.self_ref()), target, world.difficulty() == crate::world::Difficulty::Peaceful, los)
 }
 
@@ -1140,7 +1141,8 @@ pub fn is_entity_attackable(world: &dyn MobWorld, brain: &Brain, mob: &PathMob, 
         TargetingConditions::for_combat()
     };
     cond.range = mob.follow_range;
-    let los = !cond.check_line_of_sight || world.has_line_of_sight(mob_pos(mob), target.pos);
+    let target_eye = Vec3::new(target.pos.x, target.eye_y, target.pos.z);
+    let los = !cond.check_line_of_sight || world.has_line_of_sight(mob_pos(mob), target_eye);
     cond.test(Some(&mob.self_ref()), target, world.difficulty() == crate::world::Difficulty::Peaceful, los)
 }
 
@@ -2109,6 +2111,10 @@ pub fn back_up_if_too_close(too_close_distance: i32, strafe_speed: f32) -> OneSh
             {
                 brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(LookTarget::entity(&target)));
                 env.controls.move_control.strafe(-strafe_speed, 0.0);
+                // Keep body yaw aligned with head yaw while backing up so the
+                // mob strafes away from the target and body rotation does not
+                // fight the head look direction.
+                mob.y_rot = crate::mth::rotate_if_necessary(mob.y_rot, mob.y_head_rot, 0.0);
                 true
             } else {
                 false
@@ -2154,7 +2160,7 @@ pub fn set_look_and_interact(kind: &'static str, interaction_range: i32) -> OneS
                 e.type_name == kind && mob.distance_to_sqr_ref(e) <= range_sqr
             });
             let Some(e) = found else { return false };
-            brain.set(MemoryModuleType::InteractionTarget, MemoryValue::Entity(e.id));
+            brain.set_with_expiry(MemoryModuleType::InteractionTarget, MemoryValue::Entity(e.id), 60);
             brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(LookTarget::entity(&e)));
             true
         },
@@ -2167,16 +2173,14 @@ pub fn interact_with(kind: &'static str, dist: i32, speed: f32, close: i32) -> O
     OneShot::new(
         "InteractWith",
         vec![
+            (MemoryModuleType::WalkTarget, MemoryStatus::ValueAbsent),
             (MemoryModuleType::InteractionTarget, MemoryStatus::Registered),
             (MemoryModuleType::NearestVisibleLivingEntities, MemoryStatus::ValuePresent),
         ],
         move |brain, mob, env, _| {
             if let Some(id) = brain.get_entity(MemoryModuleType::InteractionTarget) {
-                if let Some(e) = env.entity(id) {
-                    if mob.distance_to_sqr_ref(&e) <= ((dist * dist) as f64) {
-                        if brain.has_memory(MemoryModuleType::WalkTarget) {
-                            return false;
-                        }
+                match env.entity(id) {
+                    Some(e) if e.type_name == kind && mob.distance_to_sqr_ref(&e) <= ((dist * dist) as f64) => {
                         brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(LookTarget::entity(&e)));
                         brain.set(
                             MemoryModuleType::WalkTarget,
@@ -2188,9 +2192,14 @@ pub fn interact_with(kind: &'static str, dist: i32, speed: f32, close: i32) -> O
                         );
                         return true;
                     }
+                    Some(e) if e.type_name != kind => {
+                        return false;
+                    }
+                    _ => {
+                        brain.erase(MemoryModuleType::InteractionTarget);
+                        return false;
+                    }
                 }
-                brain.erase(MemoryModuleType::InteractionTarget);
-                return false;
             }
             let Some(MemoryValue::NearestVisible(nv)) =
                 brain.get(MemoryModuleType::NearestVisibleLivingEntities).cloned()

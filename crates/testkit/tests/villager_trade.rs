@@ -1286,3 +1286,143 @@ fn an_ambient_sound_restarts_the_trade_sound_throttle() {
         "past the restarted window the sheet sounds again"
     );
 }
+
+#[test]
+fn villager_acquire_trade_deduplicates_across_rolls_and_levels() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use beichen_server::gameplay::{AcquireTradeInfo, EventKind, EventMask, GameMode};
+    use mc_data::item::Item;
+    use mc_protocol::item::{DataComponentPatch, ItemCost, ItemStack, MerchantOffer};
+
+    fn offer_sig(o: &MerchantOffer) -> (String, i32, Option<(String, i32)>, String, i32) {
+        let b = o.cost_b.as_ref().map(|c| (c.item.name().to_string(), c.count));
+        (
+            o.base_cost_a.item.name().to_string(),
+            o.base_cost_a.count,
+            b,
+            o.result.item.name().to_string(),
+            o.result.count,
+        )
+    }
+
+    // 1. Natural farmer progression across levels 1..=5 never adds duplicate offers.
+    let mut srv = TestServer::with_profile("vanilla").expect("boot");
+    srv.setup_platform();
+    let vid = srv.summon_eid(
+        "minecraft:villager",
+        0.5,
+        201.0,
+        2.5,
+        "{VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:farmer\",level:1},Xp:1}",
+    );
+    srv.tick_n(2);
+    for expected_level in 1..=5 {
+        if expected_level == 1 {
+            beichen_server::gameplay::merchant::ensure_offers(&mut srv.server, vid);
+        } else {
+            beichen_server::gameplay::merchant::increase_merchant_career(&mut srv.server, vid);
+        }
+        let e = srv.server.entity_of(vid).expect("villager alive");
+        let EntData::Mob(mob) = &e.data else { panic!("mob") };
+        let MobVariant::Villager { level, offers, .. } = &mob.variant else {
+            panic!("villager")
+        };
+        assert_eq!(*level, expected_level);
+        for i in 0..offers.len() {
+            for j in (i + 1)..offers.len() {
+                let a = &offers.0[i];
+                let b = &offers.0[j];
+                assert!(
+                    !(a.base_cost_a == b.base_cost_a && a.cost_b == b.cost_b && a.result == b.result),
+                    "level {expected_level} produced duplicate farmer offers at {i} and {j}: {:?} vs {:?}",
+                    offer_sig(a),
+                    offer_sig(b)
+                );
+            }
+        }
+    }
+
+    // 2. A VillagerAcquireTrade listener that collides with an existing offer is retried,
+    //    and one that only ever yields a duplicate is dropped rather than duplicating the trade.
+    struct CollidingMode {
+        calls: Arc<AtomicUsize>,
+        wheat_offer: MerchantOffer,
+        potato_offer: MerchantOffer,
+    }
+    impl GameMode for CollidingMode {
+        fn listens(&self) -> EventMask {
+            EventMask::EMPTY.with(EventKind::VillagerAcquireTrade)
+        }
+        fn on_villager_acquire_trade(
+            &mut self,
+            _server: &mut beichen_server::Server,
+            _villager: i32,
+            info: AcquireTradeInfo<'_>,
+        ) {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            // Offer 0: attempt 0 collides with existing wheat trade, attempt 1 returns potato.
+            // Offer 1+: always collides with wheat trade so all retries exhaust and it is dropped.
+            *info.offer = Some(if n == 1 {
+                self.potato_offer.copy_offer()
+            } else {
+                self.wheat_offer.copy_offer()
+            });
+        }
+    }
+
+    let wheat = Item::from_name("minecraft:wheat").expect("wheat");
+    let potato = Item::from_name("minecraft:potato").expect("potato");
+    let emerald = Item::from_name("minecraft:emerald").expect("emerald");
+    let wheat_offer = MerchantOffer::new(
+        ItemCost { item: wheat, count: 20, components: Default::default() },
+        None,
+        ItemStack { item: emerald, count: 1, patch: DataComponentPatch::default() },
+        16,
+        2,
+        0.05,
+    );
+    let potato_offer = MerchantOffer::new(
+        ItemCost { item: potato, count: 26, components: Default::default() },
+        None,
+        ItemStack { item: emerald, count: 1, patch: DataComponentPatch::default() },
+        16,
+        2,
+        0.05,
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    srv.server.set_game(Box::new(CollidingMode {
+        calls: calls.clone(),
+        wheat_offer: wheat_offer.copy_offer(),
+        potato_offer: potato_offer.copy_offer(),
+    }));
+    let vid2 = srv.summon_eid(
+        "minecraft:villager",
+        2.5,
+        201.0,
+        2.5,
+        "{VillagerData:{type:\"minecraft:plains\",profession:\"minecraft:farmer\",level:1},Xp:10,Offers:{Recipes:[{buy:{id:\"minecraft:wheat\",count:20},sell:{id:\"minecraft:emerald\",count:1},maxUses:16,xp:2,priceMultiplier:0.05F}]}}",
+    );
+    srv.tick_n(2);
+    beichen_server::gameplay::merchant::increase_merchant_career(&mut srv.server, vid2);
+
+    let e2 = srv.server.entity_of(vid2).expect("villager 2 alive");
+    let EntData::Mob(mob2) = &e2.data else { panic!("mob") };
+    let MobVariant::Villager { offers, .. } = &mob2.variant else {
+        panic!("villager")
+    };
+    assert_eq!(
+        offers.len(),
+        2,
+        "expected existing wheat trade + 1 retried potato trade (colliding second trade dropped), got {}",
+        offers.len()
+    );
+    assert_eq!(offers.0[0].base_cost_a.item, wheat);
+    assert_eq!(offers.0[1].base_cost_a.item, potato);
+    assert!(
+        calls.load(Ordering::Relaxed) >= 3,
+        "listener must be retried when returning a colliding offer"
+    );
+}

@@ -481,6 +481,12 @@ fn attacker_snapshot(server: &mut ServerState, player_id: i32) -> Option<Attacke
     } else {
         held()
     };
+    let slow_falling = {
+        static SLOW_FALLING_ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        let id = *SLOW_FALLING_ID.get_or_init(|| health::effect_id("minecraft:slow_falling"));
+        !p.effects.is_empty() && p.effects.contains_key(&id)
+    };
+    let effective_fall_distance = if slow_falling { 0.0 } else { p.fall_distance };
     Some(Attacker {
         level: p.level,
         pos: p.pos,
@@ -500,7 +506,7 @@ fn attacker_snapshot(server: &mut ServerState, player_id: i32) -> Option<Attacke
         in_water,
         passenger: p.vehicle.is_some(),
         sprinting: p.is_sprinting(),
-        fall_distance: p.fall_distance,
+        fall_distance: effective_fall_distance,
         strength_ticks: p.attack_strength_ticks,
         active_slot: p.use_item_stack.is_some().then_some(p.use_item_hand),
         damage: p.attributes.value("attack_damage") as f32,

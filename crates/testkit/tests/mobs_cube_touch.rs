@@ -88,3 +88,80 @@ fn a_magma_cube_touches_a_player_across_the_spatial_cell_edge() {
     srv.summon_eid("minecraft:magma_cube", 0.6, 201.0, 0.5, "{Size:0}");
     assert_eq!(first_hit(&mut srv, 2), Some(3.0));
 }
+
+#[test]
+fn magma_cube_drops_magma_cream_only_when_size_above_one() {
+    let (mut srv, _c) = boot();
+    use beichen_player::entity::store::EntData;
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    srv.tp(N, 0.5, 201.0, 12.5);
+    let killer = srv.eid(N);
+    let src = beichen_server::gameplay::health::mk_simple_source("minecraft:player_attack");
+
+    // Kill several large magma cubes (NBT Size:3 -> live size 4 > 1). The
+    // `entities/magma_cube` table rolls -2..=1 magma cream when `slime_size >= 2`
+    // (25% chance per cube), so 24 large cubes reliably yield magma cream.
+    let mut large_creams = 0i32;
+    let mut large_xp_orbs = 0i32;
+    for i in 0..24 {
+        let eid = srv.summon_eid(
+            "minecraft:magma_cube",
+            0.5 + (i % 4) as f64,
+            201.0,
+            0.5,
+            "{Size:3,NoAI:1b}",
+        );
+        beichen_server::gameplay::mobs::hurt_mob(&mut srv.server, eid, &src, 100.0, Some(killer));
+        srv.tick_n(22);
+    }
+    for e in srv.server.overworld().entities.iter() {
+        match &e.data {
+            EntData::Item { stack, .. } if stack.item.name() == "minecraft:magma_cream" => {
+                large_creams += stack.count;
+            }
+            EntData::Orb { value, count, .. } => {
+                large_xp_orbs += *value * (*count as i32);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        large_creams > 0,
+        "large magma cubes (size 4) must drop minecraft:magma_cream (got 0 across 24 kills)"
+    );
+    assert!(
+        large_xp_orbs >= 24 * 4,
+        "large magma cubes (size 4) must drop size-scaled XP (got {large_xp_orbs})"
+    );
+
+    // Clear items/orbs and verify tiny magma cubes (NBT Size:0 -> live size 1)
+    // NEVER drop magma cream.
+    let (mut srv2, _c2) = boot();
+    srv2.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    srv2.tp(N, 0.5, 201.0, 12.5);
+    let killer2 = srv2.eid(N);
+    for i in 0..24 {
+        let eid = srv2.summon_eid(
+            "minecraft:magma_cube",
+            0.5 + (i % 4) as f64,
+            201.0,
+            0.5,
+            "{Size:0,NoAI:1b}",
+        );
+        beichen_server::gameplay::mobs::hurt_mob(&mut srv2.server, eid, &src, 100.0, Some(killer2));
+        srv2.tick_n(22);
+    }
+    let tiny_creams: i32 = srv2
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .filter_map(|e| match &e.data {
+            EntData::Item { stack, .. } if stack.item.name() == "minecraft:magma_cream" => {
+                Some(stack.count)
+            }
+            _ => None,
+        })
+        .sum();
+    assert_eq!(tiny_creams, 0, "tiny magma cubes (size 1) must not drop magma cream");
+}

@@ -26,7 +26,7 @@ use crate::items::{
 };
 use crate::mappings::{Direction, Phase, ViaMappings};
 use crate::metadata::translate_set_entity_data_with_cfg;
-use crate::particles::{translate_particle, translate_particle_split};
+use crate::particles::{translate_particle_split_with_cfg, translate_particle_with_cfg};
 use crate::wire::*;
 
 #[inline]
@@ -1574,7 +1574,7 @@ pub fn translate_play_clientbound(
                 rand_ty,
             ) = if src >= ProtocolVersion::V26_3 {
                 let src_pid = read_varint(&mut r)?;
-                let (dpid, extra) = translate_particle_split(src_pid, &mut r, src, dst)?;
+                let (dpid, extra) = translate_particle_split_with_cfg(src_pid, &mut r, src, dst, Some(cfg))?;
                 let long_dist = read_bool(&mut r)?;
                 let always_show = read_bool(&mut r)?;
                 let x = read_f64(&mut r)?;
@@ -1600,7 +1600,7 @@ pub fn translate_play_clientbound(
                 let oz = read_f32(&mut r)?;
                 let speed = read_f32(&mut r)?;
                 let count = read_i32(&mut r)?;
-                let (dpid, extra) = translate_particle_split(src_pid, &mut r, src, dst)?;
+                let (dpid, extra) = translate_particle_split_with_cfg(src_pid, &mut r, src, dst, Some(cfg))?;
                 (dpid, extra, long_dist, false, x, y, z, ox, oy, oz, speed, speed, speed, count, 0)
             } else {
                 let long_dist = read_bool(&mut r)?;
@@ -1618,7 +1618,7 @@ pub fn translate_play_clientbound(
                 let speed = read_f32(&mut r)?;
                 let count = read_i32(&mut r)?;
                 let src_pid = read_varint(&mut r)?;
-                let (dpid, extra) = translate_particle_split(src_pid, &mut r, src, dst)?;
+                let (dpid, extra) = translate_particle_split_with_cfg(src_pid, &mut r, src, dst, Some(cfg))?;
                 (dpid, extra, long_dist, always_show, x, y, z, ox, oy, oz, speed, speed, speed, count, 0)
             };
 
@@ -1702,8 +1702,8 @@ pub fn translate_play_clientbound(
                 }
                 if src >= ProtocolVersion::V1_20_3 {
                     block_interaction = read_varint(&mut r)?;
-                    translate_particle(&mut r, &mut small_part_out, src, dst)?;
-                    translate_particle(&mut r, &mut large_part_out, src, dst)?;
+                    translate_particle_with_cfg(&mut r, &mut small_part_out, src, dst, Some(cfg))?;
+                    translate_particle_with_cfg(&mut r, &mut large_part_out, src, dst, Some(cfg))?;
                     if src == ProtocolVersion::V1_20_3 {
                         // 1.20.4 encodes SoundEvent inline (`Identifier + Option<f32>`), without holder prefix!
                         let sname = read_str(&mut r)?;
@@ -1754,7 +1754,7 @@ pub fn translate_play_clientbound(
                     true
                 };
                 if has_part {
-                    translate_particle(&mut r, &mut small_part_out, src, dst)?;
+                    translate_particle_with_cfg(&mut r, &mut small_part_out, src, dst, Some(cfg))?;
                     large_part_out = small_part_out.clone();
                 }
                 let has_sound = if src >= ProtocolVersion::V26_4 {
@@ -1784,7 +1784,7 @@ pub fn translate_play_clientbound(
                     let n = read_count(&mut r, 1024)?;
                     bp_count = n as i32;
                     for _ in 0..n {
-                        translate_particle(&mut r, &mut bp_out, src, dst)?;
+                        translate_particle_with_cfg(&mut r, &mut bp_out, src, dst, Some(cfg))?;
                         copy_bytes(&mut r, &mut bp_out, 8)?;
                         write_varint(&mut bp_out, read_varint(&mut r)?);
                     }
@@ -4248,7 +4248,7 @@ fn read_move_delta(r: &mut &[u8], ver: ProtocolVersion) -> WireResult<(VecDeltaW
     if ver >= ProtocolVersion::V26_3 {
         let props = read_varint(r)?;
         let on_ground = (props & 1) != 0;
-        let step_count = props >> 1;
+        let step_count = ((props as u32) >> 1) as i32;
         if step_count < 0 || step_count > 1024 {
             return Err(DecodeError::InvalidLength { len: step_count, max: 1024 });
         }

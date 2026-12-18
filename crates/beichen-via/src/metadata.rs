@@ -13,7 +13,7 @@ use crate::config_phase::ConfigState;
 use crate::generated::{ProtocolVersion, RegistryKind};
 use crate::items::{translate_resolvable_profile, translate_slot_with_cfg};
 use crate::mappings::ViaMappings;
-use crate::particles::translate_particle;
+use crate::particles::translate_particle_with_cfg;
 use crate::wire::*;
 
 /// Canonical serializer kind across 769..=777.
@@ -633,7 +633,7 @@ pub fn translate_set_entity_data_with_cfg(
                         }
                     }
                     sink.clear();
-                    translate_particle(r, &mut sink, src, dst)?;
+                    translate_particle_with_cfg(r, &mut sink, src, dst, cfg)?;
                 }
                 if let Some(dsid) = serializer_to_id(dst, Serializer::Int) {
                     out.push(dst_index);
@@ -1030,12 +1030,12 @@ fn translate_serializer_value(
             let st = read_varint(r)?;
             write_varint(out, if st == 0 { 0 } else { maps.map_block_state(src, dst, st) });
         }
-        Serializer::Particle => translate_particle(r, out, src, dst)?,
+        Serializer::Particle => translate_particle_with_cfg(r, out, src, dst, cfg)?,
         Serializer::Particles => {
             let n = read_count(r, 1024)?;
             write_varint(out, n as i32);
             for _ in 0..n {
-                translate_particle(r, out, src, dst)?;
+                translate_particle_with_cfg(r, out, src, dst, cfg)?;
             }
         }
         Serializer::VillagerData => {

@@ -1254,6 +1254,11 @@ impl<'a> LevelCtx<'a> {
     }
 
     #[inline]
+    pub fn knobs(&self) -> &beichen_paper::Knobs {
+        self.sim.knobs
+    }
+
+    #[inline]
     pub fn spawn_ctx_parts(
         &mut self,
     ) -> (

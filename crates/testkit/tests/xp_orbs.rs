@@ -547,3 +547,66 @@ fn a_rider_picks_up_orbs_touching_the_vehicle_box() {
         srv.player(N).xp_total
     );
 }
+
+/// P7 regression: with Spigot `exp_merge_radius > 0` (e.g. 4.0), XP orbs of
+/// different denominations and consecutive entity IDs clump into one
+/// concentrated orb instead of scattering separately, while preserving exact
+/// total XP on pickup.
+#[test]
+fn spigot_exp_merge_radius_clumps_nearby_orbs_into_one() {
+    let (mut srv, _c) = boot();
+    srv.server.core.knobs.spigot.exp_merge_radius = 4.0;
+    let level = srv.server.player_level(srv.eid(N));
+    // Far from the player so pickup does not interfere.
+    let pos_a = mc_data::math::Vec3::new(20.5, 205.0, 0.5);
+    let pos_b = mc_data::math::Vec3::new(22.5, 205.0, 0.5);
+
+    // 100 XP splits into 73 + 17 + 7 + 3, plus two nearby drops of 5 and 12:
+    // all within 4.0 blocks must fold into a single orb worth 117 XP.
+    beichen_server::gameplay::entities::spawn_experience_orb(&mut srv.server, level, pos_a, 100);
+    beichen_server::gameplay::entities::spawn_experience_orb(&mut srv.server, level, pos_b, 5);
+    beichen_server::gameplay::entities::spawn_experience_orb(&mut srv.server, level, pos_b, 12);
+    srv.tick_n(2);
+
+    let stacks = orb_stacks(&srv);
+    assert_eq!(
+        stacks,
+        vec![(117, 1)],
+        "all nearby orbs within exp_merge_radius must clump into one orb of 117 XP: {stacks:?}"
+    );
+
+    // Two pre-existing raw orbs of different values & consecutive IDs within
+    // merge_radius must also clump on the 20-tick scan pass.
+    let raw_pos = mc_data::math::Vec3::new(40.5, 205.0, 0.5);
+    let o1 = beichen_server::gameplay::entities::spawn_experience_orb_raw(
+        &mut srv.server, level, raw_pos, 7,
+    );
+    let o2 = beichen_server::gameplay::entities::spawn_experience_orb_raw(
+        &mut srv.server, level, mc_data::math::Vec3::new(42.0, 205.0, 0.5), 13,
+    );
+    for _ in 0..25 {
+        for &eid in &[o1, o2] {
+            if let Some(o) = srv.server.entity_of_mut(eid) {
+                o.vel = mc_data::math::Vec3::ZERO;
+                o.no_gravity = true;
+            }
+        }
+        srv.tick_n(1);
+    }
+    let far_orbs: Vec<(i32, i32)> = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .filter(|e| !e.removed && e.pos.x > 35.0)
+        .filter_map(|e| match &e.data {
+            EntData::Orb { value, count, .. } => Some((*value, *count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        far_orbs,
+        vec![(20, 1)],
+        "20-tick scan under exp_merge_radius must merge consecutive-ID different-value orbs: {far_orbs:?}"
+    );
+}

@@ -807,7 +807,7 @@ async fn enter_limbo_play(
     Ok(via)
 }
 
-fn encode_system_chat_packet(
+pub(crate) fn encode_system_chat_packet(
     state: &ProxyState,
     client_ver: ProtocolVersion,
     text: &str,
@@ -821,7 +821,7 @@ fn encode_system_chat_packet(
     Some((id, body))
 }
 
-fn encode_formatted_system_chat_packet(
+pub(crate) fn encode_formatted_system_chat_packet(
     client_ver: ProtocolVersion,
     formatted_text: &str,
 ) -> Option<(i32, Vec<u8>)> {
@@ -834,7 +834,7 @@ fn encode_formatted_system_chat_packet(
     Some((id, body))
 }
 
-fn encode_raw_json_system_chat_packet(
+pub(crate) fn encode_raw_json_system_chat_packet(
     client_ver: ProtocolVersion,
     raw_json: &str,
 ) -> Option<(i32, Vec<u8>)> {

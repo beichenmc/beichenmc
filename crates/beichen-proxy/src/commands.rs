@@ -1854,33 +1854,81 @@ async fn execute_command_inner(
             let Some(&raw_target) = parts.get(1) else {
                 return CommandOutcome::Handled(vec!["[北辰] Uso: /check <jugador|IP>".into()]);
             };
+            let is_ip_query = raw_target.parse::<IpAddr>().is_ok();
             let (name, u_opt, ip_opt) = if let Ok(ip) = raw_target.parse::<IpAddr>() {
                 (ip.to_string(), None, Some(ip))
             } else {
                 let (n, u, ip) = resolve_target_player(state, raw_target).await;
                 (n, Some(u), ip)
             };
-            match state.bans.active_for(&name, u_opt, ip_opt).await {
-                Ok(rows) if rows.is_empty() => CommandOutcome::Handled(vec![format!(
-                    "[北辰] `{name}` no tiene sanciones activas."
-                )]),
-                Ok(rows) => {
-                    let now = now_millis();
-                    let mut lines = vec![format!("[北辰] Sanciones activas de `{name}` ({}):", rows.len())];
-                    for p in rows {
-                        let rem = p
-                            .remaining_ms(now)
-                            .map(format_duration_ms)
-                            .unwrap_or_else(|| "Permanente".to_owned());
-                        lines.push(format!(
-                            "  #{} {} ({}) — {} [por {}]",
-                            p.id, p.punishment_type, rem, p.reason, p.operator
-                        ));
-                    }
-                    CommandOutcome::Handled(lines)
+            let active = match state.bans.active_for(&name, u_opt, ip_opt).await {
+                Ok(rows) => rows,
+                Err(e) => return CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
+            };
+            let notes = if let Some(u) = u_opt {
+                state.bans.active_notes(&name, Some(u)).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let history = state.bans.history(&name, u_opt, 10).await.unwrap_or_default();
+            let online_info = if !is_ip_query {
+                state
+                    .find_player(&name)
+                    .map(|p| (p.current_server, p.protocol.name().to_owned()))
+            } else {
+                None
+            };
+            let is_premium = if !is_ip_query && state.auth.is_ready() {
+                state
+                    .auth
+                    .store()
+                    .get_by_name(&name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|a| a.is_premium)
+            } else {
+                None
+            };
+            let mut alts = Vec::new();
+            if state.auth.is_ready()
+                && let Some(ip) = ip_opt
+                && let Ok(list) = state.auth.store().list_accounts_by_ip(&ip.to_string()).await
+            {
+                for acc_name in list {
+                    let acc_uuid = state
+                        .auth
+                        .store()
+                        .get_by_name(&acc_name)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|a| a.uuid);
+                    let banned = state.bans.check_account_banned(&acc_name, acc_uuid).await.is_some();
+                    let online = state.find_player(&acc_name).is_some();
+                    let status = if banned {
+                        "[BANEADO]"
+                    } else if online {
+                        "[ONLINE]"
+                    } else {
+                        "[OFFLINE]"
+                    };
+                    alts.push(format!("{acc_name} {status}"));
                 }
-                Err(e) => CommandOutcome::Handled(vec![format!("[北辰] Error: {e}")]),
             }
+            let lines = format_check_report(
+                &name,
+                u_opt,
+                is_ip_query,
+                online_info.as_ref().map(|(s, v)| (s.as_str(), v.as_str())),
+                is_premium,
+                &active,
+                &notes,
+                &history,
+                &alts,
+                now_millis(),
+            );
+            CommandOutcome::Handled(lines)
         }
 
         "history" if bans_active => {
@@ -2495,6 +2543,96 @@ pub fn complete_proxy_command(
     Some((start, length, candidates))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn format_check_report(
+    name: &str,
+    uuid: Option<Uuid>,
+    is_ip_query: bool,
+    online_info: Option<(&str, &str)>,
+    is_premium: Option<bool>,
+    active: &[beichen_bans::Punishment],
+    notes: &[beichen_bans::Punishment],
+    history: &[beichen_bans::Punishment],
+    alts: &[String],
+    now_ms: i64,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(8 + active.len() + notes.len());
+    if is_ip_query {
+        lines.push(format!("[北辰] Check de IP `{name}`:"));
+    } else {
+        let mut header = format!("[北辰] Check de `{name}`");
+        if let Some(u) = uuid {
+            header.push_str(&format!(" | UUID: {u}"));
+        }
+        match online_info {
+            Some((srv, proto)) => header.push_str(&format!(" | ONLINE en `{srv}` ({proto})")),
+            None => header.push_str(" | OFFLINE"),
+        }
+        if let Some(prem) = is_premium {
+            header.push_str(if prem { " | Premium" } else { " | No-Premium" });
+        }
+        lines.push(header);
+    }
+
+    if active.is_empty() {
+        lines.push("  Sanciones activas: Ninguna".to_owned());
+    } else {
+        lines.push(format!("  Sanciones activas ({}):", active.len()));
+        for p in active {
+            let rem = p
+                .remaining_ms(now_ms)
+                .map(format_duration_ms)
+                .unwrap_or_else(|| "Permanente".to_owned());
+            lines.push(format!(
+                "    #{} {} ({}) — {} [por {}]",
+                p.id, p.punishment_type, rem, p.reason, p.operator
+            ));
+        }
+    }
+
+    if !notes.is_empty() {
+        lines.push(format!("  Notas de staff ({}):", notes.len()));
+        for n in notes.iter().take(5) {
+            lines.push(format!("    #{} {} [por {}]", n.id, n.reason, n.operator));
+        }
+        if notes.len() > 5 {
+            lines.push(format!("    ... (+{} más, usa /notes {name})", notes.len() - 5));
+        }
+    }
+
+    if history.is_empty() {
+        lines.push("  Historial reciente: Sin registros".to_owned());
+    } else {
+        let shown = history.len().min(5);
+        lines.push(format!(
+            "  Historial reciente ({} mostrados de {}, usa /history {name}):",
+            shown,
+            history.len()
+        ));
+        for h in history.iter().take(5) {
+            lines.push(format!(
+                "    #{} {} — {} [por {}]",
+                h.id, h.punishment_type, h.reason, h.operator
+            ));
+        }
+    }
+
+    if !alts.is_empty() {
+        let shown = alts.len().min(12);
+        let mut alt_line = format!(
+            "  Cuentas en misma IP ({}): {}",
+            alts.len(),
+            alts[..shown].join(", ")
+        );
+        if alts.len() > shown {
+            alt_line.push_str(&format!(" (+{} más)", alts.len() - shown));
+        }
+        lines.push(alt_line);
+    }
+
+    lines
+}
+
 #[cfg(test)]
 mod hub_passthrough_tests {
     use super::*;
@@ -2952,5 +3090,89 @@ mod hub_passthrough_tests {
                 assert!(sugg.is_empty(), "{alias} suggestions leaked to {viewer}: {sugg:?}");
             }
         }
+    }
+
+    #[test]
+    fn check_report_includes_profile_active_notes_history_and_alts() {
+        let uid = Uuid::nil();
+        let active = vec![beichen_bans::Punishment {
+            id: 946,
+            name: "Yoshu".to_owned(),
+            uuid: uid.simple().to_string(),
+            reason: "Flood".to_owned(),
+            operator: "ModOne".to_owned(),
+            punishment_type: beichen_bans::PunishmentType::Warning,
+            start: 1_700_000_000_000,
+            end: -1,
+            calculation: None,
+        }];
+        let notes = vec![beichen_bans::Punishment {
+            id: 12,
+            name: "Yoshu".to_owned(),
+            uuid: uid.simple().to_string(),
+            reason: "Revisar alts".to_owned(),
+            operator: "Admin".to_owned(),
+            punishment_type: beichen_bans::PunishmentType::Note,
+            start: 1_700_000_000_000,
+            end: -1,
+            calculation: None,
+        }];
+        let history = vec![
+            active[0].clone(),
+            beichen_bans::Punishment {
+                id: 500,
+                name: "Yoshu".to_owned(),
+                uuid: uid.simple().to_string(),
+                reason: "Spam".to_owned(),
+                operator: "ModTwo".to_owned(),
+                punishment_type: beichen_bans::PunishmentType::TempMute,
+                start: 1_699_000_000_000,
+                end: 1_699_003_600_000,
+                calculation: None,
+            },
+        ];
+        let alts = vec!["Yoshu [ONLINE]".to_owned(), "AltAcc [BANEADO]".to_owned()];
+        let lines = format_check_report(
+            "Yoshu",
+            Some(uid),
+            false,
+            Some(("main", "26.4")),
+            Some(true),
+            &active,
+            &notes,
+            &history,
+            &alts,
+            1_700_000_100_000,
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("Check de `Yoshu`"));
+        assert!(joined.contains("ONLINE en `main` (26.4)"));
+        assert!(joined.contains("Premium"));
+        assert!(joined.contains("Sanciones activas (1):"));
+        assert!(joined.contains("#946 WARNING (Permanente) — Flood [por ModOne]"));
+        assert!(joined.contains("Notas de staff (1):"));
+        assert!(joined.contains("Revisar alts"));
+        assert!(joined.contains("Historial reciente (2 mostrados de 2"));
+        assert!(joined.contains("#500 TEMP_MUTE — Spam [por ModTwo]"));
+        assert!(joined.contains("Cuentas en misma IP (2): Yoshu [ONLINE], AltAcc [BANEADO]"));
+
+        // Clean offline player still gets full profile + empty active/history summary
+        let clean = format_check_report(
+            "CleanPlayer",
+            Some(uid),
+            false,
+            None,
+            Some(false),
+            &[],
+            &[],
+            &[],
+            &[],
+            1_700_000_100_000,
+        )
+        .join("\n");
+        assert!(clean.contains("OFFLINE"));
+        assert!(clean.contains("No-Premium"));
+        assert!(clean.contains("Sanciones activas: Ninguna"));
+        assert!(clean.contains("Historial reciente: Sin registros"));
     }
 }

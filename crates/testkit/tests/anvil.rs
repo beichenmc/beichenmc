@@ -906,3 +906,47 @@ fn a_cancelled_grindstone_click_takes_nothing_and_spawns_no_orb() {
     assert_eq!(orb_xp(&srv), orbs_before, "a cancelled click spawns no orb");
     assert_eq!(srv.player(N).xp_total, xp_before, "a cancelled click grants no XP");
 }
+
+/// P10 regression: putting an enchanted item into a grindstone and taking it
+/// back out of the input slot (without taking from result slot 2) must NOT
+/// play the grindstone disenchant sound (`LevelEvent(1042)`) or spawn XP orbs.
+#[test]
+fn grindstone_removing_input_without_disenchanting_plays_no_sound() {
+    // 1. Normal click on input slot 0.
+    {
+        let (mut srv, mut c) = grindstone_with_efficiency_three();
+        let orbs_before = orb_xp(&srv);
+        c.clear_journal();
+        c.click_open(&mut srv, 0);
+        c.sync(&mut srv, 2);
+
+        assert_eq!(
+            c.carried_name(),
+            Some("minecraft:diamond_pickaxe"),
+            "input pickaxe returned to cursor"
+        );
+        assert_eq!(c.open_slot_name(2), None, "result cleared when input removed");
+        assert!(
+            level_events(&c, 1042).is_empty(),
+            "taking item back from grindstone input slot 0 must not emit LevelEvent(1042)"
+        );
+        assert_eq!(orb_xp(&srv), orbs_before, "no XP orb spawned when not disenchanting");
+    }
+
+    // 2. Shift-click on input slot 0.
+    {
+        let (mut srv, mut c) = grindstone_with_efficiency_three();
+        let orbs_before = orb_xp(&srv);
+        c.clear_journal();
+        c.shift_click_open(&mut srv, 0);
+        c.sync(&mut srv, 2);
+
+        assert_eq!(c.open_slot_name(0), None, "input moved back to player inventory");
+        assert_eq!(c.open_slot_name(2), None, "result cleared when input removed");
+        assert!(
+            level_events(&c, 1042).is_empty(),
+            "shift-clicking item back from grindstone input slot 0 must not emit LevelEvent(1042)"
+        );
+        assert_eq!(orb_xp(&srv), orbs_before, "no XP orb spawned on shift-return");
+    }
+}

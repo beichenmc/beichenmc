@@ -159,13 +159,25 @@ async fn build_status_json(
     client_protocol: i32,
     handshake_host: &str,
 ) -> String {
-    let (motd, max_players, sample_players, pp, min_p, max_p, via_enabled, candidate_addr, timeout) = {
+    let (
+        motd,
+        max_players,
+        sample_players,
+        pp,
+        min_p,
+        max_p,
+        via_enabled,
+        forced_routes,
+        candidate_addrs,
+        timeout,
+    ) = {
         let cfg = state.config.read();
-        let routes = cfg.route_for_host(handshake_host);
-        let first_addr = routes
-            .first()
-            .and_then(|n| cfg.servers.backends.get(n))
-            .cloned();
+        let forced = cfg.forced_route_for_host(handshake_host);
+        let routes = forced.clone().unwrap_or_else(|| cfg.route_for_host(handshake_host));
+        let addrs: Vec<String> = routes
+            .iter()
+            .filter_map(|n| cfg.backend_addr(n))
+            .collect();
         (
             cfg.motd.clone(),
             cfg.show_max_players,
@@ -174,8 +186,9 @@ async fn build_status_json(
             cfg.via.min_protocol,
             cfg.via.max_protocol,
             cfg.via.enabled,
-            first_addr,
-            Duration::from_millis(cfg.advanced.connection_timeout.clamp(250, 1000)),
+            forced,
+            addrs,
+            Duration::from_millis(cfg.advanced.connection_timeout.clamp(250, 2000)),
         )
     };
 
@@ -195,10 +208,16 @@ async fn build_status_json(
         max_p
     };
 
-    let online = state.player_count() as i32;
+    // Scope proxy-side player count and sample to the forced-host target server(s) when
+    // `handshake_host` matched `[forced-hosts]`, so a forced-host ping never leaks another
+    // backend's / global proxy player count (even if the backend probe fails or times out).
+    let scoped_players = match forced_routes {
+        Some(ref routes) => state.players_on_servers(routes),
+        None => state.all_players(),
+    };
+    let online = scoped_players.len() as i32;
     let sample: Vec<serde_json::Value> = if sample_players {
-        state
-            .all_players()
+        scoped_players
             .into_iter()
             .take(12)
             .map(|p| serde_json::json!({ "name": p.username, "id": p.uuid.to_string() }))
@@ -225,18 +244,23 @@ async fn build_status_json(
         resp["favicon"] = serde_json::Value::String(icon.clone());
     }
 
-    if pp.any_enabled()
-        && let Some(addr) = candidate_addr
-    {
-        let probed = match state.get_cached_backend_status(&addr) {
-            Some(cached) => cached,
-            None => {
-                let res = probe_backend_status(&addr, timeout).await.ok();
-                state.cache_backend_status(&addr, res.clone());
-                res
+    if pp.any_enabled() {
+        let mut probed_info = None;
+        for addr in &candidate_addrs {
+            let probed = match state.get_cached_backend_status(addr) {
+                Some(cached) => cached,
+                None => {
+                    let res = probe_backend_status(addr, timeout).await.ok();
+                    state.cache_backend_status(addr, res.clone());
+                    res
+                }
+            };
+            if probed.is_some() {
+                probed_info = probed;
+                break;
             }
-        };
-        if let Some(info) = probed {
+        }
+        if let Some(info) = probed_info {
             if pp.passthrough_description()
                 && let Some(d) = info.raw_json.get("description")
             {
@@ -708,5 +732,98 @@ mod tests {
         let raw_future = build_status_json(&state, 999, "play.test").await;
         let val_future: serde_json::Value = serde_json::from_str(&raw_future).unwrap();
         assert_eq!(val_future["version"]["protocol"].as_i64(), Some(778));
+    }
+
+    async fn spawn_mock_status_server(online: i32, max: i32, motd: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut conn = McConn::new(stream, Duration::from_secs(5), PacketLimiter::unlimited());
+                    // Read Handshake + StatusRequest
+                    let _ = conn.read_packet().await;
+                    let _ = conn.read_packet().await;
+                    let json = serde_json::json!({
+                        "version": { "name": "Mock 26.4", "protocol": 778 },
+                        "players": { "max": max, "online": online, "sample": [] },
+                        "description": { "text": motd },
+                    })
+                    .to_string();
+                    let mut body = Vec::new();
+                    mc_protocol::write_utf8(&mut body, &json, 32767);
+                    let _ = conn.write_packet(0, &body).await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn forced_host_status_ping_reports_target_backend_count_never_global_or_main() {
+        let main_addr = spawn_mock_status_server(24, 100, "Main Server").await;
+        let meetups_addr = spawn_mock_status_server(0, 60, "Meetups Server").await;
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.ping_passthrough = crate::config::PingPassthroughConfig::Flags {
+            version: false,
+            players: true,
+            description: true,
+            favicon: true,
+            modinfo: false,
+        };
+        cfg.servers.backends.clear();
+        cfg.servers.backends.insert("main".to_owned(), main_addr);
+        cfg.servers.backends.insert("meetups".to_owned(), meetups_addr);
+        cfg.servers.backends.insert("offline_srv".to_owned(), "127.0.0.1:1".to_owned());
+        cfg.servers.try_order = vec!["main".to_owned()];
+        cfg.forced_hosts.insert("24h.example.test".to_owned(), vec!["meetups".to_owned()]);
+        cfg.forced_hosts.insert("down.example.test".to_owned(), vec!["offline_srv".to_owned()]);
+
+        let state = ProxyState::new(cfg, None).unwrap();
+        // Register 3 online players on `main` and 0 on `meetups`/`offline_srv`.
+        for i in 0..3 {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            state.register_player(crate::state::ConnectedPlayerInfo {
+                session_id: i + 1,
+                uuid: uuid::Uuid::new_v4(),
+                username: format!("MainPlayer{i}"),
+                protocol: ProtocolVersion::V26_4,
+                peer: "127.0.0.1:1234".parse().unwrap(),
+                current_server: "main".to_owned(),
+                control_tx: tx,
+            });
+        }
+
+        // 1. Default host -> pings `main` (24 online, Main Server MOTD)
+        let main_json: serde_json::Value = serde_json::from_str(
+            &build_status_json(&state, ProtocolVersion::V26_4.protocol(), "play.example.test").await,
+        )
+        .unwrap();
+        assert_eq!(main_json["players"]["online"].as_i64(), Some(24));
+        assert_eq!(main_json["description"]["text"].as_str(), Some("Main Server"));
+
+        // 2. Forced host (including `:port` / uppercase / trailing dot) -> pings `meetups` (0 online!)
+        for host in ["24h.example.test", "24H.EXAMPLE.TEST.:25565", "24h.example.test\0FML\0"] {
+            let meetups_json: serde_json::Value = serde_json::from_str(
+                &build_status_json(&state, ProtocolVersion::V26_4.protocol(), host).await,
+            )
+            .unwrap();
+            assert_eq!(
+                meetups_json["players"]["online"].as_i64(),
+                Some(0),
+                "forced host {host} must report meetups's 0 players, not main's 24"
+            );
+            assert_eq!(meetups_json["description"]["text"].as_str(), Some("Meetups Server"));
+        }
+
+        // 3. Forced host whose backend probe fails -> MUST still report 0 (scoped to offline_srv),
+        //    never leaking `main`'s 3 proxy-connected players!
+        let down_json: serde_json::Value = serde_json::from_str(
+            &build_status_json(&state, ProtocolVersion::V26_4.protocol(), "down.example.test").await,
+        )
+        .unwrap();
+        assert_eq!(down_json["players"]["online"].as_i64(), Some(0));
     }
 }

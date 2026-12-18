@@ -1128,7 +1128,9 @@ pub fn die(server: &mut beichen_state::ServerState, eid: i32, source: &DamageSou
             );
         let flags = (
             match mob.variant {
-                MobVariant::Slime { size, .. } | MobVariant::SulfurCube { size, .. } => Some(size),
+                MobVariant::Slime { size, .. }
+                | MobVariant::MagmaCube { size, .. }
+                | MobVariant::SulfurCube { size, .. } => Some(size),
                 _ => None,
             },
             match mob.variant {

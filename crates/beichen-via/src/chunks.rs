@@ -295,6 +295,8 @@ fn translate_chunk_sections(
     let dst_has_fluid = dst >= ProtocolVersion::V26_1;
     let mut r = data;
 
+    let mut biome_scratch = BiomeScratch::default();
+
     // Loop until exhausted (bounded by section_count if exact, or full buffer if dimension height differed)
     let mut parsed = 0usize;
     while !r.is_empty() && parsed < section_count.max(64) {
@@ -346,6 +348,7 @@ fn translate_chunk_sections(
             dst,
             src_has_len,
             dst_has_len,
+            &mut biome_scratch,
             |id| map_biome(biome_map, id),
         )?;
         parsed += 1;
@@ -731,9 +734,19 @@ fn biome_direct_bits(ver: ProtocolVersion) -> u8 {
     if ver >= ProtocolVersion::V1_21_4 { 7 } else { 6 }
 }
 
+/// Reusable scratch buffers for cross-grid biome translation (`26.4` 16×16×16 <-> `<=26.3` 4×4×4).
+/// Allocates lazily on the first non-uniform section and is reused across all sections in a chunk.
+#[derive(Default)]
+struct BiomeScratch {
+    src_vals: Vec<i32>,
+    palette: Vec<i32>,
+    indices: Vec<u32>,
+}
+
 /// Translate one biome `PalettedContainer`, handling MC 26.4's transition from
 /// 4×4×4 (64 entries, indirect up to 3 bits) to 16×16×16 (4096 entries, indirect
 /// up to 8 bits).
+#[allow(clippy::too_many_arguments)]
 fn translate_biome_container<F: Fn(i32) -> i32>(
     r: &mut &[u8],
     out: &mut Vec<u8>,
@@ -741,6 +754,7 @@ fn translate_biome_container<F: Fn(i32) -> i32>(
     dst: ProtocolVersion,
     src_has_len: bool,
     dst_has_len: bool,
+    scratch: &mut BiomeScratch,
     remap: F,
 ) -> WireResult<()> {
     let src_is_264 = src >= ProtocolVersion::V26_4;
@@ -786,13 +800,15 @@ fn translate_biome_container<F: Fn(i32) -> i32>(
     }
 
     let (src_entries, src_max_indirect) = if src_is_264 { (4096, 8) } else { (64, 3) };
-    let src_vals = read_remapped_paletted_values(
+    read_remapped_paletted_values(
         r,
         bpe,
         src_entries,
         src_max_indirect,
         src_direct,
         src_has_len,
+        &mut scratch.src_vals,
+        &mut scratch.palette,
         remap,
     )?;
 
@@ -804,11 +820,19 @@ fn translate_biome_container<F: Fn(i32) -> i32>(
             for qz in 0..4usize {
                 let yz_off = y_off | ((qz << 2) << 4);
                 for qx in 0..4usize {
-                    quarts[(qy << 4) | (qz << 2) | qx] = src_vals[yz_off | (qx << 2)];
+                    quarts[(qy << 4) | (qz << 2) | qx] = scratch.src_vals[yz_off | (qx << 2)];
                 }
             }
         }
-        write_compact_biome_container(out, &quarts, 3, dst_direct, dst_has_len)
+        write_compact_biome_container(
+            out,
+            &quarts,
+            3,
+            dst_direct,
+            dst_has_len,
+            &mut scratch.palette,
+            &mut scratch.indices,
+        )
     } else {
         // <=26.3 (4×4×4, 64) -> 26.4 (16×16×16, 4096): expand each quart into its 4×4×4 cube.
         let mut expanded = [0i32; 4096];
@@ -817,7 +841,7 @@ fn translate_biome_container<F: Fn(i32) -> i32>(
             for qz in 0..4usize {
                 let z_base = qz << 2;
                 for qx in 0..4usize {
-                    let biome = src_vals[(qy << 4) | (qz << 2) | qx];
+                    let biome = scratch.src_vals[(qy << 4) | (qz << 2) | qx];
                     let x_base = qx << 2;
                     for dy in 0..4usize {
                         let y_off = (y_base + dy) << 8;
@@ -829,10 +853,19 @@ fn translate_biome_container<F: Fn(i32) -> i32>(
                 }
             }
         }
-        write_compact_biome_container(out, &expanded, 8, dst_direct, dst_has_len)
+        write_compact_biome_container(
+            out,
+            &expanded,
+            8,
+            dst_direct,
+            dst_has_len,
+            &mut scratch.palette,
+            &mut scratch.indices,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_remapped_paletted_values<F: Fn(i32) -> i32>(
     r: &mut &[u8],
     bpe: u8,
@@ -840,13 +873,17 @@ fn read_remapped_paletted_values<F: Fn(i32) -> i32>(
     max_indirect_bits: u8,
     src_direct_bits: u8,
     src_has_len: bool,
+    vals: &mut Vec<i32>,
+    palette: &mut Vec<i32>,
     remap: F,
-) -> WireResult<Vec<i32>> {
-    let mut vals = vec![0i32; entries];
+) -> WireResult<()> {
+    vals.clear();
+    vals.resize(entries, 0);
     if bpe <= max_indirect_bits {
         let per_long = paletted_entries_per_long(bpe)?;
         let pal_len = read_count(r, 65536)?;
-        let mut palette = Vec::with_capacity(bounded_cap(pal_len, r.len(), 1));
+        palette.clear();
+        palette.reserve(bounded_cap(pal_len, r.len(), 1));
         for _ in 0..pal_len {
             palette.push(remap(read_varint(r)?));
         }
@@ -913,7 +950,7 @@ fn read_remapped_paletted_values<F: Fn(i32) -> i32>(
             }
         }
     }
-    Ok(vals)
+    Ok(())
 }
 
 fn write_compact_biome_container(
@@ -922,6 +959,8 @@ fn write_compact_biome_container(
     max_indirect_bits: u8,
     direct_bits: u8,
     has_len: bool,
+    palette: &mut Vec<i32>,
+    indices: &mut Vec<u32>,
 ) -> WireResult<()> {
     let first = values.first().copied().unwrap_or(0);
     if values.iter().all(|&v| v == first) {
@@ -934,8 +973,9 @@ fn write_compact_biome_container(
     }
 
     let max_indirect_entries = 1usize << max_indirect_bits;
-    let mut palette: Vec<i32> = Vec::with_capacity(max_indirect_entries.min(16));
-    let mut indices: Vec<u32> = Vec::with_capacity(values.len());
+    palette.clear();
+    indices.clear();
+    indices.reserve(values.len());
     let mut overflowed = false;
     let mut last_val = i32::MIN;
     let mut last_idx = 0u32;
@@ -964,18 +1004,19 @@ fn write_compact_biome_container(
         let bpe = ceil_log2(palette.len()).max(1);
         out.push(bpe);
         write_varint(out, palette.len() as i32);
-        for &entry in &palette {
+        for &entry in palette.iter() {
             write_varint(out, entry);
         }
-        write_packed_u32_longs(out, &indices, bpe, has_len)
+        write_packed_u32_longs(out, indices, bpe, has_len)
     } else {
         let max_id = values.iter().copied().max().unwrap_or(0).max(0) as usize;
         let bpe = ceil_log2(max_id + 1)
             .max(direct_bits)
             .max(max_indirect_bits + 1);
         out.push(bpe);
-        let raw_ids: Vec<u32> = values.iter().map(|&v| v.max(0) as u32).collect();
-        write_packed_u32_longs(out, &raw_ids, bpe, has_len)
+        indices.clear();
+        indices.extend(values.iter().map(|&v| v.max(0) as u32));
+        write_packed_u32_longs(out, indices, bpe, has_len)
     }
 }
 
@@ -1020,11 +1061,14 @@ pub fn translate_chunks_biomes(
     let dst_has_len = dst <= ProtocolVersion::V1_21_4;
     let n = read_count(r, 4096)?;
     write_varint(out, n as i32);
+    let mut biome_scratch = BiomeScratch::default();
+    let mut buf = Vec::new();
     for _ in 0..n {
         copy_bytes(r, out, 8)?; // packed chunk pos
         let raw = read_byte_array(r)?;
         let mut cur = raw;
-        let mut buf = Vec::with_capacity(raw.len() + 32);
+        buf.clear();
+        buf.reserve(raw.len() + 32);
         while !cur.is_empty() {
             translate_biome_container(
                 &mut cur,
@@ -1033,6 +1077,7 @@ pub fn translate_chunks_biomes(
                 dst,
                 src_has_len,
                 dst_has_len,
+                &mut biome_scratch,
                 |id| map_biome(biome_map, id),
             )?;
         }

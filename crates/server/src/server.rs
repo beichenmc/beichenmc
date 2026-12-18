@@ -3549,6 +3549,7 @@ impl Server {
         // same result once the player is in `self.0.players`.
         if player.gamemode == crate::player::GAMEMODE_SPECTATOR {
             player.shared_flag_bits |= crate::player::shared_flags::INVISIBLE;
+            player.meta_dirty = true;
         }
 
         // 4) held slot (hotbar 0).
@@ -9241,16 +9242,21 @@ fn info_entry_add(p: &Player) -> wp::PlayerInfoEntry {
     }
 }
 
-/// Actions of an ADD_PLAYER packet: the profile and listing, plus
-/// UPDATE_DISPLAY_NAME so every entry carries `Player.tablist_name` (vanilla
-/// `ClientboundPlayerInfoUpdatePacket.createPlayerInitializing` sends the same
-/// set, `ClientboundPlayerInfoUpdatePacket`). The decoder reads
-/// actions in ordinal order, so keep this order.
+/// Actions of an ADD_PLAYER packet: profile, game mode, listing, latency,
+/// display name, list order, and hat visibility (`createPlayerInitializing`).
+/// Including `UpdateGameMode` is essential so joining/reconnecting spectators
+/// and existing non-survival players have the right client `PlayerInfo` mode
+/// (which drives `AbstractClientPlayer.isSpectator` / `noPhysics` and tab
+/// rendering). The decoder reads actions in ordinal order, so keep this order.
 fn info_add_actions() -> Vec<wp::PlayerInfoAction> {
     vec![
         wp::PlayerInfoAction::AddPlayer,
+        wp::PlayerInfoAction::UpdateGameMode,
         wp::PlayerInfoAction::UpdateListed,
+        wp::PlayerInfoAction::UpdateLatency,
         wp::PlayerInfoAction::UpdateDisplayName,
+        wp::PlayerInfoAction::UpdateListOrder,
+        wp::PlayerInfoAction::UpdateHat,
     ]
 }
 

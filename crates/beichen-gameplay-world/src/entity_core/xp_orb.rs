@@ -190,19 +190,22 @@ pub(super) fn scan_orb_merges_impl(server: &mut beichen_state::ServerState, eid:
     if server.level(level).entities.orb_eids().len() <= 1 {
         return;
     }
-    let (value, pos) = {
+    let (mut value, mut count, pos) = {
         let Some(e) = server.entity_of(eid) else { return };
         match &e.data {
-            EntData::Orb { value, .. } => (*value, e.pos),
+            EntData::Orb { value, count, .. } => (*value, *count, e.pos),
             _ => return,
         }
     };
     let merge_r = server.level_knobs(level).spigot.exp_merge_radius;
-    let inflate_r = if merge_r > 0.0 { merge_r } else { 0.5 };
+    let spigot_merge = merge_r > 0.0;
+    let inflate_r = if spigot_merge { merge_r } else { 0.5 };
     let my_box = inflate_uniform(&entity_aabb(EntityKind::ExperienceOrb, pos), inflate_r);
     // The broad phase: only the entities in the cells the box overlaps, never the level.
     let mut candidates: Vec<i32> = Vec::new();
     server.level_mut(level).entities.nearby_entity_eids(my_box, &mut candidates);
+    const MAX_SPIGOT_ORB_VALUE: i32 = i16::MAX as i32;
+    let mut value_changed = false;
     for id in candidates {
         if id == eid {
             continue;
@@ -214,29 +217,58 @@ pub(super) fn scan_orb_merges_impl(server: &mut beichen_state::ServerState, eid:
             },
             None => continue,
         };
-        // `canMerge` (`ExperienceOrb`): not removed, the
-        // `(id - orbId) % 40 == 0` hash-lane, and the SAME `getValue()`.
-        if oremoved || ovalue != value || (id - eid).rem_euclid(40) != 0 {
+        if oremoved || !my_box.intersects(&entity_aabb(EntityKind::ExperienceOrb, opos)) {
             continue;
         }
-        if !my_box.intersects(&entity_aabb(EntityKind::ExperienceOrb, opos)) {
-            continue;
-        }
-        // `ExperienceOrb.merge` (`ExperienceOrb`): `count += orb.count`,
-        // `age = min(age, orb.age)`, the absorbed orb is discarded. The value is NOT
-        // added — DATA_VALUE stays put, so a merged orb pays out `value` once per count
-        // on pickup. Every accepted candidate merges: vanilla's loop has no break.
-        mark_removed(server, id, beichen_player::entity::store::RemovalCause::Merge);
-        let e = match server.entity_of_mut(eid) {
-            Some(e) => e,
-            None => return,
-        };
-        if let EntData::Orb { count: c, age: a, .. } = &mut e.data {
-            *c += ocount;
-            *a = (*a).min(oage);
+        if spigot_merge {
+            // Spigot/Paper `merge-radius.exp > 0`: clump nearby orbs regardless
+            // of entity-id lane or denomination by folding total XP into `value`
+            // (up to `i16::MAX`) and discarding the absorbed orb.
+            let combined = (value as i64) * (count as i64) + (ovalue as i64) * (ocount as i64);
+            if combined <= 0 || combined > MAX_SPIGOT_ORB_VALUE as i64 {
+                continue;
+            }
+            mark_removed(server, id, beichen_player::entity::store::RemovalCause::Merge);
+            let e = match server.entity_of_mut(eid) {
+                Some(e) => e,
+                None => return,
+            };
+            if let EntData::Orb { value: v, count: c, age: a, .. } = &mut e.data {
+                *v = combined as i32;
+                *c = 1;
+                *a = (*a).min(oage);
+                value = *v;
+                count = *c;
+                value_changed = true;
+            } else {
+                return;
+            }
         } else {
-            return;
+            // Vanilla `canMerge` (`ExperienceOrb`): not removed, the
+            // `(id - orbId) % 40 == 0` hash-lane, and the SAME `getValue()`.
+            if ovalue != value || (id - eid).rem_euclid(40) != 0 {
+                continue;
+            }
+            // `ExperienceOrb.merge` (`ExperienceOrb`): `count += orb.count`,
+            // `age = min(age, orb.age)`, the absorbed orb is discarded. The value is NOT
+            // added — DATA_VALUE stays put, so a merged orb pays out `value` once per count
+            // on pickup. Every accepted candidate merges: vanilla's loop has no break.
+            mark_removed(server, id, beichen_player::entity::store::RemovalCause::Merge);
+            let e = match server.entity_of_mut(eid) {
+                Some(e) => e,
+                None => return,
+            };
+            if let EntData::Orb { count: c, age: a, .. } = &mut e.data {
+                *c += ocount;
+                *a = (*a).min(oage);
+                count = *c;
+            } else {
+                return;
+            }
         }
+    }
+    if value_changed && let Some(e) = server.entity_of_mut(eid) {
+        e.push_meta(EntityDataItem::new(8, EntityDataValue::Int(value)));
     }
 }
 
@@ -463,10 +495,63 @@ pub(super) fn award_orbs(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: Vec3, ro
     last
 }
 
-/// `ExperienceOrb.tryMergeToExisting` (`ExperienceOrb`): draw the level-random lane `nextInt(40)` and fold the
-/// value into the first orb of the same value whose id is `0 (mod 40)` off it and whose box intersects the 1×1×1 area at
-/// `pos` (`orb.count++`, `orb.age = 0`).
+/// `ExperienceOrb.tryMergeToExisting` (`ExperienceOrb`):
+/// - Under vanilla (`exp_merge_radius <= 0`): draw the level-random lane `nextInt(40)` and fold the
+///   value into the first orb of the same value whose id is `0 (mod 40)` off it and whose box intersects
+///   the 1×1×1 area at `pos` (`orb.count++`, `orb.age = 0`).
+/// - Under Spigot/Paper (`exp_merge_radius > 0`): scan within `exp_merge_radius` via the broad-phase
+///   spatial grid and fold the new XP into the first live orb whose combined XP fits within `i16::MAX`,
+///   keeping all dropped XP concentrated in a single orb clump.
 pub(super) fn try_merge_existing_orb(ctx: &mut crate::level_ctx::LevelCtx<'_>, pos: Vec3, value: i32) -> bool {
+    let merge_r = ctx.knobs().spigot.exp_merge_radius;
+    if merge_r > 0.0 {
+        if ctx.level().entities.orb_eids().is_empty() {
+            return false;
+        }
+        const MAX_SPIGOT_ORB_VALUE: i64 = i16::MAX as i64;
+        let area = Aabb::new(
+            pos.x - merge_r,
+            pos.y - merge_r,
+            pos.z - merge_r,
+            pos.x + merge_r,
+            pos.y + merge_r,
+            pos.z + merge_r,
+        );
+        let mut candidates: Vec<i32> = Vec::new();
+        ctx.level_mut().entities.nearby_entity_eids(area, &mut candidates);
+        let target = {
+            let entities = &ctx.level().entities;
+            candidates.into_iter().find(|&orb_eid| {
+                let Some(e) = entities.get(orb_eid) else { return false };
+                if e.removed {
+                    return false;
+                }
+                let EntData::Orb { value: orb_value, count, .. } = &e.data else {
+                    return false;
+                };
+                let combined = (*orb_value as i64) * (*count as i64) + value as i64;
+                combined > 0
+                    && combined <= MAX_SPIGOT_ORB_VALUE
+                    && entity_aabb(EntityKind::ExperienceOrb, e.pos).intersects(&area)
+            })
+        };
+        let Some(orb_eid) = target else { return false };
+        if let Some(e) = ctx.level_mut().entities.get_mut(orb_eid) {
+            let new_val = if let EntData::Orb { value: orb_value, count, age, .. } = &mut e.data {
+                let combined = ((*orb_value as i64) * (*count as i64) + value as i64) as i32;
+                *orb_value = combined;
+                *count = 1;
+                *age = 0;
+                Some(combined)
+            } else {
+                None
+            };
+            if let Some(v) = new_val {
+                e.push_meta(EntityDataItem::new(8, EntityDataValue::Int(v)));
+            }
+        }
+        return true;
+    }
     let lane = ctx.world_ticks_mut().random.next_int_bound(40);
     let entities = &ctx.level().entities;
     let orb_eids = entities.orb_eids();

@@ -531,7 +531,8 @@ impl LookControl {
         if self.look_at_cooldown > 0 {
             self.look_at_cooldown -= 1;
             if let Some(y) = self.y_rot_d(mob) {
-                mob.y_head_rot = mth::rotate_towards(mob.y_head_rot, y, self.y_max_rot_speed);
+                mob.y_head_rot =
+                    mth::wrap_degrees(mth::rotate_towards(mob.y_head_rot, y, self.y_max_rot_speed));
             }
             // Rotate from the current pitch toward the target at no more than
             // `xMaxRotAngle` per tick (the previous pitch carries over).
@@ -542,10 +543,14 @@ impl LookControl {
             // Idle: `resetXRotOnTick()` levels the pitch and the head returns
             // to the body yaw.
             mob.x_rot = 0.0;
-            mob.y_head_rot = mth::rotate_towards(mob.y_head_rot, mob.y_body_rot, 10.0);
+            mob.y_head_rot = mth::wrap_degrees(mth::rotate_towards(mob.y_head_rot, mob.y_body_rot, 10.0));
         }
         if !nav_done {
-            mob.y_head_rot = mth::rotate_if_necessary(mob.y_head_rot, mob.y_body_rot, mob.max_head_y_rot);
+            mob.y_head_rot = mth::wrap_degrees(mth::rotate_if_necessary(
+                mob.y_head_rot,
+                mob.y_body_rot,
+                mob.max_head_y_rot,
+            ));
         }
     }
 
@@ -613,23 +618,34 @@ impl BodyRotationControl {
         let zd = mob.pos.z - mob.zo;
         let moving = xd * xd + zd * zd > mth::MIN_SPEED_SQR;
         if moving {
-            mob.y_body_rot = mob.y_rot;
-            mob.y_head_rot = mth::rotate_if_necessary(mob.y_head_rot, mob.y_body_rot, mob.max_head_y_rot);
+            mob.y_body_rot = mth::wrap_degrees(mob.y_rot);
+            mob.y_head_rot = mth::wrap_degrees(mth::rotate_if_necessary(
+                mob.y_head_rot,
+                mob.y_body_rot,
+                mob.max_head_y_rot,
+            ));
             self.last_stable_y_head_rot = mob.y_head_rot;
             self.head_stable_time = 0;
         } else if !carrying_mob_passenger {
-            if (mob.y_head_rot - self.last_stable_y_head_rot).abs() > 15.0 {
+            if mth::degrees_difference(self.last_stable_y_head_rot, mob.y_head_rot).abs() > 15.0 {
                 self.head_stable_time = 0;
                 self.last_stable_y_head_rot = mob.y_head_rot;
-                mob.y_body_rot =
-                    mth::rotate_if_necessary(mob.y_body_rot, mob.y_head_rot, mob.max_head_y_rot);
+                mob.y_body_rot = mth::wrap_degrees(mth::rotate_if_necessary(
+                    mob.y_body_rot,
+                    mob.y_head_rot,
+                    mob.max_head_y_rot,
+                ));
             } else {
                 self.head_stable_time += 1;
                 if self.head_stable_time > 10 {
                     let t = (self.head_stable_time - 10) as f32;
                     let frac = mth::clamp_f32(t / 10.0, 0.0, 1.0);
                     let remain = mob.max_head_y_rot * (1.0 - frac);
-                    mob.y_body_rot = mth::rotate_if_necessary(mob.y_body_rot, mob.y_head_rot, remain);
+                    mob.y_body_rot = mth::wrap_degrees(mth::rotate_if_necessary(
+                        mob.y_body_rot,
+                        mob.y_head_rot,
+                        remain,
+                    ));
                 }
             }
         }
@@ -728,5 +744,39 @@ mod look_control_tests {
         look.tick(&mut mob, true);
         assert_eq!(mob.x_rot, 0.0);
         assert_eq!(mob.y_rot, 170.0);
+    }
+
+    #[test]
+    fn body_rotation_across_180_degree_seam_stays_stable_and_wrapped() {
+        let mut mob = PathMob::default();
+        mob.pos = Vec3::new(0.0, 64.0, 0.0);
+        mob.xo = 0.0;
+        mob.zo = 0.0;
+        mob.y_rot = 178.0;
+        mob.y_body_rot = 178.0;
+        mob.y_head_rot = 178.0;
+        let mut body = BodyRotationControl::default();
+        // Establish initial stable heading at +178°.
+        body.tick(&mut mob, false);
+        assert_eq!(body.head_stable_time, 0);
+        // Turn 4° across the ±180° seam to -178° (shortest arc = +4° <= 15°).
+        mob.y_head_rot = -178.0;
+        for _ in 0..12 {
+            body.tick(&mut mob, false);
+        }
+        assert!(
+            body.head_stable_time >= 12,
+            "4° wrap across ±180° must not reset head_stable_time (got {})",
+            body.head_stable_time
+        );
+        assert!(
+            mob.y_body_rot >= -180.0 && mob.y_body_rot < 180.0,
+            "body yaw must stay wrapped in [-180, 180), got {}",
+            mob.y_body_rot
+        );
+        assert!(
+            mth::degrees_difference(mob.y_body_rot, mob.y_head_rot).abs() <= 75.0 + 1e-3,
+            "body yaw must converge smoothly toward head yaw across seam"
+        );
     }
 }

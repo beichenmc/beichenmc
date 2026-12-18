@@ -657,8 +657,10 @@ pub(super) fn arrow_entity_leg(
     let Some(&(_, first)) = hits.first() else {
         return false;
     };
-    // `setPos(nextLocation)` to the nearest target (`AbstractArrow`);
-    // every target reads the tick-start velocity for damage until a bounce.
+    // Keep the arrow's tick-start position for the entity hit test so a
+    // blocked/deflected arrow bounces from outside the victim's box rather
+    // than snapping onto the top/back of the victim's hitbox (where gravity
+    // could re-hit the shield on the next tick).
     if let Some(e) = server.entity_of_mut(eid) {
         e.pos = Vec3::new(first.x, first.y + half_y, first.z);
         e.vel = pre_vel;
@@ -674,7 +676,7 @@ pub(super) fn arrow_entity_leg(
         flying = if is_trident {
             beichen_combat::tridents::trident_hit_entity(server, eid, victim)
         } else {
-            arrow_hit_entity(server, eid, victim)
+            arrow_hit_entity(server, eid, victim, from)
         };
         if !flying {
             break;
@@ -826,7 +828,12 @@ pub(super) fn arrow_minecart_hit(server: &beichen_state::ServerState, eid: i32) 
 /// velocity for any later target after a bounce. Returns `true` while the arrow
 /// stays in flight (a failed hurt bounced it, or a piercing arrow passed
 /// through) and `false` once it is discarded or stuck.
-pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32, victim: i32) -> bool {
+pub(super) fn arrow_hit_entity(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    victim: i32,
+    approach_pos: Vec3,
+) -> bool {
     // `Projectile.onHit` ENTITY arm (`Projectile`).
     projectile_land(server, eid, Some(victim), None);
     let (base_damage, crit, owner, pierce, potion, potion_scale, spectral, silent, hit_vel) = {
@@ -940,7 +947,26 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
     let ty = damage::damage_type("minecraft:arrow")
         .or_else(|| damage::damage_type("minecraft:generic"))
         .unwrap();
-    let src_pos = server.entity_of(eid).map(|e| e.feet_pos());
+    // Derive the shield-blocking source position from the arrow's incoming
+    // horizontal flight vector relative to the victim (falling back to the
+    // pre-step `approach_pos` for near-vertical arrows). Using the post-clip
+    // `first` point on the victim's AABB caused descending headshots and side
+    // grazes landing past the victim's X/Z centre to register as >90° behind
+    // the victim and bypass a raised frontal shield.
+    let src_pos = if hit_vel.x * hit_vel.x + hit_vel.z * hit_vel.z > 1.0e-8 {
+        let victim_pos = server
+            .players()
+            .players
+            .get(&victim)
+            .map(|p| p.pos)
+            .or_else(|| server.entity_of(victim).map(|e| e.feet_pos()));
+        match victim_pos {
+            Some(vp) => Some(Vec3::new(vp.x - hit_vel.x, approach_pos.y, vp.z - hit_vel.z)),
+            None => Some(approach_pos),
+        }
+    } else {
+        Some(approach_pos)
+    };
     let causing_is_player = owner.and_then(|o| server.players().players.get(&o)).is_some();
     let victim_is_player = server.players().players.contains_key(&victim);
     let victim_is_mob = server
@@ -1083,6 +1109,13 @@ pub(super) fn arrow_hit_entity(server: &mut beichen_state::ServerState, eid: i32
         // `entity.setRemainingFireTicks(remainingFireTicks)` (`AbstractArrow`).
         if let Some(prev) = prev_fire {
             restore_fire_ticks(server, victim, prev);
+        }
+        // Restore the pre-step position before reversing so a shield-blocked
+        // arrow bounces away from outside the victim's hitbox instead of
+        // remaining embedded on top of the victim's head/face and re-hitting
+        // the shield on the next tick.
+        if let Some(e) = server.entity_of_mut(eid) {
+            e.pos = Vec3::new(approach_pos.x, approach_pos.y + half_y, approach_pos.z);
         }
         // `deflect(REVERSE, entity, owner, false, 0.2)` (`AbstractArrow`): `deflect_reverse` applies
         // the `-0.5` REVERSE factor then the 0.2 power, the same product as 26.2's deflect-then-`scale(0.2)`.

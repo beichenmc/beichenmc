@@ -462,3 +462,146 @@ fn inactive_selectors_keep_independent_cadence_without_body_sync_between_passes(
     assert!(inactive > 30, "the scenario exercises the inactive path");
 }
 
+/// Regression test for idle mobs freezing under Paper/Purpur Entity Activation Range:
+/// outside their EAR range (but inside the 32-block no-despawn radius), cows, skeletons,
+/// piglins, and wardens must still run their 1-in-20 temporary active tick after the
+/// 200-tick spawn grace and wander naturally without player interaction or targeting.
+#[test]
+fn idle_mobs_outside_ear_range_still_wander_without_player_interaction() {
+    let (mut srv, _c) = boot();
+    // Tighten animal activation range to match aggressive UHC profiles (animals = 6, monsters = 16).
+    srv.server.core.knobs.spigot.entity_activation_range.animals = 6;
+    srv.server.core.knobs.spigot.entity_activation_range.monsters = 16;
+    // Nighttime so the skeleton does not burn in daylight (fire would grant EAR immunity).
+    srv.cmd("gamerule advance_time false");
+    srv.cmd("time set 18000");
+    // Bridge the gap between the base platform (-15..=15) and the far platform (31..=49)
+    // so mobs placed at x=10.5 and x=22.5 stand on a continuous flat floor inside loaded chunks,
+    // with perimeter walls so wandering mobs cannot walk off into the void.
+    srv.ensure_chunks(BlockPos::new(22, 200, 0), 1);
+    srv.cmd("forceload add 0 -16 31 16");
+    srv.cmd("fill 15 199 -15 31 199 15 minecraft:bedrock");
+    srv.cmd("fill 15 200 -15 31 200 15 minecraft:stone");
+    srv.cmd("fill 15 201 -15 31 215 15 minecraft:air");
+    srv.cmd("fill 6 201 -14 30 203 -14 minecraft:stone");
+    srv.cmd("fill 6 201 14 30 203 14 minecraft:stone");
+    srv.cmd("fill 30 201 -14 30 203 14 minecraft:stone");
+    srv.cmd("fill 6 201 -14 6 203 14 minecraft:stone");
+
+    // Player stays in Creative at (0.5, 201.0, 0.5) so none of the mobs target or interact with them.
+    // Cow at x=10.5 (> animals=6, < 32); Skeleton and Piglin at x=22.5 (> monsters=16, < 32).
+    // (Warden is tested separately below so it does not hear and kill nearby mobs or hit its 1200-tick dig timeout.)
+    let cow = summon_nbt(&mut srv, "cow", 10.5, 201.0, 0.5, "{}");
+    let skeleton = summon_nbt(&mut srv, "skeleton", 22.5, 201.0, -4.5, "{}");
+    let piglin = summon_nbt(
+        &mut srv,
+        "piglin",
+        22.5,
+        201.0,
+        4.5,
+        "{IsImmuneToZombification:1b}",
+    );
+
+    // Pass the 200-tick spawn grace completely so every mob is governed by EAR.
+    srv.tick_n(220);
+
+    let subjects = [
+        ("cow", cow),
+        ("skeleton", skeleton),
+        ("piglin", piglin),
+    ];
+    let start: Vec<(&str, i32, Vec3)> = subjects
+        .iter()
+        .map(|&(name, eid)| {
+            assert!(
+                srv.server.entity_of(eid).is_some(),
+                "{name} (eid {eid}) disappeared during 220-tick grace"
+            );
+            (name, eid, view(&srv, eid).pos)
+        })
+        .collect();
+    let mut max_disp = [0.0f64; 3];
+
+    // Tick 1600 ticks (~80 temporary active ticks at 1-in-20 cadence, plus wake-up grants).
+    for step in 0..1600 {
+        srv.tick_n(1);
+        for (idx, &(name, eid, origin)) in start.iter().enumerate() {
+            assert!(
+                srv.server.entity_of(eid).is_some(),
+                "{name} (eid {eid}) disappeared at step {step} (max_disp={:.2})",
+                max_disp[idx]
+            );
+            let p = view(&srv, eid).pos;
+            let dx = p.x - origin.x;
+            let dz = p.z - origin.z;
+            let d = (dx * dx + dz * dz).sqrt();
+            if d > max_disp[idx] {
+                max_disp[idx] = d;
+            }
+        }
+    }
+
+    for (idx, &(name, _eid, _origin)) in start.iter().enumerate() {
+        assert!(
+            max_disp[idx] > 0.5,
+            "idle {name} outside EAR range must still wander without player interaction (max horizontal displacement {:.3} blocks)",
+            max_disp[idx]
+        );
+    }
+
+    // Isolated Warden check: past 200-tick EAR grace and inside its 1200-tick vanilla dig window,
+    // an idle Warden outside EAR range still strolls naturally without vibrations or player interaction.
+    let (mut srv_w, _c_w) = boot();
+    srv_w.server.core.knobs.spigot.entity_activation_range.monsters = 16;
+    srv_w.cmd("gamerule advance_time false");
+    srv_w.cmd("time set 18000");
+    srv_w.ensure_chunks(BlockPos::new(22, 200, 0), 1);
+    srv_w.cmd("forceload add 0 -16 31 16");
+    srv_w.cmd("fill 15 199 -15 31 199 15 minecraft:bedrock");
+    srv_w.cmd("fill 15 200 -15 31 200 15 minecraft:stone");
+    srv_w.cmd("fill 15 201 -15 31 215 15 minecraft:air");
+    srv_w.cmd("fill 15 201 -14 30 204 -14 minecraft:stone");
+    srv_w.cmd("fill 15 201 14 30 204 14 minecraft:stone");
+    srv_w.cmd("fill 30 201 -14 30 204 14 minecraft:stone");
+    srv_w.cmd("fill 15 201 -14 15 204 14 minecraft:stone");
+    // Summon without explicit NBT so `finalize_spawn` arms `DigCooldown` (1200 ticks), matching natural spawns.
+    let out = srv_w.cmd("summon minecraft:warden 22.5 201.0 0.5");
+    assert!(out.contains("Summoned"), "warden summon failed: {out}");
+    let warden = srv_w
+        .server
+        .overworld()
+        .entities
+        .eids()
+        .into_iter()
+        .find(|&eid| {
+            matches!(
+                srv_w.server.entity_of(eid).map(|e| &e.data),
+                Some(EntData::Mob(m)) if m.type_name() == "minecraft:warden"
+            )
+        })
+        .expect("summoned warden");
+    srv_w.tick_n(220);
+    assert!(
+        srv_w.server.entity_of(warden).is_some(),
+        "warden disappeared during 220-tick grace"
+    );
+    let w_origin = view(&srv_w, warden).pos;
+    let mut w_max_disp = 0.0f64;
+    for step in 0..900 {
+        srv_w.tick_n(1);
+        assert!(
+            srv_w.server.entity_of(warden).is_some(),
+            "warden disappeared at step {step} (max_disp={w_max_disp:.2})"
+        );
+        let p = view(&srv_w, warden).pos;
+        let d = ((p.x - w_origin.x).powi(2) + (p.z - w_origin.z).powi(2)).sqrt();
+        if d > w_max_disp {
+            w_max_disp = d;
+        }
+    }
+    assert!(
+        w_max_disp > 0.5,
+        "idle warden outside EAR range must still wander without player interaction (max horizontal displacement {w_max_disp:.3} blocks)"
+    );
+}
+

@@ -6,7 +6,7 @@
 //! sources holding `commands/entity_selectors` (op 2, or `minecraft.command.selector`) and caps the line at 256 characters.
 
 use mc_protocol::packets::play_clientbound_ui as up;
-use mc_protocol::text::Text;
+use mc_protocol::text::{ClickEvent, HoverEvent, Text};
 
 use crate::{lang_msg, ArgumentKind, CommandCtx, Dispatcher, NodeKind};
 use beichen_player::conn::ConnExt;
@@ -107,6 +107,17 @@ pub(crate) fn sender_display(ctx: &CommandCtx) -> Text {
     }
 }
 
+/// Attach a `suggest_command` click event (`/msg <sender> `) and hover tooltip
+/// to an incoming whisper component when the sender is a player, so clicking
+/// either the sender name or the message text opens a pre-filled reply.
+fn with_reply_click(text: Text, sender_name: Option<&str>) -> Text {
+    let Some(name) = sender_name else {
+        return text;
+    };
+    text.click(ClickEvent::SuggestCommand(format!("/msg {name} ")))
+        .hover(HoverEvent::ShowText(Box::new(Text::literal("Click to reply"))))
+}
+
 /// `MsgCommand.sendMessage` (`MsgCommand`): per target the source gets the
 /// `MSG_COMMAND_OUTGOING` whisper (the console its `commands.message.display.outgoing` line,
 /// `ChatTypeDecoration.outgoingDirectMessage`) and the target the `MSG_COMMAND_INCOMING` one
@@ -127,6 +138,13 @@ fn whisper(ctx: &mut CommandCtx) -> Result<(), String> {
     let raw = ctx.parsed.args[1].clone();
     let message = resolve_message(ctx, &raw)?;
     let sender = sender_display(ctx);
+    let reply_target: Option<String> = ctx.player.and_then(|src_eid| {
+        ctx.server
+            .players()
+            .players
+            .get(&src_eid)
+            .map(|p| p.identity.name.clone())
+    });
     for eid in targets {
         let target = crate::entity_display_name(ctx.server, eid);
         let outgoing = up::DisguisedChat {
@@ -152,10 +170,10 @@ fn whisper(ctx: &mut CommandCtx) -> Result<(), String> {
         }
         if let Some(p) = ctx.server.players().players.get(&eid) {
             let incoming = up::DisguisedChat {
-                message: message.clone(),
+                message: with_reply_click(message.clone(), reply_target.as_deref()),
                 chat_type: up::ChatBoundField {
                     holder: up::ChatTypeBound::Reference(up::ChatBoundField::MSG_COMMAND_INCOMING),
-                    name: sender.clone(),
+                    name: with_reply_click(sender.clone(), reply_target.as_deref()),
                     target_name: None,
                 },
             };
@@ -201,6 +219,12 @@ fn reply_whisper(ctx: &mut CommandCtx) -> Result<(), String> {
     let raw = ctx.parsed.args[0].clone();
     let message = resolve_message(ctx, &raw)?;
     let sender = sender_display(ctx);
+    let reply_target: Option<String> = ctx
+        .server
+        .players()
+        .players
+        .get(&src_eid)
+        .map(|p| p.identity.name.clone());
     let target = crate::entity_display_name(ctx.server, partner_eid);
     let outgoing = up::DisguisedChat {
         message: message.clone(),
@@ -219,10 +243,10 @@ fn reply_whisper(ctx: &mut CommandCtx) -> Result<(), String> {
     }
     if let Some(p) = ctx.server.players().players.get(&partner_eid) {
         let incoming = up::DisguisedChat {
-            message,
+            message: with_reply_click(message, reply_target.as_deref()),
             chat_type: up::ChatBoundField {
                 holder: up::ChatTypeBound::Reference(up::ChatBoundField::MSG_COMMAND_INCOMING),
-                name: sender,
+                name: with_reply_click(sender, reply_target.as_deref()),
                 target_name: None,
             },
         };

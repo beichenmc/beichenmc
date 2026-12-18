@@ -204,7 +204,7 @@ impl<'a> Decode<'a> for HelloRequest {
     }
 }
 
-/// `ServerboundKeyPacket` (26.4) — `byte[] clientKey (X.509 X25519) | byte[] signature (HmacSHA256)`.
+/// `ServerboundKeyPacket` (26.4) — `byte[] clientKey (X.509 X25519) | byte[32] signature (fixed 32-byte HmacSHA256, no length prefix)`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeyResponse {
     pub client_key: Vec<u8>,
@@ -213,21 +213,29 @@ pub struct KeyResponse {
 
 impl KeyResponse {
     pub const ID: PacketId = mc_data::packets::login::serverbound::KEY;
+    /// Fixed byte length of the 26.4+ HMAC-SHA256 integrity digest.
+    pub const SIGNATURE_LEN: usize = 32;
 }
 
 impl<'a> Decode<'a> for KeyResponse {
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
-        Ok(KeyResponse {
-            client_key: read_byte_array(r, 512)?.to_vec(),
-            signature: read_byte_array(r, 512)?.to_vec(),
-        })
+        let client_key = read_byte_array(r, 512)?.to_vec();
+        let signature = crate::take(r, Self::SIGNATURE_LEN)?.to_vec();
+        if !r.is_empty() {
+            return Err(DecodeError::Other(format!(
+                "trailing {} bytes in ServerboundKeyPacket",
+                r.len()
+            )));
+        }
+        Ok(KeyResponse { client_key, signature })
     }
 }
 
 impl Encode for KeyResponse {
     fn encode(&self, out: &mut Vec<u8>) {
         write_byte_array(out, &self.client_key);
-        write_byte_array(out, &self.signature);
+        debug_assert_eq!(self.signature.len(), Self::SIGNATURE_LEN);
+        out.extend_from_slice(&self.signature);
     }
 }
 
@@ -397,5 +405,41 @@ impl Encode for HelloRequest {
     fn encode(&self, out: &mut Vec<u8>) {
         write_utf8(out, &self.name, 16);
         self.profile_id.encode(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_response_uses_fixed_32_byte_signature_without_length_prefix() {
+        let client_key = vec![0xABu8; 44];
+        // Leading bytes decode as a large VarInt (0x80|0x40, 0x80|0x77, 0x3a) if misread as length prefix.
+        let mut signature = vec![0x5Au8; KeyResponse::SIGNATURE_LEN];
+        signature[..3].copy_from_slice(&[0xC0, 0xF7, 0x3A]);
+
+        let pkt = KeyResponse {
+            client_key: client_key.clone(),
+            signature: signature.clone(),
+        };
+        let mut wire = Vec::new();
+        pkt.encode(&mut wire);
+        assert_eq!(wire.len(), 1 + client_key.len() + KeyResponse::SIGNATURE_LEN);
+
+        let mut slice = wire.as_slice();
+        let decoded = KeyResponse::decode(&mut slice).expect("valid 26.4 KeyResponse");
+        assert_eq!(decoded, pkt);
+        assert!(slice.is_empty());
+
+        // Truncated (31-byte) signature must fail.
+        let mut short = &wire[..wire.len() - 1];
+        assert!(KeyResponse::decode(&mut short).is_err());
+
+        // Trailing bytes (33-byte signature) must fail.
+        let mut extra = wire.clone();
+        extra.push(0x00);
+        let mut extra_slice = extra.as_slice();
+        assert!(KeyResponse::decode(&mut extra_slice).is_err());
     }
 }

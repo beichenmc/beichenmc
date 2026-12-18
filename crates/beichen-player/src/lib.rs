@@ -1450,7 +1450,7 @@ impl Player {
     pub fn update_abilities(&mut self) {
         let creative = self.gamemode == crate::GAMEMODE_CREATIVE;
         let spectator = self.gamemode == crate::GAMEMODE_SPECTATOR;
-        let may_fly = self.may_fly.unwrap_or(creative || spectator);
+        let may_fly = spectator || self.may_fly.unwrap_or(creative);
         self.is_flying = spectator || (may_fly && self.is_flying);
         self.conn.send(wp::PlayerAbilities::ID, &wp::PlayerAbilities {
             invulnerable: creative || spectator,

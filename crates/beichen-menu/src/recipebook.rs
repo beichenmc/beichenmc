@@ -188,9 +188,15 @@ pub fn learnable_recipes() -> impl Iterator<Item = &'static ManagerRecipe> {
 }
 
 /// All learnable recipe ids (active vanilla recipes minus special/disabled/masked
-/// ones, plus all non-special datapack crafting, cooking, and stonecutting recipes).
+/// ones, plus all non-special datapack and plugin custom crafting, cooking, and
+/// stonecutting recipes).
 pub fn learnable_recipe_ids() -> Vec<String> {
     let mut out: Vec<String> = learnable_recipes().map(|m| m.id.to_owned()).collect();
+    for r in recipes::custom_recipes() {
+        if !r.is_special() {
+            out.push(r.id().to_owned());
+        }
+    }
     for r in recipes::datapack_recipes() {
         if !r.is_special() {
             out.push(r.id().to_owned());
@@ -677,6 +683,50 @@ static DISPLAYS_BY_RECIPE: LazyLock<rustc_hash::FxHashMap<String, Vec<i32>>> = L
 /// static block so a client's ids stay valid for the whole process (`allDisplays`
 /// grows in vanilla too when a datapack reloads).
 static CUSTOM_DISPLAYS: RwLock<Vec<ServerDisplayInfo>> = RwLock::new(Vec::new());
+/// Strictly monotonic high-water mark for dynamic display ids so removing and
+/// re-registering a custom recipe never reuses an id a client may still cache.
+static NEXT_CUSTOM_DISPLAY_ID: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+fn alloc_custom_display_id(table: &[ServerDisplayInfo]) -> i32 {
+    use std::sync::atomic::Ordering;
+    let floor = DISPLAYS.len() as i32;
+    let table_max = table
+        .iter()
+        .map(|d| d.display.id + 1)
+        .max()
+        .unwrap_or(floor)
+        .max(floor);
+    let mut cur = NEXT_CUSTOM_DISPLAY_ID.load(Ordering::Relaxed);
+    loop {
+        let next = cur.max(table_max);
+        match NEXT_CUSTOM_DISPLAY_ID.compare_exchange_weak(
+            cur,
+            next + 1,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Remove cached display entries for `recipe_id`, returning the removed display
+/// ids so callers can emit `ClientboundRecipeBookRemovePacket`.
+pub fn remove_custom_displays(recipe_id: &str) -> Vec<i32> {
+    let mut table = CUSTOM_DISPLAYS.write().expect("custom display lock poisoned");
+    let mut removed = Vec::new();
+    table.retain(|d| {
+        if d.recipe_id == recipe_id {
+            removed.push(d.display.id);
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
 
 /// Rebuild display entries for active datapack recipes (crafting, cooking,
 /// stonecutting) whenever `/reload` refreshes the datapack recipe overlay.
@@ -689,13 +739,15 @@ pub(crate) fn rebuild_datapack_displays() {
         .collect();
     table.retain(|d| plugin_ids.contains(&d.recipe_id));
 
-    let mut next_id = DISPLAYS.len() as i32
-        + table
-            .iter()
-            .map(|d| d.display.id + 1 - DISPLAYS.len() as i32)
-            .max()
-            .unwrap_or(0)
-            .max(table.len() as i32);
+    let mut next_id = (DISPLAYS.len() as i32)
+        .max(
+            table
+                .iter()
+                .map(|d| d.display.id + 1)
+                .max()
+                .unwrap_or(0),
+        )
+        .max(NEXT_CUSTOM_DISPLAY_ID.load(std::sync::atomic::Ordering::SeqCst));
 
     for r in recipes::datapack_recipes() {
         if r.is_special() {
@@ -744,6 +796,7 @@ pub(crate) fn rebuild_datapack_displays() {
         });
         next_id += 1;
     }
+    NEXT_CUSTOM_DISPLAY_ID.fetch_max(next_id, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Vanilla display entries for `recipe_id` ignoring `is_vanilla_disabled`, so
@@ -769,14 +822,20 @@ pub fn custom_displays(recipe_id: &str) -> Vec<ServerDisplayInfo> {
     let Some(recipe) = recipes::custom_recipes().into_iter().find(|r| r.id() == recipe_id) else {
         return Vec::new();
     };
-    let base = DISPLAYS.len() as i32 + table.len() as i32;
+    let base = alloc_custom_display_id(&table);
     let category = book_category(&recipe, book_meta(recipe_id).as_ref());
     let requirements = crafting_requirements(&recipe);
-    let mut start = base;
-    for display in recipe_displays(&recipe) {
+    let mut next = base;
+    for (idx, display) in recipe_displays(&recipe).into_iter().enumerate() {
+        let id = if idx == 0 {
+            next
+        } else {
+            next = alloc_custom_display_id(&table);
+            next
+        };
         table.push(ServerDisplayInfo {
             display: up::RecipeDisplayEntry {
-                id: start,
+                id,
                 display,
                 group: None,
                 category,
@@ -784,7 +843,6 @@ pub fn custom_displays(recipe_id: &str) -> Vec<ServerDisplayInfo> {
             },
             recipe_id: recipe_id.to_owned(),
         });
-        start += 1;
     }
     table.iter().filter(|d| d.recipe_id == recipe_id).cloned().collect()
 }
@@ -803,6 +861,9 @@ fn custom_displays_read(recipe_id: &str) -> Option<Vec<ServerDisplayInfo>> {
 pub fn displays_for_recipe(recipe_id: &str) -> Vec<ServerDisplayInfo> {
     if let Some(custom) = custom_displays_read(recipe_id) {
         return custom;
+    }
+    if recipes::custom_recipes().iter().any(|r| r.id() == recipe_id) {
+        return custom_displays(recipe_id);
     }
     if recipes::is_vanilla_disabled(recipe_id) {
         return Vec::new();

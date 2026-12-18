@@ -549,6 +549,22 @@ pub(crate) const RIDE_CHAIN_LIMIT: usize = 16;
 /// tick and its root's tick both ask, and the 1-in-20 probe (with its
 /// `checkEntityImmunities` side effects) must run once per tick.
 pub(crate) fn ear_check_if_active(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) -> bool {
+    ear_check_if_active_with_tick_offset(server, eid, level, 0)
+}
+
+/// Pre-evaluate [`ear_check_if_active`] in Stage 0 before Pass 1 bumps
+/// `Entity::tickCount` by 1 so mobs exiting the 200-tick grace on this tick
+/// run the exact same 1-in-20 immunity/temporary-active probe as the serial path.
+pub(crate) fn ear_check_if_active_pre_bump(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) -> bool {
+    ear_check_if_active_with_tick_offset(server, eid, level, 1)
+}
+
+fn ear_check_if_active_with_tick_offset(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    level: LevelId,
+    tick_offset: i32,
+) -> bool {
     // A vanilla knob base has every range `0`: `defaultActivationState`
     // would make everything always-active anyway, but skip the whole pass
     // so the port reads exactly like the M0 baseline.
@@ -563,7 +579,7 @@ pub(crate) fn ear_check_if_active(server: &mut beichen_state::ServerState, eid: 
             }
         }
     }
-    let active = ear_decide(server, eid, now, level);
+    let active = ear_decide_with_offset(server, eid, now, level, tick_offset);
     if let Some(e) = server.entity_of_mut(eid) {
         if let EntData::Mob(mob) = &mut e.data {
             mob.ear_checked_tick = now;
@@ -588,15 +604,22 @@ pub(crate) fn ear_check_if_active(server: &mut beichen_state::ServerState, eid: 
 /// 3. a mob leashed to a player always ticks.
 /// 4. else active iff `activatedTick >= currentTick`; otherwise, on the
 ///    1-in-20 `(currentTick - activatedTick - 1) % 20 == 0` cadence,
-///    `checkEntityImmunities` decides the next wake-up.
+///    `checkEntityImmunities` decides the next wake-up (granting `immunity`
+///    ticks when `>= 0`, or running one `isTemporarilyActive` tick when `-1`).
 /// The `checkIfActive` body for one mob at tick `now`.
-pub(crate) fn ear_decide(server: &mut beichen_state::ServerState, eid: i32, now: i64, level: LevelId) -> bool {
+pub(crate) fn ear_decide_with_offset(
+    server: &mut beichen_state::ServerState,
+    eid: i32,
+    now: i64,
+    level: LevelId,
+    tick_offset: i32,
+) -> bool {
     let (default_state, tick_count, alive, activated, portal_cooldown, squid_immune) = {
         let Some(e) = server.entity_of(eid) else { return true };
         let EntData::Mob(mob) = &e.data else { return true };
         (
             mob.default_activation_state,
-            e.tick_count(),
+            e.tick_count().saturating_add(tick_offset),
             !mob.living.dead && mob.living.health > 0.0,
             mob.activated_tick,
             e.portal_cooldown,
@@ -628,7 +651,8 @@ pub(crate) fn ear_decide(server: &mut beichen_state::ServerState, eid: i32, now:
     }
     // `boolean isActive = entity.activatedTick >= MinecraftServer.currentTick;
     //  entity.isTemporarilyActive = false;` then the 1-in-20 probe with
-    // `checkEntityImmunities`.
+    // `checkEntityImmunities`. Both branches of the probe make the entity
+    // active for this tick (`isActive = true`).
     let (new_activated_tick, temporarily_active) =
         ear_active_decision(now, activated, || ear_check_entity_immunities(server, eid, level));
     if let Some(tick) = new_activated_tick {
@@ -643,7 +667,7 @@ pub(crate) fn ear_decide(server: &mut beichen_state::ServerState, eid: i32, now:
             mob.is_temporarily_active = temporarily_active;
         }
     }
-    new_activated_tick.is_some() || activated >= now
+    new_activated_tick.is_some() || activated >= now || temporarily_active
 }
 
 /// The pure core of `checkIfActive` after the grace/portal/leash arms

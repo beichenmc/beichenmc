@@ -862,6 +862,7 @@ fn crossbow_attack() -> PiglinCrossbowAttack {
         status: BehaviorStatus::Stopped,
         state: CrossbowState::Uncharged,
         charge_start: 0,
+        mid_sound_played: false,
         attack_delay: 0,
         end_timestamp: 0,
     }
@@ -877,6 +878,8 @@ pub struct PiglinCrossbowAttack {
     state: CrossbowState,
     /// The tick the pull started (`body.getTicksUsingItem()` counts from it).
     charge_start: i64,
+    /// Whether `item.crossbow.loading_middle` has fired for the current pull.
+    mid_sound_played: bool,
     /// `attackDelay`: the ticks left in `CHARGED`.
     attack_delay: i32,
     /// `Behavior`'s `endTimestamp`: the run stops once the timestamp passes it.
@@ -930,17 +933,55 @@ impl BehaviorControl for PiglinCrossbowAttack {
             brain.set(MemoryModuleType::LookTarget, MemoryValue::LookTarget(LookTarget::entity(&e)));
         }
         // `crossbowAttack` (`CrossbowAttack`).
+        let use_hand = if mob.main_hand.name() == "minecraft:crossbow" {
+            mc_ai::Hand::MainHand
+        } else {
+            mc_ai::Hand::OffHand
+        };
         match self.state {
             CrossbowState::Uncharged => {
+                mob.is_using_item = true;
+                mob.use_item_ticks = 0;
+                mob.use_item_hand = use_hand;
+                mob.use_item = match use_hand {
+                    mc_ai::Hand::MainHand => mob.main_hand,
+                    mc_ai::Hand::OffHand => mob.off_hand,
+                };
+                env.actions.push(AiAction::StartUsingItem(use_hand));
                 env.actions.push(AiAction::SetChargingCrossbow(true));
+                env.actions.push(AiAction::MobSound {
+                    name: "minecraft:item.crossbow.loading_start",
+                    volume: 1.0,
+                    pitch: 1.0,
+                });
                 self.state = CrossbowState::Charging;
                 self.charge_start = timestamp;
+                self.mid_sound_played = false;
             }
             CrossbowState::Charging => {
-                if timestamp - self.charge_start >= CROSSBOW_CHARGE_TICKS {
-                    // `releaseUsingItem`, then `attackDelay = 20 + nextInt(20)`.
+                let elapsed = timestamp - self.charge_start;
+                if !self.mid_sound_played && elapsed >= CROSSBOW_CHARGE_TICKS / 2 {
+                    self.mid_sound_played = true;
+                    env.actions.push(AiAction::MobSound {
+                        name: "minecraft:item.crossbow.loading_middle",
+                        volume: 1.0,
+                        pitch: 1.0,
+                    });
+                }
+                if elapsed >= CROSSBOW_CHARGE_TICKS {
+                    // `releaseUsingItem`, load `charged_projectiles`, then `attackDelay = 20 + nextInt(20)`.
+                    mob.is_using_item = false;
+                    mob.use_item_ticks = 0;
+                    env.actions.push(AiAction::StopUsingItem(use_hand));
                     env.actions.push(AiAction::SetChargingCrossbow(false));
+                    env.actions.push(AiAction::LoadCrossbow);
+                    env.actions.push(AiAction::MobSound {
+                        name: "minecraft:item.crossbow.loading_end",
+                        volume: 1.0,
+                        pitch: 1.0,
+                    });
                     self.state = CrossbowState::Charged;
+                    self.mid_sound_played = false;
                     self.attack_delay = 20 + env.rng.next_int(20);
                 }
             }
@@ -956,10 +997,16 @@ impl BehaviorControl for PiglinCrossbowAttack {
             }
         }
     }
-    fn do_stop(&mut self, _brain: &mut Brain, _mob: &mut mc_ai::world::PathMob, env: &mut BrainEnv<'_>, _timestamp: i64) {
+    fn do_stop(&mut self, _brain: &mut Brain, mob: &mut mc_ai::world::PathMob, env: &mut BrainEnv<'_>, _timestamp: i64) {
         // `CrossbowAttack.stop` (`CrossbowAttack`): cancel a pull in progress.
         if self.state == CrossbowState::Charging {
+            let hand = mob.use_item_hand;
+            mob.is_using_item = false;
+            mob.use_item_ticks = 0;
+            env.actions.push(AiAction::StopUsingItem(hand));
             env.actions.push(AiAction::SetChargingCrossbow(false));
+            self.state = CrossbowState::Uncharged;
+            self.mid_sound_played = false;
         }
         self.status = BehaviorStatus::Stopped;
     }
@@ -1134,20 +1181,20 @@ fn update_activity_piglin(mob: &mut MobData, actions: &mut Vec<AiAction>, game_t
         }
     }
     let aggressive = brain.has_memory(MemoryModuleType::AttackTarget);
-    actions.push(AiAction::SetAggressive(aggressive));
     if !brain.has_memory(MemoryModuleType::CelebrateLocation) {
         brain.erase(MemoryModuleType::Dancing);
     }
     let dancing = brain.has_memory(MemoryModuleType::Dancing);
-    actions.push(AiAction::SetDancing(dancing));
-    // `Piglin.isDancing()` stays in sync with the data flag for the
-    // `getArmPose`/ambient-sound readers.
-    if let MobVariant::Piglin { dancing: flag, .. } = &mut mob.variant {
-        *flag = dancing;
+    // Diff-guard both metadata actions so idle piglins stay on the parallel
+    // Pass 2 path instead of deferring to serial Join every tick.
+    if mob.ai.state.aggressive != aggressive {
+        mob.ai.state.aggressive = aggressive;
+        actions.push(AiAction::SetAggressive(aggressive));
     }
-    // The port's `Mob.setAggressive` is applied by the action drain; the
-    // PathMob flag mirrors it for the goal-era readers.
-    let _ = aggressive;
+    let prev_dancing = matches!(&mob.variant, MobVariant::Piglin { dancing: true, .. });
+    if prev_dancing != dancing {
+        actions.push(AiAction::SetDancing(dancing));
+    }
 }
 
 /// `PiglinBruteAi.updateActivity` (`PiglinBruteAi`).
@@ -1155,7 +1202,10 @@ fn update_activity_brute(mob: &mut MobData, actions: &mut Vec<AiAction>, _rng: &
     let Some(brain) = &mut mob.ai.brain else { return };
     brain.set_active_activity_to_first_valid(&[Activity::Fight, Activity::Idle]);
     let aggressive = brain.has_memory(MemoryModuleType::AttackTarget);
-    actions.push(AiAction::SetAggressive(aggressive));
+    if mob.ai.state.aggressive != aggressive {
+        mob.ai.state.aggressive = aggressive;
+        actions.push(AiAction::SetAggressive(aggressive));
+    }
 }
 
 /// `PiglinAi.isNearAvoidTarget` (`PiglinAi`).
@@ -1287,7 +1337,8 @@ fn maybe_retaliate(server: &mut beichen_state::ServerState, eid: i32, attacker: 
 }
 
 /// `PiglinBruteAi.wasHurtBy` → `PiglinAi.maybeRetaliate`
-/// (`PiglinBruteAi`), with the brute's own `setAngerTarget`.
+/// (`PiglinBruteAi`), with the brute's own `setAngerTarget` and anger
+/// broadcast to nearby adult piglins.
 fn maybe_retaliate_brute(server: &mut beichen_state::ServerState, eid: i32, attacker: i32) {
     if !server_can_attack(server, eid, attacker) {
         return;
@@ -1304,6 +1355,7 @@ fn maybe_retaliate_brute(server: &mut beichen_state::ServerState, eid: i32, atta
             }
         }
     }
+    broadcast_anger_target(server, eid, attacker);
 }
 
 /// `PiglinAi.setAngerTarget` (`PiglinAi`).
@@ -1493,30 +1545,78 @@ fn hoglins_outnumber_piglins_server(server: &beichen_state::ServerState, eid: i3
     }
 }
 
-/// The adult piglins visible to `eid` (`PiglinAi.getAdultPiglins` —
-/// `NEARBY_ADULT_PIGLINS`).
-fn nearby_adult_piglins(server: &beichen_state::ServerState, eid: i32) -> Vec<i32> {
-    match server.entity_of(eid).map(|e| &e.data) {
+/// Adult piglins and piglin brutes around `eid` (`PiglinAi.getAdultPiglins`).
+/// Starts from the brain's cached `NEARBY_ADULT_PIGLINS` /
+/// `NEAREST_VISIBLE_ADULT_PIGLINS` memories and merges any live adult piglins
+/// within `PLAYER_ANGER_RANGE` (16 blocks) so group aggro still fires when a
+/// piglin is hit before its 20-tick sensor scan or by a lethal blow.
+fn nearby_adult_piglins(server: &mut beichen_state::ServerState, eid: i32) -> Vec<i32> {
+    let mut ids: Vec<i32> = match server.entity_of(eid).map(|e| &e.data) {
         Some(beichen_player::entity::store::EntData::Mob(mob)) => mob
             .ai
             .brain
             .as_ref()
-            .and_then(|b| match b.get(MemoryModuleType::NearbyAdultPiglins) {
-                Some(MemoryValue::EntityList(ids)) => Some(ids.clone()),
-                _ => None,
+            .and_then(|b| {
+                match b
+                    .get(MemoryModuleType::NearbyAdultPiglins)
+                    .or_else(|| b.get(MemoryModuleType::NearestVisibleAdultPiglins))
+                {
+                    Some(MemoryValue::EntityList(list)) => Some(list.clone()),
+                    _ => None,
+                }
             })
             .unwrap_or_default(),
         _ => Vec::new(),
+    };
+    let Some((level, origin)) = server.entity_of(eid).map(|e| (e.level, e.pos)) else {
+        return ids;
+    };
+    let r = PLAYER_ANGER_RANGE;
+    let lo = mc_data::math::Vec3::new(origin.x - r, origin.y - r, origin.z - r);
+    let hi = mc_data::math::Vec3::new(origin.x + r, origin.y + r, origin.z + r);
+    let mut candidates = Vec::new();
+    crate::mobs::visit_store_mobs_in_box(server, level, lo, hi, |other| {
+        if other != eid {
+            candidates.push(other);
+        }
+    });
+    for other in candidates {
+        if ids.contains(&other) {
+            continue;
+        }
+        let Some(e) = server.entity_of(other) else { continue };
+        if e.removed
+            || (e.pos.x - origin.x).abs() > r
+            || (e.pos.y - origin.y).abs() > r
+            || (e.pos.z - origin.z).abs() > r
+        {
+            continue;
+        }
+        let beichen_player::entity::store::EntData::Mob(m) = &e.data else { continue };
+        if m.living.dead || m.living.health <= 0.0 || m.variant.is_baby() {
+            continue;
+        }
+        if matches!(m.type_name(), "minecraft:piglin" | "minecraft:piglin_brute") {
+            ids.push(other);
+        }
     }
+    ids
+}
+
+fn entity_pos_of(server: &beichen_state::ServerState, id: i32) -> Option<mc_data::math::Vec3> {
+    if let Some(p) = server.players().players.get(&id) {
+        return Some(p.pos);
+    }
+    server.entity_of(id).map(|e| e.pos)
 }
 
 fn entity_distance_sqr_to(server: &beichen_state::ServerState, a: i32, b: i32) -> f64 {
-    let (Some(ea), Some(eb)) = (server.entity_of(a), server.entity_of(b)) else {
+    let (Some(pa), Some(pb)) = (entity_pos_of(server, a), entity_pos_of(server, b)) else {
         return f64::MAX;
     };
-    let dx = ea.pos.x - eb.pos.x;
-    let dy = ea.pos.y - eb.pos.y;
-    let dz = ea.pos.z - eb.pos.z;
+    let dx = pa.x - pb.x;
+    let dy = pa.y - pb.y;
+    let dz = pa.z - pb.z;
     dx * dx + dy * dy + dz * dz
 }
 
@@ -1531,8 +1631,12 @@ fn server_can_attack(server: &beichen_state::ServerState, eid: i32, target: i32)
             beichen_player::entity::store::EntData::Mob(m) => !m.living.dead && m.living.health > 0.0,
             _ => true,
         },
-        // `Player.canBeSeenAsEnemy` (`Player`): a vanished player is no enemy to a mob (`is_valid_mob_target`).
-        None => server.players().players.get(&target).map(|p| !p.dead && p.health > 0.0 && !p.hidden_by_default).unwrap_or(false),
+        None => server
+            .players()
+            .players
+            .get(&target)
+            .map(|p| crate::mobs::player_can_be_seen_as_enemy(p) && p.health > 0.0)
+            .unwrap_or(false),
     };
     target_alive && server.entity_of(eid).is_some()
 }
