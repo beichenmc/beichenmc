@@ -65,3 +65,118 @@ fn weak_sprint_hit_on_a_mob_keeps_sprint() {
     c.sync(&mut srv, 1);
     assert!(srv.player(N).is_sprinting(), "a weak sprinting hit fires no sprint knockback, so sprint stays");
 }
+
+#[test]
+fn knockback_two_pushes_tnt_minecart_and_regular_minecart() {
+    // Non-sprint Knockback II wooden sword (4.0 * 10 = 40.0 <= 40.0, so cart survives):
+    // vanilla `getKnockback` = 2 / 2 = 1.0 along facing (+Z for yaw 0).
+    let (mut srv, mut c) = boot();
+    srv.cmd("item replace entity SprintKb weapon.mainhand with minecraft:wooden_sword[enchantments={knockback:2}]");
+    c.sync(&mut srv, 2);
+    srv.cmd("fill 0 201 0 0 201 6 minecraft:rail");
+    srv.cmd("summon minecraft:tnt_minecart 0.5 201.1 2.0 {}");
+    c.sync(&mut srv, 1);
+    let cart = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .find(|e| !e.removed && matches!(e.data, EntData::MinecartTnt { .. }))
+        .map(|e| e.eid)
+        .expect("tnt minecart");
+    srv.player_mut(N).y_rot = 0.0;
+    srv.player_mut(N).attack_strength_ticks = 100;
+    set_sprint(&mut srv, false);
+    c.attack(&mut srv, cart);
+    // On rail, velocity is clamped to max_speed=0.4 and damped by 0.96, so check vel/pos moved substantially along +Z.
+    let e = srv.server.entity_of(cart).expect("tnt minecart survives wooden sword");
+    assert!(
+        e.vel.z > 0.3 && e.feet_pos().z > 2.2,
+        "KB2 non-sprint hit must launch TNT minecart along +Z: vel={:?} pos={:?}",
+        e.vel,
+        e.feet_pos()
+    );
+
+    // Sprint + Knockback II on a regular minecart off rails (1.0 + 0.5 = 1.5 horizontal, +0.1 vertical).
+    let (mut srv, mut c) = boot();
+    srv.cmd("item replace entity SprintKb weapon.mainhand with minecraft:wooden_sword[enchantments={knockback:2}]");
+    c.sync(&mut srv, 2);
+    srv.cmd("summon minecraft:minecart 0.5 201.0 2.0 {}");
+    c.sync(&mut srv, 1);
+    let cart = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .find(|e| !e.removed && matches!(e.data, EntData::Minecart(_)))
+        .map(|e| e.eid)
+        .expect("minecart");
+    srv.player_mut(N).y_rot = 0.0;
+    srv.player_mut(N).attack_strength_ticks = 100;
+    set_sprint(&mut srv, true);
+    let pid = srv.eid(N);
+    beichen_server::gameplay::combat::handle_attack(&mut srv.server, pid, cart);
+    let e = srv.server.entity_of(cart).expect("minecart survives");
+    assert!(
+        (e.vel.z - 1.5).abs() < 1e-4 && (e.vel.y - 0.1).abs() < 1e-4,
+        "sprint + KB2 must add 1.5 horizontal and 0.1 vertical velocity immediately: {:?}",
+        e.vel
+    );
+    assert!(!srv.player(N).is_sprinting(), "sprint cleared after vehicle KB hit");
+
+    // Non-sprint KB2 on a rolling TNT minecart primes fuse AND applies 1.0 horizontal KB.
+    let (mut srv, mut c) = boot();
+    srv.cmd("item replace entity SprintKb weapon.mainhand with minecraft:diamond_sword[enchantments={knockback:2}]");
+    c.sync(&mut srv, 2);
+    srv.cmd("summon minecraft:tnt_minecart 0.5 201.0 2.0 {Motion:[0.0,0.0,0.12]}");
+    c.sync(&mut srv, 1);
+    let cart = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .find(|e| !e.removed && matches!(e.data, EntData::MinecartTnt { .. }))
+        .map(|e| e.eid)
+        .expect("rolling tnt minecart");
+    srv.player_mut(N).y_rot = 0.0;
+    srv.player_mut(N).attack_strength_ticks = 100;
+    set_sprint(&mut srv, false);
+    let pid = srv.eid(N);
+    beichen_server::gameplay::combat::handle_attack(&mut srv.server, pid, cart);
+    let e = srv.server.entity_of(cart).expect("rolling tnt minecart survives and primes");
+    assert!(
+        matches!(e.data, EntData::MinecartTnt { fuse, .. } if fuse >= 0),
+        "rolling tnt minecart should be primed"
+    );
+    assert!(
+        e.vel.z > 1.05,
+        "non-sprint KB2 must add +1.0 to rolling TNT minecart velocity: {:?}",
+        e.vel
+    );
+}
+
+#[test]
+fn walking_player_pushes_stationary_tnt_minecart() {
+    let (mut srv, mut c) = boot();
+    srv.cmd("fill 0 201 -4 0 201 6 minecraft:rail");
+    srv.cmd("summon minecraft:tnt_minecart 0.5 201.1 1.0 {}");
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 1);
+    let cart = srv
+        .server
+        .overworld()
+        .entities
+        .iter()
+        .find(|e| !e.removed && matches!(e.data, EntData::MinecartTnt { .. }))
+        .map(|e| e.eid)
+        .expect("tnt minecart");
+    let z0 = srv.server.entity_of(cart).unwrap().feet_pos().z;
+    srv.tick_n(3);
+    let e = srv.server.entity_of(cart).expect("tnt minecart");
+    assert!(
+        e.feet_pos().z > z0 + 0.05,
+        "overlapping player must push stationary TNT minecart along +Z: {z0} -> {} (vel {:?})",
+        e.feet_pos().z,
+        e.vel
+    );
+}

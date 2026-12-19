@@ -177,3 +177,80 @@ fn chorus_fruit_never_blinks_outside_the_world_border() {
         );
     }
 }
+
+/// Eating suspicious stew applies every entry in `DataComponent::SuspiciousStewEffects`
+/// at amplifier 0, restores hunger (6 food, 7.2 saturation), syncs `UpdateMobEffect`
+/// to the client mirror, and returns the empty `bowl`.
+#[test]
+fn suspicious_stew_applies_regeneration_fire_resistance_and_saturation() {
+    // 1. Oxeye Daisy recipe: Regeneration 160 ticks, amplifier 0.
+    let (mut srv, mut c) = boot();
+    srv.player_mut(N).food = 10;
+    srv.player_mut(N).saturation = 0.0;
+    srv.player_mut(N).food_data.food_level = 10;
+    srv.player_mut(N).food_data.saturation_level = 0.0;
+    let regen_id = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:regeneration")
+        .expect("regeneration") as i32;
+    let fire_res_id = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:fire_resistance")
+        .expect("fire_resistance") as i32;
+    let sat_id = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:saturation")
+        .expect("saturation") as i32;
+
+    srv.cmd(&format!(
+        "give {N} minecraft:suspicious_stew[minecraft:suspicious_stew_effects=[{{id:\"minecraft:regeneration\",duration:160}}]] 1"
+    ));
+    c.until(&mut srv, "regen stew in mirror", 300, |c| c.inv_count("suspicious_stew") == 1);
+    c.hold(&mut srv, "suspicious_stew");
+    c.consume(&mut srv);
+    c.sync(&mut srv, 2);
+
+    let regen = srv
+        .player(N)
+        .effects
+        .get(&(regen_id as u16))
+        .expect("eating oxeye daisy stew must apply regeneration");
+    assert_eq!(regen.amplifier, 0);
+    assert!(regen.duration > 140 && regen.duration <= 160, "duration={}", regen.duration);
+    assert!(
+        c.effects.contains_key(&regen_id),
+        "client mirror must receive UpdateMobEffect for regeneration: {:?}",
+        c.effects
+    );
+    assert_eq!(srv.player(N).food, 16, "stew restores 6 food");
+    assert_eq!(srv.count_item(N, "bowl"), 1, "bowl remainder returned");
+    assert_eq!(srv.count_item(N, "suspicious_stew"), 0, "stew consumed");
+
+    // 2. Multi-effect stew: Fire Resistance (80 ticks) + Saturation (7 ticks).
+    let (mut srv, mut c) = boot();
+    srv.player_mut(N).food = 6;
+    srv.player_mut(N).saturation = 0.0;
+    srv.player_mut(N).food_data.food_level = 6;
+    srv.player_mut(N).food_data.saturation_level = 0.0;
+    srv.cmd(&format!(
+        "give {N} minecraft:suspicious_stew[minecraft:suspicious_stew_effects=[{{id:\"minecraft:fire_resistance\",duration:80}},{{id:\"minecraft:saturation\",duration:7}}]] 1"
+    ));
+    c.until(&mut srv, "multi stew in mirror", 300, |c| c.inv_count("suspicious_stew") == 1);
+    c.hold(&mut srv, "suspicious_stew");
+    c.consume(&mut srv);
+    c.sync(&mut srv, 8);
+
+    assert!(
+        srv.player(N).effects.contains_key(&(fire_res_id as u16)),
+        "fire_resistance applied"
+    );
+    assert!(
+        c.effects.contains_key(&fire_res_id),
+        "client mirror received fire_resistance: {:?}",
+        c.effects
+    );
+    assert!(
+        !srv.player(N).effects.contains_key(&(sat_id as u16)),
+        "7-tick saturation already finished ticking"
+    );
+    assert!(
+        srv.player(N).food > 12,
+        "saturation stew adds food beyond the base +6 (6 -> 12+), got {}",
+        srv.player(N).food
+    );
+    assert_eq!(srv.count_item(N, "bowl"), 1, "bowl remainder returned");
+}

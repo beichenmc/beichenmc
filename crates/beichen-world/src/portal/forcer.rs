@@ -326,3 +326,116 @@ fn spiral_around(center: BlockPos, radius: i32, first: u8, second: u8) -> Vec<Bl
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::LevelAccess;
+    use crate::dimension::DimensionSpec;
+    use crate::offline::OfflineLevel;
+    use crate::poi::{poi_type, PoiManager};
+    use mc_world::chunk::{Chunk, HeightRange};
+
+    fn overworld_with_surface_and_cave() -> (OfflineLevel, DimensionSpec, WorldBorderState) {
+        let spec = DimensionSpec::for_dimension_type("minecraft:overworld")
+            .expect("overworld spec");
+        let range = HeightRange {
+            min_y: spec.min_y,
+            height: (spec.max_y - spec.min_y) as usize,
+        };
+        let mut lvl = OfflineLevel::new(range, "minecraft:overworld").expect("offline level");
+        let stone = state_of("minecraft:stone");
+        let grass = state_of("minecraft:grass_block");
+        let air = state_of("minecraft:air");
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                let cp = ChunkPos::new(cx, cz);
+                let mut chunk = Chunk::new(cp, range);
+                for x in 0..16 {
+                    for z in 0..16 {
+                        // Solid stone from y=10..=63, grass surface at y=64, open sky above.
+                        for y in 10..=63 {
+                            chunk.set_block(BlockPos::new(x, y, z), stone);
+                        }
+                        chunk.set_block(BlockPos::new(x, 64, z), grass);
+                        // Carve a wide cave chamber at y=20..=26 under the origin.
+                        for y in 20..=26 {
+                            chunk.set_block(BlockPos::new(x, y, z), air);
+                        }
+                    }
+                }
+                chunk.prime_heightmaps();
+                lvl.world.insert_offline_chunk(chunk);
+            }
+        }
+        let border = WorldBorderState::default();
+        (lvl, spec, border)
+    }
+
+    #[test]
+    fn high_nether_return_creates_portal_on_surface_not_cave() {
+        let (mut lvl, spec, border) = overworld_with_surface_and_cave();
+        let dir = lvl.world.dir.clone();
+        let nether = DimensionSpec::for_dimension_type("minecraft:the_nether")
+            .expect("nether spec");
+        let approx = crate::portal::exit::approximate_exit(
+            &border,
+            nether,
+            spec,
+            mc_data::math::Vec3::new(0.5, 112.0, 0.5),
+        );
+        assert_eq!(approx.y, 112, "approximate_exit preserves source Y=112");
+
+        let rect = create_portal(
+            &mut lvl,
+            approx,
+            Axis::X,
+            spec.min_y,
+            spec.max_placeable_y(),
+            NETHER_PORTAL_RADIUS,
+            &border,
+        )
+        .expect("portal created");
+        assert_eq!(
+            rect.min_corner.y, 65,
+            "origin Y=112 must choose flat surface (Y=65) over deep cave (Y=20), got {}",
+            rect.min_corner.y
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn find_closest_portal_prefers_surface_over_cave_when_origin_is_y_112() {
+        let (mut lvl, spec, border) = overworld_with_surface_and_cave();
+        let dir = lvl.world.dir.clone();
+        let range = HeightRange {
+            min_y: spec.min_y,
+            height: (spec.max_y - spec.min_y) as usize,
+        };
+        let mut poi = PoiManager::new(&dir, range);
+        let portal_state = shape::portal_state(Axis::X);
+        let ty = poi_type("minecraft:nether_portal").expect("portal poi");
+        let cave_pos = BlockPos::new(0, 20, 0);
+        let surface_pos = BlockPos::new(0, 70, 0);
+        lvl.set_block(cave_pos, portal_state, 3);
+        lvl.set_block(surface_pos, portal_state, 3);
+        poi.add(cave_pos, ty);
+        poi.add(surface_pos, ty);
+
+        let approx = BlockPos::new(0, 112, 0);
+        let found = find_closest_portal_position(
+            &mut poi,
+            &border,
+            approx,
+            OVERWORLD_PORTAL_RADIUS,
+            &|p| lvl.world.chunk(ChunkPos::new(p.x >> 4, p.z >> 4)).is_some(),
+            &|p| lvl.world.block_state(p),
+        );
+        assert_eq!(
+            found,
+            Some(surface_pos),
+            "surface portal at Y=70 is closer to Y=112 than cave portal at Y=20"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

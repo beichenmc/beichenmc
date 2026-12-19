@@ -449,7 +449,29 @@ pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::Consumable
     if let Some(DataComponent::Int(v)) = stack.patch.get(mc_data::components::OMINOUS_BOTTLE_AMPLIFIER) {
         ci.ominous_bottle_amplifier = Some(*v);
     }
+    if let Some(DataComponent::SuspiciousStewEffects(effects)) =
+        stack.patch.get(mc_data::components::SUSPICIOUS_STEW_EFFECTS)
+    {
+        ci.suspicious_stew_effects = wire_suspicious_stew_effects(effects);
+    }
     ci
+}
+
+/// Wire `DataComponent::SuspiciousStewEffects` entries
+/// `(mob_effect_protocol_id, duration_ticks)` into amplifier-0
+/// [`mc_rules::effects::MobEffectInstance`]s matching `SuspiciousStewEffects`.
+pub fn wire_suspicious_stew_effects(
+    entries: &[(i32, i32)],
+) -> Vec<mc_rules::effects::MobEffectInstance> {
+    let mut out = Vec::with_capacity(entries.len());
+    for &(effect_id, duration) in entries {
+        let Ok(id) = u16::try_from(effect_id) else { continue };
+        let Some(eff) = mc_rules::effects::MobEffect::from_id(id) else { continue };
+        out.push(mc_rules::effects::MobEffectInstance::with_details(
+            eff, duration, 0, false, true, true,
+        ));
+    }
+    out
 }
 
 fn wire_consumable(c: &mc_protocol::item::Consumable) -> mc_rules::consumables::Consumable {

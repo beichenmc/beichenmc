@@ -154,6 +154,64 @@ pub fn load_server_icon(config_dir: Option<&Path>) -> Option<String> {
     None
 }
 
+/// Resolve the configured protocol range onto known [`ProtocolVersion`] endpoints.
+fn resolve_protocol_bounds(min_protocol: i32, max_protocol: i32) -> (ProtocolVersion, ProtocolVersion) {
+    let min_v = ProtocolVersion::from_protocol(min_protocol)
+        .or_else(|| ProtocolVersion::ALL.iter().copied().find(|v| v.protocol() >= min_protocol))
+        .unwrap_or(ProtocolVersion::MAX);
+    let max_v = ProtocolVersion::from_protocol(max_protocol)
+        .or_else(|| ProtocolVersion::ALL.iter().copied().rev().find(|v| v.protocol() <= max_protocol))
+        .unwrap_or(ProtocolVersion::MIN);
+    (min_v, max_v)
+}
+
+/// Format the advertised server status version string dynamically from the configured
+/// `via.min_protocol..=via.max_protocol` range (e.g. `769..=778` -> `"BeichenMC 1.21.4-26.4"`).
+pub(crate) fn format_version_name(
+    multi_ver: bool,
+    via_enabled: bool,
+    min_protocol: i32,
+    max_protocol: i32,
+) -> String {
+    if !multi_ver || !via_enabled {
+        return format!("BeichenMC {}", ProtocolVersion::MAX.name());
+    }
+    let (min_v, max_v) = resolve_protocol_bounds(min_protocol, max_protocol);
+    if min_v > max_v {
+        format!("BeichenMC {}", ProtocolVersion::MAX.name())
+    } else if min_v == max_v {
+        format!("BeichenMC {}", min_v.name())
+    } else {
+        format!("BeichenMC {}-{}", min_v.name(), max_v.name())
+    }
+}
+
+/// Format the startup `via_range` log field dynamically from the configured protocol bounds.
+pub(crate) fn format_via_range(
+    multi_ver: bool,
+    via_enabled: bool,
+    min_protocol: i32,
+    max_protocol: i32,
+) -> String {
+    if !multi_ver || !via_enabled {
+        return format!("{} ({})", ProtocolVersion::MAX.name(), ProtocolVersion::MAX.protocol());
+    }
+    let (min_v, max_v) = resolve_protocol_bounds(min_protocol, max_protocol);
+    if min_v > max_v {
+        format!("{} ({})", ProtocolVersion::MAX.name(), ProtocolVersion::MAX.protocol())
+    } else if min_v == max_v {
+        format!("{} ({})", min_v.name(), min_v.protocol())
+    } else {
+        format!(
+            "{} ({}) - {} ({})",
+            min_v.name(),
+            min_v.protocol(),
+            max_v.name(),
+            max_v.protocol()
+        )
+    }
+}
+
 async fn build_status_json(
     state: &Arc<ProxyState>,
     client_protocol: i32,
@@ -226,9 +284,10 @@ async fn build_status_json(
         Vec::new()
     };
 
+    let version_name = format_version_name(multi_ver, via_enabled, min_p, max_p);
     let mut resp = serde_json::json!({
         "version": {
-            "name": if multi_ver { "BeichenMC 1.20-26.4" } else { "BeichenMC 26.4" },
+            "name": version_name,
             "protocol": advertised_protocol,
         },
         "players": {
@@ -1050,5 +1109,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(down_json["players"]["online"].as_i64(), Some(0));
+    }
+
+    #[test]
+    fn format_version_name_and_via_range_follow_configured_protocol_bounds() {
+        assert_eq!(
+            format_version_name(true, true, 763, 778),
+            "BeichenMC 1.20.1-26.4"
+        );
+        assert_eq!(
+            format_via_range(true, true, 763, 778),
+            "1.20.1 (763) - 26.4 (778)"
+        );
+        assert_eq!(
+            format_version_name(true, true, 769, 778),
+            "BeichenMC 1.21.4-26.4"
+        );
+        assert_eq!(
+            format_via_range(true, true, 769, 778),
+            "1.21.4 (769) - 26.4 (778)"
+        );
+        assert_eq!(
+            format_version_name(true, true, 778, 778),
+            "BeichenMC 26.4"
+        );
+        assert_eq!(format_via_range(true, true, 778, 778), "26.4 (778)");
+        assert_eq!(
+            format_version_name(false, true, 769, 778),
+            "BeichenMC 26.4"
+        );
+        assert_eq!(
+            format_version_name(true, false, 769, 778),
+            "BeichenMC 26.4"
+        );
+        assert_eq!(format_via_range(false, true, 769, 778), "26.4 (778)");
+        assert_eq!(format_via_range(true, false, 769, 778), "26.4 (778)");
+        // Clamping when a bound lies between known protocol versions
+        assert_eq!(
+            format_version_name(true, true, 770, 777),
+            "BeichenMC 1.21.5-26.3"
+        );
     }
 }

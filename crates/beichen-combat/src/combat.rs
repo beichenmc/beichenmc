@@ -2252,13 +2252,30 @@ fn melee_hit_vehicle(server: &mut ServerState, player_id: i32, target: i32, att:
             );
         }
     }
-    // `Player.attack` knockback tail on a landed hit (`causeExtraKnockback`): the non-living branch
-    // pushes `(-sin*kb, 0.1, cos*kb)`, damps the attacker's horizontal motion by 0.6 and drops sprint.
-    let mut kb = att.knockback_attr;
+    // `Player.attack` knockback tail on a landed hit (`causeExtraKnockback`):
+    // `getKnockback` includes the weapon's `minecraft:knockback` enchantment
+    // (halved), then sprint adds 0.5; the non-living branch pushes
+    // `(-sin*kb, 0.1, cos*kb)`, damps the attacker's horizontal motion by 0.6
+    // and drops sprint.
+    let target_type = server.entity_of(target).map(|e| e.kind.type_name());
+    let victim_query = EntityQuery {
+        entity_type_name: target_type,
+        ..Default::default()
+    };
+    let source = player_attack_source(att, target, server);
+    let weapon_guard = WeaponGuard::new(&server.core().enchantments, att);
+    let att_in = attacker_input(att);
+    let mut kb = attack::get_knockback(
+        &server.core().enchantments,
+        &att_in,
+        weapon_guard.comp.as_ref(),
+        victim_query,
+        source.query(),
+    );
     if knockback_attack {
         kb += 0.5;
     }
-    if hurt && kb > 0.0 && server.entity_of(target).is_some() {
+    if hurt && kb > 0.0 && server.entity_of(target).is_some_and(|e| !e.removed) {
         let rad = att.yaw * 0.017_453_292_f32;
         let sin = f64::from(mc_rules::mth::sin(f64::from(rad)));
         let cos = f64::from(mc_rules::mth::cos(f64::from(rad)));

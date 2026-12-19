@@ -507,3 +507,126 @@ fn a_box_tangent_above_the_lava_surface_does_not_burn() {
     );
     assert_eq!(srv.health(NAME), 20.0, "exact tangent contact above the lava surface must not burn");
 }
+
+/// Falling into a deep lava pool and bobbing/sinking while burning must halve
+/// `fallDistance` every tick inside lava (`LavaFluid.entityInside`) so touching
+/// the floor never triggers lethal accumulated fall damage.
+#[test]
+fn falling_and_bobbing_in_deep_lava_never_accumulates_lethal_fall_damage() {
+    const NAME: &str = "LavaBob1219";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    // Disable fire damage so this assertion isolates fall damage exclusively.
+    srv.cmd("gamerule fire_damage false");
+    // Build a 6-deep lava column (stone floor at y=200, lava y=201..=206).
+    for x in 7..=9 {
+        for z in 7..=9 {
+            srv.cmd(&format!("setblock {x} 200 {z} minecraft:stone"));
+            for y in 201..=206 {
+                srv.cmd(&format!("setblock {x} {y} {z} minecraft:lava[level=0]"));
+            }
+        }
+    }
+    let mut c = joined(&mut srv, NAME);
+    srv.tp(NAME, 8.5, 222.0, 8.5);
+    c.pos = Vec3::new(8.5, 222.0, 8.5);
+    c.sync(&mut srv, 4);
+
+    // Free-fall 16 blocks to lava surface (y=206.0), then bob/sink downward
+    // through 6 blocks of lava over 20 ticks before touching stone at y=201.0.
+    let mut vy = 0.0_f64;
+    let mut y = 222.0_f64;
+    while y > 206.0 {
+        vy = (vy - 0.08) * 0.98;
+        y = (y + vy).max(206.0);
+        step(&mut c, &mut srv, 8.5, y, 8.5, false);
+    }
+    for _ in 0..20 {
+        y = (y - 0.25).max(201.0);
+        step(&mut c, &mut srv, 8.5, y, 8.5, y <= 201.0);
+    }
+    // Land on the floor inside the lava pool.
+    step(&mut c, &mut srv, 8.5, 201.0, 8.5, true);
+    c.sync(&mut srv, 4);
+    assert_eq!(
+        srv.health(NAME),
+        20.0,
+        "bobbing/sinking inside deep lava must halve fall_distance each tick and deal no fall damage"
+    );
+}
+
+/// Falling 20 blocks into 1-block-deep lava onto stone halves the fall
+/// distance once on the landing tick (`20 -> 10`), dealing ~7 HP instead of
+/// 17 HP.
+#[test]
+fn falling_20_blocks_into_one_block_lava_halves_fall_distance() {
+    const NAME: &str = "LavaShallow1219";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.cmd("gamerule fire_damage false");
+    for x in 7..=9 {
+        for z in 7..=9 {
+            srv.cmd(&format!("setblock {x} 200 {z} minecraft:stone"));
+            srv.cmd(&format!("setblock {x} 201 {z} minecraft:lava[level=0]"));
+        }
+    }
+    let mut c = joined(&mut srv, NAME);
+    srv.tp(NAME, 8.5, 221.0, 8.5);
+    c.pos = Vec3::new(8.5, 221.0, 8.5);
+    c.sync(&mut srv, 4);
+
+    let mut vy = 0.0_f64;
+    let mut y = 221.0_f64;
+    while y > 201.0 {
+        vy = (vy - 0.08) * 0.98;
+        let next = y + vy;
+        let (y_next, ground) = if next <= 201.0 { (201.0, true) } else { (next, false) };
+        step(&mut c, &mut srv, 8.5, y_next, 8.5, ground);
+        y = y_next;
+    }
+    c.sync(&mut srv, 4);
+    let hp = srv.health(NAME);
+    assert!(
+        hp >= 12.0 && hp <= 14.0,
+        "20-block fall into 1-block lava must halve fall distance (~7 dmg -> ~13 HP), got {hp}"
+    );
+}
+
+/// Walking and sprinting down a 25-block staircase of `oak_stairs` and full
+/// blocks must reset `fall_distance` on each step and never accumulate lethal
+/// fall damage.
+#[test]
+fn descending_stairs_never_accumulates_lethal_fall_damage() {
+    const NAME: &str = "StairWalk1219";
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    // Build a 25-step oak_stairs staircase descending east from (0, 225) to (24, 201).
+    for i in 0..25 {
+        let x = i;
+        let y = 225 - i;
+        srv.cmd(&format!(
+            "setblock {x} {y} 0 minecraft:oak_stairs[facing=west,half=bottom,shape=straight]"
+        ));
+    }
+    let mut c = joined(&mut srv, NAME);
+    // Start standing on the top stair (y=226.0, top face of the full back half).
+    srv.tp(NAME, 0.5, 226.0, 0.5);
+    c.pos = Vec3::new(0.5, 226.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    for i in 1..25 {
+        let x = i as f64 + 0.5;
+        let y_top = (225 - i) as f64 + 1.0;
+        // Brief airborne step-down tick followed by landing on the next stair.
+        step(&mut c, &mut srv, x - 0.25, y_top + 0.5, 0.5, false);
+        step(&mut c, &mut srv, x, y_top, 0.5, true);
+    }
+    c.sync(&mut srv, 4);
+    assert_eq!(srv.player(NAME).fall_distance, 0.0);
+    assert_eq!(srv.player(NAME).last_fall_distance, 0.0);
+    assert_eq!(
+        srv.health(NAME),
+        20.0,
+        "walking down a 25-step staircase must deal no fall damage"
+    );
+}

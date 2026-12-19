@@ -1112,6 +1112,39 @@ impl AttributeMap {
         }
     }
 
+    /// Materialize any persisted syncable attribute whose base differs from its
+    /// supplier default or that carries permanent modifiers (for example a saved
+    /// `minecraft:max_health` of `40.0`). Keeps untouched/default persisted
+    /// entries unmaterialized so join traffic for default players is unchanged.
+    /// Returns `true` when at least one non-default syncable persisted attribute
+    /// is present.
+    pub fn materialize_non_default_syncable(&mut self) -> bool {
+        let mut any = false;
+        let mut mask = self.persisted_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(pos) = self.slot(idx) else { continue };
+            let inst = &mut self.instances[pos];
+            if !inst.def.syncable {
+                continue;
+            }
+            let non_default = inst.base_value != inst.supplier_base
+                || inst.permanent_modifiers().next().is_some();
+            if non_default {
+                if !inst.materialized {
+                    inst.materialize();
+                    let bit = 1u64 << idx;
+                    self.materialized_mask |= bit;
+                    self.pending_sync_mask |= bit;
+                    self.pending_update_mask |= bit;
+                }
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Re-apply a persisted entry (`LivingEntity.addAdditionalSaveData` stores
     /// `getAttributes().pack()`, `LivingEntity`) to a FRESH map. Vanilla
     /// builds a new `AttributeMap` per `ServerPlayer`, so a loaded base and its
@@ -1877,5 +1910,38 @@ mod tests {
         assert!(map.has_pending_sync());
         assert_eq!(map.take_pending_sync(), vec![MAX_HEALTH.name]);
         assert_eq!(map.take_pending_update(), vec![MAX_HEALTH.name]);
+    }
+
+    #[test]
+    fn materialize_non_default_syncable_only_marks_non_default_or_modified_persisted() {
+        let mut map = AttributeMap::player();
+        // Default persisted values stay unmaterialized (no extra join traffic).
+        assert!(map.restore_persisted("minecraft:max_health", 20.0, &[]));
+        assert!(map.restore_persisted("minecraft:armor", 0.0, &[]));
+        assert!(!map.materialize_non_default_syncable());
+        assert!(!map.get("max_health").unwrap().is_materialized());
+        assert!(!map.get("armor").unwrap().is_materialized());
+        assert!(!map.has_pending_sync());
+
+        // Non-default max_health (Double Health = 40.0) and permanent modifier materialize.
+        let mut map2 = AttributeMap::player();
+        assert!(map2.restore_persisted("minecraft:max_health", 40.0, &[]));
+        assert!(map2.restore_persisted(
+            "minecraft:armor",
+            0.0,
+            &[AttributeModifier {
+                id: "minecraft:test_perm".to_string(),
+                amount: 4.0,
+                operation: ModifierOp::AddValue,
+            }],
+        ));
+        assert!(map2.restore_persisted("minecraft:movement_speed", 0.10000000149011612, &[]));
+        assert!(map2.materialize_non_default_syncable());
+        assert!(map2.get("max_health").unwrap().is_materialized());
+        assert!(map2.get("armor").unwrap().is_materialized());
+        assert!(!map2.get("movement_speed").unwrap().is_materialized());
+        let mut names: Vec<&str> = map2.syncable_instances().map(|i| i.def.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["minecraft:armor", "minecraft:max_health"]);
     }
 }

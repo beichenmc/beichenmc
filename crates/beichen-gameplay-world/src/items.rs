@@ -569,8 +569,8 @@ fn swap_with_equipment_slot(server: &mut beichen_state::ServerState, eid: i32, h
 
 
 /// Parse the *effective* consumable view of a stack: item defaults plus the
-/// patch's `food`/`consumable`/`potion_contents`/`use_remainder` overrides and
-/// explicit component removals.
+/// patch's `food`/`consumable`/`potion_contents`/`suspicious_stew_effects`/
+/// `use_remainder` overrides and explicit component removals.
 pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::ConsumableItem {
     let mut ci = mc_rules::consumables::item_components(stack.item).clone();
     let removed = stack.patch.removed();
@@ -620,6 +620,13 @@ pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::Consumable
         ci.ominous_bottle_amplifier = Some(*v);
     } else if removed.contains(&mc_data::components::OMINOUS_BOTTLE_AMPLIFIER) {
         ci.ominous_bottle_amplifier = None;
+    }
+    if let Some(DataComponent::SuspiciousStewEffects(effects)) =
+        stack.patch.get(mc_data::components::SUSPICIOUS_STEW_EFFECTS)
+    {
+        ci.suspicious_stew_effects = beichen_state::entity_util::wire_suspicious_stew_effects(effects);
+    } else if removed.contains(&mc_data::components::SUSPICIOUS_STEW_EFFECTS) {
+        ci.suspicious_stew_effects.clear();
     }
     ci
 }
@@ -3425,5 +3432,33 @@ mod lodestone_tests {
         assert!(instrument_of(&horn).is_some());
         horn.patch.removed_mut().push(mc_data::components::INSTRUMENT);
         assert!(instrument_of(&horn).is_none(), "removed instrument must clear default");
+
+        // Suspicious stew with typed `SuspiciousStewEffects` patch override and removal.
+        let regen_id = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:regeneration")
+            .expect("regeneration") as i32;
+        let fire_res_id = mc_data::registry::protocol_id("minecraft:mob_effect", "minecraft:fire_resistance")
+            .expect("fire_resistance") as i32;
+        let mut sus = ItemStack {
+            item: mc_data::item::Item::from_name("minecraft:suspicious_stew").expect("suspicious_stew"),
+            count: 1,
+            patch: DataComponentPatch::default(),
+        };
+        assert!(consumables_parse(&sus).suspicious_stew_effects.is_empty());
+        sus.patch.set(
+            mc_data::components::SUSPICIOUS_STEW_EFFECTS,
+            mc_protocol::item::DataComponent::SuspiciousStewEffects(vec![(regen_id, 160), (fire_res_id, 80)]),
+        );
+        let parsed = consumables_parse(&sus);
+        assert_eq!(parsed.suspicious_stew_effects.len(), 2);
+        assert_eq!(parsed.suspicious_stew_effects[0].effect_data().name, "minecraft:regeneration");
+        assert_eq!(parsed.suspicious_stew_effects[0].duration, 160);
+        assert_eq!(parsed.suspicious_stew_effects[0].amplifier, 0);
+        assert_eq!(parsed.suspicious_stew_effects[1].effect_data().name, "minecraft:fire_resistance");
+        assert_eq!(parsed.suspicious_stew_effects[1].duration, 80);
+        assert_eq!(parsed.suspicious_stew_effects[1].amplifier, 0);
+        let parsed_util = beichen_state::entity_util::consumables_parse(&sus);
+        assert_eq!(parsed_util.suspicious_stew_effects.len(), 2);
+        sus.patch.remove(mc_data::components::SUSPICIOUS_STEW_EFFECTS);
+        assert!(consumables_parse(&sus).suspicious_stew_effects.is_empty());
     }
 }

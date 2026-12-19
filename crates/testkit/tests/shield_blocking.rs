@@ -180,3 +180,91 @@ fn an_axe_hit_stops_the_block_and_disables_the_shield() {
         use_complete(&v)
     );
 }
+
+#[test]
+fn all_axe_tiers_disable_a_raised_shield_and_block_reraise() {
+    for axe in [
+        "wooden_axe",
+        "stone_axe",
+        "iron_axe",
+        "golden_axe",
+        "diamond_axe",
+        "netherite_axe",
+        "copper_axe",
+    ] {
+        let (mut srv, mut a, mut v) = setup();
+        let veid = srv.eid(V);
+
+        srv.give(V, "shield", 1);
+        v.sync(&mut srv, 4);
+        v.to_offhand(&mut srv, "shield");
+        v.look_at(&mut srv, mc_data::math::Vec3 { x: 0.5, y: 202.2, z: 0.5 });
+        v.use_item(&mut srv, 1);
+        v.sync(&mut srv, 6);
+        assert!(srv.player(V).use_item_stack.is_some(), "{axe}: shield raised");
+
+        srv.give(A, axe, 1);
+        a.sync(&mut srv, 4);
+        a.hold(&mut srv, axe);
+        a.sync(&mut srv, 15);
+        a.look_at(&mut srv, mc_data::math::Vec3 { x: 2.5, y: 202.2, z: 0.5 });
+        v.clear_journal();
+        a.attack(&mut srv, veid);
+        v.sync(&mut srv, 4);
+
+        assert!(
+            srv.player(V).use_item_stack.is_none(),
+            "{axe} must stop the raised shield block"
+        );
+        let cooldown = v.all::<wp::Cooldown>();
+        assert_eq!(cooldown.len(), 1, "{axe}: expected one Cooldown packet, got {cooldown:?}");
+        assert_eq!(cooldown[0].group.to_string(), "minecraft:shield", "{axe}: group");
+        assert_eq!(cooldown[0].duration_ticks, 100, "{axe}: 5.0s * 20 = 100 ticks");
+        let has_break_sound = v.all::<wp::Sound>().iter().any(|s| match &s.sound {
+            mc_protocol::item::SoundEvent::Reference(id) => {
+                mc_data::registry::entry_name("minecraft:sound_event", id - 1)
+                    == Some("minecraft:item.shield.break")
+            }
+            mc_protocol::item::SoundEvent::Direct { name, .. } => {
+                name.to_string() == "minecraft:item.shield.break"
+            }
+        });
+        assert!(has_break_sound, "{axe}: expected shield.break sound");
+
+        // Re-raising while on cooldown must be ignored.
+        v.use_item(&mut srv, 1);
+        v.sync(&mut srv, 2);
+        assert!(
+            srv.player(V).use_item_stack.is_none(),
+            "{axe}: shield must not re-raise while on disable cooldown"
+        );
+    }
+
+    // Wooden axe vs main-hand shield also disables cleanly.
+    let (mut srv, mut a, mut v) = setup();
+    let veid = srv.eid(V);
+    srv.give(V, "shield", 1);
+    v.sync(&mut srv, 4);
+    v.hold(&mut srv, "shield");
+    v.look_at(&mut srv, mc_data::math::Vec3 { x: 0.5, y: 202.2, z: 0.5 });
+    v.use_item(&mut srv, 0);
+    v.sync(&mut srv, 6);
+    assert!(srv.player(V).use_item_stack.is_some(), "main-hand shield raised");
+
+    srv.give(A, "wooden_axe", 1);
+    a.sync(&mut srv, 4);
+    a.hold(&mut srv, "wooden_axe");
+    a.sync(&mut srv, 15);
+    a.look_at(&mut srv, mc_data::math::Vec3 { x: 2.5, y: 202.2, z: 0.5 });
+    v.clear_journal();
+    a.attack(&mut srv, veid);
+    v.sync(&mut srv, 4);
+    assert!(
+        srv.player(V).use_item_stack.is_none(),
+        "wooden_axe must disable a main-hand shield"
+    );
+    let cooldown = v.all::<wp::Cooldown>();
+    assert_eq!(cooldown.len(), 1);
+    assert_eq!(cooldown[0].group.to_string(), "minecraft:shield");
+    assert_eq!(cooldown[0].duration_ticks, 100);
+}

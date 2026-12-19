@@ -1073,6 +1073,54 @@ fn push_and_pickup_entities(server: &mut beichen_state::ServerState, eid: i32) {
     }
 }
 
+/// Whether `push_and_pickup_entities` runs its `rideable && speed_sqr >= 0.01`
+/// entity-push arm for this cart right now. Non-rideable carts (such as
+/// `tnt_minecart`) and slow/stationary carts only push other minecarts there,
+/// so a walking player's `pushEntities` pass supplies the `AbstractMinecart.push`
+/// impulse to the cart without double-pushing rolling rideable carts.
+#[inline]
+pub fn handles_entity_push_on_tick(e: &beichen_player::entity::store::NonPlayerEntity) -> bool {
+    matches!(&e.data, EntData::Minecart(c) if c.kind.is_rideable())
+        && vehicle_shared::horiz_len_sqr(e.vel) >= 0.01
+}
+
+/// Apply `AbstractMinecart.push(Entity)` to `cart_eid` when pushed by a
+/// non-minecart entity `other_eid` (e.g. a walking player). Leaves the pusher
+/// untouched because player movement is client-authoritative.
+pub fn push_cart_by_entity(
+    server: &mut beichen_state::ServerState,
+    cart_eid: i32,
+    other_eid: i32,
+) {
+    let (Some(this_pos), Some(other_pos)) = (
+        vehicle_shared::entity_pos(server, cart_eid),
+        vehicle_shared::entity_pos(server, other_eid),
+    ) else {
+        return;
+    };
+    if server
+        .entity_of(cart_eid)
+        .is_none_or(|e| e.removed || e.passengers.contains(&other_eid))
+    {
+        return;
+    }
+    let (xa, za) = (this_pos.x - other_pos.x, this_pos.z - other_pos.z);
+    let mut dd = xa * xa + za * za;
+    if dd < 9.999_999_747_378_752e-5 {
+        return;
+    }
+    dd = dd.sqrt();
+    let (mut xa, mut za) = (xa / dd, za / dd);
+    let pow = (1.0 / dd).min(1.0);
+    xa *= pow * 0.100_000_001_490_116_12 * 0.5;
+    za *= pow * 0.100_000_001_490_116_12 * 0.5;
+    if let Some(e) = server.entity_of_mut(cart_eid) {
+        e.vel.x += xa;
+        e.vel.z += za;
+    }
+    server.players_mut().tracker.mark_dirty(cart_eid);
+}
+
 /// `AbstractMinecart.push(Entity)` (`AbstractMinecart`) — the
 /// minecart OVERRIDE of `Entity.push`, and it is a different formula: the
 /// distance gate is `xa*xa + za*za >= 9.999999747378752E-5` (squared, not

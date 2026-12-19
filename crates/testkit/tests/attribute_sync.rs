@@ -219,3 +219,87 @@ fn a_no_op_attribute_write_ships_only_while_it_materializes() {
         "an identical write on a materialized instance changes nothing"
     );
 }
+
+/// Double Health reconnect regression: when a player with persisted non-default
+/// `max_health = 40.0` and `health = 40.0` reconnects (under either `vanilla` or
+/// `paper` profiles), the server must materialize `max_health` and send
+/// `UpdateAttributes` (carrying `max_health = 40.0`) strictly BEFORE `SetHealth`
+/// so the reconnecting client renders 20 hearts immediately, and pairing viewers
+/// also receive `max_health = 40.0`.
+#[test]
+fn reconnect_with_double_health_sends_max_health_before_set_health() {
+    for profile in ["vanilla", "paper"] {
+        let mut srv = TestServer::with_profile(profile).expect("boot");
+        srv.setup_platform();
+        let mut subject = FakeClient::connect(&mut srv, SUBJECT);
+        srv.tp(SUBJECT, 0.5, 201.0, 0.5);
+        subject.sync(&mut srv, 4);
+
+        srv.cmd(&format!("attribute {SUBJECT} minecraft:max_health base set 40"));
+        srv.player_mut(SUBJECT).health = 40.0;
+        subject.sync(&mut srv, 4);
+        assert_eq!(srv.player(SUBJECT).attributes.value_now("max_health"), 40.0);
+        assert_eq!(srv.health(SUBJECT), 40.0);
+
+        subject.quit(&mut srv);
+        srv.tick_n(2);
+
+        let mut rejoined = FakeClient::connect(&mut srv, SUBJECT);
+        rejoined.sync_settled(&mut srv, 6);
+        let eid = srv.eid(SUBJECT);
+        let max_health_id = attr_id("max_health");
+
+        assert_eq!(
+            srv.player(SUBJECT).attributes.value_now("max_health"),
+            40.0,
+            "{profile}: persisted max_health must restore to 40.0"
+        );
+        assert_eq!(
+            srv.health(SUBJECT),
+            40.0,
+            "{profile}: persisted health must stay 40.0"
+        );
+
+        let journal = rejoined.packets();
+        let attrs_at = journal
+            .iter()
+            .position(|(id, body)| {
+                *id == wp::UpdateAttributes::ID
+                    && wp::UpdateAttributes::decode(&mut &body[..]).is_ok_and(|p| {
+                        p.entity_id == eid
+                            && p.attributes
+                                .iter()
+                                .any(|a| a.attribute == max_health_id && a.base == 40.0)
+                    })
+            })
+            .unwrap_or_else(|| panic!("{profile}: reconnect must send UpdateAttributes(max_health=40.0)"));
+        let set_health_at = journal
+            .iter()
+            .position(|(id, body)| {
+                *id == wp::SetHealth::ID
+                    && wp::SetHealth::decode(&mut &body[..]).is_ok_and(|p| p.health == 40.0)
+            })
+            .unwrap_or_else(|| panic!("{profile}: reconnect must send SetHealth(40.0)"));
+        assert!(
+            attrs_at < set_health_at,
+            "{profile}: UpdateAttributes(max_health=40.0) (idx {attrs_at}) must precede SetHealth(40.0) (idx {set_health_at})"
+        );
+
+        let mut viewer = FakeClient::connect(&mut srv, VIEWER);
+        srv.tp(VIEWER, 2.5, 201.0, 0.5);
+        viewer.sync(&mut srv, 8);
+        let viewer_pack = viewer
+            .all::<wp::UpdateAttributes>()
+            .into_iter()
+            .rev()
+            .find(|p| p.entity_id == eid)
+            .unwrap_or_else(|| panic!("{profile}: viewer pairing must carry UpdateAttributes"));
+        assert!(
+            viewer_pack
+                .attributes
+                .iter()
+                .any(|a| a.attribute == max_health_id && a.base == 40.0),
+            "{profile}: viewer pairing must include max_health=40.0"
+        );
+    }
+}

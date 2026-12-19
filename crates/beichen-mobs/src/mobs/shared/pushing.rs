@@ -502,17 +502,41 @@ pub fn push_entities(server: &mut beichen_state::ServerState, level: LevelId, ei
         if !push_players && server.players().players.contains_key(&other) {
             continue;
         }
-        // Boats and minecarts run their own `Entity.push` overrides in `vehicle::boat` and
-        // `vehicle::minecart` (`OldMinecartBehavior.pushAndPickupEntities` only pushes the other
-        // entity, `minecart_rail::a_pushed_entity_does_not_speed_the_cart_up`), so leave them in
-        // `pushable` for the `maxEntityCramming` count above and skip `push_pair` here.
-        if server.entity_of(other).is_some_and(|e| {
-            matches!(
-                e.data,
-                EntData::Boat(_) | EntData::Minecart(_) | EntData::MinecartTnt { .. }
-            )
-        }) {
-            continue;
+        // Boats and rolling rideable minecarts run their own `Entity.push`
+        // overrides in `vehicle::boat` and `vehicle::minecart`. Keep all
+        // vehicles in `pushable` for the `maxEntityCramming` count above; when
+        // a walking player contacts a non-rideable or stationary minecart (such
+        // as a TNT cart), `push_and_pickup_entities` skips non-cart entities, so
+        // apply `AbstractMinecart.push` to the cart here without doubling the
+        // rolling-rideable-cart exchange.
+        enum VehiclePush {
+            None,
+            Skip,
+            PushCart,
+        }
+        let vp = match server.entity_of(other) {
+            Some(e) if matches!(e.data, EntData::Boat(_)) => VehiclePush::Skip,
+            Some(e) if matches!(e.data, EntData::Minecart(_) | EntData::MinecartTnt { .. }) => {
+                if !push_players
+                    && !beichen_gameplay_world::vehicle::minecart::handles_entity_push_on_tick(e)
+                {
+                    VehiclePush::PushCart
+                } else {
+                    VehiclePush::Skip
+                }
+            }
+            _ => VehiclePush::None,
+        };
+        match vp {
+            VehiclePush::Skip => continue,
+            VehiclePush::PushCart => {
+                beichen_gameplay_world::vehicle::minecart::push_cart_by_entity(
+                    server, other, eid,
+                );
+                collisions += 1;
+                continue;
+            }
+            VehiclePush::None => {}
         }
         if golem {
             iron_golem_target_enemy(server, eid, other);

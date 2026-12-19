@@ -152,3 +152,65 @@ fn lunge_does_not_fire_below_food_seven() {
     assert!(s.delta_x.abs() < 1e-9, "food 6 gates lunge off: impulse {}", s.delta_x);
     assert_eq!(s.durability, base.durability, "food 6 gates lunge off: durability");
 }
+
+#[test]
+fn lunge_is_blocked_in_water_and_allowed_in_dry_air() {
+    let (mut srv, _a, _v, aeid, veid) = boot(None);
+    let base = swing(&mut srv, aeid, veid);
+    drop(srv);
+
+    // Mid-air outside water: lunge still fires normally.
+    let (mut srv, _a, _v, aeid, veid) = boot(Some("lunge:2"));
+    srv.tp(A, 0.5, 202.0, 0.5);
+    srv.player_mut(A).on_ground = false;
+    let air = swing(&mut srv, aeid, veid);
+    assert!(
+        (air.delta_x - 0.916).abs() < 1e-4,
+        "lunge 2 fires in dry air: {} (want 0.916)",
+        air.delta_x
+    );
+    assert!(
+        (air.exhaustion - 8.0).abs() < 1e-4,
+        "lunge 2 exhausts in dry air (no hit): {}",
+        air.exhaustion
+    );
+    drop(srv);
+
+    // Standing in water: `is_in_water: false` predicate blocks lunge completely.
+    let (mut srv, _a, _v, aeid, veid) = boot(Some("lunge:2"));
+    srv.cmd("setblock 0 201 0 minecraft:water");
+    srv.tp(A, 0.5, 201.0, 0.5);
+    let wet = swing(&mut srv, aeid, veid);
+    assert!(
+        wet.delta_x.abs() < 1e-9,
+        "lunge must not fire in water: delta_x={}",
+        wet.delta_x
+    );
+    assert!(
+        (wet.exhaustion - 0.1).abs() < 1e-4,
+        "lunge must not add exhaustion in water: {}",
+        wet.exhaustion
+    );
+    assert_eq!(
+        wet.durability, base.durability,
+        "lunge must not add extra durability in water"
+    );
+}
+
+#[test]
+fn lunge_is_blocked_while_fall_flying() {
+    let (mut srv, _a, _v, aeid, veid) = boot(None);
+    let base = swing(&mut srv, aeid, veid);
+    drop(srv);
+
+    let (mut srv, _a, _v, aeid, veid) = boot(Some("lunge:2"));
+    {
+        let p = srv.server.players.players.get_mut(&aeid).expect("attacker");
+        p.pose = beichen_player::pose::FALL_FLYING;
+        p.shared_flag_bits |= beichen_player::shared_flags::FALL_FLYING;
+    }
+    let s = swing(&mut srv, aeid, veid);
+    assert!(s.delta_x.abs() < 1e-9, "fall flying blocks lunge: {}", s.delta_x);
+    assert!((s.exhaustion - 0.1).abs() < 1e-4, "fall flying blocks lunge exhaustion: {}", s.exhaustion);
+    assert_eq!(s.durability, base.durability, "fall flying blocks lunge durability");
+}

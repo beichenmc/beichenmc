@@ -3682,8 +3682,31 @@ impl Server {
         // re-rated server starts in the same state.
         crate::tickrate::send_to_joining_player(&player.conn, &self.0.core.tickrate);
 
-        // 13) inventory + health.
+        // 13) inventory + attributes + health.
         player.sync_inventory();
+        // Ensure any persisted non-default or permanently-modified syncable
+        // attributes (e.g. `minecraft:max_health = 40.0` from Double Health) are
+        // materialized (so pairing snapshots, `send_all_player_info`, and
+        // respawns include them) and sent BEFORE `SetHealth` so the client
+        // immediately renders the true heart bar on reconnect.
+        if player.attributes.materialize_non_default_syncable() {
+            let mut attrs: Vec<wp::AttributeSnapshot> = player
+                .attributes
+                .syncable_instances()
+                .filter(|inst| {
+                    inst.base_value() != inst.supplier_base()
+                        || inst.permanent_modifiers().next().is_some()
+                })
+                .map(crate::gameplay::health::attribute_snapshot)
+                .collect();
+            if !attrs.is_empty() {
+                attrs.sort_by_key(|a| a.attribute);
+                player.conn.send(
+                    wp::UpdateAttributes::ID,
+                    &wp::UpdateAttributes { entity_id: eid, attributes: attrs },
+                );
+            }
+        }
         // A saved corpse receives its first health update from `ServerPlayer.doTick`
         // (`ServerPlayer`), not a replay of
         // `die`. Zero health is enough for the client's GUI to handle respawn.

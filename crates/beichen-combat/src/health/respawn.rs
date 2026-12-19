@@ -896,8 +896,8 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
     if let Some(p) = server.players_mut().players.get_mut(&eid) {
         p.update_abilities();
         // `set_carried_item`, effects cleared → client clears on respawn
-        // packet. Sync health/xp/inventory.
-        p.sync_health();
+        // packet. Sync xp/inventory; `sync_health` follows `flush_attribute_sync`
+        // below so non-default `max_health` reaches the client before `SetHealth`.
         p.sync_xp();
         p.sync_inventory();
         // `player_position` teleport ack — the client must confirm. The
@@ -945,6 +945,9 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
     // and then, one pass later, the re-applied armour modifiers as a second packet. Leaving
     // both to the next tick merged them into one packet the oracle never sends.
     flush_attribute_sync(server, eid);
+    if let Some(p) = server.players().players.get(&eid) {
+        p.sync_health();
+    }
     update_invisibility_status(server, eid);
     // `this.sendActivePlayerEffects(player)` (`PlayerList`): a
     // `keepAllPlayerData` respawn carried the old player's effect list

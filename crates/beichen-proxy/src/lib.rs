@@ -243,11 +243,20 @@ impl RunningProxy {
             }
         }
         let boot_secs = boot_started.elapsed().as_secs_f64();
+        let via_range = {
+            let cfg = state.config.read();
+            status::format_via_range(
+                beichen_via::ViaMappings::has_multi_version(),
+                cfg.via.enabled,
+                cfg.via.min_protocol,
+                cfg.via.max_protocol,
+            )
+        };
         // Matches BOTH Pterodactyl BungeeCord/Velocity eggs (`Listening on /...`) AND Vanilla eggs (`Done (...s)!`)
         tracing::info!(
             bind = %local_addr,
             acceptors = listeners.len(),
-            via_range = "1.20.1 (763) - 26.4 (778)",
+            via_range = %via_range,
             favicon = state.favicon.read().is_some(),
             "Listening on /{local_addr} — Done ({boot_secs:.3}s)! beichenmc-proxy listening"
         );

@@ -1984,17 +1984,22 @@ pub fn wind_charged_burst(
 pub fn entity_query(server: &beichen_state::ServerState, eid: i32) -> Option<mc_rules::enchant::EntityQuery<'static>> {
     use mc_rules::enchant::EntityQuery;
     if let Some(p) = server.players().players.get(&eid) {
+        let fall_flying = beichen_state::entity_util::player_is_fall_flying(p)
+            || p.pose == beichen_player::pose::FALL_FLYING;
+        let in_water = server.player_is_in_water(eid);
         return Some(EntityQuery {
             entity_type_name: Some("minecraft:player"),
             entity_type_id: mc_data::entity::EntityType::from_name("minecraft:player")
                 .map(|t| t.0 as u32),
             is_player: true,
+            is_fall_flying: fall_flying,
             on_ground: p.on_ground,
             on_fire: p.fire_ticks > 0,
             sneaking: p.is_sneaking(),
             sprinting: p.is_sprinting(),
-            flying: p.is_flying,
-            in_water: false,
+            swimming: p.pose == beichen_player::pose::SWIMMING,
+            flying: fall_flying || p.is_flying,
+            in_water,
             vehicle: p.vehicle.is_some(),
             player_gamemode: Some(p.gamemode.clamp(0, 3) as u8),
             player_food_level: Some(p.food),
