@@ -134,6 +134,31 @@ pub(super) fn draw_ctor_velocity(rng: &mut mc_random::GameRng) -> Vec3 {
     Vec3::new(vx, 0.2, vz)
 }
 
+/// Fire `EventKind::ItemSpawn` on `stack` if a listener is registered.
+/// Returns `false` if the stack is empty or cancelled by the listener.
+pub(super) fn fire_item_spawn(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    pos: Vec3,
+    stack: &mut ItemStack,
+) -> bool {
+    if stack.count <= 0 {
+        return false;
+    }
+    // `ItemSpawnEvent` — the UHC nerfs split oversized stacks here
+    // (`CobwebsNerf`/`WindChargesNerf` `onItemDrop`); the mode drops the
+    // overflow itself through the host. `take_game_slot` prevents re-entrancy
+    // if the listener spawns overflow items through `HostOps`.
+    if server.listens(beichen_state::hooks::EventKind::ItemSpawn) {
+        let mut g = server.take_game_slot();
+        if let Some(mode) = g.as_mut() {
+            mode.on_item_spawn(server.as_host_ops_mut(), level, pos, stack);
+        }
+        let _ = server.swap_game_slot(g);
+    }
+    stack.count > 0
+}
+
 /// The one `Server` item spawn: the `ItemSpawnEvent` (once), then the entity. `ctor` picks the
 /// constructor form ([`ItemCtor`]).
 pub(super) fn spawn_item_entity_core(
@@ -144,21 +169,8 @@ pub(super) fn spawn_item_entity_core(
     pickup_delay: i32,
     ctor: ItemCtor,
 ) -> Option<i32> {
-    if stack.count <= 0 {
-        return None;
-    }
     let mut stack = stack;
-    // `ItemSpawnEvent` — the UHC nerfs split oversized stacks here
-    // (`CobwebsNerf`/`WindChargesNerf` `onItemDrop`); the mode drops the
-    // overflow itself through the host.
-    if server.listens(beichen_state::hooks::EventKind::ItemSpawn) {
-        let mut g = server.take_game_slot();
-        if let Some(mode) = g.as_mut() {
-            mode.on_item_spawn(server.as_host_ops_mut(), level, pos, &mut stack);
-        }
-        let _ = server.swap_game_slot(g);
-    }
-    if stack.count <= 0 {
+    if !fire_item_spawn(server, level, pos, &mut stack) {
         return None;
     }
     let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
@@ -277,6 +289,10 @@ pub fn drop_item_from_player(
         let random = &mut server.players_mut().players.get_mut(&player)?.random;
         aimed_drop_velocity(random, x_rot, y_rot)
     };
+    let mut stack = stack;
+    if !fire_item_spawn(server, level, origin, &mut stack) {
+        return None;
+    }
     let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
     // `ItemEntity` ctor yaw (`ItemEntity`) — the item's own
     // `Entity.random` stream (`spawn_entity_built`).
@@ -364,6 +380,10 @@ pub fn drop_item(
         // `LivingEntity`: the aimed throw, the same draws and float steps as `aimed_drop_velocity`.
         server.entity_random(thrower_eid).map(|rng| aimed_drop_velocity(rng, x_rot, y_rot))?
     };
+    let mut stack = stack;
+    if !fire_item_spawn(server, level, origin, &mut stack) {
+        return None;
+    }
     let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
     // `ItemEntity` ctor `setYRot(this.random.nextFloat() * 360.0F)`
     // (`ItemEntity`) — the item's own `Entity.random` stream
@@ -496,9 +516,12 @@ pub use beichen_state::entity_util::{InventoryDrop, inventory_drop};
 
 /// `Inventory.dropAll` per stack (`Inventory`): `addFreshEntity` of the stack at `drop`. Pickup delay 40
 /// (`LivingEntity`); no thrower, since `thrownFromHand` is false.
-pub fn drop_inventory_stack(server: &mut beichen_state::ServerState, level: LevelId, drop: InventoryDrop, stack: ItemStack) -> i32 {
-    let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
+pub fn drop_inventory_stack(server: &mut beichen_state::ServerState, level: LevelId, drop: InventoryDrop, mut stack: ItemStack) -> i32 {
     let InventoryDrop { origin, vel } = drop;
+    if !fire_item_spawn(server, level, origin, &mut stack) {
+        return 0;
+    }
+    let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
     spawn_entity_built(
         server,
         level,

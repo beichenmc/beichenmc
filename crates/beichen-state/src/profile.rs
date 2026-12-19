@@ -108,6 +108,12 @@ pub struct Profile {
     /// tick) and its reading at tick start: (on-CPU ns, runqueue-wait ns).
     sched: Option<std::fs::File>,
     sched0: (u64, u64),
+    /// `/sys/fs/cgroup/cpu.stat` (opened lazily on Linux; inner `None` if absent)
+    /// and its reading at tick start: (`nr_throttled`, `throttled_usec`).
+    #[cfg(target_os = "linux")]
+    cgroup_stat: Option<Option<std::fs::File>>,
+    #[cfg(target_os = "linux")]
+    cgroup0: (u64, u64),
     /// Slow ticks (>25 ms / >50 ms) by what the wall time was made of:
     /// [0] mostly on-CPU, [1] mostly waiting for a CPU (runqueue), [2] mostly
     /// off-CPU without being runnable (blocked on a lock, IO, futex), [3] mixed.
@@ -203,6 +209,10 @@ impl Profile {
             worst_ns: 0,
             sched: None,
             sched0: (0, 0),
+            #[cfg(target_os = "linux")]
+            cgroup_stat: None,
+            #[cfg(target_os = "linux")]
+            cgroup0: (0, 0),
             kind25: [0; 4],
             kind50: [0; 4],
             cpu_over25: 0,
@@ -647,6 +657,10 @@ pub fn begin_tick_on(core: &ServerCore, services: &mut RuntimeServices) {
     crate::tick_phase::set_tick_no(core.tick_count);
     let p = &mut services.tick_profile;
     p.sched0 = read_sched(&mut p.sched);
+    #[cfg(target_os = "linux")]
+    {
+        p.cgroup0 = read_cgroup_cpu_stat(&mut p.cgroup_stat);
+    }
     p.t0 = Some(std::time::Instant::now());
     reset_guest_tick(p.profiling);
     if let Some(g) = services.game.as_deref_mut() {
@@ -692,6 +706,60 @@ fn parse_schedstat_pair(bytes: &[u8]) -> (u64, u64) {
         val
     };
     (next_u64(), next_u64())
+}
+
+/// (`nr_throttled`, `throttled_usec`) from `/sys/fs/cgroup/cpu.stat` (cgroup v2).
+/// Returns `(0, 0)` when the file is unavailable or does not expose those counters.
+#[cfg(target_os = "linux")]
+fn read_cgroup_cpu_stat(file: &mut Option<Option<std::fs::File>>) -> (u64, u64) {
+    use std::os::unix::fs::FileExt;
+    let cached = file.get_or_insert_with(|| std::fs::File::open("/sys/fs/cgroup/cpu.stat").ok());
+    let Some(f) = cached.as_ref() else {
+        return (0, 0);
+    };
+    let mut buf = [0u8; 512];
+    let n = f.read_at(&mut buf, 0).unwrap_or(0);
+    parse_cgroup_cpu_stat(&buf[..n])
+}
+
+/// Parse `nr_throttled` and `throttled_usec` from cgroup v2 `cpu.stat` contents.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_cgroup_cpu_stat(bytes: &[u8]) -> (u64, u64) {
+    let mut nr_throttled = 0u64;
+    let mut throttled_usec = 0u64;
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"nr_throttled ") {
+            nr_throttled = parse_leading_u64(rest);
+        } else if let Some(rest) = line.strip_prefix(b"throttled_usec ") {
+            throttled_usec = parse_leading_u64(rest);
+        }
+    }
+    (nr_throttled, throttled_usec)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn parse_leading_u64(bytes: &[u8]) -> u64 {
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut val = 0u64;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add(u64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    val
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn cgroup_throttle_note(delta_nr: u64, delta_usec: u64) -> String {
+    if delta_nr == 0 && delta_usec == 0 {
+        return String::new();
+    }
+    format!(" cgroup_throttled={:.1}ms (+{delta_nr})", delta_usec as f64 / 1000.0)
 }
 
 /// End-of-tick fold + slow-tick report + every-1200-ticks rollup log.
@@ -811,9 +879,20 @@ fn log_slow_tick_on(
     let longest = services.game.as_deref().and_then(|g| g.longest_host_call());
     let imports_agg = services.game.as_deref().map(|g| g.tick_host_agg()).unwrap_or((0, 0));
     if suppressed != u32::MAX {
+        #[cfg(target_os = "linux")]
+        let cgroup_note = {
+            let p = &mut services.tick_profile;
+            let now = read_cgroup_cpu_stat(&mut p.cgroup_stat);
+            cgroup_throttle_note(
+                now.0.saturating_sub(p.cgroup0.0),
+                now.1.saturating_sub(p.cgroup0.1),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let cgroup_note = "";
         let guest = guest_note(&services.tick_profile, imports_agg);
         tracing::warn!(
-            "slow tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}):{parts} unattributed {:.1};{} | players {} tracked {} entities {entities} chunks {chunks}{}{}{}{}",
+            "slow tick {} {:.1} ms (cpu {:.1} runq {:.1} blocked {:.1}{cgroup_note}):{parts} unattributed {:.1};{} | players {} tracked {} entities {entities} chunks {chunks}{}{}{}{}",
             core.tick_count,
             wall as f64 / 1e6,
             cpu as f64 / 1e6,
@@ -1170,5 +1249,23 @@ mod tests {
         assert!((p.cpu_avg(phase::EVENTS) - 7.0).abs() < 1e-6);
         assert!((p.blk_avg(phase::EVENTS) - 2.0).abs() < 1e-6);
         assert_eq!(p.max_blk[phase::EVENTS as usize], 2_000_000);
+    }
+
+    #[test]
+    fn parse_cgroup_cpu_stat_and_format_note() {
+        let sample = b"usage_usec 98765432\n\
+user_usec 80000000\n\
+system_usec 18765432\n\
+nr_periods 1024\n\
+nr_throttled 17\n\
+throttled_usec 235200\n\
+nr_bursts 0\n\
+burst_usec 0\n";
+        assert_eq!(parse_cgroup_cpu_stat(sample), (17, 235_200));
+        assert_eq!(parse_cgroup_cpu_stat(b""), (0, 0));
+        assert_eq!(parse_cgroup_cpu_stat(b"usage_usec 42\n"), (0, 0));
+        assert_eq!(cgroup_throttle_note(0, 0), "");
+        assert_eq!(cgroup_throttle_note(3, 235_200), " cgroup_throttled=235.2ms (+3)");
+        assert_eq!(cgroup_throttle_note(1, 0), " cgroup_throttled=0.0ms (+1)");
     }
 }

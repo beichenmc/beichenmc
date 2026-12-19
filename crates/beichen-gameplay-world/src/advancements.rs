@@ -544,8 +544,9 @@ fn announce(server: &beichen_state::ServerState, eid: i32, display: &DisplayInfo
         format!("chat.type.advancement.{}", frame_name(display)),
         vec![name, name_component(display)],
     );
-    // SuperVanish's HideAdvancementMessages delivers the line only to the vanished player.
-    if p.hidden_by_default {
+    // SuperVanish's HideAdvancementMessages and spectators deliver the line only to that player
+    // so popups still work without spamming alive/spectating chat.
+    if p.hidden_by_default || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
         use mc_protocol::packets::play_clientbound_ui::SystemChat;
         p.conn.send(SystemChat::ID, &SystemChat { content: line, overlay: false });
         return;

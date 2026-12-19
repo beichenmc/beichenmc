@@ -115,7 +115,22 @@ impl Server {
         pos: BlockPos,
         stack: mc_protocol::item::ItemStack,
     ) {
-        LevelAccess::spawn_item_entity_at(&mut self.level_ctx(level), pos, stack);
+        let block_drops = beichen_world::gamerules::get_bool(
+            &self.0.core.gamerules,
+            beichen_world::gamerules::rules::BLOCK_DROPS,
+        );
+        if block_drops {
+            let center = mc_data::math::Vec3::new(
+                pos.x as f64 + 0.5,
+                pos.y as f64 + 0.5,
+                pos.z as f64 + 0.5,
+            );
+            crate::gameplay::entities::spawn_item_entity(self, level, center, stack);
+        } else {
+            let _ = crate::gameplay::entities::pop_resource_scatter(
+                &mut self.level_mut(level).world_ticks.random,
+            );
+        }
     }
 }
 

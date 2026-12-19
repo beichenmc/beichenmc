@@ -93,6 +93,15 @@ pub enum SpawnEntityKind {
         stack: ItemStack,
         scatter: bool,
     },
+    /// Item entity deferred from `LevelCtx` when an `EventKind::ItemSpawn`
+    /// listener is registered, so the hook runs with full `&mut ServerState`
+    /// host access (including overflow drops).
+    ItemSpawned {
+        center: Vec3,
+        stack: ItemStack,
+        pickup_delay: i32,
+        thrown: Option<Vec3>,
+    },
     /// Deferred mob spawn intent.
     MobIntent {
         type_name: &'static str,

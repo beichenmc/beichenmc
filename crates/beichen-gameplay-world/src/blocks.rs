@@ -770,11 +770,13 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
             .and_then(|be| be.get_list("Items"))
             .is_some_and(|items| items.iter().any(|tag| beichen_world::items_nbt::stack_from_be(tag).is_some()));
         if has_items {
-            let mut ctx = server.level_ctx(level);
-            let drops = beichen_world::update::block_drop_list(&mut ctx, pos, state, None, Some(&mc_loot::PRESENT_ENTITY));
+            let drops = {
+                let mut ctx = server.level_ctx(level);
+                beichen_world::update::block_drop_list(&mut ctx, pos, state, None, Some(&mc_loot::PRESENT_ENTITY))
+            };
             let center = mc_data::math::Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
             for stack in drops {
-                crate::entities::spawn_item_at_location_ctx(&mut ctx, center, stack);
+                crate::entities::spawn_item_ctor(server, level, center, 10, stack);
             }
         }
     }
@@ -974,11 +976,20 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
         }
     }
     {
-        use beichen_world::LevelAccess as _;
-        let mut ctx = server.level_ctx(level);
+        let block_drops = beichen_world::gamerules::get_bool(
+            &server.core().gamerules,
+            beichen_world::gamerules::rules::BLOCK_DROPS,
+        );
+        let center = mc_data::math::Vec3::new(pos.x as f64 + 0.5, pos.y as f64 + 0.5, pos.z as f64 + 0.5);
         for stack in drops {
-            ctx.spawn_item_entity_at(pos, stack);
+            if block_drops {
+                crate::entities::spawn_item_entity(server, level, center, stack);
+            } else {
+                // `Block.popResource` draws scatter before checking `BLOCK_DROPS`.
+                let _ = crate::entities::pop_resource_scatter(&mut server.level_mut(level).world_ticks.random);
+            }
         }
+        let mut ctx = server.level_ctx(level);
         ctx.spawn_after_break(pos, state, Some(&tool), exp_override, true);
     }
     if hive_stored.is_some() {

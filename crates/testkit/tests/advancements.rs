@@ -188,6 +188,32 @@ fn a_vanished_players_advancement_announces_only_to_the_player() {
     observer.until(&mut srv, "public announcement after unvanish", 200, sees_announcement);
 }
 
+/// A spectator completing a display advancement still receives the private chat line
+/// (so popups/feedback work) without broadcasting to survival bystanders.
+#[test]
+fn a_spectators_advancement_announces_only_to_the_player() {
+    let (mut srv, mut spectator, log) = boot();
+    let mut bystander = FakeClient::connect(&mut srv, "AdvSurvival");
+    bystander.sync(&mut srv, 3);
+    let eid = srv.eid(N);
+    srv.server.players.players.get_mut(&eid).expect("AdvA is online").gamemode =
+        beichen_player::GAMEMODE_SPECTATOR;
+
+    advancements::award(&mut srv.server, eid, "minecraft:story/mine_stone", "get_stone");
+    let sees_announcement = |c: &FakeClient| {
+        c.all::<up::SystemChat>().iter().any(|l| translation_key(&l.content) == Some("chat.type.advancement.task"))
+    };
+    spectator.until(&mut srv, "spectator private announcement", 200, sees_announcement);
+    bystander.barrier(&mut srv);
+    assert!(!sees_announcement(&bystander), "survival bystander saw a spectator's advancement");
+    assert_eq!(log.lock().unwrap().len(), 1, "the award still fires its event");
+
+    // Switching back to survival restores public broadcasts.
+    srv.server.players.players.get_mut(&eid).expect("AdvA is online").gamemode = 0;
+    advancements::award(&mut srv.server, eid, "minecraft:story/upgrade_tools", "stone_pickaxe");
+    bystander.until(&mut srv, "public announcement after leaving spectator", 200, sees_announcement);
+}
+
 /// Completing an advancement with an XP reward (e.g. `minecraft:nether/explore_nether`,
 /// "Hot Tourist Destinations", 500 XP) must immediately transmit `SetExperience` to the client.
 #[test]

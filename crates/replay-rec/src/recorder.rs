@@ -33,6 +33,8 @@ pub const MAX_PROJECTILES: usize = 524_288;
 pub const MAX_MOBS: usize = 2_097_152;
 /// Hard cap on named timeline markers per run.
 pub const MAX_MARKERS: usize = 4_096;
+/// Hard cap on total UTF-8 bytes across marker `kind` + `label` strings in v8 replays (96 MiB).
+pub const MARKER_BYTES_LIMIT: usize = 96 * 1024 * 1024;
 /// Hard cap on deduplicated item-metadata signatures per replay (v6+).
 pub const MAX_ITEM_META: usize = 4_096;
 /// Hard cap on bidirectional inventory slot deltas per replay (v6+, supports 2h 50p UHC).
@@ -652,14 +654,22 @@ impl MatchRecorder {
         let cap = if v8 { crate::v8::MARKER_LIMIT } else { MAX_MARKERS };
         let bytes = self.marker_bytes + kind.len() + label.len();
         if self.markers.len() < cap - usize::from(v8 && !self.marker_overflow)
-            && (!v8 || (bytes <= 96 * 1024 * 1024
+            && (!v8 || (bytes <= MARKER_BYTES_LIMIT
                 && kind.len() <= u16::MAX as usize && label.len() <= u16::MAX as usize))
         {
             self.marker_bytes = bytes;
             self.markers.push(ReplayMarker { tick, kind, label });
         } else if !self.marker_overflow {
             self.marker_overflow = true;
-            tracing::warn!(run = %self.round_id, tick, cap, bytes, "replay marker budget exceeded; timeline incomplete");
+            tracing::warn!(
+                run = %self.round_id,
+                tick,
+                count = self.markers.len(),
+                cap,
+                bytes,
+                byte_cap = MARKER_BYTES_LIMIT,
+                "replay marker budget exceeded; timeline incomplete"
+            );
             if v8 {
                 self.markers.push(ReplayMarker {
                     tick,
@@ -1347,5 +1357,25 @@ mod tests {
         assert_eq!(r.center_x(), 0);
         assert_eq!(r.center_z(), 1_750_000_000);
         assert_eq!(r.half_size(), u16::MAX);
+    }
+
+    #[test]
+    fn v8_marker_byte_budget_emits_single_archive_gap() {
+        let dir = std::env::temp_dir().join(format!("bcr_marker_cap_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let region = ReplayRegion { min_x: -16, max_x: 15, min_y: 0, max_y: 63, min_z: -16, max_z: 15 };
+        let mut rec = MatchRecorder::new_normalized(0, 4700, "cap-test".into(), "uhc".into(), 1, region, 0, 0, "{}".into());
+        rec.start_journal(&dir);
+        let big = "x".repeat(60_000);
+        let count_to_fill = MARKER_BYTES_LIMIT / big.len() + 2;
+        for tick in 0..count_to_fill as u32 {
+            rec.push_marker(tick, "v8.test".into(), big.clone());
+        }
+        assert!(rec.marker_overflow);
+        let last = rec.markers.last().expect("archive.gap marker");
+        assert_eq!(last.kind, "archive.gap");
+        assert_eq!(rec.markers.iter().filter(|m| m.kind == "archive.gap").count(), 1);
+        drop(rec);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

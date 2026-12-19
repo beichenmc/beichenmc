@@ -1003,7 +1003,7 @@ pub fn spawn_item_entity_ctx(
         return None;
     }
     let center = Vec3::new(pos.x + scatter.x, pos.y + scatter.y, pos.z + scatter.z);
-    Some(spawn_popped_item_ctx(ctx, center, stack))
+    spawn_popped_item_ctx(ctx, center, stack)
 }
 
 /// `Entity.spawnAtLocation(level, stack)` (`Entity`): `new ItemEntity(level, getX(),
@@ -1018,23 +1018,45 @@ pub fn spawn_item_at_location_ctx(
         return None;
     }
     let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
-    Some(spawn_popped_item_ctx(
+    spawn_popped_item_ctx(
         ctx,
         Vec3::new(feet.x, feet.y + half_y, feet.z),
         stack,
-    ))
+    )
 }
 
 /// The `ItemEntity` store insert shared by the `LevelCtx` spawns: `center` is the physics centre. The constructor's
 /// velocity pair is drawn on the item's stream; `thrown` replaces it (`setDeltaMovement` after the 5-arg constructor,
-/// `Containers`).
+/// `Containers`). When an `EventKind::ItemSpawn` listener is registered, defers to `effects.spawns` so the hook can
+/// run with full `&mut ServerState` host access (including overflow drops).
 pub(super) fn spawn_item_ctx(
     ctx: &mut crate::level_ctx::LevelCtx<'_>,
     center: Vec3,
     stack: ItemStack,
     pickup_delay: i32,
     thrown: Option<Vec3>,
-) -> i32 {
+) -> Option<i32> {
+    if ctx
+        .game
+        .as_deref()
+        .is_some_and(|g| g.listens().has(beichen_state::hooks::EventKind::ItemSpawn))
+    {
+        if stack.count > 0 {
+            let level = ctx.level.id;
+            ctx.effects
+                .spawns
+                .push(beichen_state::effects::SpawnEntityEffect {
+                    level,
+                    kind: beichen_state::effects::SpawnEntityKind::ItemSpawned {
+                        center,
+                        stack,
+                        pickup_delay,
+                        thrown,
+                    },
+                });
+        }
+        return None;
+    }
     let (lvl, sim, next_eid, tracker) = ctx.spawn_ctx_parts();
     let eid = *next_eid;
     *next_eid += 1;
@@ -1068,7 +1090,7 @@ pub(super) fn spawn_item_ctx(
     if let Some(e) = lvl.entities.get_mut(eid) {
         e.random = random;
     }
-    eid
+    Some(eid)
 }
 
 /// [`spawn_item_ctx`] for `Block.popResource` and `ItemEntity.setDefaultPickUpDelay` (pickup delay 10).
@@ -1076,7 +1098,7 @@ pub(super) fn spawn_popped_item_ctx(
     ctx: &mut crate::level_ctx::LevelCtx<'_>,
     center: Vec3,
     stack: ItemStack,
-) -> i32 {
+) -> Option<i32> {
     spawn_item_ctx(ctx, center, stack, 10, None)
 }
 

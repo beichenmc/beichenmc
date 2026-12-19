@@ -907,6 +907,17 @@ def resolve_registry_entry(
                 "brittle_ice": "minecraft:packed_ice",
                 "ice_ball": "minecraft:snowball",
                 "frostbite_spawn_egg": "minecraft:stray_spawn_egg",
+                "copper_helmet": "minecraft:iron_helmet",
+                "copper_chestplate": "minecraft:iron_chestplate",
+                "copper_leggings": "minecraft:iron_leggings",
+                "copper_boots": "minecraft:iron_boots",
+                "copper_sword": "minecraft:iron_sword",
+                "copper_pickaxe": "minecraft:iron_pickaxe",
+                "copper_axe": "minecraft:iron_axe",
+                "copper_shovel": "minecraft:iron_shovel",
+                "copper_hoe": "minecraft:iron_hoe",
+                "copper_horse_armor": "minecraft:iron_horse_armor",
+                "copper_nugget": "minecraft:iron_nugget",
             }
             if short in item_fallbacks and item_fallbacks[short] in dst_map:
                 return dst_map[item_fallbacks[short]]

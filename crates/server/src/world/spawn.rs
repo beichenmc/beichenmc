@@ -27,17 +27,44 @@ pub fn drain_spawn_requests(server: &mut Server) {
         match effect.kind {
             crate::effects::SpawnEntityKind::ItemDrop { pos, stack, scatter } => {
                 if scatter {
-                    crate::gameplay::entities::spawn_item_entity_ctx(
-                        &mut server.level_ctx(lid),
-                        pos,
-                        stack,
+                    let block_drops = beichen_world::gamerules::get_bool(
+                        &server.0.core.gamerules,
+                        beichen_world::gamerules::rules::BLOCK_DROPS,
                     );
+                    if block_drops {
+                        crate::gameplay::entities::spawn_item_entity(server, lid, pos, stack);
+                    } else {
+                        let _ = crate::gameplay::entities::pop_resource_scatter(
+                            &mut server.level_mut(lid).world_ticks.random,
+                        );
+                    }
                 } else {
-                    crate::gameplay::entities::spawn_item_at_location_ctx(
-                        &mut server.level_ctx(lid),
-                        pos,
-                        stack,
-                    );
+                    crate::gameplay::entities::spawn_item_ctor(server, lid, pos, 10, stack);
+                }
+            }
+            crate::effects::SpawnEntityKind::ItemSpawned { center, stack, pickup_delay, thrown } => {
+                let half_y = mc_physics::Kinematics::default_half_extents("minecraft:item").y;
+                let feet = Vec3::new(center.x, center.y - half_y, center.z);
+                match thrown {
+                    Some(vel) => {
+                        crate::gameplay::entities::spawn_item_entity_overwritten(
+                            server,
+                            lid,
+                            feet,
+                            vel,
+                            stack,
+                            pickup_delay,
+                        );
+                    }
+                    None => {
+                        crate::gameplay::entities::spawn_item_ctor(
+                            server,
+                            lid,
+                            feet,
+                            pickup_delay,
+                            stack,
+                        );
+                    }
                 }
             }
             crate::effects::SpawnEntityKind::MobIntent { type_name, feet } => {

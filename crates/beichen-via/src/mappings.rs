@@ -1272,6 +1272,37 @@ fn semantic_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<
             return Some(hit);
         }
     }
+    // Copper gear & nugget (1.21.9+ / 1.21.11+): fall back to iron gear/nugget so
+    // worn mob armor, held tools, and dropped nuggets never render as stone.
+    const COPPER_GEAR_RULES: &[(&str, &str)] = &[
+        ("copper_helmet", "iron_helmet"),
+        ("copper_chestplate", "iron_chestplate"),
+        ("copper_leggings", "iron_leggings"),
+        ("copper_boots", "iron_boots"),
+        ("copper_sword", "iron_sword"),
+        ("copper_pickaxe", "iron_pickaxe"),
+        ("copper_axe", "iron_axe"),
+        ("copper_shovel", "iron_shovel"),
+        ("copper_hoe", "iron_hoe"),
+        ("copper_horse_armor", "iron_horse_armor"),
+        ("copper_nugget", "iron_nugget"),
+    ];
+    for &(from, to) in COPPER_GEAR_RULES {
+        if short == from && let Some(hit) = try_c(to) {
+            return Some(hit);
+        }
+    }
+    // Suffixed equipment/items mirrored from `tools/via-gen/gen_mappings.py`
+    // (spears, harnesses, nautilus armor).
+    for (suffix, fallback) in [
+        ("_spear", "trident"),
+        ("_harness", "saddle"),
+        ("_nautilus_armor", "iron_horse_armor"),
+    ] {
+        if short.ends_with(suffix) && let Some(hit) = try_c(fallback) {
+            return Some(hit);
+        }
+    }
     // Items whose block fallback does not exist as an item (e.g. frosted_ice).
     if short == "brittle_ice" && let Some(hit) = try_c("packed_ice") {
         return Some(hit);
@@ -1676,6 +1707,176 @@ mod fallback_tests {
         assert_eq!(table[4], 1, "frostbite -> stray");
         assert_eq!(table[5], 2, "mannequin -> armor_stand");
         assert_eq!(table[6], 3, "ice_ball -> snowball");
+    }
+
+    #[test]
+    fn runtime_item_repair_maps_copper_and_equipment_fallbacks() {
+        let n_vers = ProtocolVersion::COUNT;
+        let mut names: Vec<Vec<String>> = vec![Vec::new(); n_vers];
+        let mut ids: Vec<FxHashMap<String, i32>> = vec![FxHashMap::default(); n_vers];
+
+        let base_items: &[&str] = &[
+            "minecraft:air",
+            "minecraft:stone",
+            "minecraft:iron_helmet",
+            "minecraft:iron_chestplate",
+            "minecraft:iron_leggings",
+            "minecraft:iron_boots",
+            "minecraft:iron_sword",
+            "minecraft:iron_pickaxe",
+            "minecraft:iron_axe",
+            "minecraft:iron_shovel",
+            "minecraft:iron_hoe",
+            "minecraft:iron_horse_armor",
+            "minecraft:iron_nugget",
+            "minecraft:trident",
+            "minecraft:saddle",
+        ];
+        let harness_items: &[&str] = &["minecraft:blue_harness"];
+        let copper_items: &[&str] = &[
+            "minecraft:copper_helmet",
+            "minecraft:copper_chestplate",
+            "minecraft:copper_leggings",
+            "minecraft:copper_boots",
+            "minecraft:copper_sword",
+            "minecraft:copper_pickaxe",
+            "minecraft:copper_axe",
+            "minecraft:copper_shovel",
+            "minecraft:copper_hoe",
+            "minecraft:copper_nugget",
+        ];
+        let v1_21_11_items: &[&str] = &[
+            "minecraft:copper_horse_armor",
+            "minecraft:copper_spear",
+            "minecraft:iron_spear",
+            "minecraft:golden_spear",
+            "minecraft:iron_nautilus_armor",
+        ];
+
+        for v in 0..n_vers {
+            let mut list: Vec<String> = base_items.iter().map(|s| (*s).to_string()).collect();
+            if v >= ProtocolVersion::V1_21_6.idx() {
+                list.extend(harness_items.iter().map(|s| (*s).to_string()));
+            }
+            if v >= ProtocolVersion::V1_21_9.idx() {
+                list.extend(copper_items.iter().map(|s| (*s).to_string()));
+            }
+            if v >= ProtocolVersion::V1_21_11.idx() {
+                list.extend(v1_21_11_items.iter().map(|s| (*s).to_string()));
+            }
+            ids[v] = list
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), i as i32))
+                .collect();
+            names[v] = list;
+        }
+
+        let max_len = names[ProtocolVersion::V26_4.idx()].len();
+        // Start with identity for items present in both adjacent versions and stone (1) for missing ones.
+        let mut reg_down = vec![vec![vec![1i16; max_len]; n_vers - 1]; RegistryKind::COUNT];
+        let ridx = RegistryKind::Item as usize;
+        for hop in 0..(n_vers - 1) {
+            for (src_id, name) in names[hop + 1].iter().enumerate() {
+                if let Some(&dst_id) = ids[hop].get(name) {
+                    reg_down[ridx][hop][src_id] = dst_id as i16;
+                }
+            }
+        }
+
+        repair_registry_fallbacks(RegistryKind::Item, &mut reg_down, &names, &ids);
+
+        let walk = |src: ProtocolVersion, dst: ProtocolVersion, item: &str| -> String {
+            let mut cur = ids[src.idx()][item] as usize;
+            let mut v = src.idx();
+            while v > dst.idx() {
+                cur = reg_down[ridx][v - 1][cur] as usize;
+                v -= 1;
+            }
+            names[dst.idx()][cur].clone()
+        };
+
+        // 778 -> 771 (1.21.6): copper gear/nugget, spears, horse/nautilus armor map to non-stone gear;
+        // blue_harness stays native because 1.21.6 has harnesses.
+        for (src, expected) in [
+            ("minecraft:copper_helmet", "minecraft:iron_helmet"),
+            ("minecraft:copper_chestplate", "minecraft:iron_chestplate"),
+            ("minecraft:copper_leggings", "minecraft:iron_leggings"),
+            ("minecraft:copper_boots", "minecraft:iron_boots"),
+            ("minecraft:copper_sword", "minecraft:iron_sword"),
+            ("minecraft:copper_pickaxe", "minecraft:iron_pickaxe"),
+            ("minecraft:copper_axe", "minecraft:iron_axe"),
+            ("minecraft:copper_shovel", "minecraft:iron_shovel"),
+            ("minecraft:copper_hoe", "minecraft:iron_hoe"),
+            ("minecraft:copper_horse_armor", "minecraft:iron_horse_armor"),
+            ("minecraft:copper_nugget", "minecraft:iron_nugget"),
+            ("minecraft:copper_spear", "minecraft:trident"),
+            ("minecraft:iron_spear", "minecraft:trident"),
+            ("minecraft:golden_spear", "minecraft:trident"),
+            ("minecraft:iron_nautilus_armor", "minecraft:iron_horse_armor"),
+            ("minecraft:blue_harness", "minecraft:blue_harness"),
+        ] {
+            let got = walk(ProtocolVersion::V26_4, ProtocolVersion::V1_21_6, src);
+            assert_eq!(got, expected, "778 -> 771 for {src}");
+            assert_ne!(got, "minecraft:stone", "778 -> 771 must not map {src} to stone");
+        }
+
+        // 778 -> 770 (1.21.5): blue_harness falls back to saddle.
+        assert_eq!(
+            walk(ProtocolVersion::V26_4, ProtocolVersion::V1_21_5, "minecraft:blue_harness"),
+            "minecraft:saddle"
+        );
+
+        // 778 -> 774 (1.21.11): native items stay untouched.
+        for native in copper_items.iter().chain(v1_21_11_items).chain(harness_items) {
+            assert_eq!(
+                walk(ProtocolVersion::V26_4, ProtocolVersion::V1_21_11, native),
+                *native,
+                "778 -> 774 must keep native {native}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_item_downgrade_maps_copper_and_spears_to_non_stone_gear() {
+        let Ok(maps) = ViaMappings::try_multi_version() else {
+            eprintln!("skipping archive test: optional runtime via/mappings.bin.zlib not present");
+            return;
+        };
+        let check = |src_ver: ProtocolVersion, dst_ver: ProtocolVersion, item: &str, expected: &str| {
+            let src_id = maps
+                .registry_id_by_name(RegistryKind::Item, src_ver, item)
+                .unwrap_or_else(|| panic!("missing {item} in {src_ver:?}"));
+            let mapped = maps
+                .map_registry(RegistryKind::Item, src_ver, dst_ver, src_id)
+                .unwrap_or_else(|| panic!("no mapping for {item} {src_ver:?} -> {dst_ver:?}"));
+            let got = maps
+                .registry_name(RegistryKind::Item, dst_ver, mapped)
+                .unwrap_or("<unknown>");
+            assert_eq!(got, expected, "{src_ver:?} -> {dst_ver:?} for {item}");
+            assert_ne!(got, "minecraft:stone");
+        };
+
+        for (item, expected) in [
+            ("minecraft:copper_helmet", "minecraft:iron_helmet"),
+            ("minecraft:copper_chestplate", "minecraft:iron_chestplate"),
+            ("minecraft:copper_leggings", "minecraft:iron_leggings"),
+            ("minecraft:copper_boots", "minecraft:iron_boots"),
+            ("minecraft:copper_sword", "minecraft:iron_sword"),
+            ("minecraft:copper_pickaxe", "minecraft:iron_pickaxe"),
+            ("minecraft:copper_axe", "minecraft:iron_axe"),
+            ("minecraft:copper_shovel", "minecraft:iron_shovel"),
+            ("minecraft:copper_hoe", "minecraft:iron_hoe"),
+            ("minecraft:copper_horse_armor", "minecraft:iron_horse_armor"),
+            ("minecraft:copper_nugget", "minecraft:iron_nugget"),
+            ("minecraft:iron_spear", "minecraft:trident"),
+            ("minecraft:golden_spear", "minecraft:trident"),
+            ("minecraft:copper_spear", "minecraft:trident"),
+        ] {
+            check(ProtocolVersion::V26_4, ProtocolVersion::V1_21_6, item, expected);
+            // 1.21.11 has native copper gear and spears.
+            check(ProtocolVersion::V26_4, ProtocolVersion::V1_21_11, item, item);
+        }
     }
 
     #[test]

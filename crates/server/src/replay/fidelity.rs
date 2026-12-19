@@ -28,16 +28,63 @@ fn expiration(tick: u32, duration: i32) -> i64 {
     if duration < 0 { -1 } else { i64::from(tick) + i64::from(duration) }
 }
 
+/// Dedup key for `v8.hud`. Excludes raw `exhaustion` (never displayed on HUD
+/// and mutates on every sprint/jump/mine tick, which previously bypassed dedup
+/// and dumped ~173 B JSON at 20 Hz per active player). Quantizes `saturation`
+/// to 0.5-unit steps and `air`/`frozen`/`fire` to 1-second buckets while
+/// keeping full-breath, dry/warm/unlit transitions, and all visible bars exact.
+#[inline]
+fn hud_change_key(h: &Hud) -> impl Hash {
+    (
+        (
+            h.hp.to_bits(),
+            h.absorption.to_bits(),
+            h.food,
+            (h.saturation * 2.0).round() as i32,
+        ),
+        (
+            h.xp.to_bits(),
+            h.level,
+            h.air >= 300,
+            h.air / 20,
+            h.frozen > 0,
+            h.frozen / 20,
+            h.fire > 0,
+            h.fire / 20,
+            h.pose,
+            h.hand,
+            h.hotbar,
+        ),
+    )
+}
+
+#[inline]
+fn entity_sample_due(profile: RecordingProfile, tick: u32) -> bool {
+    match profile {
+        RecordingProfile::Cinematic => true,
+        RecordingProfile::Competitive => tick % 2 == 0,
+        RecordingProfile::Standard | RecordingProfile::Compact => tick % 4 == 0,
+    }
+}
+
+#[inline]
+fn entity_quant_scales(profile: RecordingProfile) -> (f32, f32) {
+    match profile {
+        RecordingProfile::Cinematic => (4096.0, 16.0),
+        RecordingProfile::Competitive => (16.0, 4.0),
+        // 1/8 block & 0.25 deg suppresses gentle water-bobbing marker spam on
+        // idle items and boats while keeping 5 Hz replay motion smooth.
+        RecordingProfile::Standard | RecordingProfile::Compact => (8.0, 4.0),
+    }
+}
+
 fn hud(run: &mut ActiveRunReplay, p: &Player, tick: u32, slot: u16) {
     let h = Hud {
         slot, hp: p.health, absorption: p.absorption, food: p.food, saturation: p.saturation,
         exhaustion: p.exhaustion, xp: p.xp_progress, level: p.xp_level, air: p.air_supply,
         frozen: p.ticks_frozen, fire: p.fire_ticks.max(0), pose: p.pose, hand: p.main_hand, hotbar: p.inventory.selected,
     };
-    if run.fidelity.changed("hud", slot, (
-        (h.hp.to_bits(), h.absorption.to_bits(), h.food, h.saturation.to_bits(), h.exhaustion.to_bits()),
-        (h.xp.to_bits(), h.level, h.air, h.frozen, h.fire, h.pose, h.hand, h.hotbar),
-    )) {
+    if run.fidelity.changed("hud", slot, hud_change_key(&h)) {
         record(&mut run.recorder, tick, "v8.hud", h);
     }
     let effects = || p.effects.values().take(64).map(|e| Effect {
@@ -148,7 +195,7 @@ fn sample_entities(server: &mut Server, key: &str, tick: u32) {
     let Some(run) = state.services.replay.runs.get_mut(key) else { return };
     let rec = &mut run.recorder;
     let compact = run.profile == RecordingProfile::Compact;
-    let cinematic = run.profile == RecordingProfile::Cinematic;
+    let (scale, angle_scale) = entity_quant_scales(run.profile);
     for binding in &run.levels {
         let store = &state.worlds.levels[binding.level_id.0 as usize].entities;
         let dim = binding.dim;
@@ -189,9 +236,8 @@ fn sample_entities(server: &mut Server, key: &str, tick: u32) {
             let x = (e.pos.x - rec.offset_x as f64) as f32;
             let y = e.pos.y as f32;
             let z = (e.pos.z - rec.offset_z as f64) as f32;
-            let scale = if cinematic { 4096.0 } else { 32.0 };
             let pose = [x, y, z].map(|v| (v * scale).round() as i64);
-            let angles = [e.y_rot, e.x_rot].map(|v| (v * 16.0).round() as i32);
+            let angles = [e.y_rot, e.x_rot].map(|v| (v * angle_scale).round() as i32);
             let Some(generation) = run.fidelity.entity_changed(e.eid, *e.uuid.as_bytes(), tick,
                 (dim, kind, pose, angles, riders, &*passengers, &details)) else { continue };
             record(rec, tick, "v8.entity", Entity {
@@ -206,13 +252,14 @@ pub(super) fn sample(server: &mut Server, key: &str) {
     let state = &mut server.0;
     let Some(run) = state.services.replay.runs.get_mut(key) else { return };
     let tick = run.recorder.rel_tick(state.core.tick_count);
+    let sample_ents = entity_sample_due(run.profile, tick);
     if run.profile == RecordingProfile::Cinematic {
         run.fidelity.flush_cues(&mut run.recorder, tick);
     }
     for p in state.players.players.values() {
         let Some(slot) = run.recorder.slot_of(p.identity.uuid.as_bytes()) else { continue };
         let Some(dim) = run.dim_for_level(p.level) else { continue };
-        if !p.dead && p.gamemode != 3 {
+        if sample_ents && !p.dead && p.gamemode != 3 {
             run.fidelity.anchor(dim, p.pos.x.floor() as i32, p.pos.z.floor() as i32);
         }
         let seat = p.vehicle.and_then(|id| state.worlds.levels[p.level.0 as usize].entities.get(id))
@@ -230,7 +277,9 @@ pub(super) fn sample(server: &mut Server, key: &str) {
             .map_or(("", None), |(name, team)| (name, team.color));
         appearance(run, p, tick, slot, team, color);
     }
-    sample_entities(server, key, tick);
+    if sample_ents {
+        sample_entities(server, key, tick);
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +304,39 @@ mod tests {
         let encoded = STANDARD.encode(profile.to_string());
         assert_eq!(textures(&encoded), Some(Textures { skin: Some(hash), cape: None, slim: true }));
         assert_eq!(textures("not base64"), None);
+    }
+
+    #[test]
+    fn hud_change_key_ignores_exhaustion_churn_and_tracks_visible_changes() {
+        let mut h = Hud {
+            slot: 3, hp: 20.0, absorption: 0.0, food: 20, saturation: 20.0,
+            exhaustion: 0.103, xp: 0.0, level: 0, air: 300, frozen: 0, fire: 0,
+            pose: 0, hand: 0, hotbar: 6,
+        };
+        let mut state = beichen_state::replay::FidelityState::default();
+        assert!(state.changed("hud", h.slot, hud_change_key(&h)));
+        h.exhaustion = 0.156;
+        assert!(!state.changed("hud", h.slot, hud_change_key(&h)));
+        h.food = 19;
+        assert!(state.changed("hud", h.slot, hud_change_key(&h)));
+        // Fire ticking down inside the same 1-second bucket doesn't spam.
+        h.fire = 29;
+        assert!(state.changed("hud", h.slot, hud_change_key(&h)));
+        h.fire = 28;
+        assert!(!state.changed("hud", h.slot, hud_change_key(&h)));
+        h.fire = 0;
+        assert!(state.changed("hud", h.slot, hud_change_key(&h)));
+    }
+
+    #[test]
+    fn entity_sampling_stride_and_quantization_match_profile() {
+        assert!(entity_sample_due(RecordingProfile::Cinematic, 1));
+        assert!(entity_sample_due(RecordingProfile::Competitive, 2));
+        assert!(!entity_sample_due(RecordingProfile::Competitive, 1));
+        assert!(entity_sample_due(RecordingProfile::Standard, 4));
+        assert!(!entity_sample_due(RecordingProfile::Standard, 2));
+        assert_eq!(entity_quant_scales(RecordingProfile::Cinematic), (4096.0, 16.0));
+        assert_eq!(entity_quant_scales(RecordingProfile::Competitive), (16.0, 4.0));
+        assert_eq!(entity_quant_scales(RecordingProfile::Standard), (8.0, 4.0));
     }
 }
