@@ -555,8 +555,30 @@ impl MapItemSavedData {
         }
     }
 
+    /// Replaces the map centre, clears stale colour bytes, marks the datum
+    /// dirty for persistence, and forces every current holder to resend the
+    /// full colour patch and decoration list with its column stripe reset.
+    /// Used when an async explorer map moves from its provisional chest centre
+    /// to the located structure centre.
+    pub fn recenter_and_clear(&mut self, x_center: i32, z_center: i32) {
+        self.x_center = x_center;
+        self.z_center = z_center;
+        self.colors.fill(0);
+        self.dirty = true;
+        for h in &mut self.holders {
+            h.step = 0;
+            h.tick = 0;
+            h.dirty_data = true;
+            h.min_dirty_x = 0;
+            h.min_dirty_y = 0;
+            h.max_dirty_x = MAP_SIZE - 1;
+            h.max_dirty_y = MAP_SIZE - 1;
+            h.dirty_decorations = true;
+        }
+    }
+
     /// `MapItemSavedData.setDecorationsDirty`: every viewer resends its icons.
-    fn set_decorations_dirty(&mut self) {
+    pub fn set_decorations_dirty(&mut self) {
         for h in &mut self.holders {
             h.dirty_decorations = true;
         }
@@ -633,6 +655,7 @@ impl MapItemSavedData {
                 return Some((ty, x, y, self.calculate_rotation(game_time, y_rot)));
             }
             let outside = self.decoration_type_for_player_outside_map(x_delta, y_delta)?;
+            // Off-map and off-limits player markers intentionally carry rotation 0 on the wire.
             return Some((outside, x, y, 0));
         }
         if !is_inside_map(x_delta, y_delta) && !self.unlimited_tracking {
@@ -671,14 +694,14 @@ impl MapItemSavedData {
             }
             _ => {
                 let adjusted = if y_rot < 0.0 { y_rot - 8.0 } else { y_rot + 8.0 };
-                (adjusted * 16.0 / 360.0) as i32 as i8
+                ((adjusted * 16.0 / 360.0) as i32 & 15) as i8
             }
         }
     }
 
     /// Marks the map as needing a write (`MapItemSavedData.setDirty`). The store
     /// calls this for a datum it has just created, so the first save writes it.
-    pub(super) fn mark_dirty(&mut self) {
+    pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 }
@@ -880,5 +903,41 @@ mod tests {
         assert!(!m.is_tracked_count_over_limit(1), "replacing a key does not double-count");
         m.remove_decoration("a");
         assert!(!m.is_tracked_count_over_limit(0), "removal decrements");
+    }
+
+    #[test]
+    fn recenter_and_clear_resets_colors_dirty_flags_and_holder_step() {
+        let mut m = MapItemSavedData::create_fresh(0.0, 0.0, 1, true, true, "minecraft:overworld");
+        m.set_color(10, 20, 42);
+        let h = m.holding_player(7, "Alice");
+        h.step = 9;
+        let _ = m.update_for(7, 1);
+        m.clear_dirty();
+        assert!(!m.is_dirty());
+
+        m.recenter_and_clear(1024, -512);
+        assert_eq!((m.x_center, m.z_center), (1024, -512));
+        assert_eq!(m.color(10, 20), 0, "stale terrain colors are cleared");
+        assert!(m.is_dirty(), "recenter marks saved data dirty");
+        assert_eq!(m.holding_player(7, "Alice").step, 0, "holder stripe step resets");
+
+        let pkt = m.update_for(7, 1).expect("holder must receive full patch and decorations");
+        let patch = pkt.color_patch.expect("color patch required");
+        assert_eq!((patch.start_x, patch.start_y, patch.width, patch.height), (0, 0, 128, 128));
+        assert!(pkt.decorations.is_some(), "decorations must be resent");
+    }
+
+    #[test]
+    fn calculate_rotation_wraps_to_four_bits() {
+        let m = MapItemSavedData::create_fresh(0.0, 0.0, 0, true, true, "minecraft:overworld");
+        for yaw in [-720.0, -370.0, -180.0, -10.0, 0.0, 179.0, 180.0, 359.0, 540.0, 1080.0] {
+            let rot = m.calculate_rotation(None, yaw);
+            assert!((0..16).contains(&rot), "yaw {yaw} produced out-of-range rot {rot}");
+        }
+        let mut off = MapItemSavedData::create_fresh(0.0, 0.0, 0, true, true, "minecraft:overworld");
+        off.add_decoration(&decoration::PLAYER, "p", 500.0, 0.0, 180.0, None, None);
+        let d = off.decorations().next().expect("unlimited tracking keeps off-limits player");
+        assert_eq!(d.ty.name, "player_off_limits");
+        assert_eq!(d.rot, 0, "off-limits player keeps wire rotation 0");
     }
 }

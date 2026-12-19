@@ -407,8 +407,7 @@ pub fn drain_completed(server: &mut beichen_state::ServerState) -> usize {
             let (core, worlds, _, _) = server.state_split_mut();
             let dir = &worlds.levels[0].world.dir;
             if let Some(data) = core.maps.data_mut(dir, item.map_id) {
-                data.x_center = payload.x_center;
-                data.z_center = payload.z_center;
+                data.recenter_and_clear(payload.x_center, payload.z_center);
                 for mz in 1..127 {
                     for mx in 1..127 {
                         let c = payload.colors[(mx + mz * 128) as usize];
@@ -426,6 +425,8 @@ pub fn drain_completed(server: &mut beichen_state::ServerState) -> usize {
                     None,
                     Some(game_time),
                 );
+                data.mark_dirty();
+                data.set_decorations_dirty();
             }
         }
         // Patch `MAP_DECORATIONS` onto the matching map stack in the originating
@@ -504,19 +505,29 @@ fn patch_stack_decorations(
         }
     }
     // 2. Check online players' inventories and carried cursor.
-    for p in server.players_mut().players.values_mut() {
+    let mut dirty_players: Vec<i32> = Vec::new();
+    for (&pid, p) in server.players_mut().players.iter_mut() {
+        let mut changed = false;
         for slot in &mut p.inventory.slots {
             if let Some(stack) = slot.0.as_mut()
                 && stack_has_map_id(stack, map_id)
             {
                 add_target_decoration(&mut stack.patch, at, decoration);
+                changed = true;
             }
         }
         if let Some(stack) = p.inventory.carried.0.as_mut()
             && stack_has_map_id(stack, map_id)
         {
             add_target_decoration(&mut stack.patch, at, decoration);
+            changed = true;
         }
+        if changed {
+            dirty_players.push(pid);
+        }
+    }
+    for pid in dirty_players {
+        crate::inventory::broadcast_open_menu(server, pid);
     }
 }
 

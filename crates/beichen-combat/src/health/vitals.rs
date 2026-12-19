@@ -583,12 +583,11 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
     }
     let mut expected_ids = ids.clone();
     for id in ids.iter().copied() {
-        let Some(mut inst) = server
-            .players().players
-            .get(&eid)
-            .and_then(|p| p.effects.get(&id).cloned())
-        else {
-            break;
+        let Some(mut inst) = ({
+            let Some(p) = server.players().players.get(&eid) else { break };
+            p.effects.get(&id).cloned()
+        }) else {
+            continue;
         };
         let ctx = {
             let max_hp = max_health_of(server, eid);
@@ -607,7 +606,7 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
         let (outcome, applied) = inst.tick_server(&ctx);
         // Write back the decremented duration only into the live entry.
         let Some(p) = server.players_mut().players.get_mut(&eid) else { break };
-        let Some(cur) = p.effects.get_mut(&id) else { break };
+        let Some(cur) = p.effects.get_mut(&id) else { continue };
         *cur = inst.clone();
         match outcome {
             TickOutcome::Applied(action) => apply_player_tick_action(server, eid, action),
@@ -674,12 +673,8 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
         if matches!(outcome, TickOutcome::Expire | TickOutcome::AppliedAndExpire(_)) && !still_present {
             expected_ids.retain(|&x| x != id);
         }
-        let unchanged = server
-            .players()
-            .players
-            .get(&eid)
-            .is_some_and(|p| effect_map_unchanged(&p.effects, &expected_ids));
-        if !unchanged {
+        let Some(p) = server.players().players.get(&eid) else { break };
+        if !sync_expected_effect_ids(&p.effects, &mut expected_ids) {
             break;
         }
         let _ = applied;
@@ -693,6 +688,27 @@ pub(super) fn tick_effects(server: &mut ServerState, eid: i32) {
 fn effect_map_unchanged(effects: &mc_rules::effects::EffectMap, expected_ids: &[u16]) -> bool {
     effects.len() == expected_ids.len()
         && effects.keys().copied().eq(expected_ids.iter().copied())
+}
+
+/// Reconcile `expected_ids` after a tick action or listener mutates `effects`.
+/// Returns `false` only when `effects` is empty so the caller can stop early;
+/// otherwise keeps the pass going so later effects (e.g. Poison `18`) still
+/// tick and decrement even if an effect with `id < 18` added or removed another
+/// entry.
+#[inline]
+fn sync_expected_effect_ids(
+    effects: &mc_rules::effects::EffectMap,
+    expected_ids: &mut Vec<u16>,
+) -> bool {
+    if effects.is_empty() {
+        expected_ids.clear();
+        return false;
+    }
+    if !effect_map_unchanged(effects, expected_ids) {
+        expected_ids.clear();
+        expected_ids.extend(effects.keys().copied());
+    }
+    true
 }
 
 /// `ClientboundUpdateMobEffectPacket` body for `inst` on `eid`. `blend` is `onEffectAdded`'s new-instance flag
@@ -1719,18 +1735,47 @@ pub(super) fn tick_fall(server: &mut ServerState, eid: i32, _delta_y: f64, on_gr
         let p = server.players_mut().players.get_mut(&eid).unwrap();
         p.last_fall_distance = 0.0;
     }
-    let Some(pos) = server.players().players.get(&eid).map(|p| p.pos) else { return };
-    let below = block_pos_of(Vec3 {
-        x: pos.x,
-        y: pos.y - 0.001,
-        z: pos.z,
-    });
-    let land_on = server.level(server.player_level(eid)).world.block_state(below);
+    let Some((pos, pose, descending)) = server
+        .players()
+        .players
+        .get(&eid)
+        .map(|p| (p.pos, p.pose, p.input_shift))
+    else {
+        return;
+    };
+    let level = server.player_level(eid);
+    let (below, land_on) = {
+        let cached = CachedWorld4x4::new(&server.level(level).world);
+        let below = supporting_landing_block(&cached, pos, pose, descending);
+        let land_on = mc_physics::BlockGetter::block_state(&cached, below);
+        (below, land_on)
+    };
     spawn_landing_particles(server, eid, below, land_on.0 as i32, fall);
     // `Block.fallOn` runs the block's own override before `causeFallDamage`: farmland's trample comes first (`FarmlandBlock`).
-    let level = server.player_level(eid);
     server.farmland_fall_on_player(level, below, fall, eid);
     hurt_player_from_fall(server, eid, fall, land_on);
+}
+
+/// Resolve the supporting block under a landing player's full footprint via
+/// `mc_physics::find_supporting_block` (matching `kinematics::check_supporting_block`),
+/// so narrow/offset blocks such as pointed dripstone stalagmite tips are found
+/// even when the player's center X/Z sits outside that block's cell.
+fn supporting_landing_block<G: mc_physics::BlockGetter>(
+    world: &G,
+    pos: Vec3,
+    pose: i32,
+    descending: bool,
+) -> BlockPos {
+    let bb = beichen_player::movement::player_box(pose, pos);
+    let search = Aabb::new(bb.min_x, bb.min_y - 0.001, bb.min_z, bb.max_x, bb.min_y, bb.max_z);
+    let ctx = Some(mc_physics::EntityCtx::moving(pos.y, descending));
+    mc_physics::find_supporting_block(search, pos, world, ctx).unwrap_or_else(|| {
+        block_pos_of(Vec3 {
+            x: pos.x,
+            y: pos.y - 0.001,
+            z: pos.z,
+        })
+    })
 }
 
 /// `LivingEntity.checkFallDamage` / `ServerPlayer.checkFallDamage`:
@@ -2133,6 +2178,72 @@ mod tests {
         assert_eq!(turtle_refresh(Some(&potion)), TurtleRefresh::Leave);
         let infinite = MobEffectInstance::with_details(eff, -1, 0, false, false, true);
         assert_eq!(turtle_refresh(Some(&infinite)), TurtleRefresh::Leave);
+    }
+
+    #[test]
+    fn sync_expected_effect_ids_continues_when_earlier_effect_mutates_map() {
+        let mut map = EffectMap::new();
+        let (speed_id, speed) = inst("minecraft:speed", 100, 0);
+        let (poison_id, poison) = inst("minecraft:poison", 100, 0);
+        assert!(speed_id < poison_id, "speed id should precede poison id");
+        map.insert(speed_id, speed);
+        map.insert(poison_id, poison);
+        let mut expected: Vec<u16> = map.keys().copied().collect();
+
+        // Earlier effect's tick action adds a new effect (Resistance).
+        let (res_id, res) = inst("minecraft:resistance", 60, 0);
+        map.insert(res_id, res);
+        assert!(!effect_map_unchanged(&map, &expected));
+        assert!(
+            sync_expected_effect_ids(&map, &mut expected),
+            "non-empty mutation must continue so Poison still ticks"
+        );
+        assert!(effect_map_unchanged(&map, &expected));
+
+        // Clearing the map stops the pass cleanly.
+        map.clear();
+        assert!(!sync_expected_effect_ids(&map, &mut expected));
+        assert!(expected.is_empty());
+    }
+
+    struct SingleBlockGetter {
+        pos: BlockPos,
+        state: mc_data::block::BlockState,
+    }
+
+    impl mc_physics::BlockGetter for SingleBlockGetter {
+        fn block_state(&self, pos: BlockPos) -> mc_data::block::BlockState {
+            if pos == self.pos {
+                self.state
+            } else {
+                mc_data::block::BlockState::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn supporting_landing_block_detects_off_center_dripstone_tip() {
+        let tip = mc_data::block::Block::from_name("minecraft:pointed_dripstone")
+            .expect("pointed_dripstone")
+            .default_state()
+            .with_property("vertical_direction", "up")
+            .expect("vertical_direction")
+            .with_property("thickness", "tip")
+            .expect("thickness")
+            .with_property("waterlogged", "false")
+            .expect("waterlogged");
+        let drip_pos = BlockPos::new(1, 0, 0);
+        let world = SingleBlockGetter {
+            pos: drip_pos,
+            state: tip,
+        };
+        // At (1, 0, 0), the column-offset stalagmite tip occupies world
+        // x[1.42916..1.80416], z[0.29583..0.67083], top y=0.6875.
+        // A player standing at x=2.05 has their center in air cell (2, 0, 0)
+        // while their 0.6-wide footprint [1.75..2.35] overlaps the tip.
+        let pos = Vec3::new(2.05, 0.6875, 0.48);
+        assert_eq!(block_pos_of(Vec3::new(pos.x, pos.y - 0.001, pos.z)), BlockPos::new(2, 0, 0));
+        assert_eq!(supporting_landing_block(&world, pos, 0, false), drip_pos);
     }
 }
 

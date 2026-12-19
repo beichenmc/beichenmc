@@ -460,6 +460,11 @@ pub fn consumables_parse(stack: &ItemStack) -> mc_rules::consumables::Consumable
 /// Wire `DataComponent::SuspiciousStewEffects` entries
 /// `(mob_effect_protocol_id, duration_ticks)` into amplifier-0
 /// [`mc_rules::effects::MobEffectInstance`]s matching `SuspiciousStewEffects`.
+///
+/// Duration is passed through verbatim to match vanilla's `Codec.INT` entry
+/// schema (and `mc_rules::consumables::parse_stew_effects`): `-1` is the
+/// intentional `INFINITE_DURATION` sentinel, while `0` or values `< -1` fail
+/// `has_remaining_duration()` and expire immediately on the first tick.
 pub fn wire_suspicious_stew_effects(
     entries: &[(i32, i32)],
 ) -> Vec<mc_rules::effects::MobEffectInstance> {
@@ -1312,5 +1317,24 @@ mod set_equipment_tests {
         assert_eq!(last.slot, EquipmentSlot::Saddle);
         assert_eq!(last.stack.0.as_ref().map(|s| s.item), Some(saddle));
         assert!(pkt.slots[..7].iter().all(|e| e.stack.0.is_none()));
+    }
+
+    #[test]
+    fn wire_suspicious_stew_effects_preserves_vanilla_duration_semantics() {
+        let poison_id = mc_rules::effects::MobEffect::from_name("minecraft:poison")
+            .expect("poison")
+            .id as i32;
+        let out = wire_suspicious_stew_effects(&[
+            (poison_id, 240),
+            (poison_id, -1), // intentional infinite sentinel
+            (poison_id, 0),  // expires immediately on tick_server
+            (poison_id, -2), // expires immediately on tick_server
+            (-1, 100),       // invalid effect id skipped
+        ]);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].duration, 240);
+        assert!(out[1].is_infinite());
+        assert_eq!(out[2].duration, 0);
+        assert_eq!(out[3].duration, -2);
     }
 }

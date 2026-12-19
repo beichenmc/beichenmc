@@ -538,23 +538,34 @@ fn send(req: &HttpRequest, allow: &[AllowEntry]) -> Attempt {
         .iter()
         .map(|(k, v)| (k.to_lowercase(), v.clone()))
         .collect();
-    // Stream the body with a hard cap instead of buffering the whole
-    // response: a hostile endpoint cannot grow this beyond MAX_BODY + a
-    // one-byte probe.
-    let mut body = Vec::with_capacity(4096);
-    let mut buf = [0u8; 8192];
-    loop {
-        use std::io::Read as _;
-        match resp.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                body.extend_from_slice(&buf[..n]);
-                if body.len() > MAX_BODY {
-                    body.truncate(MAX_BODY);
-                    break;
+    // Skip body reading for responses that must not carry a body (RFC 9110
+    // §6.3 / §6.4 / §15.3.5 / §15.4.5, matching `minreq::Response::create`):
+    // `send_lazy()` otherwise loops in `EndOnClose` until socket timeout on
+    // keep-alive `204 No Content` replies (e.g. Discord webhooks).
+    let no_body = status == 204
+        || status == 304
+        || (100..200).contains(&status)
+        || req.method.eq_ignore_ascii_case("HEAD");
+    let mut body = Vec::new();
+    if !no_body {
+        // Stream the body with a hard cap instead of buffering the whole
+        // response: a hostile endpoint cannot grow this beyond MAX_BODY + a
+        // one-byte probe.
+        body.reserve(4096);
+        let mut buf = [0u8; 8192];
+        loop {
+            use std::io::Read as _;
+            match resp.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    body.extend_from_slice(&buf[..n]);
+                    if body.len() > MAX_BODY {
+                        body.truncate(MAX_BODY);
+                        break;
+                    }
                 }
+                Err(e) => return Attempt::Error(e.to_string()),
             }
-            Err(e) => return Attempt::Error(e.to_string()),
         }
     }
     Attempt::Reply {
@@ -985,6 +996,64 @@ mod tests {
         match send(&req("http://10.1.2.3/x"), &[]) {
             Attempt::Error(e) => assert!(e.contains("egress"), "{e}"),
             Attempt::Reply { status, .. } => panic!("reply {status} to a refused URL"),
+        }
+    }
+
+    #[test]
+    fn send_returns_immediately_on_keep_alive_204_no_content() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let n = stream.read(&mut chunk).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n")
+                .expect("write 204");
+            stream.flush().expect("flush 204");
+            // Keep the socket open until the client returns (or 3 s passes) to
+            // catch any accidental `EndOnClose` body read loop.
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
+        });
+
+        let allow = vec![AllowEntry::Net {
+            addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            prefix: 32,
+        }];
+        let mut r = req(&format!("http://{addr}/webhook"));
+        r.timeout_secs = 3;
+        let start = Instant::now();
+        let reply = send(&r, &allow);
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        server.join().expect("server thread");
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "204 keep-alive took {elapsed:?}, expected < 1s"
+        );
+        match reply {
+            Attempt::Reply { status, body, .. } => {
+                assert_eq!(status, 204);
+                assert_eq!(body, "");
+            }
+            Attempt::Error(e) => panic!("expected 204 reply, got error: {e}"),
         }
     }
 }

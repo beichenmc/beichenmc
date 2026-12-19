@@ -3430,6 +3430,7 @@ impl<C: PluginCtx> PluginHost<C> {
             file = %file.display(),
             tick_batch = tick_batch.is_some(),
             block_physics = block_physics.is_some(),
+            enchant = enchant.is_some(),
             hot_restart = hot_restart.is_some(),
             "wasm plugin loaded"
         );

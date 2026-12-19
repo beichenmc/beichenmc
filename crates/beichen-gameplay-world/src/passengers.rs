@@ -166,14 +166,17 @@ pub fn mount(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i
             1.0,
         );
     }
-    if passenger_is_player {
-        seat_player_on_mount(server, passenger, vehicle);
-    }
+    // Send `SetPassengers` BEFORE `seat_player_on_mount` so the client attaches
+    // to the vehicle first and then applies the clamped rotation / seat
+    // teleport, matching `dismount_from`.
     broadcast_set_passengers(
         server,
         vehicle,
         if passenger_is_player { Some(passenger) } else { None },
     );
+    if passenger_is_player {
+        seat_player_on_mount(server, passenger, vehicle);
+    }
     server.players_mut().tracker.mark_riders_dirty(vehicle);
     // `this.level().gameEvent(this, GameEvent.ENTITY_MOUNT, this.vehicle
     // .position)` (`Entity`) — the rider is the source and the
@@ -419,14 +422,17 @@ pub fn remount_forced(server: &mut beichen_state::ServerState, passenger: i32, v
             v.passengers.push(passenger);
         }
     }
-    if passenger_is_player {
-        seat_player_on_mount(server, passenger, vehicle);
-    }
+    // Send `SetPassengers` BEFORE `seat_player_on_mount` so the client attaches
+    // to the vehicle first and then applies the clamped rotation / seat
+    // teleport, matching `dismount_from`.
     broadcast_set_passengers(
         server,
         vehicle,
         if passenger_is_player { Some(passenger) } else { None },
     );
+    if passenger_is_player {
+        seat_player_on_mount(server, passenger, vehicle);
+    }
     server.players_mut().tracker.mark_riders_dirty(vehicle);
     true
 }

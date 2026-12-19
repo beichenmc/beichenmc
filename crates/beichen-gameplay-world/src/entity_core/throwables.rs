@@ -1964,6 +1964,25 @@ pub fn wind_charged_burst(
     cause: i32,
     radius: f32,
 ) {
+    // `explode_at_owned_fx` only arms post-impulse fall-damage grace when the
+    // blast `source` entity is a `WindCharge` / `BreezeWindCharge`. Because a
+    // Wind Charged death burst passes the dying mob as `source`, snapshot the
+    // impulse state of players in blast range so affected players get the same
+    // grace and lower-Y impact tracking as a direct wind charge hit.
+    let mut candidates: Vec<(i32, i32, Option<Vec3>, Option<Vec3>)> = Vec::new();
+    for (&pid, p) in server.players_mut().players.iter_mut() {
+        if p.level != level || pid == cause {
+            continue;
+        }
+        let dx = p.pos.x - pos.x;
+        let dy = p.pos.y - pos.y;
+        let dz = p.pos.z - pos.z;
+        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+        if explosion::blast_dist(distance, radius) <= 1.0 {
+            let prev_explosion_impact = p.current_explosion_impact_pos.take();
+            candidates.push((pid, p.impulse_grace, p.impulse_impact, prev_explosion_impact));
+        }
+    }
     explode_at_owned_fx(
         server,
         level,
@@ -1977,6 +1996,27 @@ pub fn wind_charged_burst(
         explosion::WIND_CHARGE_CALCULATOR,
         WIND_CHARGE_FX,
     );
+    for (pid, prev_grace, prev_impact, prev_explosion_impact) in candidates {
+        let hit_pos = server
+            .players()
+            .players
+            .get(&pid)
+            .and_then(|p| p.current_explosion_impact_pos);
+        if let Some(hit_pos) = hit_pos {
+            if let Some(p) = server.players_mut().players.get_mut(&pid) {
+                p.impulse_grace = prev_grace;
+                p.impulse_impact = prev_impact;
+            }
+            beichen_combat::health::set_ignore_fall_damage_from_current_impulse(
+                server,
+                pid,
+                true,
+                hit_pos,
+            );
+        } else if let Some(p) = server.players_mut().players.get_mut(&pid) {
+            p.current_explosion_impact_pos = prev_explosion_impact;
+        }
+    }
 }
 
 /// The `EntityQuery` view of a live player or store entity — the predicate

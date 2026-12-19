@@ -1166,7 +1166,10 @@ pub fn adopt_hot_players(
             auto_spin_attack_ticks: 0,
             auto_spin_attack_dmg: 0.0,
             auto_spin_attack_stack: None,
-            impulse_impact: None,
+            impulse_impact: beichen_player::entity::nbt::read_vec3(
+                pd.root.get("current_explosion_impact_pos"),
+            )
+            .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()),
             impulse_grace: 0,
             auto_spin_prev_pos: pos,
             fall_fly_ticks: 0,

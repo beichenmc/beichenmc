@@ -1287,7 +1287,7 @@ fn use_item_on_inner(
                     // `playSound` (`DoorBlock`, `TrapDoorBlock`,
                     // `FenceGateBlock`) — the player path plays it too, not
                     // only the redstone-driven one.
-                    play_toggle_sound(server, level, hit.pos, st, !was_open);
+                    play_toggle_sound(server, level, hit.pos, st, !was_open, Some(player_id));
                     // `ComparatorBlock.useWithoutItem` (`ComparatorBlock`):
                     // `COMPARATOR_CLICK` at volume 0.3, pitch 0.55 once cycled to subtract
                     // (else 0.5), `SoundSource.BLOCKS`, except the player.
@@ -2043,7 +2043,14 @@ pub fn candle_extinguish(
 /// (`DoorBlock`, `TrapDoorBlock`,
 /// `FenceGateBlock`): the block-set family's open/close sound at
 /// `SoundSource.BLOCKS`, volume 1, pitch `random.nextFloat() * 0.1 + 0.9`.
-fn play_toggle_sound(server: &mut beichen_state::ServerState, level: beichen_state::level::LevelId, pos: BlockPos, state: mc_data::block::BlockState, open: bool) {
+fn play_toggle_sound(
+    server: &mut beichen_state::ServerState,
+    level: beichen_state::level::LevelId,
+    pos: BlockPos,
+    state: mc_data::block::BlockState,
+    open: bool,
+    except: Option<i32>,
+) {
     use beichen_world::blocks::redstone;
     let name = state.block().name();
     let sound = if name.ends_with("_door") {
@@ -2058,7 +2065,25 @@ fn play_toggle_sound(server: &mut beichen_state::ServerState, level: beichen_sta
     let mut random = server.take_level_random(level);
     let pitch = random.next_float() * 0.1 + 0.9;
     server.put_level_random(level, random);
-    server.level_ctx(level).broadcast_sound_at(pos, sound, 1.0, pitch);
+    if let Some(player_id) = except {
+        let center = mc_data::math::Vec3::new(
+            pos.x as f64 + 0.5,
+            pos.y as f64 + 0.5,
+            pos.z as f64 + 0.5,
+        );
+        crate::entities::broadcast_sound_except(
+            server,
+            level,
+            player_id,
+            sound,
+            center,
+            SoundSource::Blocks,
+            1.0,
+            pitch,
+        );
+    } else {
+        server.level_ctx(level).broadcast_sound_at(pos, sound, 1.0, pitch);
+    }
 }
 
 /// The `TRIGGER_BLOCK` half of a block explosion (`BlockState.onExplosionHit`,
@@ -2090,7 +2115,7 @@ pub fn explosion_trigger(server: &mut beichen_state::ServerState, level: beichen
         // redstone-only, and only the lower half carries the toggle.
         if !powered && state.property("half") != Some("upper") && !name.contains("iron") && !name.contains("copper") {
             beichen_world::blocks::attach::door_toggle(&mut server.level_ctx(level), pos, state);
-            play_toggle_sound(server, level, pos, state, state.property("open") != Some("true"));
+            play_toggle_sound(server, level, pos, state, state.property("open") != Some("true"), None);
         }
         return;
     }
@@ -2099,7 +2124,7 @@ pub fn explosion_trigger(server: &mut beichen_state::ServerState, level: beichen
             let open = state.property("open") != Some("true");
             if let Some(next) = state.with_property("open", if open { "true" } else { "false" }) {
                 beichen_world::blocks::place(&mut server.level_ctx(level), pos, next);
-                play_toggle_sound(server, level, pos, state, open);
+                play_toggle_sound(server, level, pos, state, open, None);
             }
         }
         return;
@@ -2109,7 +2134,7 @@ pub fn explosion_trigger(server: &mut beichen_state::ServerState, level: beichen
             let open = state.property("open") != Some("true");
             if let Some(next) = state.with_property("open", if open { "true" } else { "false" }) {
                 beichen_world::blocks::place(&mut server.level_ctx(level), pos, next);
-                play_toggle_sound(server, level, pos, state, open);
+                play_toggle_sound(server, level, pos, state, open, None);
             }
         }
         return;

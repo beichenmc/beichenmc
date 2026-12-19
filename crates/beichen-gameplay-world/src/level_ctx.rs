@@ -858,10 +858,10 @@ impl LevelCtx<'_> {
         }
         // `Level.destroyBlock` (`Level`) runs `Block.spawnDestroyParticles`, whose default is
         // `levelEvent(2001, pos, getId(state))` (`Block`) and whose `StrawBedBlock` override is
-        // `levelEvent(2014, …)` (`StrawBedBlock`). The breaker path (`playerWillDestroy`, `Block`)
-        // always sends 2001. Break particles + sound — fire blocks included
-        // (the place oracle shows `L 2001` for fire destroyed here).
-        if announce {
+        // `levelEvent(2014, …)` (`StrawBedBlock`). `#minecraft:fire` blocks suppress 2001 break
+        // particles/sound (matching `end_structures.rs`; `blocks.rs` emits `1009` on player
+        // extinguish).
+        if announce && !state.is_in_tag("minecraft:fire") {
             match particles_except {
                 Some(player) => {
                     self.effects.push_player_level_event(

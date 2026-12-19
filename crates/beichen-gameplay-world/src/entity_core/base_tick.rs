@@ -867,6 +867,8 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
     // `InsideBlockEffectApplier` order (the effects run after the walk).
     let mut portal_cells: Vec<(beichen_player::PortalKind, BlockPos)> = Vec::new();
     let mut ravaged: Option<Vec<BlockPos>> = None;
+    let mut lily_pads: Option<Vec<BlockPos>> = None;
+    let is_boat = kind.is_boat();
     let mut powder: Vec<BlockPos> = Vec::new();
     let mut berries: Vec<BlockPos> = Vec::new();
     let mut webs: Vec<BlockPos> = Vec::new();
@@ -1035,6 +1037,13 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
                                 .push(BlockPos::new(x, y, z));
                         }
                     }
+                    "minecraft:lily_pad" => {
+                        if is_boat {
+                            lily_pads
+                                .get_or_insert_with(Vec::new)
+                                .push(BlockPos::new(x, y, z));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1059,6 +1068,13 @@ pub fn entity_base_tick(server: &mut beichen_state::ServerState, eid: i32, resul
                 true,
                 Some(eid),
             );
+        }
+    }
+    // `WaterLilyBlock.entityInside`: boats destroy overlapped lily pads with drops.
+    if let Some(cells) = lily_pads {
+        let mut ctx = server.level_ctx(level);
+        for p in cells {
+            beichen_world::LevelAccess::destroy_block(&mut ctx, p, true, Some(eid));
         }
     }
     // `TripWireBlock.entityInside` → `checkPressed(level, pos, List.of(entity))` (`TripWireBlock`) only

@@ -223,11 +223,22 @@ fn apply_impulse(
     add_delta(server, target, scaled);
     // `LivingEntity.applyPostImpulseGraceTime(10)` (`ApplyEntityImpulse`,
     // `LivingEntity`): the impulse's victim is exempt from the moved-wrongly
-    // set-back for 10 ticks, and no fall damage accrues from the launch (the fall-distance
-    // reset is handled by the movement step).
+    // set-back for 10 ticks, and its launch position becomes the impulse impact
+    // point (keeping a lower prior Y while airborne or under active grace,
+    // matching `vitals::set_ignore_fall_damage_from_current_impulse`).
     if let Some(p) = server.players_mut().players.get_mut(&target) {
+        let impact = next_impulse_impact(p.impulse_impact, p.on_ground, p.impulse_grace, p.pos);
+        p.impulse_impact = Some(impact);
         p.impulse_grace = p.impulse_grace.max(10);
         p.fall_distance = 0.0;
+    }
+}
+
+#[inline]
+fn next_impulse_impact(prev: Option<Vec3>, on_ground: bool, impulse_grace: i32, pos: Vec3) -> Vec3 {
+    match prev {
+        Some(p) if p.y <= pos.y && (!on_ground || impulse_grace > 0) => p,
+        _ => pos,
     }
 }
 
@@ -894,5 +905,18 @@ mod tests {
         assert_eq!(feet.x, 10.0);
         assert_eq!(feet.z, -4.0);
         assert!(feet.y < z.pos.y - 0.9, "zombie feet {} should be ~0.975 below center {}", feet.y, z.pos.y);
+    }
+
+    #[test]
+    fn next_impulse_impact_keeps_lower_y_while_airborne_or_graced() {
+        let low = Vec3::new(0.0, 64.0, 0.0);
+        let high = Vec3::new(0.0, 72.0, 0.0);
+        let lower = Vec3::new(0.0, 60.0, 0.0);
+
+        assert_eq!(next_impulse_impact(None, true, 0, high), high);
+        assert_eq!(next_impulse_impact(Some(low), false, 0, high), low);
+        assert_eq!(next_impulse_impact(Some(low), true, 10, high), low);
+        assert_eq!(next_impulse_impact(Some(low), true, 0, high), high);
+        assert_eq!(next_impulse_impact(Some(low), false, 10, lower), lower);
     }
 }

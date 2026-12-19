@@ -592,9 +592,17 @@ pub fn door_neighbor_changed(server: &mut impl LevelAccess, pos: BlockPos, state
         return;
     }
     if signal != (prop(state, "open") == Some("true")) {
-        let pitch = server.world_ticks_mut().random.next_float() * 0.1 + 0.9;
-        server.broadcast_sound_at(pos, SoundFamily::of(state.block().name()).door(signal), 1.0, pitch);
-        server.game_event_at(open_close_event(signal), pos, GameEventCtx::of_source(None));
+        let other_state = server.get_block(other);
+        let other_same_door = other_state.block() == state.block()
+            && prop(other_state, "half") != prop(state, "half");
+        let other_already_updated = other_same_door
+            && prop(other_state, "powered") == Some(bool_str(signal))
+            && prop(other_state, "open") == Some(bool_str(signal));
+        if !other_already_updated {
+            let pitch = server.world_ticks_mut().random.next_float() * 0.1 + 0.9;
+            server.broadcast_sound_at(pos, SoundFamily::of(state.block().name()).door(signal), 1.0, pitch);
+            server.game_event_at(open_close_event(signal), pos, GameEventCtx::of_source(None));
+        }
     }
     let next = set(set(state, "powered", bool_str(signal)), "open", bool_str(signal));
     server.set_block(pos, next, 2);
