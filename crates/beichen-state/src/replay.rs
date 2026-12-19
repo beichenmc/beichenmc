@@ -22,6 +22,34 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::level::LevelId;
 
+pub mod actions;
+pub mod fidelity;
+pub use fidelity::FidelityState;
+pub mod terrain;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecordingProfile {
+    Compact,
+    Standard,
+    Competitive,
+    Cinematic,
+}
+
+impl RecordingProfile {
+    fn configured(cfg: &ReplayServerConfig) -> Option<Self> {
+        if !std::env::var("BEICHEN_REPLAY_FORMAT").map_or(cfg.format == 8, |v| v == "8") {
+            return None;
+        }
+        let profile = std::env::var("BEICHEN_REPLAY_PROFILE").ok();
+        Some(match profile.as_deref().or(cfg.profile.as_deref()) {
+            Some("compact") => Self::Compact,
+            Some("competitive") => Self::Competitive,
+            Some("cinematic") => Self::Cinematic,
+            _ => Self::Standard,
+        })
+    }
+}
+
 /// Cap mobs sampled per PvE run per 10 Hz tick.
 pub const MAX_MOBS_PER_TICK_PVE: usize = 96;
 /// Cap mobs sampled per arena match per 10 Hz tick.
@@ -72,6 +100,7 @@ pub struct CapturedLiveChunk {
 /// Incremental live-world visited-chunk store for multi-dimension UHC matches.
 #[derive(Default)]
 pub struct LiveWorldCapture {
+    pub terrain: terrain::TerrainCapture,
     pub chunks: FxHashMap<(u8, i32, i32), CapturedLiveChunk>,
     pub last_player_chunk: FxHashMap<[u8; 16], (u8, i32, i32)>,
     pub overflowed: bool,
@@ -96,10 +125,10 @@ impl LiveWorldCapture {
         rel_tick: u32,
     ) -> Vec<(i32, i32)> {
         let mut newly_captured = Vec::new();
-        if self.chunks.len() >= MAX_LIVE_CHUNKS {
+        if self.chunks.len() >= self.terrain.chunk_limit(dim) {
+            self.overflowed = true;
             return newly_captured;
         }
-        let min_y = world.range.min_y;
         let x0 = (center_cx - radius).max(min_cx);
         let x1 = (center_cx + radius).min(max_cx);
         let z0 = (center_cz - radius).max(min_cz);
@@ -110,7 +139,7 @@ impl LiveWorldCapture {
                 if self.chunks.contains_key(&key) {
                     continue;
                 }
-                if self.chunks.len() >= MAX_LIVE_CHUNKS {
+                if self.chunks.len() >= self.terrain.chunk_limit(dim) {
                     if !self.overflowed {
                         self.overflowed = true;
                         tracing::warn!(
@@ -123,13 +152,14 @@ impl LiveWorldCapture {
                 let Some(lc) = world.chunks.get(&ChunkPos::new(cx, cz)) else {
                     continue;
                 };
+                self.terrain.entities(key, &lc.chunk.block_entities);
                 self.chunks.insert(
                     key,
                     CapturedLiveChunk {
                         dim,
                         cx,
                         cz,
-                        min_y,
+                        min_y: world.range.min_y,
                         captured_at_tick: rel_tick,
                         sections: lc.chunk.sections.clone(),
                     },
@@ -150,12 +180,13 @@ impl LiveWorldCapture {
         rel_tick: u32,
     ) -> bool {
         let key = (dim, cx, cz);
-        if self.chunks.contains_key(&key) || self.chunks.len() >= MAX_LIVE_CHUNKS {
+        if self.chunks.contains_key(&key) || self.chunks.len() >= self.terrain.chunk_limit(dim) {
             return false;
         }
         let Some(lc) = world.chunks.get(&ChunkPos::new(cx, cz)) else {
             return false;
         };
+        self.terrain.entities(key, &lc.chunk.block_entities);
         self.chunks.insert(
             key,
             CapturedLiveChunk {
@@ -202,6 +233,10 @@ pub struct ReplayLevelBinding {
 
 /// One active 3D replay.
 pub struct ActiveRunReplay {
+    pub v8: bool,
+    pub profile: RecordingProfile,
+    pub fidelity: FidelityState,
+    pub live: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub levels: Vec<ReplayLevelBinding>,
     pub arena_source: ArenaBuildSource,
     pub participants: FxHashSet<[u8; 16]>,
@@ -224,6 +259,8 @@ impl ActiveRunReplay {
 }
 
 pub struct WriteRunJob {
+    pub v8: bool,
+    pub journal: Option<beichen_replay::recorder::JournalSeal>,
     pub out_dir: PathBuf,
     pub upload_url: Option<String>,
     pub upload_secret: Option<String>,
@@ -249,6 +286,8 @@ pub enum WriterJob {
 /// Server-owned multi-slot 3D replay state.
 pub struct ServerReplayState {
     pub enabled: bool,
+    pub profile: Option<RecordingProfile>,
+    pub live_destination: Option<(String, String)>,
     pub out_dir: PathBuf,
     pub upload_url: Option<String>,
     pub upload_secret: Option<String>,
@@ -274,8 +313,19 @@ impl ServerReplayState {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| cfg.upload_secret.clone().filter(|s| !s.trim().is_empty()));
+        let live_url = std::env::var("BEICHEN_REPLAY_LIVE_URL").ok().or_else(|| cfg.live_url.clone());
+        let live_destination = live_url.and_then(|url| {
+            let secret = std::env::var("BEICHEN_REPLAY_LIVE_SECRET").ok().or_else(|| {
+                let path = cfg.live_secret_file.as_deref()?;
+                std::fs::read_to_string(path).map(|s| s.trim().to_owned())
+                    .inspect_err(|e| tracing::warn!(%e, "live replay secret unavailable; publishing disabled")).ok()
+            })?;
+            Some((url, secret))
+        });
         Self {
             enabled: cfg.enabled,
+            profile: RecordingProfile::configured(cfg),
+            live_destination,
             out_dir: dir,
             upload_url,
             upload_secret,
@@ -635,7 +685,7 @@ pub fn diff_pre_match_capture_against_seed(
     let mut by_dim: [Vec<&CapturedLiveChunk>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     for ch in capture.chunks.values() {
         let d = dimension::clamp(ch.dim) as usize;
-        if seeds[d] != 0 {
+        if seeds.get(d).is_some_and(|&seed| seed != 0) {
             by_dim[d].push(ch);
         }
     }
@@ -792,6 +842,9 @@ pub fn write_and_upload_run(
     uploaded_arenas: &mut FxHashSet<(String, [u8; 32])>,
     last_written: &Arc<Mutex<Option<PathBuf>>>,
 ) -> anyhow::Result<()> {
+    if let Some(journal) = &mut job.journal {
+        journal.seal(&job.replay);
+    }
     // Ensure multi-level deltas are tick-ordered off-thread, then coalesce
     // same-tick A->B->C block cascades and drop A->B->A transient no-ops
     // before arena rewind, tick-0 merging, and gzip compression.
@@ -819,12 +872,11 @@ pub fn write_and_upload_run(
             Some((sha, gz, count))
         }
         ArenaBuildSource::LiveWorld { mc_data_version, capture } => {
-            let arena = build_live_arena_with_poses(
-                mc_data_version,
-                &capture,
-                &job.replay.deltas,
-                &job.replay.poses,
-            );
+            let arena = if job.v8 {
+                terrain::build_verified(mc_data_version, &capture, &mut job.replay)
+            } else {
+                build_live_arena_with_poses(mc_data_version, &capture, &job.replay.deltas, &job.replay.poses)
+            };
             let count = arena.chunks.len();
             let sha = arena.sha256();
             let gz = arena.encode_gzip()?;
@@ -871,9 +923,19 @@ pub fn write_and_upload_run(
     }
 
     let safe_id = sanitize_run_id(&job.replay.header.round_id);
-    let replay_gz = job.replay.encode_gzip()?;
+    let replay_gz = if job.v8 { job.replay.encode_v8()? } else { job.replay.encode_gzip()? };
     let replay_path = runs_dir.join(format!("{safe_id}.bcreplay"));
-    std::fs::write(&replay_path, &replay_gz)?;
+    let pending = replay_path.with_extension("bcreplay.partial");
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&pending)?;
+        file.write_all(&replay_gz)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(pending, &replay_path)?;
+    if let Some(journal) = job.journal {
+        journal.committed();
+    }
 
     tracing::info!(
         mode = %mode,

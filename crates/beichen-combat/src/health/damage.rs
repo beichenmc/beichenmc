@@ -159,6 +159,18 @@ pub fn hurt_player_full(
     extra_knockback: Option<Vec3>,
     attacker: Option<i32>,
 ) -> Option<HurtResult> {
+    hurt_player_with_swing(server, eid, source, amount, extra_knockback, attacker, None)
+}
+
+pub(crate) fn hurt_player_with_swing(
+    server: &mut ServerState,
+    eid: i32,
+    source: DamageSource<'_>,
+    amount: f32,
+    extra_knockback: Option<Vec3>,
+    attacker: Option<i32>,
+    swing: Option<(bool, f32)>,
+) -> Option<HurtResult> {
     // Creative/spectator invulnerability (`isInvulnerableTo` subset —
     // `GameMode.isCreative` ignores everything but void/kill).
     let (gamemode, dead, client_loaded) = {
@@ -498,6 +510,12 @@ pub fn hurt_player_full(
     // full durability (playtest row 32).
     // `applyItemBlocking` returns 0 before touching the item when `damage <= 0`
     // (`LivingEntity`); otherwise `getItemBlockingWith` gates it.
+    let mut disabled = false;
+    let before_push = if server.services.replay.runs.is_empty() {
+        None
+    } else {
+        server.players().players.get(&eid).map(|p| p.delta)
+    };
     if let Some(ba) = input.blocks_attacks.as_ref().filter(|_| {
         input.damage > 0.0
             && mc_rules::damage::is_blocking(
@@ -523,7 +541,7 @@ pub fn hurt_player_full(
             hurt_used_item(server, eid, n);
         }
         if result.shield_disarmed_check {
-            blocked_by_item(server, eid, attacker, ba, result.fully_blocked);
+            blocked_by_item(server, eid, attacker, ba, result.fully_blocked, &mut disabled);
         }
     }
 
@@ -570,12 +588,18 @@ pub fn hurt_player_full(
         }
     }
 
+    if let Some(before) = before_push {
+        let velocity = server.players().players.get(&eid).map(|p| p.delta)
+            .filter(|v| v.x != before.x || v.y != before.y || v.z != before.z)
+            .map(|v| [v.x, v.y, v.z]);
+        beichen_state::replay::FidelityState::combat(
+            server, eid, attacker, &source, amount, &result, swing, disabled, velocity,
+        );
+    }
+
     // Record PvP / combat hits & shield blocks for active 3D replays (zero-cost when idle).
     if result.took_full_damage && (result.dealt > 0.0 || result.blocked > 0.0 || result.fully_blocked) {
-        let is_crit = ty == "minecraft:player_attack"
-            && attacker
-                .and_then(|a| server.players().players.get(&a))
-                .is_some_and(|p| !p.on_ground && p.fall_distance > 0.0);
+        let is_crit = swing.is_some_and(|s| s.0);
         server.replay_record_damage(
             eid,
             attacker,
@@ -968,6 +992,7 @@ pub(super) fn blocked_by_item(
     attacker: Option<i32>,
     blocking_ba: &damage::BlocksAttacks,
     fully_blocked: bool,
+    disabled: &mut bool,
 ) {
     // `blockedByItem` is virtual on the ATTACKER. The base
     // (`LivingEntity`) knocks the defender back 0.5 unless the
@@ -1100,6 +1125,7 @@ pub(super) fn blocked_by_item(
             .map(|p| beichen_state::entity_util::cooldown_group_for_stack(p, &stack))
             .unwrap_or_else(|| stack.item.name().to_string());
         server.add_item_cooldown(victim_eid, group, ticks);
+        *disabled = true;
     }
     stop_using_item(server, victim_eid);
     server.bedrock_on_shield_disabled(victim_eid, ticks);
@@ -1165,8 +1191,13 @@ pub fn heal_player(server: &mut ServerState, eid: i32, amount: f32) {
         p
     };
     let max = p.attributes.value("max_health") as f32;
+    let before = p.health;
     p.health = clamp_health(p.health + amount, max);
     p.meta_dirty = true;
+    let gained = p.health - before;
+    if gained > 0.0 {
+        beichen_state::replay::FidelityState::heal(server, eid, gained);
+    }
     // `LivingEntity.heal` → `setHealth` (`LivingEntity`) sends
     // nothing: the gated `set_health` at the end of `tick_player` carries the
     // new value. An eager send here shipped a packet for a heal that changed
@@ -1177,6 +1208,7 @@ pub fn heal_player(server: &mut ServerState, eid: i32, amount: f32) {
 /// `Player.causeExtraKnockback`'s direct `connection.send` (Player) and the `MaceItem` pushes
 /// (MaceItem, 128): the motion goes to the player alone, never to its viewers.
 pub fn send_motion(server: &mut ServerState, eid: i32) {
+    beichen_state::replay::FidelityState::motion(server, eid);
     let delta = server.players().players.get(&eid).map(|p| p.delta).unwrap_or_default();
     server.ac_on_player_velocity(eid, delta);
     let mut body = Vec::with_capacity(16);

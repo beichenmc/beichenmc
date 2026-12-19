@@ -1,7 +1,7 @@
 //! `beichen-replay-wasm` — browser WebAssembly engine for BeichenMC 3D Replays.
 //!
 //! Supports PvE runs, Meetups rounds, and multi-dimension live-world UHC matches
-//! (Overworld / Nether / End) with camera-prioritized meshing for 2000×2000+ worlds.
+//! (Overworld / Nether / End / Lobby) with camera-prioritized meshing for 2000×2000+ worlds.
 //!
 //! Plain C-ABI exports (no `wasm-bindgen` CLI required):
 //! - `alloc(len) / dealloc(ptr, len)`
@@ -19,7 +19,13 @@
 //! - `sample_mobs(tick_f32: f32) -> u32` (active-dimension mobs)
 //! - `sample_border(tick_f32: f32)` (active-dimension `[cx, cz, size]`)
 
+const SWING_TICKS: u32 = 6;
+const WORLD_COUNT: usize = dimension::LOBBY as usize + 1;
+
 pub mod atlas;
+mod effects;
+mod history;
+mod live;
 pub mod mesher;
 pub mod palette;
 
@@ -31,7 +37,7 @@ use beichen_replay::{
 };
 use serde::Serialize;
 
-use crate::atlas::{ATLAS_H, ATLAS_W, build_atlas_rgba};
+use crate::atlas::{ATLAS_COLS, ATLAS_H, ATLAS_ROWS, ATLAS_W, build_atlas_rgba, paint_dynamic_fallbacks};
 use crate::mesher::WorldStore;
 
 #[derive(Serialize)]
@@ -102,6 +108,9 @@ struct MetaJson {
     deaths: Vec<MetaDeath>,
     hits: Vec<MetaHit>,
     markers: Vec<MetaMarker>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    analysis: Vec<MetaMarker>,
+    first_shrink_tick: Option<u32>,
     pve_meta: serde_json::Value,
     items: std::collections::BTreeMap<u16, String>,
     item_meta: Vec<MetaItemMeta>,
@@ -132,18 +141,55 @@ fn hex_sha256(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// Contiguous track header into flat `mob_samples` / `proj_samples` arrays.
+#[derive(Clone, Copy)]
+struct EntityTrack {
+    start_tick: u32,
+    end_tick: u32,
+    off: u32,
+    len: u32,
+}
+
+/// Time-bucket granularity (256 ticks = 12.8s) for O(active) mob/projectile sampling.
+const ENTITY_BUCKET_SHIFT: u32 = 8;
+
+struct RawDeath {
+    tick: u32,
+    victim: u16,
+    killer: Option<u16>,
+    dim: u8,
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
 struct Engine {
     atlas_rgba: Vec<u8>,
     replay: Option<ReplayFile>,
+    live: Option<live::Stream>,
     arena_loaded: bool,
     poses_by_slot: Vec<Vec<PoseSample>>,
+    distances_by_slot: Vec<Vec<f32>>,
+    motion_out: Vec<f32>,
     swings_by_slot: Vec<Vec<u32>>,
     hurts_by_slot: Vec<Vec<u32>>,
     blocks_by_slot: Vec<Vec<u32>>,
-    projectiles_by_id: Vec<Vec<ProjectileSample>>,
-    mobs_by_id: Vec<Vec<MobSample>>,
-    borders_by_dim: [Vec<(u32, f32, f32, f32)>; 3],
-    worlds: [WorldStore; 3],
+    // Flat contiguous entity samples + 256-tick time buckets (O(active) per frame, zero Vec-per-mob!)
+    proj_samples: Vec<ProjectileSample>,
+    proj_tracks: Vec<EntityTrack>,
+    proj_buckets: Vec<Vec<u32>>,
+    mob_samples: Vec<MobSample>,
+    mob_tracks: Vec<EntityTrack>,
+    mob_buckets: Vec<Vec<u32>>,
+    // Cached metadata extracted once so duplicate rep.{poses,mobs,projectiles,events} can be freed!
+    cached_pose_count: usize,
+    cached_proj_count: usize,
+    cached_deaths: Vec<RawDeath>,
+    cached_hits: Vec<MetaHit>,
+    effects: effects::Effects,
+    cached_items: std::collections::BTreeMap<u16, String>,
+    borders_by_dim: [Vec<(u32, f32, f32, f32)>; WORLD_COUNT],
+    worlds: [WorldStore; WORLD_COUNT],
     active_dim: usize,
     dims_mask: u8,
     single_dim_theme: &'static str,
@@ -166,29 +212,46 @@ struct Engine {
     hud_cursor: usize,
     inv_rev: u32,
     inv_out: [u32; PLAYER_INV_WORDS],
+    history: history::History,
     // v7: distant heightmap LOD skirt buffers ([x, y, z, rgba_bits])
     lod_verts: Vec<f32>,
     lod_indices: Vec<u32>,
+    // v8: chunk-indexed block-delta indices `(dim, cx, cz) -> sorted Vec<delta_idx>`
+    // for O(Δ_tile) tile replay instead of O(all_deltas) linear scans on every tile load.
+    deltas_by_chunk: rustc_hash::FxHashMap<(u8, i32, i32), Vec<u32>>,
 }
 
 impl Engine {
     fn new() -> Self {
+        Self::with_atlas(build_atlas_rgba())
+    }
+
+    fn with_atlas(atlas_rgba: Vec<u8>) -> Self {
         Self {
-            atlas_rgba: build_atlas_rgba(),
+            atlas_rgba,
             replay: None,
+            live: None,
             arena_loaded: false,
             poses_by_slot: Vec::new(),
+            distances_by_slot: Vec::new(),
+            motion_out: Vec::new(),
             swings_by_slot: Vec::new(),
             hurts_by_slot: Vec::new(),
             blocks_by_slot: Vec::new(),
-            projectiles_by_id: Vec::new(),
-            mobs_by_id: Vec::new(),
-            borders_by_dim: [Vec::new(), Vec::new(), Vec::new()],
-            worlds: [
-                WorldStore::default(),
-                WorldStore::default(),
-                WorldStore::default(),
-            ],
+            proj_samples: Vec::new(),
+            proj_tracks: Vec::new(),
+            proj_buckets: Vec::new(),
+            mob_samples: Vec::new(),
+            mob_tracks: Vec::new(),
+            mob_buckets: Vec::new(),
+            cached_pose_count: 0,
+            effects: effects::Effects::default(),
+            cached_proj_count: 0,
+            cached_deaths: Vec::new(),
+            cached_hits: Vec::new(),
+            cached_items: std::collections::BTreeMap::new(),
+            borders_by_dim: Default::default(),
+            worlds: Default::default(),
             active_dim: 0,
             dims_mask: 1,
             single_dim_theme: "overworld",
@@ -210,8 +273,10 @@ impl Engine {
             hud_cursor: 0,
             inv_rev: 0,
             inv_out: [0u32; PLAYER_INV_WORDS],
+            history: history::History::default(),
             lod_verts: Vec::new(),
             lod_indices: Vec::new(),
+            deltas_by_chunk: rustc_hash::FxHashMap::default(),
         }
     }
 
@@ -253,8 +318,8 @@ impl Engine {
         );
     }
 
-    fn rebuild_meta_and_indices(&mut self) {
-        let Some(ref rep) = self.replay else {
+    fn build_replay_indices(&mut self) {
+        let Some(ref mut rep) = self.replay else {
             self.meta_json.clear();
             return;
         };
@@ -271,6 +336,7 @@ impl Engine {
             .min(MAX_REPLAY_SLOTS);
         self.poses_by_slot = vec![Vec::new(); slot_count];
         self.swings_by_slot = vec![Vec::new(); slot_count];
+        let explicit_actions = rep.markers.iter().any(|m| m.kind == "v8.actions");
         self.hurts_by_slot = vec![Vec::new(); slot_count];
         self.blocks_by_slot = vec![Vec::new(); slot_count];
         self.player_inv = vec![[ItemSlot::EMPTY; INV_SLOTS]; slot_count];
@@ -278,68 +344,161 @@ impl Engine {
         self.inv_cursor = 0;
         self.hud_cursor = 0;
         self.inv_rev = self.inv_rev.wrapping_add(1);
+        // Terrain joins the mask in rebuild_meta_json, after replacing any previous arena.
         let mut mask: u8 = 0;
-        for d in 0..3 {
-            if !self.worlds[d].is_empty() {
-                mask |= 1 << d;
-            }
-        }
-        for &p in &rep.poses {
+
+        // Move poses out of `rep` (frees duplicate ~35-50 MB immediately!)
+        let raw_poses = std::mem::take(&mut rep.poses);
+        self.cached_pose_count = raw_poses.len();
+        let mut items = std::collections::BTreeMap::new();
+        for p in raw_poses {
             let pd = dimension::clamp(pose_flags::dim_of(p.flags));
             mask |= 1 << pd;
+            for id in [
+                p.held_item,
+                p.off_hand,
+                p.armor[0],
+                p.armor[1],
+                p.armor[2],
+                p.armor[3],
+            ] {
+                if id != 0 {
+                    items.entry(id).or_insert_with(|| mesher::item_name(id));
+                }
+            }
             if let Some(v) = self.poses_by_slot.get_mut(p.slot as usize) {
                 v.push(p);
             }
         }
-        for d in &rep.deltas {
-            mask |= 1 << dimension::clamp(d.dim);
+        for d in &rep.inv_deltas {
+            for id in [d.old_item.item_id, d.new_item.item_id] {
+                if id != 0 {
+                    items.entry(id).or_insert_with(|| mesher::item_name(id));
+                }
+            }
         }
-        if mask == 0 {
-            mask = 1;
+        self.cached_items = items;
+
+        self.deltas_by_chunk.clear();
+        for (i, d) in rep.deltas.iter().enumerate() {
+            let dim = dimension::clamp(d.dim);
+            mask |= 1 << dim;
+            self.deltas_by_chunk
+                .entry((dim, d.x >> 4, d.z >> 4))
+                .or_default()
+                .push(i as u32);
         }
-        self.dims_mask = mask;
-        if (mask & (1 << self.active_dim)) == 0 {
-            self.active_dim = (0..3).find(|&d| (mask & (1 << d)) != 0).unwrap_or(0);
-        }
-        for v in &mut self.poses_by_slot {
-            v.sort_by_key(|p| p.tick);
+        self.distances_by_slot.clear();
+        for (slot, v) in self.poses_by_slot.iter_mut().enumerate() {
+            v.sort_unstable_by_key(|p| p.tick);
+            let mut distance = 0.0;
+            let mut track = Vec::with_capacity(v.len());
+            let mut next_swing = None;
+            for (i, p) in v.iter().enumerate() {
+                if i > 0 {
+                    let a = &v[i - 1];
+                    if Self::continuous(a, p) {
+                        distance += ((p.x - a.x).powi(2) + (p.z - a.z).powi(2)).sqrt();
+                    }
+                }
+                track.push(distance);
+                // Continuous digging can leave SWINGING set for many seconds
+                // without another Swing packet. Index cycles once so fractional
+                // frames, POV, third person and arbitrary seeks share one phase.
+                if explicit_actions { continue; }
+                if p.flags & pose_flags::SWINGING == 0 {
+                    next_swing = None;
+                } else {
+                    if i > 0 && (p.tick - v[i - 1].tick > 3 || !Self::continuous(&v[i - 1], p)) {
+                        next_swing = None;
+                    }
+                    let start = next_swing.unwrap_or(p.tick);
+                    if p.tick >= start {
+                        self.swings_by_slot[slot].push(start);
+                        next_swing = start.checked_add(SWING_TICKS);
+                    }
+                }
+            }
+            self.distances_by_slot.push(track);
         }
 
-        // Index 20 Hz projectiles by entity_id
-        let mut proj_map: std::collections::BTreeMap<u32, Vec<ProjectileSample>> =
-            std::collections::BTreeMap::new();
-        for &pr in &rep.projectiles {
-            proj_map.entry(pr.entity_id).or_default().push(pr);
+        // Pack 20 Hz projectiles into ONE flat Vec + 256-tick time buckets (frees rep.projectiles!)
+        let mut raw_proj = std::mem::take(&mut rep.projectiles);
+        self.cached_proj_count = raw_proj.len();
+        raw_proj.sort_unstable_by_key(|s| (s.entity_id, s.tick));
+        self.proj_tracks.clear();
+        self.proj_buckets.clear();
+        let mut i = 0usize;
+        while i < raw_proj.len() {
+            let eid = raw_proj[i].entity_id;
+            let start = i;
+            while i < raw_proj.len() && raw_proj[i].entity_id == eid {
+                mask |= 1 << dimension::clamp(raw_proj[i].dim);
+                i += 1;
+            }
+            let t0 = raw_proj[start].tick;
+            let t1 = raw_proj[i - 1].tick;
+            let tid = self.proj_tracks.len() as u32;
+            self.proj_tracks.push(EntityTrack {
+                start_tick: t0,
+                end_tick: t1,
+                off: start as u32,
+                len: (i - start) as u32,
+            });
+            let b0 = (t0 >> ENTITY_BUCKET_SHIFT) as usize;
+            let b1 = ((t1.saturating_add(2)) >> ENTITY_BUCKET_SHIFT) as usize;
+            if b1 >= self.proj_buckets.len() {
+                self.proj_buckets.resize_with(b1 + 1, Vec::new);
+            }
+            for b in b0..=b1 {
+                self.proj_buckets[b].push(tid);
+            }
         }
-        self.projectiles_by_id = proj_map
-            .into_values()
-            .map(|mut v| {
-                v.sort_by_key(|s| s.tick);
-                v
-            })
-            .collect();
+        self.proj_samples = raw_proj;
 
-        // Index 10 Hz / 5 Hz mobs by entity_id
-        let mut mob_map: std::collections::BTreeMap<u32, Vec<MobSample>> =
-            std::collections::BTreeMap::new();
-        for &mb in &rep.mobs {
-            mob_map.entry(mb.entity_id).or_default().push(mb);
+        // Pack mobs/boats into ONE flat Vec + 256-tick time buckets (frees rep.mobs!)
+        let mut raw_mobs = std::mem::take(&mut rep.mobs);
+        raw_mobs.sort_unstable_by_key(|s| (s.entity_id, s.tick));
+        self.mob_tracks.clear();
+        self.mob_buckets.clear();
+        let mut j = 0usize;
+        while j < raw_mobs.len() {
+            let eid = raw_mobs[j].entity_id;
+            let start = j;
+            while j < raw_mobs.len() && raw_mobs[j].entity_id == eid {
+                mask |= 1 << dimension::clamp(raw_mobs[j].dim);
+                j += 1;
+            }
+            let t0 = raw_mobs[start].tick;
+            let t1 = raw_mobs[j - 1].tick;
+            let tid = self.mob_tracks.len() as u32;
+            self.mob_tracks.push(EntityTrack {
+                start_tick: t0,
+                end_tick: t1,
+                off: start as u32,
+                len: (j - start) as u32,
+            });
+            let b0 = (t0.saturating_sub(1) >> ENTITY_BUCKET_SHIFT) as usize;
+            let b1 = ((t1.saturating_add(6)) >> ENTITY_BUCKET_SHIFT) as usize;
+            if b1 >= self.mob_buckets.len() {
+                self.mob_buckets.resize_with(b1 + 1, Vec::new);
+            }
+            for b in b0..=b1 {
+                self.mob_buckets[b].push(tid);
+            }
         }
-        self.mobs_by_id = mob_map
-            .into_values()
-            .map(|mut v| {
-                v.sort_by_key(|s| s.tick);
-                v
-            })
-            .collect();
+        self.mob_samples = raw_mobs;
 
         for b in &mut self.borders_by_dim {
             b.clear();
         }
-        let mut deaths = Vec::new();
-        let mut hits = Vec::new();
-        for ev in &rep.events {
-            match *ev {
+        self.cached_deaths.clear();
+        self.cached_hits.clear();
+        // Mining must not use the synthetic attack swings generated from Damage.
+        let mut main_swings = vec![Vec::new(); slot_count];
+        let raw_events = std::mem::take(&mut rep.events);
+        for ev in raw_events {
+            match ev {
                 ReplayEvent::Border {
                     tick,
                     dim,
@@ -348,6 +507,7 @@ impl Engine {
                     size,
                 } => {
                     let d = dimension::clamp(dim) as usize;
+                    mask |= 1 << d;
                     self.borders_by_dim[d].push((tick, center_x, center_z, size));
                 }
                 ReplayEvent::Death {
@@ -360,15 +520,15 @@ impl Engine {
                     z,
                 } => {
                     let d = dimension::clamp(dim);
-                    let w = &self.worlds[d as usize];
-                    deaths.push(MetaDeath {
+                    mask |= 1 << d;
+                    self.cached_deaths.push(RawDeath {
                         tick,
                         victim,
                         killer: if killer == u16::MAX { None } else { Some(killer) },
                         dim: d,
-                        x: x - w.origin_x as f32,
+                        x,
                         y,
-                        z: z - w.origin_z as f32,
+                        z,
                     });
                 }
                 ReplayEvent::Damage {
@@ -386,12 +546,12 @@ impl Engine {
                     } else if let Some(v) = self.hurts_by_slot.get_mut(victim as usize) {
                         v.push(tick);
                     }
-                    if attacker != u16::MAX
+                    if !explicit_actions && attacker != u16::MAX
                         && let Some(v) = self.swings_by_slot.get_mut(attacker as usize)
                     {
                         v.push(tick);
                     }
-                    hits.push(MetaHit {
+                    self.cached_hits.push(MetaHit {
                         tick,
                         victim,
                         attacker: if attacker == u16::MAX {
@@ -404,9 +564,12 @@ impl Engine {
                         blocked,
                     });
                 }
-                ReplayEvent::Swing { tick, slot, .. } => {
+                ReplayEvent::Swing { tick, slot, offhand } => {
                     if let Some(v) = self.swings_by_slot.get_mut(slot as usize) {
                         v.push(tick);
+                        if !explicit_actions && !offhand {
+                            main_swings[slot as usize].push(tick);
+                        }
                     }
                 }
             }
@@ -421,30 +584,33 @@ impl Engine {
             v.sort_unstable();
         }
         for b in &mut self.borders_by_dim {
-            b.sort_by_key(|x| x.0);
+            b.sort_unstable_by_key(|x| x.0);
         }
+        self.dims_mask = mask;
+        if let Some(arena) = rep.embedded_arena.take() {
+            self.load_arena_into_worlds(&arena);
+        }
+        self.effects = effects::Effects::index(self, main_swings);
+        self.rebuild_meta_json();
+    }
 
-        let mut items = std::collections::BTreeMap::new();
-        for p in &rep.poses {
-            for &id in &[
-                p.held_item,
-                p.off_hand,
-                p.armor[0],
-                p.armor[1],
-                p.armor[2],
-                p.armor[3],
-            ] {
-                if id != 0 {
-                    items.entry(id).or_insert_with(|| mesher::item_name(id));
-                }
+    fn rebuild_meta_json(&mut self) {
+        let Some(ref rep) = self.replay else {
+            self.meta_json.clear();
+            return;
+        };
+        let mut mask = self.dims_mask;
+        for (d, world) in self.worlds.iter().enumerate() {
+            if !world.is_empty() || !world.biomes_empty() {
+                mask |= 1 << d;
             }
         }
-        for d in &rep.inv_deltas {
-            for id in [d.old_item.item_id, d.new_item.item_id] {
-                if id != 0 {
-                    items.entry(id).or_insert_with(|| mesher::item_name(id));
-                }
-            }
+        if mask == 0 {
+            mask = 1;
+        }
+        self.dims_mask = mask;
+        if (mask & (1 << self.active_dim)) == 0 {
+            self.active_dim = mask.trailing_zeros() as usize;
         }
         let item_meta: Vec<MetaItemMeta> = rep
             .item_meta
@@ -467,7 +633,7 @@ impl Engine {
             .get("dimension")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let detected_dim = if self.dims_mask > 1 {
+        let detected_dim = if self.live.is_some() || self.dims_mask > 1 {
             dimension::name(self.active_dim as u8)
         } else if meta_dim == "nether"
             || rep.header.mode.contains("nether")
@@ -487,7 +653,7 @@ impl Engine {
         self.single_dim_theme = detected_dim;
 
         let dimensions: Vec<&'static str> = if self.dims_mask > 1 {
-            (0..3u8)
+            (0..=dimension::LOBBY)
                 .filter(|&d| (self.dims_mask & (1 << d)) != 0)
                 .map(dimension::name)
                 .collect()
@@ -495,13 +661,40 @@ impl Engine {
             vec![detected_dim]
         };
 
-        let markers: Vec<MetaMarker> = rep
-            .markers
-            .iter()
+        let (analysis, markers) = rep.markers.iter()
             .map(|m| MetaMarker {
                 tick: m.tick,
                 kind: m.kind.clone(),
                 label: m.label.clone(),
+            })
+            .partition(|m| m.kind.starts_with("v8."));
+
+        let deaths: Vec<MetaDeath> = self
+            .cached_deaths
+            .iter()
+            .map(|d| {
+                let w = &self.worlds[d.dim as usize];
+                MetaDeath {
+                    tick: d.tick,
+                    victim: d.victim,
+                    killer: d.killer,
+                    dim: d.dim,
+                    x: d.x - w.origin_x as f32,
+                    y: d.y,
+                    z: d.z - w.origin_z as f32,
+                }
+            })
+            .collect();
+        let hits: Vec<MetaHit> = self
+            .cached_hits
+            .iter()
+            .map(|h| MetaHit {
+                tick: h.tick,
+                victim: h.victim,
+                attacker: h.attacker,
+                damage: h.damage,
+                crit: h.crit,
+                blocked: h.blocked,
             })
             .collect();
 
@@ -520,9 +713,9 @@ impl Engine {
             min_y: aw.min_y,
             max_y: aw.max_y,
             delta_count: rep.deltas.len(),
-            pose_count: rep.poses.len(),
-            projectile_count: rep.projectiles.len(),
-            mob_count: self.mobs_by_id.len(),
+            pose_count: self.cached_pose_count,
+            projectile_count: self.cached_proj_count,
+            mob_count: self.mob_tracks.len(),
             has_arena: self.arena_loaded,
             has_inventory,
             inv_delta_count: rep.inv_deltas.len(),
@@ -540,8 +733,17 @@ impl Engine {
             deaths,
             hits,
             markers,
+            analysis,
+            first_shrink_tick: self.borders_by_dim[if self.dims_mask == 1 << dimension::LOBBY {
+                dimension::LOBBY as usize
+            } else {
+                dimension::OVERWORLD as usize
+            }]
+                .windows(2)
+                .find(|pair| pair[1].3 < pair[0].3)
+                .map(|pair| pair[1].0),
             pve_meta,
-            items,
+            items: self.cached_items.clone(),
             item_meta,
             seeds: [
                 rep.header.seeds[0].to_string(),
@@ -550,13 +752,19 @@ impl Engine {
             ],
         };
         self.meta_json = serde_json::to_vec(&meta).unwrap_or_default();
-        self.rebuild_minimap();
+        if self.live.is_none() || self.minimap_rgba.is_empty() {
+            self.rebuild_minimap();
+        }
     }
 
     fn load_arena_into_worlds(&mut self, arena: &ArenaSnapshot) {
-        self.delta_cursor = 0;
-        for d in 0..3 {
-            self.worlds[d].load_arena_for_dim(arena, d as u8);
+        for (d, world) in self.worlds.iter_mut().enumerate() {
+            let dim = d as u8;
+            world.load_arena_for_dim(arena, dim);
+            if let Some(rep) = &self.replay {
+                let chunks = arena.chunks.iter().filter(|c| c.dim == dim).map(|c| (c.cx, c.cz));
+                world.reconcile_chunks(dim, chunks, &rep.deltas, self.delta_cursor, &self.deltas_by_chunk);
+            }
         }
         self.arena_loaded = true;
     }
@@ -564,11 +772,10 @@ impl Engine {
     fn load_replay_bytes(&mut self, bytes: &[u8]) -> i32 {
         match ReplayFile::decode_gzip(bytes) {
             Ok(rep) => {
+                self.live = None;
                 self.active_dim = 0;
                 self.delta_cursor = 0;
-                if let Some(ref arena) = rep.embedded_arena {
-                    self.load_arena_into_worlds(arena);
-                } else {
+                if rep.embedded_arena.is_none() {
                     for w in &mut self.worlds {
                         *w = WorldStore::default();
                         w.origin_x = rep.header.origin_x;
@@ -577,7 +784,8 @@ impl Engine {
                     self.arena_loaded = false;
                 }
                 self.replay = Some(rep);
-                self.rebuild_meta_and_indices();
+                self.history = history::History::default();
+                self.build_replay_indices();
                 0
             }
             Err(_) => -1,
@@ -588,7 +796,7 @@ impl Engine {
         match ArenaSnapshot::decode_gzip(bytes) {
             Ok(arena) => {
                 self.load_arena_into_worlds(&arena);
-                self.rebuild_meta_and_indices();
+                self.rebuild_meta_json();
                 0
             }
             Err(_) => -1,
@@ -602,18 +810,32 @@ impl Engine {
         let Ok(arena) = ArenaSnapshot::decode_gzip(bytes) else {
             return -1;
         };
-        let deltas_prefix: &[beichen_replay::BlockDelta] = self
+        if self.live.is_some() && !self.prepare_live_tile(&arena) {
+            return -1;
+        }
+        let all_deltas: &[beichen_replay::BlockDelta] = self
             .replay
             .as_ref()
-            .map(|r| &r.deltas[..self.delta_cursor.min(r.deltas.len())])
+            .map(|r| r.deltas.as_slice())
             .unwrap_or(&[]);
+        let cursor = self.delta_cursor.min(all_deltas.len());
         let mut added = 0u32;
-        for d in 0..3 {
-            let n = self.worlds[d].merge_arena_tile(&arena, d as u8, deltas_prefix);
+        for d in 0..WORLD_COUNT {
+            let n = self.worlds[d].merge_arena_tile_indexed(
+                &arena,
+                d as u8,
+                all_deltas,
+                cursor,
+                &self.deltas_by_chunk,
+            );
             if n > 0 {
                 added += n;
                 self.dims_mask |= 1u8 << d;
             }
+        }
+        if added > 0 && let Some(live) = &mut self.live {
+            self.meta_json.clear();
+            live.map_dirty = true;
         }
         self.arena_loaded = true;
         added as i32
@@ -633,7 +855,10 @@ impl Engine {
     }
 
     fn set_dimension(&mut self, dim: u32) -> u32 {
-        let d = (dim.min(2)) as usize;
+        let d = dim as usize;
+        if d >= WORLD_COUNT {
+            return self.active_world().dirty.len() as u32;
+        }
         if d != self.active_dim {
             self.active_dim = d;
             self.worlds[d].mark_all_dirty();
@@ -643,6 +868,7 @@ impl Engine {
     }
 
     fn seek_tick(&mut self, tick: u32) -> u32 {
+        let tick = tick.max(self.live_floor());
         let Some(ref rep) = self.replay else {
             return 0;
         };
@@ -771,6 +997,48 @@ impl Engine {
         self.pack_meshes(meshes)
     }
 
+    fn mesh_dirty_near_smart(
+        &mut self,
+        cx: i32,
+        cz: i32,
+        max_dist: i32,
+        min_sy: i32,
+        near_full_dist: i32,
+        budget: usize,
+    ) -> u32 {
+        let meshes = self.worlds[self.active_dim].mesh_dirty_near_smart(
+            cx,
+            cz,
+            max_dist,
+            min_sy,
+            near_full_dist,
+            budget,
+        );
+        self.pack_meshes(meshes)
+    }
+
+    fn mesh_dirty_near_focus(
+        &mut self,
+        cx: i32,
+        sy: i32,
+        cz: i32,
+        max_dist: i32,
+        min_sy: i32,
+        near_full_dist: i32,
+        budget: usize,
+    ) -> u32 {
+        let meshes = self.worlds[self.active_dim].mesh_dirty_near_focus(
+            cx,
+            sy,
+            cz,
+            max_dist,
+            min_sy,
+            near_full_dist,
+            budget,
+        );
+        self.pack_meshes(meshes)
+    }
+
     fn recent_progress(events: &[u32], tick_f: f32, duration_ticks: f32) -> f32 {
         let idx = events.partition_point(|&t| (t as f32) <= tick_f);
         if idx == 0 {
@@ -784,15 +1052,25 @@ impl Engine {
         }
     }
 
+    fn continuous(a: &PoseSample, b: &PoseSample) -> bool {
+        a.slot == b.slot && pose_flags::dim_of(a.flags) == pose_flags::dim_of(b.flags)
+            && (b.x - a.x).powi(2) + (b.y - a.y).powi(2) + (b.z - a.z).powi(2) <= 256.0
+    }
+
     fn sample_poses(&mut self, tick_f: f32) -> u32 {
+        let tick_f = tick_f.max(self.live_floor() as f32);
         self.pose_out.clear();
+        self.motion_out.clear();
         let mut count = 0u32;
         for (slot, samples) in self.poses_by_slot.iter().enumerate() {
             if samples.is_empty() {
                 continue;
             }
             let idx = samples.partition_point(|s| (s.tick as f32) <= tick_f);
-            let (p0, p1, t, speed) = if idx == 0 {
+            if self.live.is_some() && (idx == 0 || samples[idx - 1].slot == live::ABSENT) {
+                continue;
+            }
+            let (mut p0, p1, t, speed) = if idx == 0 {
                 (samples[0], samples[0], 0.0f32, 0.0f32)
             } else if idx >= samples.len() {
                 let last = samples[samples.len() - 1];
@@ -800,18 +1078,13 @@ impl Engine {
             } else {
                 let a = samples[idx - 1];
                 let b = samples[idx];
-                let dim_a = pose_flags::dim_of(a.flags);
-                let dim_b = pose_flags::dim_of(b.flags);
                 let span = (b.tick - a.tick).max(1) as f32;
                 let frac = ((tick_f - a.tick as f32) / span).clamp(0.0, 1.0);
-                let dx = b.x - a.x;
-                let dy = b.y - a.y;
-                let dz = b.z - a.z;
-                // Never interpolate across a portal transition or huge teleport (>16b/step).
-                if dim_a != dim_b || dx * dx + dy * dy + dz * dz > 256.0 {
+                if !Self::continuous(&a, &b) {
                     (a, a, 0.0, 0.0)
                 } else {
-                    let horiz_speed = (dx * dx + dz * dz).sqrt() * (20.0 / span);
+                    let track = &self.distances_by_slot[slot];
+                    let horiz_speed = (track[idx] - track[idx - 1]) * (20.0 / span);
                     (a, b, frac, horiz_speed)
                 }
             };
@@ -821,14 +1094,77 @@ impl Engine {
             let x = p0.x + (p1.x - p0.x) * t - ox;
             let y = p0.y + (p1.y - p0.y) * t;
             let z = p0.z + (p1.z - p0.z) * t - oz;
-            let dyaw = ((p1.yaw - p0.yaw + 540.0) % 360.0) - 180.0;
+            let dyaw = (p1.yaw - p0.yaw + 180.0).rem_euclid(360.0) - 180.0;
             let yaw = p0.yaw + dyaw * t;
             let pitch = p0.pitch + (p1.pitch - p0.pitch) * t;
 
-            let mut swing_prog = Self::recent_progress(&self.swings_by_slot[slot], tick_f, 6.0);
-            if swing_prog == 0.0 && (p0.flags & pose_flags::SWINGING) != 0 {
-                swing_prog = ((tick_f * 0.18).fract()).max(0.05);
+            // A short trailing window damps quantized steps without storing any playback state.
+            let i = idx.saturating_sub(1);
+            let track = &self.distances_by_slot[slot];
+            let distance = track[i] + speed * (tick_f - p0.tick as f32).max(0.0) / 20.0;
+            let mut j = i;
+            while j > 0 && tick_f - (samples[j].tick as f32) < 3.0
+                && Self::continuous(&samples[j - 1], &samples[j])
+            {
+                j -= 1;
             }
+            let prev = &samples[j];
+            let next_index = if j < i || p1.tick != p0.tick { j + 1 } else { j };
+            let next = &samples[next_index];
+            let f = ((tick_f - 3.0 - prev.tick as f32) / (next.tick - prev.tick).max(1) as f32)
+                .clamp(0.0, 1.0);
+            let prev_distance = track[j] + (track[next_index] - track[j]) * f;
+            let turn = (next.yaw - prev.yaw + 180.0).rem_euclid(360.0) - 180.0;
+            let head_turn = (yaw - prev.yaw - turn * f + 180.0).rem_euclid(360.0) - 180.0;
+            let recorded_use = self.effects.apply_use(slot, tick_f, &mut p0);
+            let using = recorded_use.is_none() && p0.flags & pose_flags::USING_ITEM != 0;
+            let off = p0.flags & pose_flags::USING_OFFHAND != 0;
+            let mut start = i;
+            while using && start > 0 && tick_f - (samples[start].tick as f32) < 64.0 {
+                let a = &samples[start - 1];
+                if a.flags & pose_flags::USING_ITEM == 0
+                    || (a.flags ^ p0.flags) & pose_flags::USING_OFFHAND != 0
+                    || (if off { a.off_hand != p0.off_hand } else { a.held_item != p0.held_item })
+                    || !Self::continuous(a, &samples[start])
+                {
+                    break;
+                }
+                start -= 1;
+            }
+            let use_ticks = if using {
+                (tick_f - samples[start].tick as f32).clamp(0.0, 64.0)
+            } else {
+                recorded_use.unwrap_or(0.0)
+            };
+            let blend = |flag: u16| {
+                let mut duration = 0.0;
+                let mut end = tick_f;
+                for s in samples[j..=i].iter().rev() {
+                    let begin = (s.tick as f32).max(tick_f - 3.0);
+                    if s.flags & flag != 0 {
+                        duration += end - begin;
+                    }
+                    end = begin;
+                }
+                if prev.flags & flag != 0 {
+                    duration += end - (tick_f - 3.0);
+                }
+                duration / 3.0
+            };
+            self.motion_out.extend_from_slice(&[
+                distance,
+                (x - (prev.x - ox) - (next.x - prev.x) * f) / 3.0,
+                (y - prev.y - (next.y - prev.y) * f) / 3.0,
+                (z - (prev.z - oz) - (next.z - prev.z) * f) / 3.0,
+                (distance - prev_distance) / 3.0,
+                use_ticks,
+                blend(pose_flags::SPRINTING),
+                blend(pose_flags::ON_GROUND),
+                blend(pose_flags::SNEAKING),
+                head_turn,
+            ]);
+
+            let swing_prog = Self::recent_progress(&self.swings_by_slot[slot], tick_f, SWING_TICKS as f32);
             let mut hurt_prog = Self::recent_progress(&self.hurts_by_slot[slot], tick_f, 10.0);
             if hurt_prog == 0.0 && (p0.flags & pose_flags::HURT) != 0 {
                 hurt_prog = 0.25;
@@ -863,19 +1199,22 @@ impl Engine {
 
     fn sample_projectiles(&mut self, tick_f: f32) -> u32 {
         self.proj_out.clear();
+        let bucket = (tick_f.max(0.0) as u32 >> ENTITY_BUCKET_SHIFT) as usize;
+        let Some(tids) = self.proj_buckets.get(bucket) else {
+            return 0;
+        };
         let active_d = self.active_dim as u8;
         let ox = self.worlds[self.active_dim].origin_x as f32;
         let oz = self.worlds[self.active_dim].origin_z as f32;
         let mut count = 0u32;
-        for track in &self.projectiles_by_id {
-            if track.is_empty() {
+        for &tid in tids {
+            let tr = self.proj_tracks[tid as usize];
+            if tick_f < tr.start_tick as f32 || tick_f > tr.end_tick as f32 + 1.0 {
                 continue;
             }
+            let track = &self.proj_samples[tr.off as usize..(tr.off + tr.len) as usize];
             let first = track[0];
             let last = track[track.len() - 1];
-            if tick_f < first.tick as f32 || tick_f > last.tick as f32 + 1.0 {
-                continue;
-            }
             let idx = track.partition_point(|s| (s.tick as f32) <= tick_f);
             let (a, b, t) = if idx == 0 {
                 (first, first, 0.0)
@@ -916,20 +1255,23 @@ impl Engine {
 
     fn sample_mobs(&mut self, tick_f: f32) -> u32 {
         self.mob_out.clear();
+        let bucket = (tick_f.max(0.0) as u32 >> ENTITY_BUCKET_SHIFT) as usize;
+        let Some(tids) = self.mob_buckets.get(bucket) else {
+            return 0;
+        };
         let active_d = self.active_dim as u8;
         let ox = self.worlds[self.active_dim].origin_x as f32;
         let oz = self.worlds[self.active_dim].origin_z as f32;
         let mut count = 0u32;
-        for track in &self.mobs_by_id {
-            if track.is_empty() {
+        for &tid in tids {
+            let tr = self.mob_tracks[tid as usize];
+            // Mobs are sampled at 10 Hz (PvE/Meetups) or 5 Hz (UHC); allow 5.5-tick grace.
+            if tick_f < tr.start_tick as f32 - 0.5 || tick_f > tr.end_tick as f32 + 5.5 {
                 continue;
             }
+            let track = &self.mob_samples[tr.off as usize..(tr.off + tr.len) as usize];
             let first = track[0];
             let last = track[track.len() - 1];
-            // Mobs are sampled at 10 Hz (PvE/Meetups) or 5 Hz (UHC); allow 5.5-tick grace.
-            if tick_f < first.tick as f32 - 0.5 || tick_f > last.tick as f32 + 5.5 {
-                continue;
-            }
             let idx = track.partition_point(|s| (s.tick as f32) <= tick_f);
             let (a, b, t) = if idx == 0 {
                 (first, first, 0.0)
@@ -973,9 +1315,13 @@ impl Engine {
     }
 
     fn sample_border(&mut self, tick_f: f32) {
+        let tick_f = tick_f.max(self.live_floor() as f32);
         let ox = self.worlds[self.active_dim].origin_x as f32;
         let oz = self.worlds[self.active_dim].origin_z as f32;
-        let borders = if !self.borders_by_dim[self.active_dim].is_empty() {
+        // A lobby is a separate world, never a proxy for the Overworld border.
+        let borders = if self.active_dim == dimension::LOBBY as usize
+            || !self.borders_by_dim[self.active_dim].is_empty()
+        {
             &self.borders_by_dim[self.active_dim]
         } else {
             &self.borders_by_dim[0]
@@ -1018,15 +1364,13 @@ impl Engine {
         let active_d = self.active_dim as u8;
         let ox = self.worlds[self.active_dim].origin_x as f32;
         let oz = self.worlds[self.active_dim].origin_z as f32;
+        let start = samples.partition_point(|s| s.tick < min_tick);
         let mut count = 0u32;
-        for s in samples {
-            if s.tick < min_tick {
-                continue;
-            }
+        for s in &samples[start..] {
             if s.tick > up_to_tick {
                 break;
             }
-            if pose_flags::dim_of(s.flags) != active_d {
+            if pose_flags::dim_of(s.flags) != active_d || s.slot == live::ABSENT {
                 // Reset trail segment if player came from another dimension within window.
                 self.trail_out.clear();
                 count = 0;
@@ -1073,8 +1417,28 @@ pub extern "C" fn atlas_height() -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn atlas_cols() -> u32 {
+    ATLAS_COLS as u32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn atlas_rows() -> u32 {
+    ATLAS_ROWS as u32
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn atlas_rgba_ptr() -> *const u8 {
     ENGINE.with(|e| e.borrow().atlas_rgba.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tile_manifest_ptr() -> *const u8 {
+    palette::with_tile_manifest(|b| b.as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tile_manifest_len() -> u32 {
+    palette::with_tile_manifest(|b| b.len() as u32)
 }
 
 #[unsafe(no_mangle)]
@@ -1084,7 +1448,14 @@ pub unsafe extern "C" fn load_blocks_json(ptr: *const u8, len: usize) -> i32 {
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     match palette::load_blocks_json(bytes) {
-        Ok(_) => 0,
+        Ok(_) => {
+            palette::with_tile_fallback_rgbs(|rgbs| {
+                ENGINE.with(|e| {
+                    paint_dynamic_fallbacks(&mut e.borrow_mut().atlas_rgba, rgbs);
+                });
+            });
+            0
+        }
         Err(_) => -1,
     }
 }
@@ -1121,12 +1492,12 @@ pub unsafe extern "C" fn load_arena(ptr: *const u8, len: usize) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn meta_json_ptr() -> *const u8 {
-    ENGINE.with(|e| e.borrow().meta_json.as_ptr())
+    ENGINE.with(|e| e.borrow_mut().current_meta().as_ptr())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn meta_json_len() -> u32 {
-    ENGINE.with(|e| e.borrow().meta_json.len() as u32)
+    ENGINE.with(|e| e.borrow_mut().current_meta().len() as u32)
 }
 
 #[unsafe(no_mangle)]
@@ -1162,6 +1533,15 @@ pub extern "C" fn has_ceiling(rx: f32, ry: f32, rz: f32) -> u32 {
         let wy = ry.floor() as i32;
         let wz = (rz + w.origin_z as f32).floor() as i32;
         u32::from(w.has_ceiling(wx, wy, wz))
+    })
+}
+
+/// Test the actual water volume, in the same relative coordinates as terrain vertices.
+#[unsafe(no_mangle)]
+pub extern "C" fn is_water_at(rx: f32, ry: f32, rz: f32) -> u32 {
+    ENGINE.with(|e| {
+        let eng = e.borrow();
+        u32::from(eng.active_world().contains_water(rx, ry, rz))
     })
 }
 
@@ -1204,8 +1584,57 @@ pub extern "C" fn mesh_dirty_near(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn mesh_dirty_near_smart(
+    center_cx: i32,
+    center_cz: i32,
+    max_dist: i32,
+    min_sy: i32,
+    near_full_dist: i32,
+    budget: u32,
+) -> u32 {
+    ENGINE.with(|e| {
+        e.borrow_mut().mesh_dirty_near_smart(
+            center_cx,
+            center_cz,
+            max_dist,
+            min_sy,
+            near_full_dist,
+            budget as usize,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mesh_dirty_near_focus(
+    center_cx: i32,
+    center_sy: i32,
+    center_cz: i32,
+    max_dist: i32,
+    min_sy: i32,
+    near_full_dist: i32,
+    budget: u32,
+) -> u32 {
+    ENGINE.with(|e| {
+        e.borrow_mut().mesh_dirty_near_focus(
+            center_cx,
+            center_sy,
+            center_cz,
+            max_dist,
+            min_sy,
+            near_full_dist,
+            budget as usize,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn mark_chunk_dirty(cx: i32, cz: i32) {
     ENGINE.with(|e| e.borrow_mut().active_world_mut().mark_chunk_dirty(cx, cz));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mark_section_dirty(cx: i32, sy: i32, cz: i32) {
+    ENGINE.with(|e| e.borrow_mut().active_world_mut().mark_section_dirty(cx, sy, cz));
 }
 
 #[unsafe(no_mangle)]
@@ -1231,6 +1660,14 @@ pub extern "C" fn sample_poses(tick_f: f32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn poses_ptr() -> *const f32 {
     ENGINE.with(|e| e.borrow().pose_out.as_ptr())
+}
+
+/// Same order and lifetime as poses_ptr; separate to preserve the 19-float pose ABI.
+/// Horizontal blocks, velocity xyz and speed (blocks/tick), use ticks, sprint/ground/crouch weights,
+/// and signed head turn (degrees over three ticks).
+#[unsafe(no_mangle)]
+pub extern "C" fn pose_motion_ptr() -> *const f32 {
+    ENGINE.with(|e| e.borrow().motion_out.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -1493,6 +1930,13 @@ mod tests {
                     sections: vec![sec.clone()],
                 },
                 ArenaChunk {
+                    dim: dimension::LOBBY,
+                    cx: 0,
+                    cz: 0,
+                    biomes_4x4: [0; 16],
+                    sections: vec![sec.clone()],
+                },
+                ArenaChunk {
                     dim: dimension::NETHER,
                     cx: 2,
                     cz: 2,
@@ -1568,6 +2012,13 @@ mod tests {
                     center_z: 0.0,
                     size: 250.0,
                 },
+                ReplayEvent::Border {
+                    tick: 0,
+                    dim: dimension::LOBBY,
+                    center_x: 8.0,
+                    center_z: 8.0,
+                    size: 96.0,
+                },
             ],
             projectiles: vec![],
             mobs: vec![MobSample {
@@ -1592,7 +2043,7 @@ mod tests {
         };
         let gz = rep.encode_gzip().unwrap();
         assert_eq!(eng.load_replay_bytes(&gz), 0);
-        assert_eq!(eng.dims_mask, 0b011); // Overworld + Nether
+        assert_eq!(eng.dims_mask, 0b1011); // Overworld + Nether + Lobby
         assert_eq!(eng.minimap_size, 256); // Large UHC minimap!
 
         // Near meshing at chunk (0,0) radius 10 only meshes (0,0), skipping far (50,50).
@@ -1615,6 +2066,14 @@ mod tests {
         eng.sample_border(50.0);
         assert!((eng.border_out[2] - 250.0).abs() < 0.1);
         assert_eq!(eng.mesh_dirty_near(2, 2, 10, 64), 1);
+
+        assert_eq!(eng.set_dimension(dimension::LOBBY as u32), 1);
+        eng.sample_border(50.0);
+        assert_eq!(eng.border_out, [8.0, 8.0, 96.0]);
+        assert_eq!(eng.mesh_dirty_near(0, 0, 10, 64), 1);
+        let meta: serde_json::Value = serde_json::from_slice(&eng.meta_json).unwrap();
+        assert_eq!(meta["dimensions"], serde_json::json!(["overworld", "nether", "lobby"]));
+        assert_eq!(meta["seeds"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -1836,5 +2295,143 @@ mod tests {
         // Evict far chunks around (0, 0) max_dist 4 -> drops chunk (10, 0)
         assert_eq!(eng.evict_far_chunks(0, 0, 4), 1);
         assert_eq!(eng.active_world().loaded_chunk_count(), 1);
+    }
+
+    #[test]
+    fn streamed_terrain_matches_rewind_when_seed_omits_a_tree() {
+        let mut eng = Engine::new();
+        let change = |tick, y, old_state, new_state| BlockDelta {
+            tick, dim: dimension::OVERWORLD, x: -1, y, z: 16, old_state, new_state,
+        };
+        let rep = ReplayFile {
+            header: ReplayHeader {
+                mc_data_version: 4700, round_id: "seed-tree".into(), mode: "uhc".into(),
+                started_at_ms: 0, duration_ticks: 100, origin_x: 0, origin_z: 0,
+                half_size: 512, arena_sha256: [0; 32], roster: vec![], seeds: [111, 222, 0],
+            },
+            deltas: vec![
+                change(0, 65, 0, 2),
+                change(10, 78, 140, 0),
+                change(20, 79, 140, 0),
+                change(20, 79, 0, 3),
+                change(30, 80, 140, 0),
+                change(40, 79, 3, 0),
+                change(50, 64, 0, 9),
+                BlockDelta { dim: dimension::NETHER, ..change(60, 79, 7, 0) },
+            ],
+            poses: vec![], events: vec![], projectiles: vec![], mobs: vec![], markers: vec![],
+            meta_json: String::new(), embedded_arena: None, item_meta: vec![],
+            inv_deltas: vec![], hud_deltas: vec![],
+        };
+        let mut voxels = [0; SECTION_VOXELS];
+        voxels[15] = 1; // Seed has a block where the recording says air.
+        voxels[14] = 1; // Untouched terrain must survive.
+        let tile = ArenaSnapshot {
+            mc_data_version: 4700, origin_x: 0, origin_z: 0,
+            min_cx: -1, max_cx: -1, min_cz: 1, max_cz: 1,
+            chunks: vec![ArenaChunk {
+                dim: dimension::OVERWORLD, cx: -1, cz: 1, biomes_4x4: [0; 16],
+                sections: vec![ArenaSection::from_voxels(4, &voxels).unwrap()],
+            }],
+        }.encode_gzip().unwrap();
+        let trunk = |eng: &Engine| [78, 79, 80].map(|y| eng.active_world().get_block(-1, y, 16));
+        assert_eq!(eng.load_replay_bytes(&rep.encode_gzip().unwrap()), 0);
+        assert_eq!(eng.load_arena_tile_bytes(&tile), 1);
+        assert_eq!(trunk(&eng), [140, 140, 140]);
+        assert_eq!(eng.active_world().get_block(-1, 64, 16), 0);
+        assert_eq!(eng.active_world().get_block(-2, 64, 16), 1);
+        eng.seek_tick(0);
+        assert_eq!(eng.active_world().get_block(-1, 65, 16), 2);
+        eng.seek_tick(15);
+        assert_eq!(trunk(&eng), [0, 140, 140]);
+        eng.seek_tick(45);
+        assert_eq!(trunk(&eng), [0, 0, 0]);
+        eng.seek_tick(15);
+        assert_eq!(trunk(&eng), [0, 140, 140]);
+        assert_eq!(eng.evict_far_chunks(30, 30, 4), 1);
+        eng.seek_tick(20);
+        assert!(eng.active_world().is_empty());
+        assert_eq!(eng.load_arena_tile_bytes(&tile), 1);
+        assert_eq!(trunk(&eng), [0, 3, 140]);
+        eng.seek_tick(19);
+        assert_eq!(trunk(&eng), [0, 140, 140]);
+        assert!(eng.worlds[dimension::NETHER as usize].is_empty());
+
+        assert_eq!(eng.load_arena_bytes(&tile), 0);
+        assert_eq!(trunk(&eng), [0, 140, 140]);
+        let mut embedded = rep;
+        embedded.embedded_arena = Some(ArenaSnapshot::decode_gzip(&tile).unwrap());
+        assert_eq!(eng.load_replay_bytes(&embedded.encode_gzip().unwrap()), 0);
+        assert_eq!(trunk(&eng), [140, 140, 140]);
+    }
+
+    #[test]
+    fn wasm_engine_focus_meshing_prioritizes_player_feet_over_far_and_caves() {
+        let mut eng = Engine::new();
+        let mut slab = [0u16; SECTION_VOXELS];
+        for z in 0..16 {
+            for x in 0..16 {
+                slab[(z << 4) | x] = 1;
+            }
+        }
+        let sec_m2 = ArenaSection::from_voxels(-2, &slab).unwrap();
+        let sec_3 = ArenaSection::from_voxels(3, &slab).unwrap();
+        let sec_4 = ArenaSection::from_voxels(4, &slab).unwrap();
+        let tile = ArenaSnapshot {
+            mc_data_version: 4700,
+            origin_x: 0,
+            origin_z: 0,
+            min_cx: 0,
+            max_cx: 4,
+            min_cz: 0,
+            max_cz: 0,
+            chunks: vec![
+                ArenaChunk {
+                    dim: dimension::OVERWORLD,
+                    cx: 0,
+                    cz: 0,
+                    biomes_4x4: [0; 16],
+                    sections: vec![sec_m2.clone(), sec_3.clone(), sec_4.clone()],
+                },
+                ArenaChunk {
+                    dim: dimension::OVERWORLD,
+                    cx: 1,
+                    cz: 0,
+                    biomes_4x4: [0; 16],
+                    sections: vec![sec_m2.clone(), sec_4.clone()],
+                },
+                ArenaChunk {
+                    dim: dimension::OVERWORLD,
+                    cx: 4,
+                    cz: 0,
+                    biomes_4x4: [0; 16],
+                    sections: vec![sec_4.clone()],
+                },
+            ],
+        };
+        assert_eq!(eng.load_arena_tile_bytes(&tile.encode_gzip().unwrap()), 3);
+
+        // Player at chunk (0, 0), sy = 4, min_sy = 3, near_full_dist = 2, budget = 4:
+        // Must mesh (0,4,0) -> (0,3,0) -> (1,4,0) -> (4,4,0) BEFORE deep caves (0,-2,0) & (1,-2,0)!
+        let n = eng.mesh_dirty_near_focus(0, 4, 0, 8, 3, 2, 4);
+        assert_eq!(n, 4);
+        let order: Vec<(i32, i32, i32)> = (0..n as usize)
+            .map(|i| {
+                let o = i * 11;
+                (eng.batch_descs[o], eng.batch_descs[o + 1], eng.batch_descs[o + 2])
+            })
+            .collect();
+        assert_eq!(order, vec![(0, 4, 0), (0, 3, 0), (1, 4, 0), (4, 4, 0)]);
+
+        // Remaining 2 sections must be the deferred deep caves (0,-2,0) then (1,-2,0)
+        let n2 = eng.mesh_dirty_near_focus(0, 4, 0, 8, 3, 2, 4);
+        assert_eq!(n2, 2);
+        let caves: Vec<(i32, i32, i32)> = (0..n2 as usize)
+            .map(|i| {
+                let o = i * 11;
+                (eng.batch_descs[o], eng.batch_descs[o + 1], eng.batch_descs[o + 2])
+            })
+            .collect();
+        assert_eq!(caves, vec![(0, -2, 0), (1, -2, 0)]);
     }
 }

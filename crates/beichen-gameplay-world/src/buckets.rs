@@ -99,6 +99,7 @@ pub fn view_vector(x_rot: f32, y_rot: f32) -> (f64, f64, f64) {
 /// `BucketItem.use` (BucketItem): `getPlayerPOVHitResult`, then
 /// fill or pickup. Returns the vanilla `InteractionResult`; `items.rs` swings for it.
 pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: ItemStack) -> InteractionResult {
+    use beichen_state::replay::actions::{self, BlockActionKind::Bucket};
     let name = stack.item.name();
     let (pos, y_rot, x_rot, reach, gamemode, eye_h) = {
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return InteractionResult::Pass };
@@ -185,6 +186,9 @@ pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
                 place_pos,
                 beichen_world::game_event::GameEventCtx::of_source(Some(eid)),
             );
+            actions::block(server, eid, place_pos, 0, Bucket {
+                hand, sound: beichen_state::entity_util::water_bucket_empty_sound(name),
+            });
             replace_bucket(server, eid, hand, "minecraft:bucket", creative);
             return InteractionResult::Success;
         }
@@ -267,6 +271,7 @@ pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
             _ => "minecraft:item.bucket.fill",
         };
         entities::broadcast_sound_except(server, blk_level, eid, fill, center(hit.pos), SoundSource::Players, 1.0, 1.0);
+        actions::block(server, eid, hit.pos, 0, Bucket { hand, sound: fill });
         // `level.gameEvent(player, GameEvent.FLUID_PICKUP, pos)`
         // (`BucketItem`) — after the fill sound and before the
         // bucket swap.
@@ -298,6 +303,7 @@ pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
             beichen_world::update::flags::UPDATE_ALL | beichen_world::update::flags::UPDATE_IMMEDIATE,
         );
         server.broadcast_level_event_at(blk_level, 2001, hit.pos, was.0 as i32);
+        actions::block(server, eid, hit.pos, was.0, Bucket { hand, sound: "minecraft:item.bucket.fill_powder_snow" });
         // `PowderSnowBlock.getPickupSound` is
         // `BUCKET_FILL_POWDER_SNOW`, played through the same
         // `player.playSound(s, 1.0F, 1.0F)` (`BucketItem`): source
@@ -404,6 +410,14 @@ fn empty_contents(
     if !empty_fluid_world(server, level, Some(eid), fluid, target, sound) {
         return false;
     }
+    let key = if fluid.is_water() && server.level(level).spec.water_evaporates {
+        "minecraft:block.fire.extinguish"
+    } else {
+        sound.key
+    };
+    beichen_state::replay::actions::block(
+        server, eid, target, 0, beichen_state::replay::actions::BlockActionKind::Bucket { hand, sound: key },
+    );
     replace_bucket(server, eid, hand, "minecraft:bucket", creative);
     true
 }

@@ -13,6 +13,7 @@ use mc_protocol::packets::play_clientbound_world as wp;
 
 use beichen_player::conn::ConnExt;
 use beichen_state::misc_state::SoundSource;
+use beichen_state::replay::actions::{self, BlockActionKind as Action};
 use beichen_state::entity_util::InteractionResult;
 
 /// `ServerboundPlayerActionPacket.Action` ordinals (26.1).
@@ -113,7 +114,13 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         p.last_sent_destroy_state = -1;
                     }
                     server.services_mut().anticheat.engine.on_dig_abort(player_id as u64);
-                    send_destroy_stage(server, player_id, old_pos, -1);
+                    abort_stage(server, player_id, old_pos);
+                }
+                if !server.services.replay.runs.is_empty() {
+                    let state = server.level(player_level).world.block_state(pos);
+                    if !state.is_air() {
+                        actions::block(server, player_id, pos, state.0, Action::Start { stage: 10, face });
+                    }
                 }
                 // Creative = insta-break (vanilla `destroyAndAck` for `instabuild`, no attack).
                 break_block(server, player_id, pos);
@@ -150,7 +157,10 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                             p.last_sent_destroy_state = -1;
                         }
                         server.services_mut().anticheat.engine.on_dig_abort(player_id as u64);
-                        send_destroy_stage(server, player_id, old_pos, -1);
+                        abort_stage(server, player_id, old_pos);
+                    }
+                    if !state.is_air() {
+                        actions::block(server, player_id, pos, state.0, Action::Start { stage: 10, face });
                     }
                     break_block(server, player_id, pos);
                 } else {
@@ -188,8 +198,9 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                     // A different block aborts the previous destroy
                     // (`ServerPlayerGameMode`).
                     if let Some(old) = old {
-                        send_destroy_stage(server, player_id, old, -1);
+                        abort_stage(server, player_id, old);
                     }
+                    actions::block(server, player_id, pos, state.0, Action::Start { stage, face });
                     send_destroy_stage(server, player_id, pos, stage);
                 }
             }
@@ -238,7 +249,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                                 p.last_sent_destroy_state = -1;
                             }
                             server.services_mut().anticheat.engine.on_dig_abort(pid);
-                            send_destroy_stage(server, player_id, pos, -1);
+                            abort_stage(server, player_id, pos);
                             sync_block(server, lvl, pos);
                             return;
                         }
@@ -265,7 +276,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         None
                     };
                     if let Some(old_dpos) = replaced_delayed {
-                        send_destroy_stage(server, player_id, old_dpos, -1);
+                        abort_stage(server, player_id, old_dpos);
                     }
                     server.services_mut().anticheat.engine.on_dig_abort(pid);
                 }
@@ -298,8 +309,13 @@ fn abort_destroy(server: &mut beichen_state::ServerState, player_id: i32, pos: B
         .engine
         .on_dig_abort(player_id as u64);
     if let Some(old) = current {
-        send_destroy_stage(server, player_id, old, -1);
+        abort_stage(server, player_id, old);
     }
+    send_destroy_stage(server, player_id, pos, -1);
+}
+
+fn abort_stage(server: &mut beichen_state::ServerState, player_id: i32, pos: BlockPos) {
+    actions::block(server, player_id, pos, 0, Action::Abort);
     send_destroy_stage(server, player_id, pos, -1);
 }
 
@@ -516,7 +532,7 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
                     p.last_sent_destroy_state = -1;
                 }
             }
-            send_destroy_stage(server, player_id, dpos, -1);
+            abort_stage(server, player_id, dpos);
         } else {
             // Elapsed ticks since the dig started, as the STOP check and the active path below use. Vanilla 26.1.2 and
             // 26.2 do this inside `ServerPlayerGameMode.incrementDestroyProgress` (`int ticksSpentDestroying =
@@ -542,6 +558,7 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
                     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
                         p.last_sent_destroy_state = stage;
                     }
+                    actions::block(server, player_id, dpos, state.0, Action::Progress(stage));
                     send_destroy_stage(server, player_id, dpos, stage);
                 }
             }
@@ -563,7 +580,7 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
             .anticheat
             .engine
             .on_dig_abort(player_id as u64);
-        send_destroy_stage(server, player_id, pos, -1);
+        abort_stage(server, player_id, pos);
         return;
     }
     let (start, ticks, eye) = server
@@ -595,6 +612,10 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
     if stage != last {
         if let Some(p) = server.players_mut().players.get_mut(&player_id) {
             p.last_sent_destroy_state = stage;
+        }
+        // A held attack can count past 10 indefinitely; only record transitions of the visible overlay.
+        if stage < 10 || last < 10 {
+            actions::block(server, player_id, pos, state.0, Action::Progress(stage));
         }
         send_destroy_stage(server, player_id, pos, stage);
     }
@@ -659,12 +680,14 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     let level = server.player_level(player_id);
     let state = server.level(level).world.block_state(pos);
     if state.is_air() {
+        actions::block(server, player_id, pos, 0, Action::Abort);
         return;
     }
     // `Player.blockActionRestricted`: adventure (and spectator) may break only what the held
     // `can_break` matches. A refused break sends the block back, as a rejected break does.
     if crate::adventure::block_action_restricted(server, player_id, level, pos) {
         sync_block(server, level, pos);
+        actions::block(server, player_id, pos, state.0, Action::Abort);
         return;
     }
     // Masked hook: `listen_mask` skips the borrow dance entirely when the
@@ -680,6 +703,7 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     if !allowed {
         // Send the block back (client predicted the break).
         sync_block(server, level, pos);
+        actions::block(server, player_id, pos, state.0, Action::Abort);
         return;
     }
     // `Block.playerWillDestroy` (`Block`):
@@ -852,8 +876,10 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     if !broke {
         // Paper's permanent block guard re-sends the predicted client state.
         sync_block(server, level, pos);
+        actions::block(server, player_id, pos, state.0, Action::Abort);
         return;
     }
+    actions::block(server, player_id, pos, state.0, Action::Break);
     // `LevelCtx::set_block` (the `LevelChunk.setBlockState` funnel, `LevelChunk`) has
     // already forgotten the removed block entity's opener counter, lid audience and recount.
     // `MovingPistonBlock.destroy` (`MovingPistonBlock`), run by
@@ -2714,14 +2740,14 @@ pub fn place_block_tail(
     state: mc_data::block::BlockState,
     standing: mc_data::block::Block,
     stack: &mc_protocol::item::ItemStack,
-) {
+) -> bool {
     use beichen_world::blocks::{self, place};
     let flags = place::placed_block_flags();
     if place::is_double_high(standing) {
         place::double_high_pre_place(&mut server.level_ctx(level), pos);
     }
     let old_state = server.get_block(level, pos);
-    server.set_block(level, pos, state, flags);
+    let placed = server.set_block(level, pos, state, flags).is_some();
     // `CarvedPumpkinBlock.onPlace` (`CarvedPumpkinBlock`) — the
     // placement completes a golem pattern → `trySpawnGolem` (the `onPlace`
     // hook runs inside vanilla's `setBlock`, before `setPlacedBy`).
@@ -2763,6 +2789,7 @@ pub fn place_block_tail(
         pos,
         beichen_world::game_event::GameEventCtx::of(placer, Some(placed_state)),
     );
+    placed
 }
 
 /// `BlockItem.place` (`BlockItem`). The clicked cell's replace rule is
@@ -2880,7 +2907,15 @@ pub fn place_block_item(
         sync_block(server, level, pos);
         return false;
     }
-    place_block_tail(server, Some(player_id), level, pos, state, standing, stack);
+    let placed = place_block_tail(server, Some(player_id), level, pos, state, standing, stack);
+    if placed && !server.services.replay.runs.is_empty() {
+        let sound = if stack.item.name() == "minecraft:powder_snow_bucket" {
+            "minecraft:item.bucket.empty_powder_snow"
+        } else {
+            place_sound_name(mc_data::block::sound_types().get(state.physics().sound_type as usize).copied().unwrap_or("stone"))
+        };
+        actions::block(server, player_id, pos, state.0, Action::Place { face: hit.direction as i32, hand, sound });
+    }
     if stack.item.name() == "minecraft:powder_snow_bucket" {
         // `SolidBucketItem.emptyContents` (`SolidBucketItem`) —
         // `level.gameEvent(user, GameEvent.FLUID_PLACE, pos)` before the

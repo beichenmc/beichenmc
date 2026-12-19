@@ -758,6 +758,12 @@ pub struct ReplayServerConfig {
     pub upload_url: Option<String>,
     /// Shared secret sent in `X-Poll-Secret` when uploading replays.
     pub upload_secret: Option<String>,
+    /// Archive writer version, pinned when a run starts. Defaults to v7.
+    pub format: u8,
+    pub profile: Option<String>,
+    /// Independent, opt-in phase publisher. Keep its credentials outside server.toml.
+    pub live_url: Option<String>,
+    pub live_secret_file: Option<PathBuf>,
 }
 
 impl Default for ReplayServerConfig {
@@ -767,6 +773,10 @@ impl Default for ReplayServerConfig {
             dir: PathBuf::from("replays"),
             upload_url: None,
             upload_secret: None,
+            format: 7,
+            profile: None,
+            live_url: None,
+            live_secret_file: None,
         }
     }
 }

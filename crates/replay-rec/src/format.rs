@@ -13,7 +13,11 @@ use thiserror::Error;
 
 pub const BCARENA_MAGIC: [u8; 4] = *b"BCAR";
 pub const BCREPLAY_MAGIC: [u8; 4] = *b"BCRP";
+/// Standalone and embedded terrain snapshots are versioned independently.
+pub const ARENA_VERSION: u16 = 7;
+/// Legacy single-stream BCRP writer, also used inside indexed archives.
 pub const FORMAT_VERSION: u16 = 7;
+pub const ARCHIVE_VERSION: u16 = 8;
 pub const SECTION_VOXELS: usize = 16 * 16 * 16;
 
 /// Power-of-two bits-per-voxel used by v7+ bit-packed [`ArenaSection`] palette
@@ -40,15 +44,17 @@ pub mod item_meta_flags {
     pub const GLINT: u8 = 1 << 0;
 }
 
-/// Compact dimension identifiers carried by v5 multi-dimension UHC replays.
+/// Logical world slots carried by multi-dimension replays.
 pub mod dimension {
     pub const OVERWORLD: u8 = 0;
     pub const NETHER: u8 = 1;
     pub const END: u8 = 2;
+    /// An additional captured world, not a fourth worldgen seed.
+    pub const LOBBY: u8 = 3;
 
     #[inline]
     pub const fn clamp(dim: u8) -> u8 {
-        if dim <= END { dim } else { OVERWORLD }
+        if dim <= LOBBY { dim } else { OVERWORLD }
     }
 
     #[inline]
@@ -56,6 +62,7 @@ pub mod dimension {
         match dim {
             NETHER => "nether",
             END => "end",
+            LOBBY => "lobby",
             _ => "overworld",
         }
     }
@@ -67,6 +74,8 @@ pub mod dimension {
             NETHER
         } else if s == "the_end" || s == "end" || s.ends_with("_the_end") || s.ends_with("_end") {
             END
+        } else if s == "lobby" {
+            LOBBY
         } else {
             OVERWORLD
         }
@@ -87,14 +96,16 @@ pub mod pose_flags {
     pub const USING_OFFHAND: u16 = 1 << 8;
     /// Player recently took damage (red hurt flash + body tilt).
     pub const HURT: u16 = 1 << 9;
-    /// 2-bit dimension ID (`0 = Overworld, 1 = Nether, 2 = End`) packed in bits 10..=11.
+    /// 2-bit logical world slot (Overworld, Nether, End, Lobby) in bits 10..=11.
     /// Zero in v1..=v4 replays so legacy single-dimension poses remain untouched.
     pub const DIM_SHIFT: u16 = 10;
     pub const DIM_MASK: u16 = 0b11 << DIM_SHIFT;
+    /// Player is riding a vehicle (boat, minecart, horse, etc.).
+    pub const RIDING: u16 = 1 << 12;
 
     #[inline]
     pub const fn with_dim(flags: u16, dim: u8) -> u16 {
-        (flags & !DIM_MASK) | (((dim as u16) & 0b11) << DIM_SHIFT)
+        (flags & !DIM_MASK) | ((super::dimension::clamp(dim) as u16) << DIM_SHIFT)
     }
 
     #[inline]
@@ -127,9 +138,13 @@ pub mod mob_flags {
     pub const BABY: u8 = 1 << 1;
     pub const ON_FIRE: u8 = 1 << 2;
     pub const DEAD: u8 = 1 << 3;
+    /// Boat left paddle stroking (for boat entities).
+    pub const PADDLE_LEFT: u8 = 1 << 4;
+    /// Boat right paddle stroking (for boat entities).
+    pub const PADDLE_RIGHT: u8 = 1 << 5;
 }
 
-/// Compact PvE mob kind IDs shared between the Rust recorder and JS/WASM viewer.
+/// Compact PvE/UHC mob and vehicle kind IDs shared between the Rust recorder and JS/WASM viewer.
 pub mod mob_kind {
     pub const GENERIC: u16 = 0;
     pub const PIGLIN: u16 = 1;
@@ -164,6 +179,100 @@ pub mod mob_kind {
     pub const VINDICATOR: u16 = 30;
     pub const EVOKER: u16 = 31;
     pub const WITCH: u16 = 32;
+    // Overworld passive & additional hostile mobs (33..=64)
+    pub const COW: u16 = 33;
+    pub const PIG: u16 = 34;
+    pub const SHEEP: u16 = 35;
+    pub const CHICKEN: u16 = 36;
+    pub const HORSE: u16 = 37;
+    pub const DONKEY: u16 = 38;
+    pub const MULE: u16 = 39;
+    pub const WOLF: u16 = 40;
+    pub const FOX: u16 = 41;
+    pub const RABBIT: u16 = 42;
+    pub const SQUID: u16 = 43;
+    pub const GLOW_SQUID: u16 = 44;
+    pub const BAT: u16 = 45;
+    pub const BEE: u16 = 46;
+    pub const GOAT: u16 = 47;
+    pub const LLAMA: u16 = 48;
+    pub const CAT: u16 = 49;
+    pub const OCELOT: u16 = 50;
+    pub const TURTLE: u16 = 51;
+    pub const DOLPHIN: u16 = 52;
+    pub const COD: u16 = 53;
+    pub const SALMON: u16 = 54;
+    pub const FROG: u16 = 55;
+    pub const POLAR_BEAR: u16 = 56;
+    pub const PANDA: u16 = 57;
+    pub const MOOSHROOM: u16 = 58;
+    pub const DROWNED: u16 = 59;
+    pub const PHANTOM: u16 = 60;
+    pub const CAMEL: u16 = 61;
+    pub const ARMADILLO: u16 = 62;
+    pub const PARROT: u16 = 63;
+    pub const STRIDER: u16 = 64;
+    // Rideable Boats & Chest Boats (70..=91)
+    pub const OAK_BOAT: u16 = 70;
+    pub const SPRUCE_BOAT: u16 = 71;
+    pub const BIRCH_BOAT: u16 = 72;
+    pub const JUNGLE_BOAT: u16 = 73;
+    pub const ACACIA_BOAT: u16 = 74;
+    pub const DARK_OAK_BOAT: u16 = 75;
+    pub const MANGROVE_BOAT: u16 = 76;
+    pub const CHERRY_BOAT: u16 = 77;
+    pub const PALE_OAK_BOAT: u16 = 78;
+    pub const BAMBOO_RAFT: u16 = 79;
+    pub const POPLAR_BOAT: u16 = 80;
+    pub const OAK_CHEST_BOAT: u16 = 81;
+    pub const SPRUCE_CHEST_BOAT: u16 = 82;
+    pub const BIRCH_CHEST_BOAT: u16 = 83;
+    pub const JUNGLE_CHEST_BOAT: u16 = 84;
+    pub const ACACIA_CHEST_BOAT: u16 = 85;
+    pub const DARK_OAK_CHEST_BOAT: u16 = 86;
+    pub const MANGROVE_CHEST_BOAT: u16 = 87;
+    pub const CHERRY_CHEST_BOAT: u16 = 88;
+    pub const PALE_OAK_CHEST_BOAT: u16 = 89;
+    pub const BAMBOO_CHEST_RAFT: u16 = 90;
+    pub const POPLAR_CHEST_BOAT: u16 = 91;
+
+    /// Returns true if `kind` represents a boat or raft vehicle entity.
+    #[inline]
+    pub const fn is_boat(kind: u16) -> bool {
+        kind >= OAK_BOAT && kind <= POPLAR_CHEST_BOAT
+    }
+
+    /// Map a Minecraft boat/raft entity type name (e.g. `"minecraft:oak_boat"`)
+    /// to its compact `mob_kind` ID. Defaults unknown boat variants to `OAK_BOAT`.
+    pub fn from_boat_type_name(raw: &str) -> u16 {
+        let s = raw.strip_prefix("minecraft:").unwrap_or(raw);
+        match s {
+            "oak_boat" => OAK_BOAT,
+            "spruce_boat" => SPRUCE_BOAT,
+            "birch_boat" => BIRCH_BOAT,
+            "jungle_boat" => JUNGLE_BOAT,
+            "acacia_boat" => ACACIA_BOAT,
+            "dark_oak_boat" => DARK_OAK_BOAT,
+            "mangrove_boat" => MANGROVE_BOAT,
+            "cherry_boat" => CHERRY_BOAT,
+            "pale_oak_boat" => PALE_OAK_BOAT,
+            "bamboo_raft" => BAMBOO_RAFT,
+            "poplar_boat" => POPLAR_BOAT,
+            "oak_chest_boat" => OAK_CHEST_BOAT,
+            "spruce_chest_boat" => SPRUCE_CHEST_BOAT,
+            "birch_chest_boat" => BIRCH_CHEST_BOAT,
+            "jungle_chest_boat" => JUNGLE_CHEST_BOAT,
+            "acacia_chest_boat" => ACACIA_CHEST_BOAT,
+            "dark_oak_chest_boat" => DARK_OAK_CHEST_BOAT,
+            "mangrove_chest_boat" => MANGROVE_CHEST_BOAT,
+            "cherry_chest_boat" => CHERRY_CHEST_BOAT,
+            "pale_oak_chest_boat" => PALE_OAK_CHEST_BOAT,
+            "bamboo_chest_raft" => BAMBOO_CHEST_RAFT,
+            "poplar_chest_boat" => POPLAR_CHEST_BOAT,
+            _ if s.contains("chest") => OAK_CHEST_BOAT,
+            _ => OAK_BOAT,
+        }
+    }
 
     /// Map a Minecraft entity type name (e.g. `"piglin_brute"` or `"minecraft:blaze"`)
     /// to a compact `mob_kind` ID. Returns `None` for non-mob entities.
@@ -184,7 +293,8 @@ pub mod mob_kind {
             "warden" => WARDEN,
             "breeze" => BREEZE,
             "bogged" => BOGGED,
-            "zombie" | "drowned" | "zombie_villager" => ZOMBIE,
+            "zombie" | "zombie_villager" => ZOMBIE,
+            "drowned" => DROWNED,
             "husk" => HUSK,
             "stray" => STRAY,
             "spider" => SPIDER,
@@ -202,6 +312,37 @@ pub mod mob_kind {
             "vindicator" | "ravager" => VINDICATOR,
             "evoker" | "vex" | "illusioner" => EVOKER,
             "witch" => WITCH,
+            "cow" => COW,
+            "pig" => PIG,
+            "sheep" => SHEEP,
+            "chicken" => CHICKEN,
+            "horse" | "skeleton_horse" | "zombie_horse" => HORSE,
+            "donkey" => DONKEY,
+            "mule" => MULE,
+            "wolf" => WOLF,
+            "fox" => FOX,
+            "rabbit" => RABBIT,
+            "squid" => SQUID,
+            "glow_squid" => GLOW_SQUID,
+            "bat" => BAT,
+            "bee" => BEE,
+            "goat" => GOAT,
+            "llama" | "trader_llama" => LLAMA,
+            "cat" => CAT,
+            "ocelot" => OCELOT,
+            "turtle" => TURTLE,
+            "dolphin" => DOLPHIN,
+            "cod" => COD,
+            "salmon" => SALMON,
+            "frog" => FROG,
+            "polar_bear" => POLAR_BEAR,
+            "panda" => PANDA,
+            "mooshroom" => MOOSHROOM,
+            "phantom" => PHANTOM,
+            "camel" => CAMEL,
+            "armadillo" => ARMADILLO,
+            "parrot" => PARROT,
+            "strider" => STRIDER,
             _ => return None,
         };
         Some(id)
@@ -241,6 +382,40 @@ pub mod mob_kind {
             VINDICATOR => "Vindicator",
             EVOKER => "Evoker",
             WITCH => "Witch",
+            COW => "Cow",
+            PIG => "Pig",
+            SHEEP => "Sheep",
+            CHICKEN => "Chicken",
+            HORSE => "Horse",
+            DONKEY => "Donkey",
+            MULE => "Mule",
+            WOLF => "Wolf",
+            FOX => "Fox",
+            RABBIT => "Rabbit",
+            SQUID => "Squid",
+            GLOW_SQUID => "Glow Squid",
+            BAT => "Bat",
+            BEE => "Bee",
+            GOAT => "Goat",
+            LLAMA => "Llama",
+            CAT => "Cat",
+            OCELOT => "Ocelot",
+            TURTLE => "Turtle",
+            DOLPHIN => "Dolphin",
+            COD => "Cod",
+            SALMON => "Salmon",
+            FROG => "Frog",
+            POLAR_BEAR => "Polar Bear",
+            PANDA => "Panda",
+            MOOSHROOM => "Mooshroom",
+            DROWNED => "Drowned",
+            PHANTOM => "Phantom",
+            CAMEL => "Camel",
+            ARMADILLO => "Armadillo",
+            PARROT => "Parrot",
+            STRIDER => "Strider",
+            OAK_BOAT..=POPLAR_BOAT => "Boat",
+            OAK_CHEST_BOAT..=POPLAR_CHEST_BOAT => "Chest Boat",
             _ => "Mob",
         }
     }
@@ -248,6 +423,10 @@ pub mod mob_kind {
 
 #[derive(Debug, Error)]
 pub enum ReplayError {
+    #[error("invalid replay: {0}")]
+    Invalid(&'static str),
+    #[error("unsupported required replay track {track}, schema {schema}, codec {codec}")]
+    UnsupportedTrack { track: u32, schema: u32, codec: String },
     #[error("invalid magic header")]
     BadMagic,
     #[error("unsupported format version {0}")]
@@ -338,7 +517,7 @@ impl ArenaSection {
 /// One chunk's initial terrain snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArenaChunk {
-    /// Dimension ID (`0 = Overworld, 1 = Nether, 2 = End`; always `0` in v1..=v4).
+    /// Logical world slot (see [`dimension`]); always `0` in v1..=v4.
     pub dim: u8,
     pub cx: i32,
     pub cz: i32,
@@ -365,7 +544,7 @@ impl ArenaSnapshot {
     pub fn encode_raw(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.chunks.len() * 4096);
         w.bytes(&BCARENA_MAGIC);
-        w.u16(FORMAT_VERSION);
+        w.u16(ARENA_VERSION);
         w.u32(self.mc_data_version);
         w.i32(self.origin_x);
         w.i32(self.origin_z);
@@ -439,7 +618,7 @@ impl ArenaSnapshot {
             return Err(ReplayError::BadMagic);
         }
         let ver = r.u16()?;
-        if !(1..=FORMAT_VERSION).contains(&ver) {
+        if !(1..=ARENA_VERSION).contains(&ver) {
             return Err(ReplayError::UnsupportedVersion(ver));
         }
         let mc_data_version = r.u32()?;
@@ -449,8 +628,11 @@ impl ArenaSnapshot {
         let max_cx = r.i32()?;
         let min_cz = r.i32()?;
         let max_cz = r.i32()?;
-        let chunk_count = r.u32()? as usize;
+        let chunk_count = r.count(41, 1_048_576)?;
         let mut chunks = Vec::with_capacity(chunk_count.min(16_384));
+        // A one-bit wire palette expands sixteen-fold into u16 indices.
+        // Bound expanded allocations independently of the gzip byte limit.
+        let mut section_budget = 256 * 1024 * 1024usize;
         for _ in 0..chunk_count {
             let dim = if ver >= 5 { dimension::clamp(r.u8()?) } else { dimension::OVERWORLD };
             let cx = r.i32()?;
@@ -460,10 +642,15 @@ impl ArenaSnapshot {
                 *b = r.u16()?;
             }
             let sec_count = r.u8()? as usize;
+            section_budget = section_budget.checked_sub(sec_count * size_of::<ArenaSection>())
+                .ok_or(ReplayError::Invalid("arena section budget"))?;
             let mut sections = Vec::with_capacity(sec_count);
             for _ in 0..sec_count {
                 let sy = r.i8()?;
                 let pal_len = r.u16()? as usize;
+                let index_len = if pal_len <= 1 { 0 } else { SECTION_VOXELS };
+                section_budget = section_budget.checked_sub((pal_len + index_len) * size_of::<u16>())
+                    .ok_or(ReplayError::Invalid("arena index budget"))?;
                 let mut palette = Vec::with_capacity(pal_len);
                 for _ in 0..pal_len {
                     palette.push(r.u16()?);
@@ -603,7 +790,7 @@ pub struct ReplayHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockDelta {
     pub tick: u32,
-    /// Dimension ID (`0 = Overworld, 1 = Nether, 2 = End`; always `0` in v1..=v4).
+    /// Logical world slot (see [`dimension`]); always `0` in v1..=v4.
     pub dim: u8,
     pub x: i32,
     pub y: i16,
@@ -638,7 +825,7 @@ pub struct ProjectileSample {
     pub tick: u32,
     pub entity_id: u32,
     pub kind: u8,
-    /// Dimension ID (`0 = Overworld, 1 = Nether, 2 = End`; always `0` in v1..=v4).
+    /// Logical world slot (see [`dimension`]); always `0` in v1..=v4.
     pub dim: u8,
     pub x: f32,
     pub y: f32,
@@ -653,7 +840,7 @@ pub struct MobSample {
     pub tick: u32,
     pub entity_id: u32,
     pub kind: u16,
-    /// Dimension ID (`0 = Overworld, 1 = Nether, 2 = End`; always `0` in v1..=v4).
+    /// Logical world slot (see [`dimension`]); always `0` in v1..=v4.
     pub dim: u8,
     pub x: f32,
     pub y: f32,
@@ -886,7 +1073,7 @@ impl ReplayFile {
                     if p.held_item != prev.held || p.off_hand != prev.off || p.armor != prev.armor {
                         m |= 1 << 2;
                     }
-                    (m, x32 - prev.x, y32 - prev.y, z32 - prev.z)
+                    (m, x32.wrapping_sub(prev.x), y32.wrapping_sub(prev.y), z32.wrapping_sub(prev.z))
                 }
             };
             w.u8(mask);
@@ -1009,7 +1196,7 @@ impl ReplayFile {
             let z32 = ((pr.z - oz as f32) * 32.0).round() as i32;
             let (dx, dy, dz) = match prev_proj.get(&pr.entity_id) {
                 None => (x32, y32, z32),
-                Some(&(px, py, pz)) => (x32 - px, y32 - py, z32 - pz),
+                Some(&(px, py, pz)) => (x32.wrapping_sub(px), y32.wrapping_sub(py), z32.wrapping_sub(pz)),
             };
             prev_proj.insert(pr.entity_id, (x32, y32, z32));
             w.vari32(dx);
@@ -1057,7 +1244,7 @@ impl ReplayFile {
                     if m.kind != prev.kind || m.max_hp_half != prev.max_hp || m.dim != prev.dim {
                         mask |= 1 << 2;
                     }
-                    (mask, x32 - prev.x, y32 - prev.y, z32 - prev.z)
+                    (mask, x32.wrapping_sub(prev.x), y32.wrapping_sub(prev.y), z32.wrapping_sub(prev.z))
                 }
             };
             w.u8(mask);
@@ -1171,6 +1358,9 @@ impl ReplayFile {
             return Err(ReplayError::BadMagic);
         }
         let ver = r.u16()?;
+        if ver == ARCHIVE_VERSION {
+            return crate::v8::decode(data);
+        }
         if !(1..=FORMAT_VERSION).contains(&ver) {
             return Err(ReplayError::UnsupportedVersion(ver));
         }
@@ -1199,7 +1389,7 @@ impl ReplayFile {
             });
         }
 
-        let delta_len = r.u32()? as usize;
+        let delta_len = r.count(11, crate::MAX_DELTAS)?;
         let mut deltas = Vec::with_capacity(delta_len.min(524_288));
         let mut tick: u32 = 0;
         for _ in 0..delta_len {
@@ -1213,15 +1403,15 @@ impl ReplayFile {
             deltas.push(BlockDelta {
                 tick,
                 dim,
-                x: origin_x + rx,
+                x: origin_x.checked_add(rx).ok_or(ReplayError::Invalid("block x overflow"))?,
                 y,
-                z: origin_z + rz,
+                z: origin_z.checked_add(rz).ok_or(ReplayError::Invalid("block z overflow"))?,
                 old_state,
                 new_state,
             });
         }
 
-        let pose_len = r.u32()? as usize;
+        let pose_len = r.count(3, crate::MAX_POSES)?;
         let mut poses = Vec::with_capacity(pose_len.min(4_194_304));
         tick = 0;
         if ver >= 3 {
@@ -1315,7 +1505,7 @@ impl ReplayFile {
             }
         }
 
-        let event_len = r.u32()? as usize;
+        let event_len = r.count(8, crate::MAX_EVENTS)?;
         let mut events = Vec::with_capacity(event_len.min(262_144));
         for _ in 0..event_len {
             let tag = r.u8()?;
@@ -1382,7 +1572,7 @@ impl ReplayFile {
         }
 
         let projectiles = if ver >= 3 {
-            let proj_len = r.u32()? as usize;
+            let proj_len = r.count(8, crate::MAX_PROJECTILES)?;
             let mut out = Vec::with_capacity(proj_len.min(524_288));
             let mut prev_proj: rustc_hash::FxHashMap<u32, (i32, i32, i32)> =
                 rustc_hash::FxHashMap::default();
@@ -1416,7 +1606,7 @@ impl ReplayFile {
         };
 
         let (mobs, markers, meta_json) = if ver >= 4 {
-            let mob_len = r.u32()? as usize;
+            let mob_len = r.count(3, crate::MAX_MOBS)?;
             let mut out_mobs = Vec::with_capacity(mob_len.min(524_288));
             #[derive(Clone, Copy, Default)]
             struct DecMob {
@@ -1468,7 +1658,7 @@ impl ReplayFile {
                 });
             }
 
-            let mk_len = r.u32()? as usize;
+            let mk_len = r.count(5, crate::v8::MARKER_LIMIT)?;
             let mut out_markers = Vec::with_capacity(mk_len.min(16_384));
             tick = 0;
             for _ in 0..mk_len {
@@ -1498,7 +1688,7 @@ impl ReplayFile {
         };
 
         let (item_meta, inv_deltas, hud_deltas) = if ver >= 6 {
-            let meta_count = (r.u32()? as usize).min(65_535);
+            let meta_count = r.count(5, u16::MAX as usize)?;
             let mut out_meta = Vec::with_capacity(meta_count);
             for _ in 0..meta_count {
                 let custom_name = r.str()?;
@@ -1511,7 +1701,7 @@ impl ReplayFile {
                 });
             }
 
-            let inv_len = r.u32()? as usize;
+            let inv_len = r.count(5, crate::MAX_INV_DELTAS)?;
             let mut out_inv = Vec::with_capacity(inv_len.min(524_288));
             tick = 0;
             for _ in 0..inv_len {
@@ -1529,7 +1719,7 @@ impl ReplayFile {
                 });
             }
 
-            let hud_len = r.u32()? as usize;
+            let hud_len = r.count(8, crate::MAX_HUD_DELTAS)?;
             let mut out_hud = Vec::with_capacity(hud_len.min(262_144));
             tick = 0;
             for _ in 0..hud_len {
@@ -1564,6 +1754,9 @@ impl ReplayFile {
             [0i64; 3]
         };
 
+        if ver == FORMAT_VERSION && r.pos != data.len() {
+            return Err(ReplayError::Invalid("trailing bytes in replay"));
+        }
         Ok(Self {
             header: ReplayHeader {
                 mc_data_version,
@@ -1728,6 +1921,15 @@ impl<'a> Reader<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
+    /// Check declared record counts against both the recorder budget and
+    /// the remaining wire bytes *before* reserving decoded storage.
+    fn count(&mut self, min_width: usize, max: usize) -> Result<usize, ReplayError> {
+        let n = self.u32()? as usize;
+        if n > max || n > (self.data.len() - self.pos) / min_width {
+            return Err(ReplayError::Invalid("invalid record count"));
+        }
+        Ok(n)
+    }
     fn slice(&mut self, len: usize) -> Result<&'a [u8], ReplayError> {
         let end = self.pos.checked_add(len).ok_or(ReplayError::UnexpectedEof)?;
         if end > self.data.len() {
@@ -1775,6 +1977,9 @@ impl<'a> Reader<'a> {
         let mut shift = 0u32;
         for _ in 0..5 {
             let b = self.u8()?;
+            if shift == 28 && b > 0x0f {
+                return Err(ReplayError::Invalid("varint overflow"));
+            }
             out |= ((b & 0x7F) as u32) << shift;
             if (b & 0x80) == 0 {
                 return Ok(out);
@@ -1793,5 +1998,31 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(s)
             .map(str::to_owned)
             .map_err(|_| ReplayError::InvalidUtf8)
+    }
+}
+
+#[cfg(test)]
+mod boat_format_tests {
+    use super::*;
+
+    #[test]
+    fn boat_kinds_and_flags_match_viewer_contract() {
+        assert_eq!(mob_kind::from_boat_type_name("minecraft:oak_boat"), mob_kind::OAK_BOAT);
+        assert_eq!(mob_kind::from_boat_type_name("bamboo_raft"), mob_kind::BAMBOO_RAFT);
+        assert_eq!(
+            mob_kind::from_boat_type_name("minecraft:cherry_chest_boat"),
+            mob_kind::CHERRY_CHEST_BOAT
+        );
+        assert_eq!(
+            mob_kind::from_boat_type_name("minecraft:bamboo_chest_raft"),
+            mob_kind::BAMBOO_CHEST_RAFT
+        );
+        for k in mob_kind::OAK_BOAT..=mob_kind::POPLAR_CHEST_BOAT {
+            assert!(mob_kind::is_boat(k));
+        }
+        assert!(!mob_kind::is_boat(mob_kind::PIGLIN));
+        assert_eq!(pose_flags::RIDING, 1 << 12);
+        assert_eq!(mob_flags::PADDLE_LEFT, 1 << 4);
+        assert_eq!(mob_flags::PADDLE_RIGHT, 1 << 5);
     }
 }

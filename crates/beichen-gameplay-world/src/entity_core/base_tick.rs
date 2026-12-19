@@ -1963,6 +1963,7 @@ pub fn send_bubble_column_particles(server: &beichen_state::ServerState, level: 
 /// `Projectile.hitTargetOrDeflectSelf` (`Projectile`):
 /// an actual non-deflected collision, before the per-kind hit mutates/removes it.
 pub fn notify_projectile_impact(server: &mut beichen_state::ServerState, eid: i32, entity: Option<i32>, block: Option<BlockPos>) {
+    beichen_state::replay::actions::projectile(server, eid, false, entity, block);
     if !server.listens(beichen_state::hooks::EventKind::ProjectileImpact) {
         return;
     }

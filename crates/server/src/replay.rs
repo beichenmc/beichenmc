@@ -48,7 +48,12 @@ pub use beichen_state::replay::{
     sanitize_mode_slug, sanitize_run_id,
 };
 
-/// Minimum replay duration (15 seconds = 300 ticks at 20 TPS). Shorter replays are cancelled and never saved/published.
+mod fidelity;
+mod live;
+mod terrain;
+use beichen_state::replay::RecordingProfile;
+
+/// Discard brief attempts unless a match completed with an identified winner.
 const MIN_REPLAY_DURATION_TICKS: u32 = 300;
 /// Minimum replay duration in milliseconds when `elapsed_ms` is supplied in summary JSON.
 const MIN_REPLAY_DURATION_MS: u64 = 15_000;
@@ -57,6 +62,25 @@ use crate::entity::store::{EntData, EntityKind};
 use crate::level::LevelId;
 use crate::player::shared_flags;
 use crate::server::Server;
+
+fn discard_active(server: &mut Server, run_id: &str) {
+    if server.0.services.replay.runs.contains_key(run_id) {
+        live::finish(server, run_id, true);
+        let mut run = server.0.services.replay.runs.remove(run_id).unwrap();
+        let _ = disarm_run_sinks(server, &run);
+        if let Some(journal) = run.recorder.take_journal() {
+            journal.discard();
+        }
+    }
+}
+
+fn begin_recording(recorder: &mut MatchRecorder, server: &Server, profile: Option<RecordingProfile>) -> Option<RecordingProfile> {
+    let profile = profile?;
+    recorder.start_journal(&server.0.services.replay.out_dir);
+    recorder.push_marker(0, "v8.actions".into(), "{}".into());
+    recorder.push_marker(0, "v8.profile".into(), format!(r#"{{"name":"{profile:?}"}}"#));
+    Some(profile)
+}
 
 fn unix_ms() -> u64 {
     SystemTime::now()
@@ -165,9 +189,8 @@ pub fn start_pve_run(
         return false;
     };
 
-    if let Some(prev) = server.0.services.replay.runs.remove(&run_id) {
-        let _ = disarm_run_sinks(server, &prev);
-    }
+    discard_active(server, &run_id);
+    let profile = server.0.services.replay.profile;
 
     let (min_b, max_b) = snapshot.world_bounds(target_chunk_x, target_chunk_z);
     let region = ReplayRegion {
@@ -205,9 +228,14 @@ pub fn start_pve_run(
     let mut participants = FxHashSet::default();
     participants.insert(runner_uuid);
 
+    let recording = begin_recording(&mut recorder, server, profile);
     server.0.services.replay.runs.insert(
         run_id,
         ActiveRunReplay {
+            v8: recording.is_some(),
+            profile: recording.unwrap_or(RecordingProfile::Standard),
+            fidelity: Default::default(),
+            live: None,
             levels: vec![ReplayLevelBinding {
                 level_id,
                 dim: dimension::OVERWORLD,
@@ -260,9 +288,8 @@ pub fn start_match(
         return false;
     }
 
-    if let Some(prev) = server.0.services.replay.runs.remove(&run_id) {
-        let _ = disarm_run_sinks(server, &prev);
-    }
+    discard_active(server, &run_id);
+    let profile = server.0.services.replay.profile;
 
     let (min_b, max_b) = snapshot.world_bounds(origin_chunk_x, origin_chunk_z);
     let region = ReplayRegion {
@@ -328,9 +355,14 @@ pub fn start_match(
         "started 3D match replay recording"
     );
 
+    let recording = begin_recording(&mut recorder, server, profile);
     server.0.services.replay.runs.insert(
         run_id,
         ActiveRunReplay {
+            v8: recording.is_some(),
+            profile: recording.unwrap_or(RecordingProfile::Standard),
+            fidelity: Default::default(),
+            live: None,
             levels: vec![ReplayLevelBinding {
                 level_id,
                 dim: dimension::OVERWORLD,
@@ -392,7 +424,8 @@ pub fn start_live_match(
     roster_json: &str,
     meta_json: String,
 ) -> bool {
-    if !server.0.services.replay.enabled || run_id.is_empty() || level_dims.is_empty() {
+    if !server.0.services.replay.enabled || run_id.is_empty() || level_dims.is_empty()
+        || level_dims.iter().any(|&(_, dim)| dim > dimension::END) {
         return false;
     }
 
@@ -402,10 +435,7 @@ pub fn start_live_match(
         return false;
     }
 
-    if let Some(prev) = server.0.services.replay.runs.remove(&run_id) {
-        let _ = disarm_run_sinks(server, &prev);
-    }
-
+    let profile = server.0.services.replay.profile;
     let half = (half_size.clamp(16, 16_384)) as i32;
     let primary_region = ReplayRegion {
         min_x: -half,
@@ -425,13 +455,18 @@ pub fn start_live_match(
             continue;
         }
         let dim = dimension::clamp(raw_dim);
+        if profile.is_some() && resolved_levels.iter().any(|entry| entry.1 == dim) {
+            tracing::warn!(%run_id, dim, "ambiguous replay world binding");
+            return false;
+        }
         let w = &server.level(lid).world;
         let seed = level_world_seed(w);
         let has_vanilla_gen = w.generator.is_some();
         resolved_levels.push((lid, dim, seed, has_vanilla_gen));
     }
 
-    let use_seed_only = seed_only_replay_enabled()
+    discard_active(server, &run_id);
+    let use_seed_only = profile.is_none() && seed_only_replay_enabled()
         && !resolved_levels.is_empty()
         && resolved_levels
             .iter()
@@ -451,9 +486,8 @@ pub fn start_live_match(
             max_z: half,
         };
         let sink_id = server.0.services.replay.alloc_sink_id();
-        if use_seed_only {
-            // Seed-only nuclear mode: every chunk in the world can regenerate from seed,
-            // so record deltas anywhere inside the border without an allowed_chunks cap.
+        if use_seed_only || profile.is_some() {
+            // Verified baselines need edits from before the first visit, too.
             server
                 .level_mut(lid)
                 .world
@@ -513,6 +547,9 @@ pub fn start_live_match(
     //   `(0, 0)` water fill) + `(0, 0)` Overworld safety radius for off-thread tick-0 diffing.
     // - In LiveWorld fallback mode: pre-capture `(0, 0)` + initial participant chunks.
     let mut capture = LiveWorldCapture::default();
+    if profile.is_some() {
+        terrain::initialize(server, &bindings, &mut capture);
+    }
     let mut initial_allowed: Vec<(LevelId, u64, Vec<(i32, i32)>)> = Vec::new();
     for bnd in &bindings {
         let lvl = server.level(bnd.level_id);
@@ -628,9 +665,14 @@ pub fn start_live_match(
         "started live-world multi-dimension 3D replay recording"
     );
 
+    let recording = begin_recording(&mut recorder, server, profile);
     server.0.services.replay.runs.insert(
         run_id,
         ActiveRunReplay {
+            v8: recording.is_some(),
+            profile: recording.unwrap_or(RecordingProfile::Standard),
+            fidelity: Default::default(),
+            live: None,
             levels: bindings,
             arena_source,
             participants,
@@ -638,9 +680,14 @@ pub fn start_live_match(
             combat_until_tick: FxHashMap::default(),
             last_player_dim: FxHashMap::default(),
             track_border: true,
-            adaptive_poses: is_uhc,
-            proximity_filter_entities: is_uhc,
-            mob_sample_stride: if is_uhc { 4 } else { 2 },
+            adaptive_poses: is_uhc && !matches!(recording, Some(RecordingProfile::Competitive | RecordingProfile::Cinematic)),
+            proximity_filter_entities: is_uhc && recording != Some(RecordingProfile::Cinematic),
+            mob_sample_stride: match recording {
+                Some(RecordingProfile::Cinematic) => 1,
+                Some(RecordingProfile::Compact) => 8,
+                _ if is_uhc => 4,
+                _ => 2,
+            },
             max_mobs_per_tick: if is_uhc {
                 MAX_MOBS_PER_TICK_UHC
             } else {
@@ -694,6 +741,15 @@ pub fn add_participant(
 
 /// Append a named milestone marker (e.g. `"gold"`, `"chapter"`, `"pvp"`, `"border"`, `"kill"`, `"win"`, `"death"`).
 pub fn record_pve_event(server: &mut Server, run_id: &str, kind: String, label: String) -> bool {
+    if kind.starts_with("v8.") {
+        return false; // Native action metadata is not a guest-controlled extension.
+    }
+    if kind == "phase.meetup" && server.0.services.replay.runs.get(run_id).is_some_and(|r| r.v8) {
+        if terrain::phase(server, run_id, &label).is_none() {
+            return false;
+        }
+        live::phase(server, run_id, &label);
+    }
     let now_tick = server.0.core.tick_count;
     let Some(run) = server.0.services.replay.runs.get_mut(run_id) else {
         return false;
@@ -733,29 +789,29 @@ pub fn record_anticheat_marker(
 }
 
 fn is_replay_too_short(duration_ticks: u32, summary_json: &str) -> bool {
-    if duration_ticks < MIN_REPLAY_DURATION_TICKS {
+    if duration_ticks == 0 {
         return true;
     }
-    let trimmed = summary_json.trim();
-    if trimmed.contains("\"elapsed_ms\"")
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-        && let Some(ms) = val.get("elapsed_ms").and_then(|v| v.as_u64())
-        && ms < MIN_REPLAY_DURATION_MS
+    let Ok(result) = serde_json::from_str::<serde_json::Value>(summary_json) else {
+        return duration_ticks < MIN_REPLAY_DURATION_TICKS;
+    };
+    if result["won"] == true && result["result"] == "won"
+        && result["winner"].as_str().is_some_and(|s| !s.trim().is_empty())
+        && result["game_id"].as_str().is_some_and(|s| uuid::Uuid::try_parse(s).is_ok())
     {
-        return true;
+        return false;
     }
-    false
+    duration_ticks < MIN_REPLAY_DURATION_TICKS
+        || result["elapsed_ms"].as_u64().is_some_and(|ms| ms < MIN_REPLAY_DURATION_MS)
 }
 
 /// Finish an active run or match replay and dispatch encoding + upload off-thread.
 /// Passing `{"delete":true,"mode":"pve"}` deletes an already-finished (or active) replay
 /// locally and remotely on the FIFO writer thread so it always runs after any queued upload.
-/// Replays shorter than 15 seconds are cancelled immediately (never written or uploaded).
+/// Short attempts are dropped unless a victory summary identifies the match and winner.
 pub fn finish_pve_run(server: &mut Server, run_id: &str, summary_json: String) -> bool {
     if let Some(mode) = parse_delete_request(&summary_json) {
-        if let Some(run) = server.0.services.replay.runs.remove(run_id) {
-            let _ = disarm_run_sinks(server, &run);
-        }
+        discard_active(server, run_id);
         let safe_id = sanitize_run_id(run_id);
         if safe_id.is_empty() {
             return false;
@@ -781,16 +837,28 @@ pub fn finish_pve_run(server: &mut Server, run_id: &str, summary_json: String) -
         }
         return true;
     }
-    let Some(mut run) = server.0.services.replay.runs.remove(run_id) else {
+    let Some(active) = server.0.services.replay.runs.get(run_id) else {
         return false;
     };
+    let duration_ticks = active.recorder.rel_tick(server.0.core.tick_count);
+    let discard = summary_json.trim() == r#"{"discard":true}"#;
+    let short = is_replay_too_short(duration_ticks, &summary_json);
+    if active.live.is_some() {
+        let won = serde_json::from_str::<serde_json::Value>(&summary_json)
+            .is_ok_and(|s| s["won"] == true && s["result"] == "won");
+        live::finish(server, run_id, discard || short || !won);
+    }
+    let mut run = server.0.services.replay.runs.remove(run_id).unwrap();
     let deltas = disarm_run_sinks(server, &run);
-    if summary_json.trim() == r#"{"discard":true}"# {
+    let mut journal = run.recorder.take_journal();
+    if (discard || short) && let Some(seal) = journal.take() {
+        seal.discard();
+    }
+    if discard {
         tracing::info!(run_id = %run_id, "discarded short/aborted 3D replay");
         return false;
     }
-    let duration_ticks = run.recorder.rel_tick(server.0.core.tick_count);
-    if is_replay_too_short(duration_ticks, &summary_json) {
+    if short {
         tracing::info!(
             run_id = %run_id,
             duration_ticks,
@@ -809,6 +877,8 @@ pub fn finish_pve_run(server: &mut Server, run_id: &str, summary_json: String) -
     let tx = server.0.services.replay.ensure_writer();
     if tx
         .try_send(WriterJob::Write(WriteRunJob {
+            v8: run.v8,
+            journal,
             out_dir,
             upload_url,
             upload_secret,
@@ -836,6 +906,7 @@ pub fn record_damage(
     if server.0.services.replay.runs.is_empty() {
         return;
     }
+    beichen_state::replay::actions::hit(&mut server.0, victim_eid, is_crit, blocked);
     let Some(v_uuid) = server
         .players.players
         .get(&victim_eid)
@@ -866,6 +937,7 @@ pub fn record_damage(
                 run.combat_until_tick.insert(au, until);
             }
         }
+        live::event(run, now_tick, "damage", victim_slot, attacker_slot, dealt);
         run.recorder.push_event(ReplayEvent::Damage {
             tick: rel_tick,
             victim: victim_slot,
@@ -914,6 +986,10 @@ pub fn record_death(server: &mut Server, victim_eid: i32) {
             if let Some(ku) = killer_uuid {
                 run.combat_until_tick.insert(ku, until);
             }
+        }
+        live::event(run, now_tick, "death", victim_slot, killer_slot, 0.0);
+        if run.v8 {
+            run.fidelity.death(&mut run.recorder, rel_tick, victim_slot, killer_slot);
         }
         run.recorder.push_event(ReplayEvent::Death {
             tick: rel_tick,
@@ -981,9 +1057,13 @@ fn pretty_registry_name(raw: &str) -> String {
     out
 }
 
+mod inventory;
+
 /// Extract optional `(custom_name, detail, glint)` from a non-empty `ItemStack`.
-/// Fast path: returns `None` with zero allocations for plain items (`patch.is_empty()`).
-fn extract_item_meta(stack: &mc_protocol::item::ItemStack) -> Option<(String, String, bool)> {
+fn extract_item_meta(stack: &mc_protocol::item::ItemStack, v8: bool) -> Option<(String, String, bool)> {
+    if v8 {
+        return inventory::extract(stack);
+    }
     use mc_protocol::item::DataComponent;
     if stack.patch.is_empty() {
         return None;
@@ -1056,6 +1136,7 @@ fn extract_item_meta(stack: &mc_protocol::item::ItemStack) -> Option<(String, St
 /// `36..40` = armor `[H, C, L, B]` (`slots[5..9]`), `40` = offhand (`slots[45]`).
 fn capture_player_inventory(
     p: &crate::player::Player,
+    v8: bool,
 ) -> (
     [ItemSlot; INV_SLOTS],
     Vec<(usize, String, String, bool)>,
@@ -1075,7 +1156,7 @@ fn capture_player_inventory(
                 count: st.count.clamp(0, 255) as u8,
                 meta_id: 0,
             };
-            if let Some((cn, det, glint)) = extract_item_meta(st) {
+            if let Some((cn, det, glint)) = extract_item_meta(st, v8) {
                 metas.push((dst, cn, det, glint));
             }
         }
@@ -1140,6 +1221,9 @@ fn sample_player_pose(
     }
     if p.damage_cooldown_time > 10 {
         flags |= pose_flags::HURT;
+    }
+    if p.vehicle.is_some() {
+        flags |= pose_flags::RIDING;
     }
     flags = pose_flags::with_dim(flags, dim);
     let hp_half = p.health.clamp(0.0, 255.0).round() as u8;
@@ -1283,6 +1367,10 @@ pub fn tick(server: &mut Server) {
         // 0b. Incremental visited-chunk capture for live-world UHC (checked every 4 ticks, only
         //     scans 5x5 neighborhood when an alive participant enters a new chunk).
         if m.is_live_world && (m.rel_tick % 4 == 0) {
+            let verified = server.0.services.replay.runs.get(&m.key).is_some_and(|run| run.v8);
+            if verified {
+                terrain::sample(server, &m.key, m.rel_tick);
+            }
             let mut moved_players: Vec<([u8; 16], ReplayLevelBinding, i32, i32)> = Vec::new();
             if let Some(run_ref) = server.0.services.replay.runs.get(&m.key)
                 && let ArenaBuildSource::LiveWorld { capture, .. } = &run_ref.arena_source
@@ -1301,7 +1389,10 @@ pub fn tick(server: &mut Server) {
                     };
                     let cx = (p.pos.x.floor() as i32) >> 4;
                     let cz = (p.pos.z.floor() as i32) >> 4;
-                    if capture.last_player_chunk.get(&u) != Some(&(bnd.dim, cx, cz)) {
+                    // Retry late resident neighbours even when the player stands still.
+                    if (verified && m.rel_tick % 40 == 0)
+                        || capture.last_player_chunk.get(&u) != Some(&(bnd.dim, cx, cz))
+                    {
                         moved_players.push((u, bnd, cx, cz));
                     }
                 }
@@ -1327,7 +1418,7 @@ pub fn tick(server: &mut Server) {
                             bnd.region.max_z >> 4,
                             m.rel_tick,
                         );
-                        if !added.is_empty() {
+                        if !verified && !added.is_empty() {
                             newly_allowed.push((bnd.level_id, bnd.sink_id, added));
                         }
                         capture.last_player_chunk.insert(u, (bnd.dim, cx, cz));
@@ -1382,7 +1473,11 @@ pub fn tick(server: &mut Server) {
                     true
                 } else if m.rel_tick == 0 || calm_tick || dim_changed {
                     true
-                } else if p.swing_state.duration.is_some() || p.damage_cooldown_time > 10 || p.dead {
+                } else if p.swing_state.duration.is_some()
+                    || p.damage_cooldown_time > 10
+                    || p.dead
+                    || (p.vehicle.is_some() && m.rel_tick % 2 == 0)
+                {
                     true
                 } else {
                     run_ref
@@ -1409,7 +1504,7 @@ pub fn tick(server: &mut Server) {
                     .recorder
                     .inventory_needs_sample(slot, p.inventory.state_id)
                 {
-                    let (inv, metas) = capture_player_inventory(p);
+                    let (inv, metas) = capture_player_inventory(p, run_ref.v8);
                     inv_updates.push((slot, p.inventory.state_id, inv, metas));
                 }
             }
@@ -1505,6 +1600,48 @@ pub fn tick(server: &mut Server) {
                             z: (e.pos.z - m.offset_z as f64) as f32,
                             yaw: e.y_rot,
                             pitch: e.x_rot,
+                        });
+                    }
+                    continue;
+                }
+
+                if let EntData::Boat(boat) = &e.data {
+                    // Boats with active passengers sample at 10 Hz (every 2 ticks) and bypass the
+                    // ambient mob cap so riding a boat is always visible and silky smooth in 3D replays.
+                    let has_rider = !e.passengers.is_empty();
+                    let sample_boat = if has_rider {
+                        m.rel_tick % 2 == 0
+                    } else {
+                        sample_mobs && mobs.len() < m.max_mobs
+                    };
+                    if sample_boat
+                        && (has_rider || near_any(e.pos.x, e.pos.z, UHC_MOB_NEAR_DIST_SQ))
+                    {
+                        let mut flags: u8 = 0;
+                        if boat.hurt_time > 0 {
+                            flags |= mob_flags::HURT;
+                        }
+                        if e.remaining_fire_ticks > 0 {
+                            flags |= mob_flags::ON_FIRE;
+                        }
+                        if boat.paddle_left {
+                            flags |= mob_flags::PADDLE_LEFT;
+                        }
+                        if boat.paddle_right {
+                            flags |= mob_flags::PADDLE_RIGHT;
+                        }
+                        mobs.push(MobSample {
+                            tick: m.rel_tick,
+                            entity_id: e.eid as u32,
+                            kind: mob_kind::from_boat_type_name(boat.type_name()),
+                            dim: bnd.dim,
+                            x: (e.pos.x - m.offset_x as f64) as f32,
+                            y: e.pos.y as f32,
+                            z: (e.pos.z - m.offset_z as f64) as f32,
+                            yaw: e.y_rot,
+                            hp_half: 1,
+                            max_hp_half: 1,
+                            flags,
                         });
                     }
                     continue;
@@ -1646,8 +1783,17 @@ pub fn tick(server: &mut Server) {
             for mb in mobs {
                 run.recorder.push_mob(mb);
             }
+            if run.v8 {
+                fidelity::sample(server, &m.key);
+                let worlds = &server.0.worlds.levels;
+                let run = server.0.services.replay.runs.get_mut(&m.key).unwrap();
+                run.recorder.journal_tick(m.rel_tick, run.levels.iter().map(|b| {
+                    worlds[b.level_id.0 as usize].world.replay_deltas.slot_deltas(b.sink_id)
+                }));
+            }
         }
     }
+    live::tick(server);
 }
 
 #[cfg(test)]
@@ -1944,6 +2090,10 @@ mod tests {
         assert!(is_replay_too_short(400, r#"{"elapsed_ms":0}"#));
         assert!(!is_replay_too_short(300, r#"{"elapsed_ms":15000}"#));
         assert!(!is_replay_too_short(300, ""));
+        let win = r#"{"won":true,"result":"won","winner":"Blue","game_id":"83bd9c86-6b59-43d8-a00c-08f02bc84d38","elapsed_ms":5000}"#;
+        assert!(!is_replay_too_short(100, win));
+        assert!(is_replay_too_short(0, win));
+        assert!(is_replay_too_short(100, r#"{"won":true,"result":"won","winner":"Blue"}"#));
     }
 
     #[test]

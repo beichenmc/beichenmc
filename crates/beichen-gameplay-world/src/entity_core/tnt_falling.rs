@@ -789,6 +789,12 @@ pub fn explode_at_owned_fx(
     } else {
         fx.large_particle
     };
+    if !server.services.replay.runs.is_empty() {
+        let indirect = explosion_indirect_source(server, source, owner);
+        beichen_state::replay::FidelityState::explosion(
+            server, level, center, radius, source, indirect, packet_particle, fx.sound, &per_player_kb,
+        );
+    }
     // 4) `explode` packet (`ClientboundExplodePacket`) — per-player
     //    knockback for client-side smoothness (vanilla `hitPlayers` map). The
     //    packet carries the sound, and vanilla sends it to the players of that

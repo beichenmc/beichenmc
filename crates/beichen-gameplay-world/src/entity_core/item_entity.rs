@@ -995,6 +995,7 @@ pub(super) fn item_pickup(server: &mut beichen_state::ServerState, item_eid: i32
     // `AMBIENT`, `ItemEntity`). Vanilla has no server-side sound
     // here (`ItemEntity.playerTouch`, `ItemEntity`), and the
     // oracle sends no `sound` packet on a pickup (packet_diff `soundsrc`).
+    beichen_state::replay::FidelityState::pickup(server, player_eid, item_eid, stack.item.0, taken);
     send_take_item_entity_to_trackers(server, item_eid, player_eid, taken);
     // `ItemEntity.playerTouch`: `player.awardStat(ITEM_PICKED_UP)` then
     // `player.onItemPickup(this)` — `THROWN_ITEM_PICKED_UP_BY_PLAYER` for a thrower,

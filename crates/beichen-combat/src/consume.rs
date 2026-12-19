@@ -240,6 +240,10 @@ pub fn emit_particles_and_sounds(
     // `user.playSound(consumeSound, volume, pitch)` — `Player.getSoundSource()` is PLAYERS (`Player`), and
     // `Player.playSound` passes the player itself as the excluded source (`Player`), so the eater does not
     // hear this sound. The food sounds below are `level.playSound(null, …)` and do reach the eater.
+    beichen_state::replay::actions::bite(
+        server, eid, &consumable.sound, volume, pitch,
+        if consumable.has_consume_particles { count } else { 0 },
+    );
     server.broadcast_sound_except(server.player_level(eid), eid, &consumable.sound, pos, SOUND_SOURCE_PLAYERS, volume, pitch);
 }
 

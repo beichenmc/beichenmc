@@ -10,9 +10,10 @@
 
 pub mod format;
 pub mod recorder;
+mod v8;
 
 pub use format::{
-    ArenaChunk, ArenaSection, ArenaSnapshot, BCARENA_MAGIC, BCREPLAY_MAGIC, BlockDelta,
+    ARENA_VERSION, ARCHIVE_VERSION, ArenaChunk, ArenaSection, ArenaSnapshot, BCARENA_MAGIC, BCREPLAY_MAGIC, BlockDelta,
     FORMAT_VERSION, HudDelta, HudState, INV_SLOTS, InvDelta, ItemMetaEntry, ItemSlot, MobSample,
     PoseSample, ProjectileSample, ReplayError, ReplayEvent, ReplayFile, ReplayHeader, ReplayMarker,
     RosterEntry, SECTION_VOXELS, arena_bits_per_entry, dimension, item_meta_flags, mob_flags,

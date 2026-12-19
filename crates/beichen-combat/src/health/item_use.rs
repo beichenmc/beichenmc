@@ -51,6 +51,7 @@ use super::*;
 /// *then* `stopUsingItem` clears the flags; abort paths (item swap, death)
 /// call `stopUsingItem` alone.
 pub fn stop_using_item(server: &mut ServerState, eid: i32) {
+    beichen_state::replay::actions::item(server, eid, "v8.stop");
     let finished;
     {
         let Some(p) = server.players_mut().players.get_mut(&eid) else { return };
@@ -152,6 +153,7 @@ pub fn start_using_item(server: &mut ServerState, eid: i32, hand: u8) -> bool {
             p.use_item_remaining = 0;
             p.use_item_duration = 0;
         }
+        beichen_state::replay::actions::item(server, eid, "v8.use");
         crate::host::with_acting(server, eid, |server| server.complete_item_use(eid));
         return true;
     }
@@ -167,6 +169,7 @@ pub fn start_using_item(server: &mut ServerState, eid: i32, hand: u8) -> bool {
         p.use_item_remaining = dur;
         p.use_item_duration = dur;
     }
+    beichen_state::replay::actions::item(server, eid, "v8.use");
     // `LivingEntity`: the equipment flush precedes the flags and the vibration.
     broadcast_use_equipment(server, eid, hand, &stack);
     // `setLivingEntityFlag(1, true)` then `setLivingEntityFlag(2, hand ==

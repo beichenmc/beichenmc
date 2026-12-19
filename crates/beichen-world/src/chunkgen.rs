@@ -656,6 +656,11 @@ impl LocatorHandle {
 }
 
 impl ChunkGenerator {
+    /// Settings used to verify a recorded terrain baseline off the tick thread.
+    pub fn replay_spec(&self) -> &GenerateSpec {
+        &self.spec
+    }
+
     /// Whether this generator pool produces superflat (`minecraft:flat`) chunks.
     pub fn is_flat(&self) -> bool {
         self.flat.is_some()

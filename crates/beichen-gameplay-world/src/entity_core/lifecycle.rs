@@ -292,7 +292,8 @@ pub fn spawn_entity(
 /// A non-player owner (a mob's arrow) fires nothing.
 pub(super) fn notify_projectile_launch(server: &mut beichen_state::ServerState, eid: i32, owner: Option<i32>) {
     use beichen_player::entity::store::EntityKind as K;
-    let Some(shooter) = owner.filter(|o| server.players().players.contains_key(o)) else { return };
+    let shooter = owner.filter(|o| server.players().players.contains_key(o));
+    if shooter.is_none() && server.services.replay.runs.is_empty() { return; }
     let Some(e) = server.entity_of(eid) else { return };
     let projectile = matches!(
         e.kind,
@@ -315,10 +316,11 @@ pub(super) fn notify_projectile_launch(server: &mut beichen_state::ServerState, 
             | K::LlamaSpit
             | K::FishingBobber
     );
-    if !projectile || !server.listens(beichen_state::hooks::EventKind::ProjectileLaunch) {
-        return;
-    }
+    if !projectile { return; }
     let kind = e.kind.type_name();
+    beichen_state::replay::actions::projectile(server, eid, true, None, None);
+    let Some(shooter) = shooter else { return };
+    if !server.listens(beichen_state::hooks::EventKind::ProjectileLaunch) { return; }
     let mut g = server.take_game_slot();
     if let Some(g) = g.as_mut() {
         g.on_projectile_launch(server.as_host_ops_mut(), eid, shooter, kind);
@@ -1384,6 +1386,8 @@ pub fn send_particles_within(
     radius: f64,
     actor: Option<i32>,
 ) -> usize {
+    let particle_id = particle.particle_type;
+    let mut replay_seen = 0u64;
     let range = radius;
     let mut body = Vec::with_capacity(64);
     wp::LevelParticles {
@@ -1414,6 +1418,11 @@ pub fn send_particles_within(
             continue;
         }
         fanout.send(&p.conn);
+        if !server.services.replay.runs.is_empty() {
+            beichen_state::replay::FidelityState::particle(
+                server, p, &mut replay_seen, actor, pos, particle_id, count, offset, speed,
+            );
+        }
         sent += 1;
     }
     sent
@@ -1604,6 +1613,8 @@ pub(super) fn broadcast_sound_filtered(
     viewers: Option<&[i32]>,
     actor: Option<i32>,
 ) {
+    let seed = server.next_sound_seed();
+    let mut replay_seen = 0u64;
     let mut body = Vec::with_capacity(32);
     wp::Sound {
         sound: SoundEvent::named(name),
@@ -1613,7 +1624,7 @@ pub(super) fn broadcast_sound_filtered(
         z: (pos.z * 8.0) as i32,
         volume,
         pitch,
-        seed: server.next_sound_seed(),
+        seed,
     }
     .encode(&mut body);
     let mut fanout = beichen_net::PacketFanout::new(wp::Sound::ID, Bytes::from(body));
@@ -1630,6 +1641,11 @@ pub(super) fn broadcast_sound_filtered(
         // what makes a 0-range type (`Marker`) truly never sent.
         if dx * dx + dy * dy + dz * dz < range * range {
             fanout.send(&p.conn);
+            if viewers.is_none() && !server.services.replay.runs.is_empty() {
+                beichen_state::replay::FidelityState::sound(
+                    server, p, &mut replay_seen, actor, pos, name, volume, pitch, seed,
+                );
+            }
         }
     }
 }
@@ -1682,6 +1698,8 @@ pub(super) fn broadcast_entity_sound_filtered(
             (server.entity_level(eid), e.feet_pos())
         }
     };
+    let seed = server.next_sound_seed();
+    let mut replay_seen = 0u64;
     let mut body = Vec::with_capacity(32);
     wp::SoundEntity {
         sound: SoundEvent::named(name),
@@ -1689,7 +1707,7 @@ pub(super) fn broadcast_entity_sound_filtered(
         entity_id: eid,
         volume,
         pitch,
-        seed: server.next_sound_seed(),
+        seed,
     }
     .encode(&mut body);
     let mut fanout = beichen_net::PacketFanout::new(wp::SoundEntity::ID, Bytes::from(body));
@@ -1702,6 +1720,11 @@ pub(super) fn broadcast_entity_sound_filtered(
         let (dx, dy, dz) = (p.pos.x - origin.x, p.pos.y - origin.y, p.pos.z - origin.z);
         if dx * dx + dy * dy + dz * dz < range * range {
             fanout.send(&p.conn);
+            if !server.services.replay.runs.is_empty() {
+                beichen_state::replay::FidelityState::sound(
+                    server, p, &mut replay_seen, Some(eid), origin, name, volume, pitch, seed,
+                );
+            }
         }
     }
 }

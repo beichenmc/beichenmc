@@ -1419,6 +1419,7 @@ pub fn handle_container_click(
             p.inventory.carried = menu.carried.clone();
         }
     }
+    beichen_state::replay::FidelityState::transaction(server, player_id, slot, button, input);
     // `Player.triggerRecipeCrafted` (`Player`, `ServerPlayer`) for
     // every result take this click produced.
     // `ItemStack.onCraftedBy`: `awardStat(ITEM_CRAFTED.get(item),

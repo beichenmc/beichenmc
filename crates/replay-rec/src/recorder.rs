@@ -12,6 +12,9 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+mod journal;
+pub use journal::{JournalSeal, recover_journal};
+
 use crate::format::{
     ArenaSnapshot, BlockDelta, HudDelta, HudState, INV_SLOTS, InvDelta, ItemMetaEntry, ItemSlot,
     MobSample, PoseSample, ProjectileSample, ReplayEvent, ReplayFile, ReplayHeader, ReplayMarker,
@@ -114,7 +117,7 @@ impl BlockDeltaSink {
     }
 
     /// Start recording block changes for a named slot ID inside `region` for a
-    /// specific replay dimension (`0 = Overworld, 1 = Nether, 2 = End`),
+    /// specific replay dimension (`0 = Overworld, 1 = Nether, 2 = End, 3 = Lobby`),
     /// subtracting `(offset_x, offset_z)` from each recorded block coordinate.
     pub fn begin_slot_with_dim(
         &mut self,
@@ -228,6 +231,11 @@ impl BlockDeltaSink {
         if let Some(s) = self.slots.iter_mut().find(|s| s.id == id) {
             s.current_tick = rel_tick;
         }
+    }
+
+    /// Append-only history until this slot is finished or restarted.
+    pub fn slot_deltas(&self, id: u64) -> &[BlockDelta] {
+        self.slots.iter().find(|s| s.id == id).map_or(&[], |s| &s.deltas)
     }
 
     /// Disarm recording for `id` and take ownership of its recorded deltas in O(1).
@@ -350,8 +358,11 @@ pub struct MatchRecorder {
     projectiles: Vec<ProjectileSample>,
     mobs: Vec<MobSample>,
     markers: Vec<ReplayMarker>,
+    marker_bytes: usize,
+    marker_overflow: bool,
+    journal: Option<JournalSeal>,
     meta_json: String,
-    last_border: [Option<(f32, f32, f32)>; 3],
+    last_border: [Option<(f32, f32, f32)>; 4],
     // v6: per-player 41-slot inventory & HUD delta tracking
     item_meta: Vec<ItemMetaEntry>,
     item_meta_index: FxHashMap<ItemMetaEntry, u16>,
@@ -393,8 +404,11 @@ impl MatchRecorder {
             projectiles: Vec::with_capacity(4096),
             mobs: Vec::new(),
             markers: Vec::new(),
+            marker_bytes: 0,
+            marker_overflow: false,
+            journal: None,
             meta_json: String::new(),
-            last_border: [None; 3],
+            last_border: [None; 4],
             item_meta: Vec::new(),
             item_meta_index: FxHashMap::default(),
             inv_deltas: Vec::with_capacity(4_096),
@@ -439,8 +453,11 @@ impl MatchRecorder {
             projectiles: Vec::with_capacity(512),
             mobs: Vec::with_capacity(4_096),
             markers: Vec::with_capacity(64),
+            marker_bytes: 0,
+            marker_overflow: false,
+            journal: None,
             meta_json,
-            last_border: [None; 3],
+            last_border: [None; 4],
             item_meta: Vec::new(),
             item_meta_index: FxHashMap::default(),
             inv_deltas: Vec::with_capacity(4_096),
@@ -450,6 +467,10 @@ impl MatchRecorder {
             last_hud: FxHashMap::default(),
             seeds: [0i64; 3],
         }
+    }
+
+    pub fn roster(&self) -> &[RosterEntry] {
+        &self.roster
     }
 
     pub fn pose_count(&self) -> usize {
@@ -627,12 +648,32 @@ impl MatchRecorder {
     }
 
     pub fn push_marker(&mut self, tick: u32, kind: String, label: String) {
-        if self.markers.len() < MAX_MARKERS {
+        let v8 = self.journal.is_some();
+        let cap = if v8 { crate::v8::MARKER_LIMIT } else { MAX_MARKERS };
+        let bytes = self.marker_bytes + kind.len() + label.len();
+        if self.markers.len() < cap - usize::from(v8 && !self.marker_overflow)
+            && (!v8 || (bytes <= 96 * 1024 * 1024
+                && kind.len() <= u16::MAX as usize && label.len() <= u16::MAX as usize))
+        {
+            self.marker_bytes = bytes;
             self.markers.push(ReplayMarker { tick, kind, label });
+        } else if !self.marker_overflow {
+            self.marker_overflow = true;
+            tracing::warn!(run = %self.round_id, tick, cap, bytes, "replay marker budget exceeded; timeline incomplete");
+            if v8 {
+                self.markers.push(ReplayMarker {
+                    tick,
+                    kind: "archive.gap".into(),
+                    label: "marker budget exceeded".into(),
+                });
+            }
         }
     }
 
     pub fn set_meta_json(&mut self, meta_json: String) {
+        if let Some(j) = &mut self.journal {
+            j.meta_dirty = true;
+        }
         self.meta_json = meta_json;
     }
 
@@ -722,8 +763,9 @@ impl MatchRecorder {
 
     /// Set the raw worldgen seed for a single replay dimension (`0..=2`).
     pub fn set_seed(&mut self, dim: u8, seed: i64) {
-        let idx = dimension::clamp(dim) as usize;
-        self.seeds[idx] = seed;
+        if let Some(slot) = self.seeds.get_mut(dim as usize) {
+            *slot = seed;
+        }
     }
 }
 

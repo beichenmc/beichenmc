@@ -922,6 +922,7 @@ pub fn complete_use(server: &mut beichen_state::ServerState, eid: i32) {
     // inside this gate. Four 26.2 items ship `food` without `consumable`
     // (pufferfish/salmon/cod/tropical_fish buckets): they must not eat.
     if let Some(cons) = &item_def.consumable {
+        beichen_state::replay::actions::item(server, eid, "v8.consume");
         // `Consumable.onConsume` opens with
         // `this.emitParticlesAndSounds(random, user, stack, 16)`
         // (`Consumable`): 16 item particles and the consume sound.
@@ -1127,6 +1128,7 @@ fn instrument_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
 /// `RELEASE_USE_ITEM` (`ServerboundPlayerActionPacket` action 5) →
 /// `Item.releaseUsing` on the using stack; default is `stopUsingItem`.
 pub fn handle_release_use_item(server: &mut beichen_state::ServerState, player_id: i32) {
+    beichen_state::replay::actions::item(server, player_id, "v8.release");
     let name = server
         .players().players
         .get(&player_id)

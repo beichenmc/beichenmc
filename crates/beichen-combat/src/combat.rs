@@ -1137,10 +1137,16 @@ fn attack_core(
     play_knockback_cue(server, att.level, att.pos, attack.knockback_attack);
 
     let hurt_res = if attack.hit && total > 0.0 {
-        health::hurt_player_full(server, target, source.clone(), total, None, Some(player_id))
+        health::hurt_player_with_swing(
+            server, target, source.clone(), total, None, Some(player_id),
+            Some((attack.critical, attack.attack_strength)),
+        )
     } else {
         None
     };
+    if hurt_res.is_none() {
+        beichen_state::replay::FidelityState::missed(server, player_id, target, attack.attack_strength);
+    }
     let Some(hurt) = hurt_res.filter(|r| r.success) else {
         server.broadcast_sound(
             att.level,
@@ -2453,6 +2459,7 @@ pub fn broadcast_swing(
     };
     mc_protocol::Encode::encode(&packet, &mut body);
     if server.players().players.contains_key(&eid) {
+        beichen_state::replay::actions::swing(server, eid, hand);
         server.broadcast_to_trackers(eid, wp::SwingAnimation::ID, Bytes::from(body), and_self);
     } else {
         server.send_entity_packet_to_trackers(

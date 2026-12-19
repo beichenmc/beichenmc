@@ -426,6 +426,7 @@ pub fn orb_player_touch(server: &mut beichen_state::ServerState, pid: i32, eid: 
     // orb's trackers. The collector is one of them (it was sent the orb's spawn). Viewers that cannot see
     // a vanished collector are skipped inside the helper.
     // Before this, an XP pickup sent only `experience`; the oracle also sends `collect` to the picker.
+    beichen_state::replay::FidelityState::xp(server, pid, eid, value_now);
     send_take_item_entity_to_trackers(server, eid, pid, 1);
     let remaining = repair_player_items(server, pid, value_now);
     if remaining > 0 {
