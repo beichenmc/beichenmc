@@ -35,8 +35,9 @@ use std::time::Duration;
 const QUEUE_CAP: usize = 64;
 
 /// The outcome's `body` cap (`egress.http-outcome`) — also the hard read
-/// limit on the response stream.
-const MAX_BODY: usize = 64 * 1024;
+/// limit on the response stream. Matches [`MAX_REQUEST_BODY`] so snapshot
+/// endpoints (> 64 KiB JSON) fit without truncation.
+const MAX_BODY: usize = 512 * 1024;
 
 /// Upper bounds a `http-deliver` call is clamped or refused against
 /// (S13): a guest cannot park the worker for hours or queue a giant
@@ -959,6 +960,18 @@ mod tests {
         assert_eq!(loose.backoff_ms, MAX_BACKOFF_MS);
         assert_eq!(loose.max_retry_wait_ms, MAX_WAIT_MS);
         assert_eq!(loose.max_total_wait_ms, MAX_WAIT_MS);
+    }
+
+    #[test]
+    fn cap_body_allows_large_snapshots_and_truncates_on_char_boundary() {
+        let snapshot = "a".repeat(100 * 1024);
+        assert_eq!(cap_body(&snapshot).len(), 100 * 1024);
+
+        let mut multibyte = "a".repeat(MAX_BODY - 1);
+        multibyte.push('é'); // 2 bytes, straddles MAX_BODY
+        let capped = cap_body(&multibyte);
+        assert_eq!(capped.len(), MAX_BODY - 1);
+        assert!(!capped.ends_with('é'));
     }
 
     /// The resolved check refuses a literal private IP at `send` time too
