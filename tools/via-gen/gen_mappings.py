@@ -607,6 +607,8 @@ ENTITY_DOWNGRADE_FALLBACKS: Dict[str, str] = {
     "minecraft:cushion": "minecraft:armor_stand",
     "minecraft:frostbite": "minecraft:stray",
     "minecraft:ice_ball": "minecraft:snowball",
+    "minecraft:splash_potion": "minecraft:potion",
+    "minecraft:lingering_potion": "minecraft:potion",
 }
 
 
@@ -886,10 +888,9 @@ def resolve_registry_entry(
                 return dst_map["minecraft:bucket"]
             if short == "sulfur_cube_spawn_egg" and "minecraft:pig_spawn_egg" in dst_map:
                 return dst_map["minecraft:pig_spawn_egg"]
-        target = resolve_block_name(entry_name, dst_map, direction)
-        if target in dst_map and target != "minecraft:stone":
-            return dst_map[target]
-        if reg_name == "minecraft:item":
+            # Check exact-match item fallbacks before resolve_block_name so block
+            # substring rules (e.g. ("copper_chest", "chest")) cannot override
+            # equipment items like copper_chestplate.
             item_fallbacks = {
                 "mace": "minecraft:iron_axe",
                 "breeze_rod": "minecraft:blaze_rod",
@@ -917,10 +918,15 @@ def resolve_registry_entry(
                 "copper_shovel": "minecraft:iron_shovel",
                 "copper_hoe": "minecraft:iron_hoe",
                 "copper_horse_armor": "minecraft:iron_horse_armor",
+                "netherite_horse_armor": "minecraft:diamond_horse_armor",
                 "copper_nugget": "minecraft:iron_nugget",
             }
             if short in item_fallbacks and item_fallbacks[short] in dst_map:
                 return dst_map[item_fallbacks[short]]
+        target = resolve_block_name(entry_name, dst_map, direction)
+        if target in dst_map and target != "minecraft:stone":
+            return dst_map[target]
+        if reg_name == "minecraft:item":
             for suf, fb in (
                 ("_spawn_egg", "minecraft:pig_spawn_egg"),
                 ("_harness", "minecraft:saddle"),

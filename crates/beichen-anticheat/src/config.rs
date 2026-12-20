@@ -603,7 +603,7 @@ impl AnticheatConfig {
     pub fn settings(&self, check: CheckKind) -> CheckSettings {
         self.checks.get(&check).cloned().unwrap_or_else(|| {
             let mut settings = CheckSettings::default();
-            if matches!(check, CheckKind::Fly | CheckKind::Speed) {
+            if matches!(check, CheckKind::Fly | CheckKind::Speed | CheckKind::Spider) {
                 settings.decay_per_sec = 1.0;
             }
             settings

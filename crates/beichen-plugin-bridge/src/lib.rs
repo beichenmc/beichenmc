@@ -993,6 +993,32 @@ impl Plugins {
         out
     }
 
+    /// O(1) cached check for whether any enabled guest exports `beichenmc:lunge@0.1.0`.
+    pub fn any_supports_lunge_cooldown(&self) -> bool {
+        !self.is_capture()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|h| h.any_supports_lunge_cooldown())
+    }
+
+    /// Synchronous lunge cooldown query across all exporting guests (max non-negative ticks).
+    /// Capture windows return `0`.
+    pub fn lunge_cooldown(
+        &mut self,
+        server: HostPtr,
+        player: &str,
+        level: i32,
+    ) -> i32 {
+        if !self.any_supports_lunge_cooldown() {
+            return 0;
+        }
+        let win = PluginWindow::new();
+        let out = self.windowed(server, |host| host.dispatch_lunge_cooldown(player, level));
+        unsafe { win.close(profile_ptr(server)) };
+        out
+    }
+
     fn damage_committed(&mut self, server: HostPtr, hit: beichen_plugin_host::DamageReceipt) {
         if self.is_capture() {
             capture_notification(Notification::Damage(hit), None);

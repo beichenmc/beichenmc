@@ -806,6 +806,12 @@ fn sync_guest_net_telemetry(server: &mut Server, eid: i32) {
 }
 
 #[inline]
+fn is_ac_modeled_speed_modifier(id: &str) -> bool {
+    let bare = id.strip_prefix("minecraft:").unwrap_or(id);
+    matches!(bare, "sprinting" | "effect.speed" | "effect.slowness")
+}
+
+#[inline]
 fn effect_level_by_id(p: &Player, id: u16) -> u8 {
     p.effects
         .get(&id)
@@ -977,7 +983,29 @@ fn build_player_context(
     // search so pre-1.21.2 translated clients never get an all-false input.
     let declared_input = declared_input_of(p, has_seen_player_input);
     let base_speed = {
-        let bs = p.attributes.base_value("movement_speed") as f32;
+        let bs = match p.attributes.get("movement_speed") {
+            Some(inst) => {
+                let mut base = inst.base_value();
+                let mut add_mul_base = 0.0;
+                let mut mul_total = 1.0;
+                for m in inst.modifiers() {
+                    if is_ac_modeled_speed_modifier(&m.id) {
+                        continue;
+                    }
+                    match m.operation {
+                        mc_rules::attributes::ModifierOp::AddValue => base += m.amount,
+                        mc_rules::attributes::ModifierOp::AddMultipliedBase => {
+                            add_mul_base += m.amount;
+                        }
+                        mc_rules::attributes::ModifierOp::AddMultipliedTotal => {
+                            mul_total *= 1.0 + m.amount;
+                        }
+                    }
+                }
+                ((base + base * add_mul_base) * mul_total) as f32
+            }
+            None => p.attributes.base_value("movement_speed") as f32,
+        };
         if bs > 0.0 && bs.is_finite() { bs } else { 0.1 }
     };
     let gravity = {
@@ -1042,6 +1070,7 @@ fn build_player_context(
         jump_strength,
         swimming: p.pose == player::pose::SWIMMING
             || (p.shared_flag_bits & player::shared_flags::SWIMMING) != 0,
+        can_walk_on_powder_snow: player::can_walk_on_powder_snow(p),
         ..PlayerContext::default()
     }
 }
@@ -1370,11 +1399,26 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
     }
     record_acoustic(server, attacker_eid, ImpulseKind::MeleeSwing);
 
-    let (level, player_name, uuid, input, input_flags, kernel_rtt_us) = {
+    let (level, player_name, uuid, input, alt_eye, input_flags, kernel_rtt_us) = {
         let Some(p) = server.0.players.players.get(&attacker_eid) else {
             return true;
         };
         let eye_h = player::pose_eye_height(p.pose);
+        let alt_eye = if p.input_shift && p.pose == player::pose::STANDING {
+            Some(Vec3::new(
+                p.pos.x,
+                p.pos.y + player::pose_eye_height(player::pose::CROUCHING),
+                p.pos.z,
+            ))
+        } else if !p.input_shift && p.pose == player::pose::CROUCHING {
+            Some(Vec3::new(
+                p.pos.x,
+                p.pos.y + player::pose_eye_height(player::pose::STANDING),
+                p.pos.z,
+            ))
+        } else {
+            None
+        };
         let pong_rtt_us = if p.keepalive.latency <= 0 {
             100_000
         } else {
@@ -1424,6 +1468,7 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
             p.identity.name.clone(),
             p.identity.uuid,
             inp,
+            alt_eye,
             declared_input_of(
                 p,
                 server
@@ -1444,11 +1489,12 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
         let getter = PhysicsWorld {
             world: &server.0.worlds.levels[level.0 as usize].world,
         };
-        server.0.services.anticheat.engine.on_attack_with_metrics(
+        server.0.services.anticheat.engine.on_attack_with_alt_eye(
             pid,
             EntityId(target_eid),
             &getter,
             &input,
+            alt_eye,
             ts_us,
         )
     };
@@ -1817,7 +1863,39 @@ fn dispatch_events(
     });
 
     for ev in events {
-        let line = server.0.services.anticheat.record_event(player_name, ev);
+        let mut line = server.0.services.anticheat.record_event(player_name, ev);
+        let diag_suffix = if matches!(ev.check, CheckKind::Spider | CheckKind::Fly)
+            && !matches!(ev.action, Action::LogOnly)
+        {
+            server
+                .0
+                .services
+                .anticheat
+                .engine
+                .player(pid)
+                .and_then(|p| p.movement.last_diag())
+                .map(|d| {
+                    format!(
+                        " pos=({:.2},{:.2},{:.2}) below={} sup={} self_g={} cli_g={} xboxes={}",
+                        d.pos.x,
+                        d.pos.y,
+                        d.pos.z,
+                        d.block_below,
+                        d.support,
+                        d.self_g,
+                        d.cli_g,
+                        d.extra_boxes
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some(ref suffix) = diag_suffix {
+            line.push_str(suffix);
+            if let Some(last) = server.0.services.anticheat.recent_alerts.back_mut() {
+                last.push_str(suffix);
+            }
+        }
 
         // Stamp 3D `.bcr` replay bookmark unconditionally (including `Mode::Shadow`).
         let marker_kind = format!("ac:{}", ev.check.name());
@@ -1854,7 +1932,10 @@ fn dispatch_events(
                 timestamp_us: ev.timestamp_us,
                 kernel_rtt_us,
                 pong_rtt_us,
-                note: ev.evidence.note.to_string(),
+                note: match diag_suffix {
+                    Some(ref suffix) => format!("{}{suffix}", ev.evidence.note),
+                    None => ev.evidence.note.to_string(),
+                },
             };
             guest.on_host_violation(&host_ev);
         }

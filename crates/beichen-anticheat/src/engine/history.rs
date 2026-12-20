@@ -60,6 +60,7 @@ pub(super) struct MotionHistory {
     pub(super) client_tick: u64,
     fly: Corroboration,
     speed: Corroboration,
+    spider: Corroboration,
     credited_tick: Option<u64>,
 }
 
@@ -70,6 +71,7 @@ impl MotionHistory {
             client_tick: 0,
             fly: Corroboration::default(),
             speed: Corroboration::default(),
+            spider: Corroboration::default(),
             credited_tick: None,
         }
     }
@@ -77,6 +79,7 @@ impl MotionHistory {
     pub(super) fn reset_confidence(&mut self) {
         self.fly.hits = 0;
         self.speed.hits = 0;
+        self.spider.hits = 0;
     }
 
     /// Separate confidence by axis, but never charge two predictions for the same tick.
@@ -84,6 +87,7 @@ impl MotionHistory {
         let axis = match check {
             CheckKind::Fly => &mut self.fly,
             CheckKind::Speed => &mut self.speed,
+            CheckKind::Spider => &mut self.spider,
             _ => unreachable!("only motion predictions need corroboration"),
         };
         (axis.observe(tick), self.credited_tick.replace(tick) != Some(tick))

@@ -549,6 +549,14 @@ pub fn tick_use_item(server: &mut ServerState, eid: i32) {
             if *t > 0 {
                 return true;
             }
+            if group == crate::combat::LUNGE_COOLDOWN_GROUP {
+                for spear_id in crate::combat::LUNGE_SPEAR_IDS {
+                    p.conn.send_shared(
+                        wp::Cooldown::ID,
+                        beichen_state::entity_util::cooldown_packet(spear_id, 0),
+                    );
+                }
+            }
             p.conn.send_shared(wp::Cooldown::ID, beichen_state::entity_util::cooldown_packet(group, 0));
             false
         });

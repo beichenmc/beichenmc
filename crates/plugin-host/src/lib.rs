@@ -1520,6 +1520,16 @@ pub mod enchant {
 
 pub use enchant::exports::beichenmc::enchant::enchant::PreviewOffer as EnchantPreviewOffer;
 
+/// Optional synchronous cooldown policy for spear lunge (`beichenmc:lunge@0.1.0`).
+/// Called before post-piercing-attack effects fire when not already on cooldown;
+/// guests that omit the export leave lunge without a cooldown at zero cost.
+pub mod lunge {
+    wasmtime::component::bindgen!({
+        world: "lunge-extension",
+        path: "wit-lunge",
+    });
+}
+
 /// Optional guest export (`beichenmc:block-physics@0.1.0`) for synchronous
 /// world-physics protection hooks (`on-block-piston`, `on-block-from-to`,
 /// `on-block-spread`). Zero overhead and zero ABI breakage for legacy guests.
@@ -2485,6 +2495,8 @@ struct LoadedPlugin<C: 'static> {
     damage: Option<damage::DamageExtension>,
     /// Optional `beichenmc:enchant@0.1.0` guest export (`None` for legacy guests).
     enchant: Option<enchant::EnchantExtension>,
+    /// Optional `beichenmc:lunge@0.1.0` guest export (`None` for legacy guests).
+    lunge: Option<lunge::LungeExtension>,
     /// Whether `store.call_hook(...)` has been installed (lazy: only when profiling is enabled).
     call_hook_installed: bool,
     /// Optional `beichenmc:hot-restart@0.1.0` guest export (`None` for legacy guests).
@@ -2541,6 +2553,8 @@ pub struct PluginHost<C: 'static> {
     has_damage_receipts: bool,
     /// Cached `any_supports_enchant_offers` flag (updated in `rebuild_enabled_kinds`).
     has_enchant_offers: bool,
+    /// Cached `any_supports_lunge_cooldown` flag (updated in `rebuild_enabled_kinds`).
+    has_lunge_cooldown: bool,
     /// Monotonic generation assigned to each loaded plugin instance.
     next_load_gen: u64,
     /// Enabled, unmuted `PlayerPortal` handlers as `(plugin_idx, load_gen, handler_id)`.
@@ -2725,6 +2739,7 @@ impl<C: PluginCtx> PluginHost<C> {
             has_block_physics: false,
             has_damage_receipts: false,
             has_enchant_offers: false,
+            has_lunge_cooldown: false,
             next_load_gen: 1,
             portal_handlers: Vec::new(),
             portal_handler_version: 1,
@@ -3389,6 +3404,15 @@ impl<C: PluginCtx> PluginHost<C> {
         } else {
             None
         };
+        const LUNGE_IFACE: &str = "beichenmc:lunge/lunge@0.1.0";
+        let lunge = if instance
+            .get_export_index(&mut store, None, LUNGE_IFACE)
+            .is_some()
+        {
+            Some(lunge::LungeExtension::new(&mut store, &instance)?)
+        } else {
+            None
+        };
         let tick_batch = probe_tick_batch_extension(&mut store, &instance, &name);
         let block_physics = probe_block_physics_extension(&mut store, &instance, &name);
         let hot_restart = probe_hot_restart_extension(&mut store, &instance, &name);
@@ -3431,6 +3455,7 @@ impl<C: PluginCtx> PluginHost<C> {
             tick_batch = tick_batch.is_some(),
             block_physics = block_physics.is_some(),
             enchant = enchant.is_some(),
+            lunge = lunge.is_some(),
             hot_restart = hot_restart.is_some(),
             "wasm plugin loaded"
         );
@@ -3443,6 +3468,7 @@ impl<C: PluginCtx> PluginHost<C> {
             block_physics,
             damage,
             enchant,
+            lunge,
             call_hook_installed,
             hot_restart,
             name,
@@ -3517,6 +3543,7 @@ impl<C: PluginCtx> PluginHost<C> {
             has_block_physics: &mut self.has_block_physics,
             has_damage_receipts: &mut self.has_damage_receipts,
             has_enchant_offers: &mut self.has_enchant_offers,
+            has_lunge_cooldown: &mut self.has_lunge_cooldown,
             portal_handlers: &mut self.portal_handlers,
             portal_handler_version: &mut self.portal_handler_version,
             listen_version: &mut self.listen_version,
@@ -3535,6 +3562,7 @@ impl<C: PluginCtx> PluginHost<C> {
                         has_block_physics: p.block_physics.is_some(),
                         has_damage_receipts: p.damage.is_some(),
                         has_enchant_offers: p.enchant.is_some(),
+                        has_lunge_cooldown: p.lunge.is_some(),
                     }
                 })
             },
@@ -3996,6 +4024,48 @@ impl<C: PluginCtx> PluginHost<C> {
     #[inline]
     pub fn any_supports_enchant_offers(&self) -> bool {
         self.has_enchant_offers
+    }
+
+    /// O(1) cached check for whether any enabled guest exports `beichenmc:lunge@0.1.0`.
+    #[inline]
+    pub fn any_supports_lunge_cooldown(&self) -> bool {
+        self.has_lunge_cooldown
+    }
+
+    /// Synchronous lunge cooldown query: calls every enabled exporting guest and
+    /// returns the maximum non-negative cooldown tick count (0 = no cooldown).
+    pub fn dispatch_lunge_cooldown(&mut self, player: &str, level: i32) -> i32 {
+        if !self.has_lunge_cooldown {
+            return 0;
+        }
+        let metered = self.limits.fuel_per_call.is_some();
+        let mut max_ticks = 0i32;
+        for i in 0..self.plugins.len() {
+            let Some(p) = self.plugins[i].as_mut().filter(|p| p.enabled) else {
+                continue;
+            };
+            let Some(ext) = &p.lunge else { continue };
+            Self::arm(&p.limits, metered, &mut p.store, p.limits.call_budget);
+            let result = {
+                let _guest = GuestGuard::enter(&self.in_guest);
+                ext.beichenmc_lunge_lunge()
+                    .call_lunge_cooldown_ticks(&mut p.store, player, level)
+            };
+            match result {
+                Ok(ticks) => {
+                    p.calls += 1;
+                    if stats::profiling() {
+                        Self::record_entry(&p.name, "lunge:cooldown".into(), &mut p.store, None);
+                    }
+                    p.store.data_mut().drain_stdio();
+                    if ticks > max_ticks {
+                        max_ticks = ticks;
+                    }
+                }
+                Err(e) => self.disable(i, format!("lunge-cooldown-ticks trapped: {e:#}")),
+            }
+        }
+        max_ticks
     }
 
     /// Synchronous enchanting-preview gate: one guest call per exporting
@@ -4716,6 +4786,7 @@ struct PluginListenMeta {
     has_block_physics: bool,
     has_damage_receipts: bool,
     has_enchant_offers: bool,
+    has_lunge_cooldown: bool,
 }
 
 struct ListenSnapshot<'a> {
@@ -4726,6 +4797,7 @@ struct ListenSnapshot<'a> {
     has_block_physics: &'a mut bool,
     has_damage_receipts: &'a mut bool,
     has_enchant_offers: &'a mut bool,
+    has_lunge_cooldown: &'a mut bool,
     portal_handlers: &'a mut Vec<(usize, u64, u32)>,
     portal_handler_version: &'a mut u64,
     listen_version: &'a mut u64,
@@ -4749,10 +4821,12 @@ fn recompute_listen_snapshot(
     let prev_block_physics = *snap.has_block_physics;
     let prev_damage_receipts = *snap.has_damage_receipts;
     let prev_enchant_offers = *snap.has_enchant_offers;
+    let prev_lunge_cooldown = *snap.has_lunge_cooldown;
     let mut any_tick_batch = false;
     let mut any_block_physics = false;
     let mut any_damage_receipts = false;
     let mut any_enchant_offers = false;
+    let mut any_lunge_cooldown = false;
     for idx in 0..plugin_slots {
         if let Some(p) = meta_of(idx)
             && p.enabled
@@ -4761,12 +4835,14 @@ fn recompute_listen_snapshot(
             any_block_physics |= p.has_block_physics;
             any_damage_receipts |= p.has_damage_receipts;
             any_enchant_offers |= p.has_enchant_offers;
+            any_lunge_cooldown |= p.has_lunge_cooldown;
         }
     }
     *snap.has_tick_batch = any_tick_batch;
     *snap.has_block_physics = any_block_physics;
     *snap.has_damage_receipts = any_damage_receipts;
     *snap.has_enchant_offers = any_enchant_offers;
+    *snap.has_lunge_cooldown = any_lunge_cooldown;
 
     for h in handlers {
         if !h.listening {
@@ -4813,6 +4889,7 @@ fn recompute_listen_snapshot(
         || portal_changed
         || *snap.has_damage_receipts != prev_damage_receipts
         || *snap.has_enchant_offers != prev_enchant_offers
+        || *snap.has_lunge_cooldown != prev_lunge_cooldown
         || *snap.has_block_physics != prev_block_physics
     {
         *snap.listen_version = snap.listen_version.wrapping_add(1);
@@ -5544,6 +5621,7 @@ mod tests {
             has_block_physics: bool,
             has_damage_receipts: bool,
             has_enchant_offers: bool,
+            has_lunge_cooldown: bool,
             portal_handlers: Vec<(usize, u64, u32)>,
             portal_handler_version: u64,
             listen_version: u64,
@@ -5563,6 +5641,7 @@ mod tests {
                     has_block_physics: &mut self.has_block_physics,
                     has_damage_receipts: &mut self.has_damage_receipts,
                     has_enchant_offers: &mut self.has_enchant_offers,
+                    has_lunge_cooldown: &mut self.has_lunge_cooldown,
                     portal_handlers: &mut self.portal_handlers,
                     portal_handler_version: &mut self.portal_handler_version,
                     listen_version: &mut self.listen_version,
@@ -5586,6 +5665,7 @@ mod tests {
             has_block_physics: false,
             has_damage_receipts: false,
             has_enchant_offers: false,
+            has_lunge_cooldown: false,
             portal_handlers: Vec::new(),
             portal_handler_version: 1,
             listen_version: 1,
@@ -5607,6 +5687,7 @@ mod tests {
                 has_block_physics: false,
                 has_damage_receipts: false,
                 has_enchant_offers: false,
+                has_lunge_cooldown: false,
             }),
             None,
         ];
@@ -5639,6 +5720,7 @@ mod tests {
             has_block_physics: false,
             has_damage_receipts: false,
             has_enchant_offers: false,
+            has_lunge_cooldown: false,
         });
         st.recompute(&[h_p0, h_p1], &[], &metas);
         assert_eq!(st.enabled_kinds.as_ref(), &[EventKind::PlayerPortal]);
@@ -5683,6 +5765,17 @@ mod tests {
         assert_eq!(
             st.listen_version, 8,
             "enchant_offers change must bump listen_version"
+        );
+
+        // 8. Enabling lunge_cooldown without changing enabled_kinds MUST bump
+        //    listen_version without bumping portal_handler_version.
+        metas[0].as_mut().unwrap().has_lunge_cooldown = true;
+        st.recompute(&[h_p0, h_p1], &[(1, EventKind::PlayerPortal)], &metas);
+        assert!(st.has_lunge_cooldown);
+        assert_eq!(st.portal_handler_version, 5);
+        assert_eq!(
+            st.listen_version, 9,
+            "lunge_cooldown change must bump listen_version"
         );
     }
 }

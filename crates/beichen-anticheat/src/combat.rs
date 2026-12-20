@@ -336,6 +336,21 @@ impl CombatVerifier {
         history: &EntityHistory,
         cfg: &CombatConfig,
     ) -> (Findings, AttackMetrics) {
+        self.verify_attack_with_eyes_dyn(target, world, attack, None, history, cfg)
+    }
+
+    /// Variant of [`Self::verify_attack_with_metrics_dyn`] accepting an alternate eye origin
+    /// (used on 1-tick crouch/stand pose transitions so neither pose eye height false-flags).
+    #[inline(never)]
+    pub fn verify_attack_with_eyes_dyn(
+        &mut self,
+        target: crate::EntityId,
+        world: &dyn BlockGetter,
+        attack: &AttackCheckInput,
+        alt_eye: Option<Vec3>,
+        history: &EntityHistory,
+        cfg: &CombatConfig,
+    ) -> (Findings, AttackMetrics) {
         let mut out = Findings::new();
         let mut metrics = AttackMetrics::default();
         if !attack.attacker_eye.x.is_finite()
@@ -380,140 +395,160 @@ impl CombatVerifier {
 
         let look = view_vector(attack.x_rot, attack.y_rot);
         let ray_len = (allowed_reach + 2.0).max(8.0);
-        let ray_end = Vec3::new(
-            attack.attacker_eye.x + look.x * ray_len,
-            attack.attacker_eye.y + look.y * ray_len,
-            attack.attacker_eye.z + look.z * ray_len,
-        );
 
-        let mut window_count = 0usize;
-        let mut min_dist = f64::INFINITY;
-        let mut min_aim_deg = 180.0_f32;
-        let mut any_ray_hit = false;
-        let mut any_unoccluded_hit = false;
-        let mut any_in_reach = false;
-        let mut best_wall_occ = 0.0_f64;
-
-        let eval_entry = |entry: HistoryEntry| -> (f64, f32, bool, bool, f64) {
-            let expanded = entry.aabb.inflated_uniform(cfg.hitbox_expand);
-            let box_dist = expanded.distance_to_sqr(attack.attacker_eye).sqrt();
-            let to_center = v_sub(expanded.center(), attack.attacker_eye);
-            let to_len = v_len(to_center);
-            let (aim_dot, aim_deg) = if to_len > 1.0e-5 {
-                let dot = ((to_center.x * look.x + to_center.y * look.y + to_center.z * look.z)
-                    / to_len)
-                    .clamp(-1.0, 1.0);
-                (dot, dot.acos().to_degrees() as f32)
-            } else {
-                (1.0, 0.0)
-            };
-            if expanded.contains_point(attack.attacker_eye) {
-                return (0.0, 0.0, true, true, 0.0);
-            }
-            let hit_pt = expanded.clip(attack.attacker_eye, ray_end).map(|(p, _)| p);
-            let ray_hit = hit_pt.is_some()
-                || (cfg.is_touch_input && aim_dot >= cfg.touch_hit_angle_min_dot);
-            let dist = hit_pt.map_or(box_dist, |p| v_len(v_sub(p, attack.attacker_eye)));
-            let target_pt = hit_pt.unwrap_or_else(|| expanded.center());
-
-            let block_hit = clip_blocks_dyn(
-                attack.attacker_eye,
-                target_pt,
-                world,
-                ShapeMode::Collider,
-                FluidMode::None,
+        let eval_eye = |eye: Vec3| -> (f64, f32, bool, bool, bool, f64) {
+            let ray_end = Vec3::new(
+                eye.x + look.x * ray_len,
+                eye.y + look.y * ray_len,
+                eye.z + look.z * ray_len,
             );
-            let mut occluded_by = 0.0;
-            let unoccluded = match block_hit {
-                None => true,
-                Some(bh) => {
-                    let bdist = v_len(v_sub(bh.location, attack.attacker_eye));
-                    if bdist + cfg.wall_tolerance < dist {
-                        occluded_by = dist - bdist;
-                        false
-                    } else {
-                        true
-                    }
-                }
-            };
-            (dist, aim_deg, ray_hit, unoccluded, occluded_by)
-        };
 
-        let mut prev_in_window: Option<HistoryEntry> = None;
-        for entry in history.in_window(min_tick, max_tick) {
-            window_count += 1;
-            let (dist, aim_deg, ray_hit, unoccluded, occ) = eval_entry(entry);
-            if dist < min_dist {
-                min_dist = dist;
-            }
-            if aim_deg < min_aim_deg {
-                min_aim_deg = aim_deg;
-            }
-            if dist <= allowed_reach {
-                any_in_reach = true;
-            }
-            if ray_hit {
-                any_ray_hit = true;
-                if unoccluded && dist <= allowed_reach {
-                    any_unoccluded_hit = true;
+            let mut window_count = 0usize;
+            let mut min_dist = f64::INFINITY;
+            let mut min_aim_deg = 180.0_f32;
+            let mut any_ray_hit = false;
+            let mut any_unoccluded_hit = false;
+            let mut any_in_reach = false;
+            let mut best_wall_occ = 0.0_f64;
+
+            let eval_entry = |entry: HistoryEntry| -> (f64, f32, bool, bool, f64) {
+                let expanded = entry.aabb.inflated_uniform(cfg.hitbox_expand);
+                let box_dist = expanded.distance_to_sqr(eye).sqrt();
+                let to_center = v_sub(expanded.center(), eye);
+                let to_len = v_len(to_center);
+                let (aim_dot, aim_deg) = if to_len > 1.0e-5 {
+                    let dot = ((to_center.x * look.x + to_center.y * look.y + to_center.z * look.z)
+                        / to_len)
+                        .clamp(-1.0, 1.0);
+                    (dot, dot.acos().to_degrees() as f32)
+                } else {
+                    (1.0, 0.0)
+                };
+                if expanded.contains_point(eye) {
+                    return (0.0, 0.0, true, true, 0.0);
                 }
-            }
-            if !unoccluded {
-                best_wall_occ = best_wall_occ.max(occ);
-            }
-            // Account for vanilla 3-tick client entity interpolation between consecutive
-            // recorded server ticks (only for smooth motion, never across teleports).
-            if let Some(prev) = prev_in_window
-                && entry.tick.saturating_sub(prev.tick) <= 2
-            {
-                let step = v_len(v_sub(entry.aabb.center(), prev.aabb.center()));
-                if step > 1.0e-3 && step <= 3.0 {
-                    let swept = Aabb::new(
-                        prev.aabb.min_x.min(entry.aabb.min_x),
-                        prev.aabb.min_y.min(entry.aabb.min_y),
-                        prev.aabb.min_z.min(entry.aabb.min_z),
-                        prev.aabb.max_x.max(entry.aabb.max_x),
-                        prev.aabb.max_y.max(entry.aabb.max_y),
-                        prev.aabb.max_z.max(entry.aabb.max_z),
-                    );
-                    let (sdist, saim, sray, sunocc, socc) = eval_entry(HistoryEntry {
-                        tick: entry.tick,
-                        aabb: swept,
-                    });
-                    if sdist < min_dist {
-                        min_dist = sdist;
-                    }
-                    if saim < min_aim_deg {
-                        min_aim_deg = saim;
-                    }
-                    if sdist <= allowed_reach {
-                        any_in_reach = true;
-                    }
-                    if sray {
-                        any_ray_hit = true;
-                        if sunocc && sdist <= allowed_reach {
-                            any_unoccluded_hit = true;
+                let hit_pt = expanded.clip(eye, ray_end).map(|(p, _)| p);
+                let ray_hit = hit_pt.is_some()
+                    || (cfg.is_touch_input && aim_dot >= cfg.touch_hit_angle_min_dot);
+                let dist = hit_pt.map_or(box_dist, |p| v_len(v_sub(p, eye)));
+                let target_pt = hit_pt.unwrap_or_else(|| expanded.center());
+
+                let block_hit = clip_blocks_dyn(
+                    eye,
+                    target_pt,
+                    world,
+                    ShapeMode::Collider,
+                    FluidMode::None,
+                );
+                let mut occluded_by = 0.0;
+                let unoccluded = match block_hit {
+                    None => true,
+                    Some(bh) => {
+                        let bdist = v_len(v_sub(bh.location, eye));
+                        if bdist + cfg.wall_tolerance < dist {
+                            occluded_by = dist - bdist;
+                            false
+                        } else {
+                            true
                         }
                     }
-                    if !sunocc {
-                        best_wall_occ = best_wall_occ.max(socc);
+                };
+                (dist, aim_deg, ray_hit, unoccluded, occluded_by)
+            };
+
+            let mut prev_in_window: Option<HistoryEntry> = None;
+            for entry in history.in_window(min_tick, max_tick) {
+                window_count += 1;
+                let (dist, aim_deg, ray_hit, unoccluded, occ) = eval_entry(entry);
+                if dist < min_dist {
+                    min_dist = dist;
+                }
+                if aim_deg < min_aim_deg {
+                    min_aim_deg = aim_deg;
+                }
+                if dist <= allowed_reach {
+                    any_in_reach = true;
+                }
+                if ray_hit {
+                    any_ray_hit = true;
+                    if unoccluded && dist <= allowed_reach {
+                        any_unoccluded_hit = true;
                     }
                 }
+                if !unoccluded {
+                    best_wall_occ = best_wall_occ.max(occ);
+                }
+                // Account for vanilla 3-tick client entity interpolation between consecutive
+                // recorded server ticks (only for smooth motion, never across teleports).
+                if let Some(prev) = prev_in_window
+                    && entry.tick.saturating_sub(prev.tick) <= 2
+                {
+                    let step = v_len(v_sub(entry.aabb.center(), prev.aabb.center()));
+                    if step > 1.0e-3 && step <= 3.0 {
+                        let swept = Aabb::new(
+                            prev.aabb.min_x.min(entry.aabb.min_x),
+                            prev.aabb.min_y.min(entry.aabb.min_y),
+                            prev.aabb.min_z.min(entry.aabb.min_z),
+                            prev.aabb.max_x.max(entry.aabb.max_x),
+                            prev.aabb.max_y.max(entry.aabb.max_y),
+                            prev.aabb.max_z.max(entry.aabb.max_z),
+                        );
+                        let (sdist, saim, sray, sunocc, socc) = eval_entry(HistoryEntry {
+                            tick: entry.tick,
+                            aabb: swept,
+                        });
+                        if sdist < min_dist {
+                            min_dist = sdist;
+                        }
+                        if saim < min_aim_deg {
+                            min_aim_deg = saim;
+                        }
+                        if sdist <= allowed_reach {
+                            any_in_reach = true;
+                        }
+                        if sray {
+                            any_ray_hit = true;
+                            if sunocc && sdist <= allowed_reach {
+                                any_unoccluded_hit = true;
+                            }
+                        }
+                        if !sunocc {
+                            best_wall_occ = best_wall_occ.max(socc);
+                        }
+                    }
+                }
+                prev_in_window = Some(entry);
             }
-            prev_in_window = Some(entry);
-        }
 
-        // If the history doesn't overlap the rewind window (e.g., entity just spawned), fall back to latest.
-        if window_count == 0
-            && let Some(latest) = history.latest()
+            // If the history doesn't overlap the rewind window (e.g., entity just spawned), fall back to latest.
+            if window_count == 0
+                && let Some(latest) = history.latest()
+            {
+                let (dist, aim_deg, ray_hit, unoccluded, occ) = eval_entry(latest);
+                min_dist = dist;
+                min_aim_deg = aim_deg;
+                any_in_reach = dist <= allowed_reach;
+                any_ray_hit = ray_hit;
+                any_unoccluded_hit = ray_hit && unoccluded && dist <= allowed_reach;
+                best_wall_occ = occ;
+            }
+            (min_dist, min_aim_deg, any_ray_hit, any_unoccluded_hit, any_in_reach, best_wall_occ)
+        };
+
+        let mut chosen_eye = attack.attacker_eye;
+        let (mut min_dist, mut min_aim_deg, mut any_ray_hit, mut any_unoccluded_hit, mut any_in_reach, mut best_wall_occ) =
+            eval_eye(attack.attacker_eye);
+        if !any_unoccluded_hit
+            && let Some(alt) = alt_eye
+            && alt.x.is_finite()
+            && alt.y.is_finite()
+            && alt.z.is_finite()
         {
-            let (dist, aim_deg, ray_hit, unoccluded, occ) = eval_entry(latest);
-            min_dist = dist;
-            min_aim_deg = aim_deg;
-            any_in_reach = dist <= allowed_reach;
-            any_ray_hit = ray_hit;
-            any_unoccluded_hit = ray_hit && unoccluded && dist <= allowed_reach;
-            best_wall_occ = occ;
+            let alt_res = eval_eye(alt);
+            if alt_res.3 {
+                (min_dist, min_aim_deg, any_ray_hit, any_unoccluded_hit, any_in_reach, best_wall_occ) = alt_res;
+                chosen_eye = alt;
+            }
         }
         metrics.min_dist = min_dist;
         metrics.aim_offset_deg = min_aim_deg;
@@ -535,10 +570,44 @@ impl CombatVerifier {
         // matches cleanly while the RTT window missed.
         let mut backtrack_flagged = false;
         if !any_unoccluded_hit {
+            let ray_end = Vec3::new(
+                chosen_eye.x + look.x * ray_len,
+                chosen_eye.y + look.y * ray_len,
+                chosen_eye.z + look.z * ray_len,
+            );
             let mut matched_stale = false;
             for entry in history.iter() {
                 if entry.tick < min_tick {
-                    let (dist, _, ray_hit, unoccluded, _) = eval_entry(entry);
+                    let expanded = entry.aabb.inflated_uniform(cfg.hitbox_expand);
+                    if expanded.contains_point(chosen_eye) {
+                        matched_stale = true;
+                        break;
+                    }
+                    let box_dist = expanded.distance_to_sqr(chosen_eye).sqrt();
+                    let to_center = v_sub(expanded.center(), chosen_eye);
+                    let to_len = v_len(to_center);
+                    let aim_dot = if to_len > 1.0e-5 {
+                        ((to_center.x * look.x + to_center.y * look.y + to_center.z * look.z)
+                            / to_len)
+                            .clamp(-1.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let hit_pt = expanded.clip(chosen_eye, ray_end).map(|(p, _)| p);
+                    let ray_hit = hit_pt.is_some()
+                        || (cfg.is_touch_input && aim_dot >= cfg.touch_hit_angle_min_dot);
+                    let dist = hit_pt.map_or(box_dist, |p| v_len(v_sub(p, chosen_eye)));
+                    let target_pt = hit_pt.unwrap_or_else(|| expanded.center());
+                    let unoccluded = match clip_blocks_dyn(
+                        chosen_eye,
+                        target_pt,
+                        world,
+                        ShapeMode::Collider,
+                        FluidMode::None,
+                    ) {
+                        None => true,
+                        Some(bh) => v_len(v_sub(bh.location, chosen_eye)) + cfg.wall_tolerance >= dist,
+                    };
                     if ray_hit && unoccluded && dist <= allowed_reach {
                         matched_stale = true;
                         break;

@@ -375,6 +375,20 @@ fn apply_victim_post_attack(server: &mut ServerState, attacker: i32, victim: i32
     }
 }
 
+/// Cooldown group key shared across all spear tiers for the lunge enchant nerf.
+pub(crate) const LUNGE_COOLDOWN_GROUP: &str = "minecraft:lunge";
+
+/// All 7 spear item IDs that display the lunge cooldown sweep on clients.
+pub(crate) const LUNGE_SPEAR_IDS: [&str; 7] = [
+    "minecraft:wooden_spear",
+    "minecraft:stone_spear",
+    "minecraft:copper_spear",
+    "minecraft:iron_spear",
+    "minecraft:golden_spear",
+    "minecraft:diamond_spear",
+    "minecraft:netherite_spear",
+];
+
 /// `Player.postPiercingAttack` (`Player`, `LivingEntity`)
 /// → `EnchantmentHelper.doPostPiercingAttackEffects` (`EnchantmentHelper`):
 /// the mainhand weapon's `post_piercing_attack` effects (lunge) apply to the user
@@ -391,7 +405,41 @@ pub fn post_piercing_attack(server: &mut ServerState, player_id: i32) {
     let comps = weapon_components(reg, &weapon);
     let mut rng = health::McRand(server.game_rng());
     let outcomes = mc_rules::enchant::post_piercing_attack_effects(reg, &comps, user, &mut rng);
+    if outcomes.is_empty() {
+        return;
+    }
+    let lunge_level = reg.level_on(&comps, LUNGE_COOLDOWN_GROUP, EquipmentSlot::Mainhand);
+    if server
+        .players()
+        .players
+        .get(&player_id)
+        .is_some_and(|p| p.item_cooldowns.get(LUNGE_COOLDOWN_GROUP).copied().unwrap_or(0) > 0)
+    {
+        return;
+    }
+    let cooldown_ticks = {
+        let mut g = server.take_game_slot();
+        let cd = g
+            .as_mut()
+            .map(|g| g.on_lunge_cooldown(server.as_host_ops_mut(), player_id, lunge_level))
+            .unwrap_or(0);
+        let _ = server.swap_game_slot(g);
+        cd
+    };
     apply_entity_outcomes(server, player_id, player_id, &outcomes);
+    if cooldown_ticks > 0 {
+        use beichen_player::conn::ConnExt as _;
+        if let Some(p) = server.players_mut().players.get_mut(&player_id) {
+            p.item_cooldowns
+                .insert(LUNGE_COOLDOWN_GROUP.to_string(), cooldown_ticks);
+            for spear_id in LUNGE_SPEAR_IDS {
+                p.conn.send_shared(
+                    wp::Cooldown::ID,
+                    beichen_state::entity_util::cooldown_packet(spear_id, cooldown_ticks),
+                );
+            }
+        }
+    }
 }
 
 /// `damageSources().playerAttack(attacker)` — `causing`/`direct` = the

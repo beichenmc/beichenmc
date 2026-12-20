@@ -638,6 +638,35 @@ impl AnticheatEngine {
         attack: &AttackCheckInput,
         ts_us: u64,
     ) -> (Vec<ViolationEvent>, Option<AttackMetrics>, bool) {
+        self.on_attack_with_alt_eye_dyn(id, target, world, attack, None, ts_us)
+    }
+
+    /// Variant of [`Self::on_attack_with_metrics`] accepting an alternate attacker eye position
+    /// (for 1-tick crouch/stand pose transitions).
+    #[inline(always)]
+    pub fn on_attack_with_alt_eye<G: BlockGetter>(
+        &mut self,
+        id: PlayerId,
+        target: EntityId,
+        world: &G,
+        attack: &AttackCheckInput,
+        alt_eye: Option<Vec3>,
+        ts_us: u64,
+    ) -> (Vec<ViolationEvent>, Option<AttackMetrics>, bool) {
+        self.on_attack_with_alt_eye_dyn(id, target, world, attack, alt_eye, ts_us)
+    }
+
+    /// Non-generic core of [`Self::on_attack_with_alt_eye`], compiled once inside `libbeichen_anticheat.rlib`.
+    #[inline(never)]
+    pub fn on_attack_with_alt_eye_dyn(
+        &mut self,
+        id: PlayerId,
+        target: EntityId,
+        world: &dyn BlockGetter,
+        attack: &AttackCheckInput,
+        alt_eye: Option<Vec3>,
+        ts_us: u64,
+    ) -> (Vec<ViolationEvent>, Option<AttackMetrics>, bool) {
         let mut events = Vec::new();
         if !self.config.enabled {
             return (events, None, false);
@@ -652,17 +681,18 @@ impl AnticheatEngine {
 
         let version = p.version_profile;
         let (findings, metrics) = if version.tier == ClientPhysicsTier::Native && !self.config.combat.is_touch_input {
-            p.combat.verify_attack_with_metrics_dyn(
+            p.combat.verify_attack_with_eyes_dyn(
                 target,
                 world,
                 &bounded,
+                alt_eye,
                 hist,
                 &self.config.combat,
             )
         } else {
             let combat_cfg = version.effective_combat_config(&self.config.combat);
             p.combat
-                .verify_attack_with_metrics_dyn(target, world, &bounded, hist, &combat_cfg)
+                .verify_attack_with_eyes_dyn(target, world, &bounded, alt_eye, hist, &combat_cfg)
         };
         let policy = p.policy;
         let silent_cancel = !attack.creative
@@ -1028,7 +1058,7 @@ fn record_finding(
     decay_vl(entry, ts_us, settings.decay_per_sec);
     // Non-finite and teleport-scale moves fail before simulation. Keep these
     // hard constraints immediate; a prediction residual needs corroboration.
-    let prediction = f.check == CheckKind::Fly
+    let prediction = matches!(f.check, CheckKind::Fly | CheckKind::Spider)
         || (f.check == CheckKind::Speed && state.movement.last_prediction().is_some());
     let (confidence, credit) = if prediction {
         state.history.observe(f.check, tick)
@@ -1997,5 +2027,74 @@ mod tests {
             }
         }
         assert!(caught_boatfly, "Bedrock mid-air BoatFly must flag BoatFly in engine");
+    }
+
+    #[test]
+    fn spider_vl_is_corroborated_capped_and_decays_like_fly() {
+        struct WallStone;
+        impl BlockGetter for WallStone {
+            fn block_state(&self, pos: BlockPos) -> BlockState {
+                if pos.y <= 63 || (pos.x == 0 && pos.z == 1 && pos.y >= 64) {
+                    state_from_name_and_props("minecraft:stone", &[]).unwrap()
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+
+        let cfg = AnticheatConfig::default();
+        assert_eq!(cfg.settings(CheckKind::Spider).decay_per_sec, 1.0);
+        let mut engine = AnticheatEngine::new(cfg);
+        let pid = PlayerId(42);
+        engine.add_player(pid, Vec3::new(0.5, 64.5, 0.65), false);
+        let ctx = PlayerContext::default();
+
+        let mut first_spider = None;
+        let mut max_vl = 0.0_f64;
+        let mut saw_alert = false;
+        let mut y = 64.5_f64;
+        for tick in 1..=60u64 {
+            y += 0.25;
+            let cm = ClientMove {
+                pos: Vec3::new(0.5, y, 0.65),
+                y_rot: 0.0,
+                x_rot: 0.0,
+                on_ground: false,
+                sprinting: false,
+                sneaking: false,
+                tick,
+            };
+            let evs = engine.on_move(pid, &WallStone, &cm, &ctx, tick * 50_000, None);
+            if tick <= 2 {
+                assert!(evs.iter().all(|e| e.check != CheckKind::Spider));
+            }
+            if let Some(sp) = evs.iter().find(|e| e.check == CheckKind::Spider) {
+                if tick == 3 {
+                    assert_eq!(sp.action, Action::LogOnly);
+                    assert!(sp.confidence < 1.0);
+                    first_spider = Some((sp.vl, sp.confidence));
+                    y += 0.25;
+                    let dup_cm = ClientMove {
+                        pos: Vec3::new(0.5, y, 0.65),
+                        ..cm
+                    };
+                    let dup = engine.on_move(pid, &WallStone, &dup_cm, &ctx, tick * 50_000, None);
+                    let d = dup.iter().find(|e| e.check == CheckKind::Spider).expect("same-tick rising wall move still emits Spider");
+                    assert_eq!(d.vl, sp.vl);
+                    assert_eq!(d.confidence, sp.confidence);
+                    assert_eq!(d.action, Action::LogOnly);
+                }
+                if sp.action == Action::Alert {
+                    saw_alert = true;
+                    assert_eq!(sp.confidence, 1.0);
+                }
+                assert!(sp.vl <= 15.0, "Spider VL blew up past cap: {}", sp.vl);
+                max_vl = max_vl.max(sp.vl);
+            }
+        }
+        assert!(first_spider.is_some(), "expected Spider finding on tick 3");
+        assert!(saw_alert, "expected corroborated Spider alerts");
+        assert!(max_vl > 0.0 && max_vl <= 15.0);
+        assert_eq!(engine.vl_of(pid, CheckKind::Spider, 60 * 50_000 + 20_000_000), 0.0);
     }
 }

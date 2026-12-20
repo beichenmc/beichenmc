@@ -2813,6 +2813,29 @@ impl GameHooks for PluginGame {
         verdicts
     }
 
+    fn on_lunge_cooldown(
+        &mut self,
+        host: &mut dyn HostOps,
+        player: i32,
+        level: i32,
+    ) -> i32 {
+        let inner_cd = self
+            .inner
+            .as_mut()
+            .map(|g| g.on_lunge_cooldown(host, player, level))
+            .unwrap_or(0)
+            .max(0);
+        if !self.plugins.any_supports_lunge_cooldown() {
+            return inner_cd;
+        }
+        let pid = self.pid_cached(host, player);
+        let guest_cd = self
+            .plugins
+            .lunge_cooldown(host_ptr(host), &pid, level)
+            .max(0);
+        inner_cd.max(guest_cd)
+    }
+
     fn on_prepare_anvil(
         &mut self,
         host: &mut dyn HostOps,

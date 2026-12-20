@@ -1272,8 +1272,8 @@ fn semantic_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<
             return Some(hit);
         }
     }
-    // Copper gear & nugget (1.21.9+ / 1.21.11+): fall back to iron gear/nugget so
-    // worn mob armor, held tools, and dropped nuggets never render as stone.
+    // Copper gear, nugget & netherite horse armor (1.21.9+ / 1.21.11+): fall back to
+    // iron/diamond gear so worn mob armor, held tools, and dropped nuggets never render as stone.
     const COPPER_GEAR_RULES: &[(&str, &str)] = &[
         ("copper_helmet", "iron_helmet"),
         ("copper_chestplate", "iron_chestplate"),
@@ -1285,6 +1285,7 @@ fn semantic_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<
         ("copper_shovel", "iron_shovel"),
         ("copper_hoe", "iron_hoe"),
         ("copper_horse_armor", "iron_horse_armor"),
+        ("netherite_horse_armor", "diamond_horse_armor"),
         ("copper_nugget", "iron_nugget"),
     ];
     for &(from, to) in COPPER_GEAR_RULES {
@@ -1342,6 +1343,8 @@ const ENTITY_DOWNGRADE_FALLBACKS: &[(&str, &str)] = &[
     ("minecraft:cushion", "minecraft:armor_stand"),
     ("minecraft:frostbite", "minecraft:stray"),
     ("minecraft:ice_ball", "minecraft:snowball"),
+    ("minecraft:splash_potion", "minecraft:potion"),
+    ("minecraft:lingering_potion", "minecraft:potion"),
 ];
 
 fn entity_fallback_name(name: &str, dst_has: &dyn Fn(&str) -> bool) -> Option<String> {
@@ -1873,9 +1876,136 @@ mod fallback_tests {
             ("minecraft:golden_spear", "minecraft:trident"),
             ("minecraft:copper_spear", "minecraft:trident"),
         ] {
+            check(ProtocolVersion::V26_4, ProtocolVersion::V1_21_4, item, expected);
             check(ProtocolVersion::V26_4, ProtocolVersion::V1_21_6, item, expected);
             // 1.21.11 has native copper gear and spears.
             check(ProtocolVersion::V26_4, ProtocolVersion::V1_21_11, item, item);
+        }
+
+        // netherite_horse_armor was introduced in 1.21.11; <= 1.21.10 falls back to diamond_horse_armor.
+        for dst_ver in ProtocolVersion::ALL {
+            if dst_ver == ProtocolVersion::V26_4 {
+                continue;
+            }
+            let expected = if dst_ver < ProtocolVersion::V1_21_11 {
+                "minecraft:diamond_horse_armor"
+            } else {
+                "minecraft:netherite_horse_armor"
+            };
+            check(
+                ProtocolVersion::V26_4,
+                dst_ver,
+                "minecraft:netherite_horse_armor",
+                expected,
+            );
+        }
+
+        // Exhaustive check: across all dst in V1_20..=V26_3, no V26_4 item other than
+        // minecraft:stone itself may downgrade to minecraft:stone.
+        let item_count = maps.registry_len(RegistryKind::Item, ProtocolVersion::V26_4) as i32;
+        let mut unexpected_stone: Vec<(ProtocolVersion, String)> = Vec::new();
+        for dst_ver in ProtocolVersion::ALL {
+            if dst_ver == ProtocolVersion::V26_4 {
+                continue;
+            }
+            for src_id in 0..item_count {
+                let Some(src_name) =
+                    maps.registry_name(RegistryKind::Item, ProtocolVersion::V26_4, src_id)
+                else {
+                    continue;
+                };
+                if src_name == "minecraft:stone" {
+                    continue;
+                }
+                if let Some(mapped) =
+                    maps.map_registry(RegistryKind::Item, ProtocolVersion::V26_4, dst_ver, src_id)
+                    && maps.registry_name(RegistryKind::Item, dst_ver, mapped)
+                        == Some("minecraft:stone")
+                {
+                    unexpected_stone.push((dst_ver, src_name.to_string()));
+                }
+            }
+        }
+        assert!(
+            unexpected_stone.is_empty(),
+            "unexpected V26_4 items downgraded to minecraft:stone: {unexpected_stone:?}"
+        );
+    }
+
+    #[test]
+    fn runtime_entity_repair_maps_split_potions_to_potion_on_1_21_4() {
+        let n_vers = ProtocolVersion::COUNT;
+        let mut names: Vec<Vec<String>> = vec![Vec::new(); n_vers];
+        let mut ids: Vec<FxHashMap<String, i32>> = vec![FxHashMap::default(); n_vers];
+        let v1_21_4 = ProtocolVersion::V1_21_4.idx();
+        let v1_21_5 = ProtocolVersion::V1_21_5.idx();
+        let v26_4 = ProtocolVersion::V26_4.idx();
+
+        for v in 0..n_vers {
+            let list: Vec<String> = if v <= v1_21_4 {
+                vec!["minecraft:pig".to_string(), "minecraft:potion".to_string()]
+            } else {
+                vec![
+                    "minecraft:pig".to_string(),
+                    "minecraft:splash_potion".to_string(),
+                    "minecraft:lingering_potion".to_string(),
+                ]
+            };
+            ids[v] = list
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.clone(), i as i32))
+                .collect();
+            names[v] = list;
+        }
+
+        let mut reg_down = vec![vec![vec![0i16; 3]; n_vers - 1]; RegistryKind::COUNT];
+        let ridx = RegistryKind::EntityType as usize;
+        for hop in 0..(n_vers - 1) {
+            for (src_id, name) in names[hop + 1].iter().enumerate() {
+                if let Some(&dst_id) = ids[hop].get(name) {
+                    reg_down[ridx][hop][src_id] = dst_id as i16;
+                }
+            }
+        }
+        repair_entity_fallbacks(&mut reg_down, &names, &ids);
+
+        let walk = |src: usize, dst: usize, entity: &str| -> String {
+            let mut cur = ids[src][entity] as usize;
+            let mut v = src;
+            while v > dst {
+                cur = reg_down[ridx][v - 1][cur] as usize;
+                v -= 1;
+            }
+            names[dst][cur].clone()
+        };
+
+        for entity in ["minecraft:splash_potion", "minecraft:lingering_potion"] {
+            let got = walk(v26_4, v1_21_4, entity);
+            assert_eq!(got, "minecraft:potion", "V26_4 -> V1_21_4 for {entity}");
+            assert_ne!(got, "minecraft:pig", "V26_4 -> V1_21_4 must not map {entity} to pig");
+            assert_eq!(walk(v26_4, v1_21_5, entity), entity, "V26_4 -> V1_21_5 keeps native {entity}");
+        }
+
+        if let Ok(maps) = ViaMappings::try_multi_version() {
+            for entity in ["minecraft:splash_potion", "minecraft:lingering_potion"] {
+                let src_id = maps
+                    .registry_id_by_name(RegistryKind::EntityType, ProtocolVersion::V26_4, entity)
+                    .unwrap_or_else(|| panic!("missing {entity} in V26_4"));
+                let mapped = maps
+                    .map_registry(
+                        RegistryKind::EntityType,
+                        ProtocolVersion::V26_4,
+                        ProtocolVersion::V1_21_4,
+                        src_id,
+                    )
+                    .unwrap_or_else(|| panic!("no mapping for {entity} V26_4 -> V1_21_4"));
+                let got = maps
+                    .registry_name(RegistryKind::EntityType, ProtocolVersion::V1_21_4, mapped)
+                    .unwrap_or("<unknown>");
+                assert_eq!(got, "minecraft:potion", "archive V26_4 -> V1_21_4 for {entity}");
+                assert_ne!(got, "minecraft:pig");
+            }
         }
     }
 

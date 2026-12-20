@@ -214,3 +214,101 @@ fn lunge_is_blocked_while_fall_flying() {
     assert!((s.exhaustion - 0.1).abs() < 1e-4, "fall flying blocks lunge exhaustion: {}", s.exhaustion);
     assert_eq!(s.durability, base.durability, "fall flying blocks lunge durability");
 }
+
+#[test]
+fn lunge_cooldown_blocks_second_lunge_without_blocking_stab_damage_and_expires() {
+    use beichen_server::hooks::{EventMask, GameHooks, HostOps};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI32, Ordering},
+    };
+
+    struct LungeCooldownStub {
+        ticks: i32,
+        last_level: Arc<AtomicI32>,
+    }
+
+    impl GameHooks for LungeCooldownStub {
+        fn listens(&self) -> EventMask {
+            EventMask::EMPTY
+        }
+        fn on_lunge_cooldown(&mut self, _host: &mut dyn HostOps, _player: i32, level: i32) -> i32 {
+            self.last_level.store(level, Ordering::SeqCst);
+            self.ticks
+        }
+    }
+
+    let (mut srv, _a, _v, aeid, veid) = boot(None);
+    let base = swing(&mut srv, aeid, veid);
+    drop(srv);
+
+    let (mut srv, mut a, _v, aeid, veid) = boot(Some("lunge:2"));
+    let last_level = Arc::new(AtomicI32::new(-1));
+    srv.server.set_game_hooks(Box::new(LungeCooldownStub {
+        ticks: 200,
+        last_level: Arc::clone(&last_level),
+    }));
+
+    // 1st stab: lunge fires, passes level 2 to the hook, and applies 200-tick cooldown.
+    let first = swing(&mut srv, aeid, veid);
+    assert_eq!(last_level.load(Ordering::SeqCst), 2, "hook must receive lunge level 2");
+    assert!((first.delta_x - 0.916).abs() < 1e-4, "1st lunge impulse: {}", first.delta_x);
+    assert!((first.exhaustion - 8.1).abs() < 1e-4, "1st lunge exhaustion: {}", first.exhaustion);
+    assert_eq!(first.durability, base.durability + 1, "1st lunge durability");
+    assert_eq!(
+        srv.server.players.players.get(&aeid).and_then(|p| p.item_cooldowns.get("minecraft:lunge").copied()),
+        Some(200),
+        "1st lunge must set minecraft:lunge cooldown"
+    );
+
+    // Clear hurt immunity and reset positions so the 2nd stab measures real spear damage while on cooldown.
+    srv.tp(A, 0.5, 201.0, 0.5);
+    srv.tp(V, 2.5, 201.0, 0.5);
+    {
+        let vp = srv.server.players.players.get_mut(&veid).expect("victim");
+        vp.damage_cooldown_time = 0;
+        vp.health = 20.0;
+    }
+    let hp_before = srv.server.players.players.get(&veid).expect("victim").health;
+
+    // 2nd stab inside cooldown: spear damage lands, zero lunge impulse/exhaustion/extra durability.
+    let second = swing(&mut srv, aeid, veid);
+    let hp_after = srv.server.players.players.get(&veid).expect("victim").health;
+    assert!(hp_after < hp_before, "2nd stab must still deal spear damage ({hp_before} -> {hp_after})");
+    assert!(second.delta_x.abs() < 1e-9, "cooldown must block lunge impulse: {}", second.delta_x);
+    assert!((second.exhaustion - 0.1).abs() < 1e-4, "cooldown must block lunge exhaustion: {}", second.exhaustion);
+    assert_eq!(second.durability, base.durability, "cooldown must block extra lunge durability");
+
+    // Advance cooldown to expiry (1 tick left -> ticked to 0 and removed) and confirm lunge fires again.
+    srv.server
+        .players
+        .players
+        .get_mut(&aeid)
+        .expect("attacker")
+        .item_cooldowns
+        .insert("minecraft:lunge".to_string(), 1);
+    a.sync(&mut srv, 2);
+    assert!(
+        !srv.server
+            .players
+            .players
+            .get(&aeid)
+            .expect("attacker")
+            .item_cooldowns
+            .contains_key("minecraft:lunge"),
+        "minecraft:lunge cooldown must expire and clear"
+    );
+
+    srv.tp(A, 0.5, 201.0, 0.5);
+    srv.tp(V, 2.5, 201.0, 0.5);
+    {
+        let ap = srv.server.players.players.get_mut(&aeid).expect("attacker");
+        ap.food = 20;
+        ap.food_data.food_level = 20;
+    }
+    srv.server.players.players.get_mut(&veid).expect("victim").damage_cooldown_time = 0;
+    let third = swing(&mut srv, aeid, veid);
+    assert!((third.delta_x - 0.916).abs() < 1e-4, "lunge must fire again after cooldown expires: {}", third.delta_x);
+    assert!((third.exhaustion - 8.1).abs() < 1e-4, "lunge exhaustion after expiry: {}", third.exhaustion);
+    assert_eq!(third.durability, base.durability + 1, "lunge durability after expiry");
+}

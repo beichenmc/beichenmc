@@ -31,6 +31,7 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:block-physics@0.1.0` | `crates/plugin-host/wit-block-physics/` | none | Optional guest export for synchronous world-physics protection hooks (`block-physics.on-block-piston`, `block-physics.on-block-from-to`, `block-physics.on-block-spread`). |
 | `beichenmc:damage@0.1.0` | `crates/plugin-host/wit-damage/` | none | Optional guest export for committed player damage. |
 | `beichenmc:enchant@0.1.0` | `crates/plugin-host/wit-enchant/` | none | Optional guest export for synchronous enchanting-table preview-offer vetoes (`enchant.enchant-offers-allowed`). |
+| `beichenmc:lunge@0.1.0` | `crates/plugin-host/wit-lunge/` | none | Optional guest export for synchronous spear Lunge cooldown policy (`lunge.lunge-cooldown-ticks`). |
 | `beichenmc:item-meta@0.1.0` | `crates/plugin-host/wit-item-meta/` | none | Optional host import for reading item-stack display metadata (`item-meta.get-item-name`) without loading `mc-data` in guest WASM. |
 | `beichenmc:db-write@0.1.0` | `crates/plugin-host/wit-db-write/` | `[db]` | Asynchronous, operator-owned prepared statements on a separate pool. |
 | `beichenmc:runtime-tuning@0.1.0` | `crates/plugin-host/wit-runtime-tuning/` | none | Optional host import for live view-distance and mob-cap tuning, container memory limit inspection, and zero-generation pregen coverage queries. |
@@ -561,6 +562,10 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 #### `beichenmc:enchant@0.1.0`
 
 `enchant.enchant-offers-allowed(offers: list<preview-offer>) -> list<bool>` is a synchronous guest export consulted when an enchanting menu's three preview buttons have been priced, before the costs and clues reach the client. One call carries every priced button in button order: `shelves` is the raw (unclamped) count of bookshelves feeding the table, and `hint` is the button's clue enchantment registry name (empty when the button has no clue). The reply carries one verdict per offer: `true` keeps the preview, `false` clears that button's preview (cost `0`, clues `-1`), which also makes the click path refuse the button, so no experience levels or lapis can be charged for a vetoed offer. A short reply treats the missing tail as allowed; with several exporting guests the verdicts are AND-folded per slot, and a guest that traps contributes no vetoes. Guests that do not export this interface (and servers with no such guest loaded) keep vanilla previews unchanged.
+
+#### `beichenmc:lunge@0.1.0`
+
+`lunge.lunge-cooldown-ticks(player: string, level: s32) -> s32` is a synchronous guest export consulted when a piercing spear attack has non-empty post-piercing-attack effects (e.g., `minecraft:lunge`) and the player is not currently on the shared `minecraft:lunge` cooldown. Returning `0` (or negative) leaves vanilla behavior unchanged; returning a positive tick count applies that shared `minecraft:lunge` server cooldown after the lunge fires (blocking subsequent lunge impulses, exhaustion, durability loss, and sounds without blocking normal spear stab damage) and sends visual cooldown sweeps across all seven spear item IDs, clearing them on expiry. With several exporting guests the maximum non-negative tick count wins, and a guest that traps contributes `0`. Guests that do not export this interface keep vanilla behavior unchanged.
 
 #### `beichenmc:db-write@0.1.0`
 

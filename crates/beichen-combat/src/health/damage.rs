@@ -1226,7 +1226,6 @@ pub fn send_motion(server: &mut ServerState, eid: i32) {
 /// riptide release runs client-side too), unlike `hurtMarked`'s velocity tail (`ServerEntity`).
 pub fn send_push_motion(server: &mut ServerState, eid: i32) {
     let delta = server.players().players.get(&eid).map(|p| p.delta).unwrap_or_default();
-    server.ac_on_player_velocity(eid, delta);
     let mut body = Vec::with_capacity(16);
     wp::SetEntityMotion { id: eid, movement: delta }.encode(&mut body);
     server.send_entity_packet_to_trackers(

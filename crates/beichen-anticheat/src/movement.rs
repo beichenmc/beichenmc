@@ -350,6 +350,8 @@ pub struct PlayerContext {
     pub jump_strength: f64,
     /// True when the player is actively swimming (`SWIMMING` pose/flag) in water.
     pub swimming: bool,
+    /// True when the player can walk on top of powder snow (e.g. wearing leather boots).
+    pub can_walk_on_powder_snow: bool,
 }
 
 impl PlayerContext {
@@ -423,6 +425,7 @@ impl Default for PlayerContext {
             gravity: BASE_GRAVITY,
             jump_strength: JUMP_Y,
             swimming: false,
+            can_walk_on_powder_snow: false,
         }
     }
 }
@@ -438,6 +441,20 @@ struct PendingVelocity {
     tx_id: Option<i32>,
     /// Server tick on which `ServerboundPlay::Pong(tx_id)` confirmed receipt of this velocity.
     ack_tick: Option<u64>,
+    /// True if the player occupied a stuck-in block (e.g. cobweb) when pushed or while pending.
+    in_stuck: bool,
+}
+
+/// Compact diagnostic snapshot captured only when emitting a `Spider` or `Fly` finding.
+/// Zero allocation and zero extra world lookups on non-flagging ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MovementDiag {
+    pub pos: Vec3,
+    pub block_below: &'static str,
+    pub support: bool,
+    pub self_g: bool,
+    pub cli_g: bool,
+    pub extra_boxes: usize,
 }
 
 /// Per-player movement verification state.
@@ -513,9 +530,13 @@ pub struct MovementVerifier {
     noslow_streak: u8,
     /// Whether the player's AABB intersected a stuck-in block (e.g. cobweb) last tick (`MH-079`).
     was_in_stuck_block: bool,
+    /// Consecutive unsupported upward ticks while horizontally adjacent to a solid wall.
+    spider_ticks: u32,
     /// Alternate vanilla-legal vertical velocity from ending the prior tick inside a climbable
-    /// block where holding/releasing Space (`jumping`) only affects next-tick `vel.y`.
+    /// block (holding/releasing Space) or hitting a water/lava ledge auto-hop probe.
     alt_climb_vel_y: Option<f64>,
+    /// Diagnostic snapshot captured only when `Spider` or `Fly` is emitted on the latest tick.
+    last_diag: Option<MovementDiag>,
     /// Most recent realized/expected horizontal KB ratio (for behavioral micro-velocity telemetry).
     last_kb_ratio: Option<f32>,
     // ---- Bedrock-only physics envelope state (zero cost on Native/TranslatedJava) ----
@@ -583,7 +604,9 @@ impl MovementVerifier {
             use_item_grace_ticks: 0,
             noslow_streak: 0,
             was_in_stuck_block: false,
+            spider_ticks: 0,
             alt_climb_vel_y: None,
+            last_diag: None,
             last_kb_ratio: None,
             bedrock_drift_y: 0.0,
             last_half_extents: Vec3::new(PLAYER_HALF_XZ, PLAYER_HALF_Y, PLAYER_HALF_XZ),
@@ -633,6 +656,38 @@ impl MovementVerifier {
     /// recent grid-verified tick; `(false, false)` on fast paths / when unavailable.
     pub(crate) fn prediction_collision(&self) -> (bool, bool) {
         self.prediction_collision
+    }
+
+    /// Compact diagnostic snapshot captured if the most recent `verify_tick_dyn` emitted
+    /// `Spider` or `Fly` (preserved across setback `reset()` until the next `verify_tick_dyn`).
+    pub fn last_diag(&self) -> Option<MovementDiag> {
+        self.last_diag
+    }
+
+    fn record_move_diag(
+        &mut self,
+        world: &dyn BlockGetter,
+        pos: Vec3,
+        support: bool,
+        cli_g: bool,
+        extra_boxes: usize,
+    ) {
+        let block_below = world
+            .block_state(BlockPos::new(
+                pos.x.floor() as i32,
+                (pos.y - 0.1).floor() as i32,
+                pos.z.floor() as i32,
+            ))
+            .block()
+            .name();
+        self.last_diag = Some(MovementDiag {
+            pos,
+            block_below,
+            support,
+            self_g: self.on_ground,
+            cli_g,
+            extra_boxes,
+        });
     }
 
     /// Confirm a monotonic `ClientboundPing` transaction upon receiving `ServerboundPlay::Pong(tx_id)`.
@@ -735,6 +790,7 @@ impl MovementVerifier {
         {
             // Client executes only the latest replacement velocity from a same-tick burst.
             last.vec = vel;
+            last.in_stuck |= self.was_in_stuck_block;
             if tx_id.is_some() {
                 last.tx_id = tx_id;
             }
@@ -750,6 +806,7 @@ impl MovementVerifier {
             additive: false,
             tx_id,
             ack_tick: None,
+            in_stuck: self.was_in_stuck_block,
         });
     }
 
@@ -778,6 +835,7 @@ impl MovementVerifier {
             additive: true,
             tx_id,
             ack_tick: None,
+            in_stuck: self.was_in_stuck_block,
         });
     }
 
@@ -802,6 +860,7 @@ impl MovementVerifier {
         self.pending_combined_edge = None;
         self.pending_velocities.clear();
         self.ticks_since_reset = 0;
+        self.spider_ticks = 0;
         self.alt_climb_vel_y = None;
         self.bedrock_drift_y = 0.0;
         self.pose_air_up_budget_used = 0.0;
@@ -840,6 +899,7 @@ impl MovementVerifier {
         self.last_prediction = None;
         self.matched_impulse = None;
         self.prediction_collision = (false, false);
+        self.last_diag = None;
         // Snapshot before any consumption this tick: the fall correction below is
         // only eligible when no server impulse was queued at tick start.
         let kb_queued_at_start = !self.pending_velocities.is_empty();
@@ -953,7 +1013,7 @@ impl MovementVerifier {
         let ectx = EntityCtx {
             entity_bottom: self.pos.y,
             descending: client.sneaking,
-            can_walk_on_powder_snow: false,
+            can_walk_on_powder_snow: ctx.can_walk_on_powder_snow,
             fall_distance: self.fall_distance,
             can_stand_on_lava: false,
         };
@@ -1080,6 +1140,7 @@ impl MovementVerifier {
                 };
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
+                self.spider_ticks = 0;
                 self.alt_climb_vel_y = None;
                 self.advance_state(client, actual_delta, down_flags.on_ground, iw || il, false);
                 return out;
@@ -1123,6 +1184,7 @@ impl MovementVerifier {
                 self.fall_recovery_used = false;
                 self.last_input = (0, 0, false, false, false);
                 self.vel = Vec3::new(0.0, -0.0784, 0.0);
+                self.spider_ticks = 0;
                 self.alt_climb_vel_y = None;
                 self.advance_state(client, Vec3::ZERO, true, false, false);
                 return out;
@@ -1130,7 +1192,7 @@ impl MovementVerifier {
         }
 
         // 2. Phase / Clip check: did the client enter or pass through solid blocks?
-        if self.ticks_since_reset > 0 && !ctx.may_fly {
+        if self.ticks_since_reset > 0 && !ctx.may_fly && !ctx.in_vehicle {
             let (phase_old, phase_new) = if is_bedrock && (self.pose_grace_ticks > 0 || self.riptide_grace_ticks > 0) {
                 let mut ph = Vec3::new(
                     half.x.min(self.last_half_extents.x),
@@ -1295,6 +1357,7 @@ impl MovementVerifier {
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
             }
+            self.spider_ticks = 0;
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
             return out;
@@ -1317,6 +1380,7 @@ impl MovementVerifier {
                 });
             }
             if actual_delta.y.abs() > max_v {
+                self.record_move_diag(world, client.pos, real_on_ground, client.on_ground, ctx.extra_boxes.len());
                 out.push(Finding {
                     check: CheckKind::Fly,
                     severity: (actual_delta.y.abs() / max_v).min(10.0),
@@ -1329,6 +1393,7 @@ impl MovementVerifier {
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
             }
+            self.spider_ticks = 0;
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
             return out;
@@ -1354,6 +1419,7 @@ impl MovementVerifier {
                     self.was_sneaking = client.sneaking;
                     self.bedrock_drift_y = 0.0;
                 }
+                self.spider_ticks = 0;
                 self.alt_climb_vel_y = None;
                 self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
                 return out;
@@ -1398,6 +1464,7 @@ impl MovementVerifier {
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
             }
+            self.spider_ticks = 0;
             self.alt_climb_vel_y = None;
             self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
             return out;
@@ -1423,6 +1490,7 @@ impl MovementVerifier {
                     self.fall_recovery_used = false;
                     self.last_half_extents = half;
                     self.was_sneaking = client.sneaking;
+                    self.spider_ticks = 0;
                     self.alt_climb_vel_y = None;
                     self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
                     return out;
@@ -1446,6 +1514,7 @@ impl MovementVerifier {
                 self.fall_recovery_used = false;
                 self.last_half_extents = half;
                 self.was_sneaking = client.sneaking;
+                self.spider_ticks = 0;
                 self.alt_climb_vel_y = None;
                 self.advance_state(client, actual_delta, sim_on_ground, in_fluid, any_climbable);
                 return out;
@@ -1501,6 +1570,11 @@ impl MovementVerifier {
         } else {
             aabb_stuck_modifiers(new_box, world, ctx.weaving)
         };
+        if stuck_now.is_some() || stuck_new.is_some() {
+            for pv in &mut self.pending_velocities {
+                pv.in_stuck = true;
+            }
+        }
         let stuck_boundary =
             stuck_now.is_some() != self.was_in_stuck_block || stuck_new.is_some() != stuck_now.is_some();
         let stuck_candidates: [Option<Vec3>; 2] = [stuck_now, None];
@@ -1717,7 +1791,10 @@ impl MovementVerifier {
                 if v_len(pv.vec) >= cfg.min_tracked_velocity
                     && !in_fluid
                     && !new_in_fluid
+                    && !pv.in_stuck
                     && stuck_now.is_none()
+                    && stuck_new.is_none()
+                    && !self.was_in_stuck_block
                     && !any_climbable
                 {
                     // Check if a solid block obstructed the knockback direction.
@@ -1992,6 +2069,22 @@ impl MovementVerifier {
             }
         }
 
+        let spider_candidate = actual_delta.y > 0.0
+            && up_excess > v_tol
+            && !any_climbable
+            && !self.on_ground
+            && !real_on_ground
+            && !in_fluid
+            && !new_in_fluid
+            && !self.was_in_fluid
+            && !fluid_under
+            && is_horizontally_adjacent_solid(old_box, world);
+        if spider_candidate {
+            self.spider_ticks = self.spider_ticks.saturating_add(1);
+        } else {
+            self.spider_ticks = 0;
+        }
+
         if flagged_h || flagged_v {
             let excess_ratio = if is_bedrock {
                 (up_excess.max(0.0) / v_tol).max(down_excess.max(0.0) / (v_tol * 2.0))
@@ -2049,22 +2142,35 @@ impl MovementVerifier {
                             actual: actual_delta.y,
                             note: "vertical step exceeded max_up_step without jump",
                         });
-                    } else if is_horizontally_adjacent_solid(old_box, world)
-                        && !any_climbable
-                        && !self.on_ground
-                        && !in_fluid
-                        && !new_in_fluid
-                        && !self.was_in_fluid
-                        && !fluid_under
-                    {
-                        out.push(Finding {
-                            check: CheckKind::Spider,
-                            severity: (up_excess / v_tol).min(10.0),
-                            expected: best.applied.y,
-                            actual: actual_delta.y,
-                            note: "climbed vertical solid wall without climbable block",
-                        });
+                    } else if spider_candidate {
+                        if self.spider_ticks >= 3 {
+                            self.record_move_diag(
+                                world,
+                                client.pos,
+                                real_on_ground,
+                                client.on_ground,
+                                ctx.extra_boxes.len(),
+                            );
+                            out.push(Finding {
+                                check: CheckKind::Spider,
+                                severity: (up_excess / v_tol).min(10.0),
+                                expected: best.applied.y,
+                                actual: actual_delta.y,
+                                note: "climbed vertical solid wall without climbable block",
+                            });
+                        } else {
+                            // Suppress 1-2 tick wall-adjacent upward spikes (e.g. lagged 0.4200
+                            // jump takeoff) instead of misclassifying them as Spider or Fly.
+                            flagged_this_tick = false;
+                        }
                     } else {
+                        self.record_move_diag(
+                            world,
+                            client.pos,
+                            real_on_ground,
+                            client.on_ground,
+                            ctx.extra_boxes.len(),
+                        );
                         out.push(Finding {
                             check: CheckKind::Fly,
                             severity: (up_excess / v_tol).min(10.0),
@@ -2086,6 +2192,13 @@ impl MovementVerifier {
                         self.buffer_h = (self.buffer_h - 1.0).max(0.0);
                     }
                 } else {
+                    self.record_move_diag(
+                        world,
+                        client.pos,
+                        real_on_ground,
+                        client.on_ground,
+                        ctx.extra_boxes.len(),
+                    );
                     out.push(Finding {
                         check: CheckKind::Fly,
                         severity: (down_excess / v_tol).min(10.0),
@@ -2105,6 +2218,13 @@ impl MovementVerifier {
             });
             flagged_this_tick = true;
         } else if self.air_hover_streak >= cfg.hover_ticks_flag {
+            self.record_move_diag(
+                world,
+                client.pos,
+                real_on_ground,
+                client.on_ground,
+                ctx.extra_boxes.len(),
+            );
             out.push(Finding {
                 check: CheckKind::Fly,
                 severity: (self.air_hover_streak as f64 / cfg.hover_ticks_flag as f64).min(10.0),
@@ -2805,10 +2925,22 @@ fn step_player_tick_precomputed(
         } else {
             mv
         };
+        let mut alt_vel_y: Option<f64> = None;
         if flags.horizontal {
             let probe = Vec3::new(next_vel.x, next_vel.y + 0.6000000238418579 - applied.y, next_vel.z);
             let moved_box = old_box.moved(applied.x, applied.y, applied.z);
-            let (free_mv, _) = collide_dyn(moved_box, probe, 0.0, false, world, &[], None);
+            let (free_mv, _) = collide_dyn(
+                moved_box,
+                probe,
+                0.0,
+                false,
+                world,
+                &ctx.extra_boxes,
+                Some(EntityCtx {
+                    entity_bottom: new_pos.y,
+                    ..ectx
+                }),
+            );
             let dest_box = moved_box.moved(probe.x, probe.y, probe.z);
             if (free_mv.x - probe.x).abs() < 1e-7
                 && (free_mv.y - probe.y).abs() < 1e-7
@@ -2816,10 +2948,14 @@ fn step_player_tick_precomputed(
                 && !is_in_water_dyn(dest_box, world)
                 && !is_in_lava_dyn(dest_box, world)
             {
+                let non_hop_y = next_vel.y;
                 next_vel.y = 0.300_000_011_920_928_96;
+                if (non_hop_y - next_vel.y).abs() > 1.0e-6 {
+                    alt_vel_y = Some(non_hop_y);
+                }
             }
         }
-        return (applied, next_vel, None, (flags.horizontal, flags.vertical));
+        return (applied, next_vel, alt_vel_y, (flags.horizontal, flags.vertical));
     }
 
     if in_lava {
@@ -2843,10 +2979,22 @@ fn step_player_tick_precomputed(
         if eff_gravity != 0.0 {
             next_vel.y -= eff_gravity / 4.0;
         }
+        let mut alt_vel_y: Option<f64> = None;
         if flags.horizontal {
             let probe = Vec3::new(next_vel.x, next_vel.y + 0.6000000238418579 - applied.y, next_vel.z);
             let moved_box = old_box.moved(applied.x, applied.y, applied.z);
-            let (free_mv, _) = collide_dyn(moved_box, probe, 0.0, false, world, &[], None);
+            let (free_mv, _) = collide_dyn(
+                moved_box,
+                probe,
+                0.0,
+                false,
+                world,
+                &ctx.extra_boxes,
+                Some(EntityCtx {
+                    entity_bottom: old_pos.y + applied.y,
+                    ..ectx
+                }),
+            );
             let dest_box = moved_box.moved(probe.x, probe.y, probe.z);
             if (free_mv.x - probe.x).abs() < 1e-7
                 && (free_mv.y - probe.y).abs() < 1e-7
@@ -2854,10 +3002,14 @@ fn step_player_tick_precomputed(
                 && !is_in_water_dyn(dest_box, world)
                 && !is_in_lava_dyn(dest_box, world)
             {
+                let non_hop_y = next_vel.y;
                 next_vel.y = 0.300_000_011_920_928_96;
+                if (non_hop_y - next_vel.y).abs() > 1.0e-6 {
+                    alt_vel_y = Some(non_hop_y);
+                }
             }
         }
-        return (applied, next_vel, None, (flags.horizontal, flags.vertical));
+        return (applied, next_vel, alt_vel_y, (flags.horizontal, flags.vertical));
     }
 
     // 6. Standard air / ground travel (`LivingEntity.travelInAir`).
@@ -3353,19 +3505,19 @@ mod tests {
     use crate::v_add;
     use mc_data::block::state_from_name_and_props;
 
-    struct FlatWorld {
+    pub(super) struct FlatWorld {
         floor: BlockState,
         extra: Vec<(BlockPos, BlockState)>,
     }
 
     impl FlatWorld {
-        fn stone() -> Self {
+        pub(super) fn stone() -> Self {
             Self {
                 floor: state_from_name_and_props("minecraft:stone", &[]).unwrap(),
                 extra: Vec::new(),
             }
         }
-        fn with(mut self, x: i32, y: i32, z: i32, name: &str) -> Self {
+        pub(super) fn with(mut self, x: i32, y: i32, z: i32, name: &str) -> Self {
             let st = state_from_name_and_props(name, &[]).unwrap();
             self.extra.push((BlockPos::new(x, y, z), st));
             self
@@ -3868,7 +4020,7 @@ mod tests {
             .with(0, 66, 1, "minecraft:stone");
         let mut v_sp = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.65), false);
         let mut caught_spider = false;
-        for t in 1..=5 {
+        for t in 1..=8 {
             let cm = ClientMove { pos: Vec3::new(0.5, 64.0 + t as f64 * 0.25, 0.65), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
             if v_sp.verify_tick(&wall, &cm, &PlayerContext::default(), &cfg).contains(CheckKind::Spider) {
                 caught_spider = true;
@@ -5955,5 +6107,141 @@ mod bedrock_tests {
             }
         }
         assert!(caught_elytra, "Bedrock sustained Elytra fly exploit must be detected");
+    }
+
+    #[test]
+    fn spider_requires_consecutive_wall_ticks_and_ignores_single_jump() {
+        let wall = super::tests::FlatWorld::stone()
+            .with(0, 64, 1, "minecraft:stone")
+            .with(0, 65, 1, "minecraft:stone")
+            .with(0, 66, 1, "minecraft:stone")
+            .with(0, 67, 1, "minecraft:stone");
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        // Single unsupported 0.4200 wall-adjacent jump must not emit Spider or Fly,
+        // and a subsequent non-upward tick resets the streak.
+        let mut v_jump = MovementVerifier::new(Vec3::new(0.5, 64.5, 0.65), false);
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 64.92, 0.65), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        let f1 = v_jump.verify_tick(&wall, &cm1, &ctx, &cfg);
+        assert!(!f1.contains(CheckKind::Spider) && !f1.contains(CheckKind::Fly), "single wall jump flagged: {f1:?}");
+        assert_eq!(v_jump.spider_ticks, 1);
+        let cm2 = ClientMove { pos: Vec3::new(0.5, 64.92, 0.65), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 2 };
+        let _ = v_jump.verify_tick(&wall, &cm2, &ctx, &cfg);
+        assert_eq!(v_jump.spider_ticks, 0);
+
+        // Consecutive unsupported wall-adjacent climb ticks emit Spider starting on tick 3
+        // and populate compact diagnostics on emission only.
+        let mut v_sp = MovementVerifier::new(Vec3::new(0.5, 64.5, 0.65), false);
+        for t in 1..=2u64 {
+            let cm = ClientMove { pos: Vec3::new(0.5, 64.5 + t as f64 * 0.25, 0.65), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: t };
+            let f = v_sp.verify_tick(&wall, &cm, &ctx, &cfg);
+            assert!(!f.contains(CheckKind::Spider), "Spider fired too early on tick {t}: {f:?}");
+            assert!(v_sp.last_diag().is_none());
+        }
+        let cm3 = ClientMove { pos: Vec3::new(0.5, 65.25, 0.65), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 3 };
+        let f3 = v_sp.verify_tick(&wall, &cm3, &ctx, &cfg);
+        assert!(f3.contains(CheckKind::Spider), "sustained wall climb must emit Spider on tick 3: {f3:?}");
+        let diag = v_sp.last_diag().expect("Spider must capture diagnostic snapshot");
+        assert_eq!(diag.block_below, "minecraft:air");
+        assert!(!diag.self_g && !diag.cli_g);
+        assert_eq!(diag.extra_boxes, 0);
+    }
+
+    #[test]
+    fn water_autohop_carries_non_hop_velocity_and_respects_extra_boxes() {
+        struct WaterLedgeWorld;
+        impl BlockGetter for WaterLedgeWorld {
+            fn block_state(&self, pos: BlockPos) -> BlockState {
+                if pos.y <= 62 || (pos.z >= 2 && pos.y <= 63) {
+                    state_from_name_and_props("minecraft:stone", &[]).unwrap()
+                } else if pos.z < 2 && pos.y == 63 {
+                    state_from_name_and_props("minecraft:water", &[]).unwrap()
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+
+        let world = WaterLedgeWorld;
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+        let start = Vec3::new(0.5, 63.45, 1.69);
+        let start_box = player_aabb(start, ctx.half_extents);
+
+        // Auto-hop against clear water ledge emits +0.3000 primary and negative alternate velocity.
+        let (_, nv_hop, alt_hop, flags) = step_player_tick_precomputed(
+            &world, start_box, start, Vec3::ZERO, false, true, false, false, false, None,
+            0.0, 0.0, 1, 0, false, false, false, false, &ctx, ctx.step_height,
+            EntityCtx::moving(start.y, false), 1.0, 1.0,
+        );
+        assert!(flags.0, "expected horizontal collision against ledge");
+        assert!((nv_hop.y - 0.3).abs() < 1e-3, "expected auto-hop velocity, got {nv_hop:?}");
+        assert!(alt_hop.is_some_and(|y| y < 0.0), "expected negative non-hop alt vel, got {alt_hop:?}");
+
+        // Blocking entity box above the ledge cancels auto-hop via extra_boxes propagation.
+        let blocked_ctx = PlayerContext {
+            extra_boxes: vec![Aabb::new(0.0, 64.0, 2.0, 1.0, 65.0, 3.0)],
+            ..Default::default()
+        };
+        let (_, nv_blocked, alt_blocked, _) = step_player_tick_precomputed(
+            &world, start_box, start, Vec3::ZERO, false, true, false, false, false, None,
+            0.0, 0.0, 1, 0, false, false, false, false, &blocked_ctx, blocked_ctx.step_height,
+            EntityCtx::moving(start.y, false), 1.0, 1.0,
+        );
+        assert!(nv_blocked.y < 0.0 && alt_blocked.is_none(), "extra_boxes must block auto-hop: nv={nv_blocked:?} alt={alt_blocked:?}");
+
+        // Verifier accepts non-hop downward drift (-0.0233) after an auto-hop prediction without flagging Fly.
+        let mut v = MovementVerifier::new(start, false);
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 63.45, 1.70), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(!v.verify_tick(&world, &cm1, &ctx, &cfg).contains(CheckKind::Fly));
+        let cm2 = ClientMove { pos: Vec3::new(0.5, 63.45 - 0.0233, 1.70), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 2 };
+        let f2 = v.verify_tick(&world, &cm2, &ctx, &cfg);
+        assert!(!f2.contains(CheckKind::Fly), "non-hop drift -0.0233 flagged Fly: {f2:?}");
+        let cm3 = ClientMove { pos: Vec3::new(0.5, 63.45 - 0.0466, 1.70), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 3 };
+        let f3 = v.verify_tick(&world, &cm3, &ctx, &cfg);
+        assert!(!f3.contains(CheckKind::Fly), "follow-up drift flagged Fly: {f3:?}");
+    }
+
+    #[test]
+    fn phase_check_skipped_while_in_vehicle() {
+        let wall = super::tests::FlatWorld::stone()
+            .with(0, 64, 1, "minecraft:stone")
+            .with(0, 65, 1, "minecraft:stone");
+        let cfg = MovementConfig::default();
+        let veh_ctx = PlayerContext { in_vehicle: true, vehicle_floats: true, ..Default::default() };
+        let foot_ctx = PlayerContext::default();
+
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        let cm2 = ClientMove { pos: Vec3::new(0.5, 64.0, 1.5), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 2 };
+
+        let mut v_veh = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v_veh.verify_tick(&wall, &cm1, &veh_ctx, &cfg);
+        assert!(!v_veh.verify_tick(&wall, &cm2, &veh_ctx, &cfg).contains(CheckKind::Phase));
+
+        let mut v_foot = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        v_foot.verify_tick(&wall, &cm1, &foot_ctx, &cfg);
+        assert!(v_foot.verify_tick(&wall, &cm2, &foot_ctx, &cfg).contains(CheckKind::Phase));
+    }
+
+    #[test]
+    fn antikb_suppressed_when_cobweb_recorded_on_push() {
+        let web_world = super::tests::FlatWorld::stone().with(0, 64, 0, "minecraft:cobweb");
+        let dry_world = super::tests::FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let ctx = PlayerContext::default();
+
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        // Move slightly inside cobweb so the verifier skips the stationary fast path and records was_in_stuck_block = true.
+        let cm1 = ClientMove { pos: Vec3::new(0.5, 64.0, 0.52), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: 1 };
+        let _ = v.verify_tick(&web_world, &cm1, &ctx, &cfg);
+        v.push_velocity(Vec3::new(0.0, 0.3, 0.8), 1);
+
+        // Leave cobweb before expiration; AntiKb must stay suppressed because push happened in cobweb.
+        for t in 2..=30u64 {
+            let cm = ClientMove { pos: Vec3::new(0.5, 64.0, 0.52), y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: false, sneaking: false, tick: t };
+            let f = v.verify_tick(&dry_world, &cm, &ctx, &cfg);
+            assert!(!f.contains(CheckKind::AntiKb), "cobweb KB falsely flagged AntiKb on tick {t}: {f:?}");
+        }
     }
 }

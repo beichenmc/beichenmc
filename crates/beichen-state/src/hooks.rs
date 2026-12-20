@@ -1752,6 +1752,17 @@ pub trait GameHooks: Send {
         vec![true; offers.len()]
     }
 
+    /// Called before post-piercing-attack effects (lunge) fire when not already
+    /// on cooldown. Returns cooldown ticks to apply after firing (`0` = no cooldown).
+    fn on_lunge_cooldown(
+        &mut self,
+        _host: &mut dyn HostOps,
+        _player: i32,
+        _level: i32,
+    ) -> i32 {
+        0
+    }
+
     /// `PrepareAnvilEvent` — fired whenever `AnvilMenu.createResult`
     /// recomputes the output (`AnvilMenu`). `result` is
     /// the computed output (`event.setResult`, mutable — `None` clears it);

@@ -169,6 +169,7 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-block-physics"))
         .chain(wit_files("wit-damage"))
         .chain(wit_files("wit-enchant"))
+        .chain(wit_files("wit-lunge"))
         .chain(wit_files("wit-db-write"))
         .chain(wit_files("wit-item-meta"))
         .chain(wit_files("wit-hot-restart"));
@@ -470,6 +471,14 @@ fn enchant_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-enchant")),
         "fc42883c677456e3a0f4e8ad196cb723a1e0ef348f750443b93e34a9f42f741b"
+    );
+}
+
+#[test]
+fn lunge_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-lunge")),
+        "0ced9c38d9a03662d8ef504fa363fb6e2f929422865ab332ed9ec1c31a16f7e7"
     );
 }
 
