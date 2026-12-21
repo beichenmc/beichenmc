@@ -418,6 +418,13 @@ impl Server {
         // worldgen and the client registry sync. Loads `[world] datapacks`
         // (strict) plus any enabled `<world>/datapacks/*` (dirs or `.zip`s)
         // when at least one pack carries worldgen/biome/structure content.
+        let allow_incompatible_datapacks = profile.world.allow_incompatible_datapacks
+            || std::env::var("BEICHEN_ALLOW_INCOMPATIBLE_DATAPACKS")
+                .ok()
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+        mc_data::pack::set_allow_incompatible_format(allow_incompatible_datapacks);
         let datapack_runtime: Option<beichen_world::chunkgen::DatapackRuntime> = {
             let selection = crate::command::datapack_cmds::DatapackSelection::load(&config.world_dir);
             let (strict_profile, lenient_world) = crate::command::datapack_cmds::resolve_split(
@@ -439,6 +446,7 @@ impl Server {
             };
             if let Some(rt) = &runtime {
                 net.set_worldgen(rt.set.clone());
+                mc_worldgen::feature::climate::set_active_climates(Some(Arc::from(rt.data.climates())));
                 let skipped = rt.data.feature_registry().skipped();
                 tracing::info!(
                     "[world] datapacks: packs=[{}] biomes={} skipped_documents={}",
@@ -449,6 +457,8 @@ impl Server {
                 for line in skipped {
                     tracing::warn!("[world] datapacks: skipped {line}");
                 }
+            } else {
+                mc_worldgen::feature::climate::set_active_climates(None);
             }
             runtime
         };

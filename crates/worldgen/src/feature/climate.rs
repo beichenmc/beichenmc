@@ -3,7 +3,8 @@
 //! `shouldSnow`, plus the three `PerlinSimplexNoise` statics
 //! (`Biome`).
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
@@ -24,16 +25,50 @@ static FROZEN_TEMPERATURE_NOISE: LazyLock<PerlinSimplexNoise> =
 static BIOME_INFO_NOISE: LazyLock<PerlinSimplexNoise> =
     LazyLock::new(|| PerlinSimplexNoise::new(&mut mc_random::RandomSource::create(2345), &[0]));
 
+static HAS_ACTIVE_CLIMATES: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CLIMATES: RwLock<Option<Arc<[BiomeClimate]>>> = RwLock::new(None);
+
+/// Install or clear the active overlaid biome climate table for runtime
+/// weather, freezing, snow, and mob checks.
+pub fn set_active_climates(climates: Option<Arc<[BiomeClimate]>>) {
+    let has = climates.is_some();
+    *ACTIVE_CLIMATES.write().unwrap_or_else(|e| e.into_inner()) = climates;
+    HAS_ACTIVE_CLIMATES.store(has, Ordering::Release);
+}
+
+/// Active climate for `biome`, checking the datapack overlay when present and
+/// falling back to the embedded vanilla table.
+pub fn active_climate(biome: u16) -> Option<BiomeClimate> {
+    if HAS_ACTIVE_CLIMATES.load(Ordering::Relaxed)
+        && let Some(tbl) = ACTIVE_CLIMATES.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+    {
+        return tbl.get(biome as usize).copied();
+    }
+    crate::biome_source::biome_climates().get(biome as usize).copied()
+}
+
+fn with_active_climates<R>(f: impl FnOnce(&[BiomeClimate]) -> R) -> R {
+    if HAS_ACTIVE_CLIMATES.load(Ordering::Relaxed) {
+        let guard = ACTIVE_CLIMATES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(tbl) = guard.as_deref() {
+            return f(tbl);
+        }
+    }
+    f(crate::biome_source::biome_climates())
+}
+
 /// `Biome.getBaseTemperature` + `TemperatureModifier.modifyTemperature`
 /// (`Biome`, `Biome`).
 pub fn get_base_temperature(biome: u16, x: i32, z: i32) -> f32 {
-    get_base_temperature_with(crate::biome_source::biome_climates(), biome, x, z)
+    with_active_climates(|c| get_base_temperature_with(c, biome, x, z))
 }
 
 /// [`get_base_temperature`] against an explicit climate table (W11: the
 /// overlay's, indexed by the overlaid biome ids).
 pub fn get_base_temperature_with(climates: &[BiomeClimate], biome: u16, x: i32, z: i32) -> f32 {
-    let climate = climates[biome as usize];
+    let Some(&climate) = climates.get(biome as usize) else {
+        return 0.8;
+    };
     let base = climate.temperature;
     if !climate.frozen {
         return base;
@@ -60,14 +95,7 @@ pub fn get_height_adjusted_temperature(
     z: i32,
     sea_level: i32,
 ) -> f32 {
-    get_height_adjusted_temperature_with(
-        crate::biome_source::biome_climates(),
-        biome,
-        x,
-        y,
-        z,
-        sea_level,
-    )
+    with_active_climates(|c| get_height_adjusted_temperature_with(c, biome, x, y, z, sea_level))
 }
 
 /// [`get_height_adjusted_temperature`] against an explicit climate table.
@@ -92,7 +120,7 @@ pub fn get_height_adjusted_temperature_with(
 
 /// `Biome.warmEnoughToRain` (`Biome`).
 pub fn warm_enough_to_rain(biome: u16, x: i32, y: i32, z: i32, sea_level: i32) -> bool {
-    warm_enough_to_rain_with(crate::biome_source::biome_climates(), biome, x, y, z, sea_level)
+    with_active_climates(|c| warm_enough_to_rain_with(c, biome, x, y, z, sea_level))
 }
 
 /// [`warm_enough_to_rain`] against an explicit climate table.
@@ -134,14 +162,7 @@ pub fn should_freeze(
     sea_level: i32,
     check_neighbors: bool,
 ) -> bool {
-    should_freeze_with(
-        crate::biome_source::biome_climates(),
-        level,
-        biome,
-        pos,
-        sea_level,
-        check_neighbors,
-    )
+    with_active_climates(|c| should_freeze_with(c, level, biome, pos, sea_level, check_neighbors))
 }
 
 /// [`should_freeze`] against an explicit climate table.
@@ -196,7 +217,9 @@ pub fn column_freeze_snow_temps_with(
     sea_level: i32,
 ) -> (f32, f32, bool) {
     let below_y = top_pos.y - 1;
-    let climate = climates[biome as usize];
+    let Some(&climate) = climates.get(biome as usize) else {
+        return (0.8, 0.8, false);
+    };
     let base_temp = get_base_temperature_with(climates, biome, top_pos.x, top_pos.z);
     let snow_level = sea_level + 17;
     let temp_noise = if top_pos.y > snow_level {
@@ -253,7 +276,7 @@ pub fn should_snow_at_temp(
 /// `Biome.shouldSnow` (`Biome`) with `getPrecipitationAt`
 /// (`Biome`) inlined.
 pub fn should_snow(level: &dyn FeatureLevel, biome: u16, pos: BlockPos, sea_level: i32) -> bool {
-    should_snow_with(crate::biome_source::biome_climates(), level, biome, pos, sea_level)
+    with_active_climates(|c| should_snow_with(c, level, biome, pos, sea_level))
 }
 
 /// [`should_snow`] against an explicit climate table (W11: the overlay's).
@@ -264,7 +287,9 @@ pub fn should_snow_with(
     pos: BlockPos,
     sea_level: i32,
 ) -> bool {
-    let climate = climates[biome as usize];
+    let Some(&climate) = climates.get(biome as usize) else {
+        return false;
+    };
     if !climate.has_precipitation {
         return false;
     }
@@ -309,4 +334,16 @@ fn is_full_face_up(state: BlockState) -> bool {
         max_y = max_y.max(aabb.max_y);
     }
     max_y == 1.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn climate_helpers_guard_out_of_range_biome_id() {
+        assert_eq!(get_base_temperature_with(&[], 99, 0, 0), 0.8);
+        assert_eq!(column_freeze_snow_temps_with(&[], 99, BlockPos::new(0, 64, 0), 63), (0.8, 0.8, false));
+        assert!(active_climate(u16::MAX).is_none());
+    }
 }

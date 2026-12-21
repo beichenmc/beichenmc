@@ -238,10 +238,13 @@ impl BlockStateProvider {
         // (`BlockStateProvider.CODEC`'s holder form,
         // `BlockStateProvider`), e.g. `minecraft:soil_beneath_tree`.
         if let Some(id) = v.as_str() {
-            let text = crate::feature::registry::block_state_provider_json(id)
-                .unwrap_or_else(|| panic!("missing block_state_provider {id}"));
             let doc: serde_json::Value =
-                serde_json::from_str(text).unwrap_or_else(|e| panic!("{id}: {e}"));
+                crate::feature::registry::with_block_state_provider_json(id, |opt| {
+                    let text = opt
+                        .unwrap_or_else(|| panic!("missing block_state_provider {id}"));
+                    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+                    serde_json::from_str(text).unwrap_or_else(|e| panic!("{id}: {e}"))
+                });
             return Self::parse(&doc);
         }
         let Some(ty) = v["type"].as_str() else {

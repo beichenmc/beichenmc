@@ -2391,7 +2391,7 @@ pub(crate) fn is_raining_at_world(
         return false;
     }
     let Some(biome) = world.biome_at(pos) else { return false };
-    let Some(climate) = mc_worldgen::biome_source::biome_climates().get(biome as usize) else {
+    let Some(climate) = mc_worldgen::feature::climate::active_climate(biome) else {
         return false;
     };
     climate.has_precipitation

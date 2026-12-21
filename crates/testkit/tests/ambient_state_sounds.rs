@@ -251,3 +251,10 @@ fn a_fox_sleeps_or_screeches_or_chirps() {
     };
     assert_eq!(asleep, Some("minecraft:entity.fox.sleep"), "asleep wins over the screech");
 }
+
+#[test]
+fn a_piglin_brute_has_its_own_ambient() {
+    let (mut srv, _c) = boot();
+    let brute = summon(&mut srv, "piglin_brute", "");
+    assert_eq!(ambient_of(&srv, brute), Some("minecraft:entity.piglin_brute.ambient"));
+}

@@ -3254,11 +3254,18 @@ impl<'a> Compiler<'a> {
             }),
             "slice" => {
                 let input = self.compile_value(&v["input"]);
-                self.push(Node::Slice {
-                    axis: Axis::from_name(v["axis"].as_str().unwrap()),
-                    coordinate: v["coordinate"].as_i64().unwrap() as i32,
-                    input,
-                })
+                let axis = Axis::from_name(v["axis"].as_str().unwrap());
+                // Provable no-op when the sliced subgraph never observes `axis`;
+                // eliding lets 2D climate graphs hit the 16-wide CSE batch path.
+                if self.deps[input as usize] & axis_bit(axis) == 0 {
+                    input
+                } else {
+                    self.push(Node::Slice {
+                        axis,
+                        coordinate: v["coordinate"].as_i64().unwrap() as i32,
+                        input,
+                    })
+                }
             }
             "interpolated" => {
                 let input = self.compile_value(&v["input"]);
@@ -5457,5 +5464,34 @@ mod tests {
             "type": "pow", "base": gradient("x", 0.0, 2.0), "exponent": gradient("x", 0.0, 2.0)
         }));
         assert_eq!(df.max_value(df.root()), f32::INFINITY);
+    }
+
+    #[test]
+    fn slice_elides_unused_axis_and_enables_batch16() {
+        let unused = compile(&json!({
+            "type": "slice",
+            "axis": "y",
+            "coordinate": 0,
+            "input": gradient("x", 0.0, 4.0)
+        }));
+        assert!(unused.is_y_independent());
+        assert!(
+            !matches!(unused.node(unused.root()), Node::Slice { .. }),
+            "slice over Y-independent input should be elided"
+        );
+        let xs = [0i32; 16];
+        let zs = [0i32; 16];
+        let mut out = [0.0f32; 16];
+        assert!(unused.try_eval_batch16(&xs, 64, &zs, &mut out));
+
+        let used = compile(&json!({
+            "type": "slice",
+            "axis": "y",
+            "coordinate": 4,
+            "input": gradient("y", 0.0, 10.0)
+        }));
+        assert!(used.is_y_independent());
+        assert!(matches!(used.node(used.root()), Node::Slice { .. }));
+        assert_eq!(eval(&used, 0, 99, 0), 4.0);
     }
 }

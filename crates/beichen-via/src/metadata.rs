@@ -463,6 +463,7 @@ pub fn translate_set_entity_data_with_cfg(
     let is_player = et_short == "player";
     let is_cube = matches!(et_short, "slime" | "magma_cube" | "sulfur_cube");
     let is_ageable = is_ageable_non_cube(et_short);
+    let is_hanging = matches!(et_short, "item_frame" | "glow_item_frame" | "painting");
 
     let maps = ViaMappings::global();
     let entity_absent_in_dst = dst < src
@@ -527,6 +528,19 @@ pub fn translate_set_entity_data_with_cfg(
                     drop_entry = true;
                 }
             } else if src < ProtocolVersion::V26_1 && dst >= ProtocolVersion::V26_1 && index >= 17 {
+                dst_index = index + 1;
+            }
+        } else if is_hanging {
+            // 1.21.6 added `HangingEntity.DATA_DIRECTION` (Direction) at index 8, shifting
+            // `ItemFrame`/`GlowItemFrame` (`DATA_ITEM` 8->9, `DATA_ROTATION` 9->10) and
+            // `Painting` (`DATA_PAINTING_VARIANT_ID` 8->9) up by +1.
+            if src >= ProtocolVersion::V1_21_6 && dst < ProtocolVersion::V1_21_6 {
+                if index == 8 {
+                    drop_entry = true;
+                } else if index >= 9 {
+                    dst_index = index - 1;
+                }
+            } else if src < ProtocolVersion::V1_21_6 && dst >= ProtocolVersion::V1_21_6 && index >= 8 {
                 dst_index = index + 1;
             }
         } else if et_short == "tadpole"

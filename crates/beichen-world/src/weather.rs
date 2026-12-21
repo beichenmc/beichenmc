@@ -399,7 +399,7 @@ pub fn biome_precipitation_at(
 pub fn biome_precipitation_for(biome: u16, pos: BlockPos, sea_level: i32) -> Precipitation {
     // The same static climate table the snow-layer feature pass reads
     // (`biome_climates()`), so rain and snow can never disagree.
-    let Some(climate) = mc_worldgen::biome_source::biome_climates().get(biome as usize) else {
+    let Some(climate) = mc_worldgen::feature::climate::active_climate(biome) else {
         return Precipitation::None;
     };
     if !climate.has_precipitation {

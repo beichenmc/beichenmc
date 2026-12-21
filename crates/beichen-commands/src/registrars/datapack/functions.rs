@@ -451,6 +451,7 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
         match beichen_world::chunkgen::load_datapacks_from_stack(&stack) {
             Ok(Some(rt)) => {
                 server.services().shared_net.set_worldgen(rt.set.clone());
+                mc_worldgen::feature::climate::set_active_climates(Some(std::sync::Arc::from(rt.data.climates())));
                 let set_ref = rt.set.as_ref();
                 for level in &mut server.worlds_mut().levels {
                     level.reload_worldgen(Some(rt.data.clone()), Some(set_ref));
@@ -458,6 +459,7 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
             }
             Ok(None) => {
                 mc_world::clear_biome_names();
+                mc_worldgen::feature::climate::set_active_climates(None);
                 server.services().shared_net.clear_worldgen();
                 for level in &mut server.worlds_mut().levels {
                     level.reload_worldgen(None, None);
@@ -469,6 +471,7 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
         }
     } else if server.services().shared_net.worldgen().is_some() {
         mc_world::clear_biome_names();
+        mc_worldgen::feature::climate::set_active_climates(None);
         server.services().shared_net.clear_worldgen();
         for level in &mut server.worlds_mut().levels {
             level.reload_worldgen(None, None);

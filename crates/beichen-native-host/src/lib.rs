@@ -762,8 +762,8 @@ mod tests {
     use beichen_state::domains::{DbSlot, EffectQueue, PlayerSet, ServerCore, WorldSet};
     use beichen_state::gui::GuiState;
     use beichen_state::hooks::{
-        EventKind, EventMask, GameHooks, GameSlot, HostOps, LootInfo, MenuSyncOp, ParticleReq,
-        PassengerOp, PluginCommandPermRule, PluginCommandSpec, ReplayOp,
+        EnchantPreviewOffer, EventKind, EventMask, GameHooks, GameSlot, HostOps, LootInfo,
+        MenuSyncOp, ParticleReq, PassengerOp, PluginCommandPermRule, PluginCommandSpec, ReplayOp,
     };
     use beichen_state::level::LevelId;
     use beichen_state::permissions::PermissionCache;
@@ -911,6 +911,11 @@ mod tests {
         slot_change: Arc<AtomicUsize>,
         pickup_arrow: Arc<AtomicUsize>,
         loot: Arc<AtomicUsize>,
+        hot_save: Arc<AtomicUsize>,
+        hot_restore: Arc<AtomicUsize>,
+        enchant_offers: Arc<AtomicUsize>,
+        lunge_cooldown: Arc<AtomicUsize>,
+        tick_host_agg: Arc<AtomicUsize>,
     }
 
     impl GameHooks for RecordingHooks {
@@ -961,6 +966,32 @@ mod tests {
         fn on_loot(&mut self, _: beichen_state::hooks::LootInfo<'_>) {
             self.loot.fetch_add(1, Ordering::Relaxed);
         }
+        fn on_hot_save(&mut self, _: &mut dyn HostOps) -> Vec<(String, Vec<u8>)> {
+            self.hot_save.fetch_add(1, Ordering::Relaxed);
+            vec![("demo".to_string(), vec![1, 2, 3])]
+        }
+        fn on_hot_restore(&mut self, _: &mut dyn HostOps, states: &[(String, Vec<u8>)]) {
+            assert_eq!(states, &[("demo".to_string(), vec![4, 5])]);
+            self.hot_restore.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_enchant_offers(
+            &mut self,
+            _: &mut dyn HostOps,
+            offers: &[EnchantPreviewOffer],
+        ) -> Vec<bool> {
+            assert_eq!(offers.len(), 2);
+            self.enchant_offers.fetch_add(1, Ordering::Relaxed);
+            vec![true, false]
+        }
+        fn on_lunge_cooldown(&mut self, _: &mut dyn HostOps, player: i32, level: i32) -> i32 {
+            assert_eq!((player, level), (10, 3));
+            self.lunge_cooldown.fetch_add(1, Ordering::Relaxed);
+            42
+        }
+        fn tick_host_agg(&self) -> (u64, u64) {
+            self.tick_host_agg.fetch_add(1, Ordering::Relaxed);
+            (1234, 7)
+        }
         fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
             Some(self)
         }
@@ -977,6 +1008,11 @@ mod tests {
         let slot_change = Arc::new(AtomicUsize::new(0));
         let pickup_arrow = Arc::new(AtomicUsize::new(0));
         let loot = Arc::new(AtomicUsize::new(0));
+        let hot_save = Arc::new(AtomicUsize::new(0));
+        let hot_restore = Arc::new(AtomicUsize::new(0));
+        let enchant_offers = Arc::new(AtomicUsize::new(0));
+        let lunge_cooldown = Arc::new(AtomicUsize::new(0));
+        let tick_host_agg = Arc::new(AtomicUsize::new(0));
 
         let inner = RecordingHooks {
             gui_click_applied: gui_click_applied.clone(),
@@ -988,6 +1024,11 @@ mod tests {
             slot_change: slot_change.clone(),
             pickup_arrow: pickup_arrow.clone(),
             loot: loot.clone(),
+            hot_save: hot_save.clone(),
+            hot_restore: hot_restore.clone(),
+            enchant_offers: enchant_offers.clone(),
+            lunge_cooldown: lunge_cooldown.clone(),
+            tick_host_agg: tick_host_agg.clone(),
         };
         let mut game = NativePluginGame::new(Some(Box::new(inner)), Vec::new());
         let mut host = DummyHost::default();
@@ -1029,6 +1070,21 @@ mod tests {
             victim_is_baby: false,
             drops: &mut drops,
         });
+        assert_eq!(game.on_hot_save(&mut host), vec![("demo".to_string(), vec![1, 2, 3])]);
+        game.on_hot_restore(&mut host, &[("demo".to_string(), vec![4, 5])]);
+        let offers = [
+            EnchantPreviewOffer {
+                shelves: 5,
+                hint: "minecraft:sharpness".to_string(),
+            },
+            EnchantPreviewOffer {
+                shelves: 15,
+                hint: String::new(),
+            },
+        ];
+        assert_eq!(game.on_enchant_offers(&mut host, &offers), vec![true, false]);
+        assert_eq!(game.on_lunge_cooldown(&mut host, 10, 3), 42);
+        assert_eq!(game.tick_host_agg(), (1234, 7));
 
         assert_eq!(gui_click_applied.load(Ordering::Relaxed), 1);
         assert_eq!(inventory_changed.load(Ordering::Relaxed), 1);
@@ -1039,6 +1095,11 @@ mod tests {
         assert_eq!(slot_change.load(Ordering::Relaxed), 1);
         assert_eq!(pickup_arrow.load(Ordering::Relaxed), 1);
         assert_eq!(loot.load(Ordering::Relaxed), 1);
+        assert_eq!(hot_save.load(Ordering::Relaxed), 1);
+        assert_eq!(hot_restore.load(Ordering::Relaxed), 1);
+        assert_eq!(enchant_offers.load(Ordering::Relaxed), 1);
+        assert_eq!(lunge_cooldown.load(Ordering::Relaxed), 1);
+        assert_eq!(tick_host_agg.load(Ordering::Relaxed), 1);
     }
 
     #[test]

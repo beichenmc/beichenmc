@@ -807,3 +807,87 @@ fn mounted_no_ai_horse_in_waterlogged_trapdoor_stays_at_floor() {
         "mounted NoAI unsaddled horse in waterlogged open trapdoor must stay at floor y=201.0, got {feet:?}"
     );
 }
+
+/// Mounting a mob hat on a player and then either (a) dismounting / ejecting it
+/// or (b) removing the mob entity directly must clear `player.passengers` and
+/// deliver `SetPassengers { vehicle: owner_eid, passengers: [] }` exactly once
+/// to the owner's own client (so the pet never stays stuck on the owner's head).
+#[test]
+fn mob_hat_eject_and_remove_send_cleared_passengers_once_to_owner() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(0, 200, 0), 1);
+    srv.cmd("fill -3 200 -3 3 200 3 minecraft:stone");
+    srv.cmd("fill -3 201 -3 3 205 3 minecraft:air");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 4);
+    let owner = srv.eid(N);
+
+    let mount_hat = |srv: &mut TestServer, c: &mut FakeClient| -> i32 {
+        let hat = srv.summon("minecraft:chicken", 0.5, 201.0, 0.5, "{NoAI:1b}");
+        srv.server.entity_of_mut(hat).expect("hat").vehicle = Some(owner);
+        srv.server
+            .players
+            .players
+            .get_mut(&owner)
+            .expect("owner")
+            .passengers
+            .push(hat);
+        srv.server.players.tracker.mark_riders_dirty(owner);
+        passengers::broadcast_set_passengers(&srv.server, owner, Some(owner));
+        c.sync(srv, 2);
+        hat
+    };
+
+    // (a) eject_passengers -> calls dismount_from(server, hat, owner) with a mob eid.
+    let hat1 = mount_hat(&mut srv, &mut c);
+    assert_eq!(srv.player(N).passengers, vec![hat1]);
+    c.clear_journal();
+    passengers::eject_passengers(&mut srv.server, owner);
+    assert!(srv.player(N).passengers.is_empty(), "owner passengers cleared on eject");
+    assert_eq!(srv.server.entity_of(hat1).expect("hat1").vehicle, None);
+    c.sync(&mut srv, 2);
+    let pkts_eject: Vec<_> = c
+        .all::<wp::SetPassengers>()
+        .into_iter()
+        .filter(|s| s.vehicle == owner)
+        .collect();
+    assert_eq!(
+        pkts_eject.len(),
+        1,
+        "owner must receive SetPassengers exactly once on eject, got {pkts_eject:?}"
+    );
+    assert!(
+        pkts_eject[0].passengers.is_empty(),
+        "eject must send empty passenger list, got {:?}",
+        pkts_eject[0]
+    );
+
+    // (b) remove_entity directly -> remove_entity_inner must prune player.passengers and broadcast.
+    let hat2 = mount_hat(&mut srv, &mut c);
+    assert_eq!(srv.player(N).passengers, vec![hat2]);
+    c.clear_journal();
+    srv.server.remove_entity(hat2);
+    assert!(
+        srv.player(N).passengers.is_empty(),
+        "owner passengers cleared immediately on remove_entity"
+    );
+    c.sync(&mut srv, 2);
+    let pkts_remove: Vec<_> = c
+        .all::<wp::SetPassengers>()
+        .into_iter()
+        .filter(|s| s.vehicle == owner)
+        .collect();
+    assert_eq!(
+        pkts_remove.len(),
+        1,
+        "owner must receive SetPassengers exactly once on remove_entity, got {pkts_remove:?}"
+    );
+    assert!(
+        pkts_remove[0].passengers.is_empty(),
+        "remove_entity must send empty passenger list, got {:?}",
+        pkts_remove[0]
+    );
+}

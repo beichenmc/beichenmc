@@ -179,10 +179,17 @@ fn parse_component_predicate(key: &str, v: &Value) -> P<ComponentPredicate> {
             };
             ComponentPredicate::Potions { potions }
         }
-        "custom_data" => match mc_nbt::json_to_nbt(v) {
-            tag @ Tag::Compound(_) => ComponentPredicate::CustomData(tag),
-            _ => return err("`custom_data` predicate is not a compound"),
-        },
+        "custom_data" => {
+            let tag = match v {
+                Value::String(s) => mc_nbt::snbt::parse(s)
+                    .map_err(|e| ParseError(format!("`custom_data` SNBT: {e}")))?,
+                _ => mc_nbt::json_to_nbt(v),
+            };
+            match tag {
+                Tag::Compound(_) => ComponentPredicate::CustomData(tag),
+                _ => return err("`custom_data` predicate is not a compound"),
+            }
+        }
         "container" => {
             let o = fields(v, "container")?;
             ComponentPredicate::Container(opt_collection(o, "items", parse_item_predicate)?)

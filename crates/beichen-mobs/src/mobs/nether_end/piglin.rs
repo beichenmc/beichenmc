@@ -1113,10 +1113,12 @@ pub fn custom_server_ai_step(
         // the conversion sound is played before converting, then the
         // zombified piglin keeps the equipment and gets nausea 200. The
         // server drains the actions in order, so the sound lands first.
-        actions.push(AiAction::MobSound {
-            name: "minecraft:entity.piglin.converted_to_zombified",
-            volume: 1.0,
-            pitch: 1.0,
+        actions.push(AiAction::MobSoundVoice {
+            name: if brute {
+                "minecraft:entity.piglin_brute.converted_to_zombified"
+            } else {
+                "minecraft:entity.piglin.converted_to_zombified"
+            },
         });
         actions.push(AiAction::ConvertTo {
             name: "minecraft:zombified_piglin",
@@ -1200,7 +1202,12 @@ fn update_activity_piglin(mob: &mut MobData, actions: &mut Vec<AiAction>, game_t
 /// `PiglinBruteAi.updateActivity` (`PiglinBruteAi`).
 fn update_activity_brute(mob: &mut MobData, actions: &mut Vec<AiAction>, _rng: &mut dyn RandomSource) {
     let Some(brain) = &mut mob.ai.brain else { return };
+    let old = brain.get_active_non_core_activity();
     brain.set_active_activity_to_first_valid(&[Activity::Fight, Activity::Idle]);
+    let new = brain.get_active_non_core_activity();
+    if new == Some(Activity::Fight) && old != Some(Activity::Fight) {
+        actions.push(AiAction::MobSoundVoice { name: "minecraft:entity.piglin_brute.angry" });
+    }
     let aggressive = brain.has_memory(MemoryModuleType::AttackTarget);
     if mob.ai.state.aggressive != aggressive {
         mob.ai.state.aggressive = aggressive;

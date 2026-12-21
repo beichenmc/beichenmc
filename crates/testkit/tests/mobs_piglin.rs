@@ -521,3 +521,62 @@ fn hoglin_overlapping_lava_edge_is_detected_and_slowed() {
         "hoglin in lava must receive ~0.5x lava horizontal drag (vx={vx})"
     );
 }
+
+#[test]
+fn piglin_brute_plays_angry_sound_on_aggro_unless_silent() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let angry = mc_protocol::item::SoundEvent::named("minecraft:entity.piglin_brute.angry");
+
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 8);
+    let pid = srv.eid(N);
+    let brute = summon_nbt(&mut srv, "piglin_brute", "{IsImmuneToZombification:1b}", 6.5, 201.0, 0.5);
+    srv.tick_until("piglin brute targets the player", 220, |s| {
+        mob_target(s, brute) == Some(pid)
+    });
+    c.sync(&mut srv, 2);
+    let angry_sounds: Vec<_> = c
+        .all::<wp::Sound>()
+        .into_iter()
+        .filter(|s| s.sound == angry)
+        .collect();
+    assert!(
+        !angry_sounds.is_empty(),
+        "piglin brute must play minecraft:entity.piglin_brute.angry when transitioning Idle -> Fight"
+    );
+    assert!(
+        angry_sounds
+            .iter()
+            .all(|s| {
+                (0.8..=1.2).contains(&s.pitch)
+                    && s.source == beichen_server::gameplay::entities::SoundSource::Hostile as i32
+            }),
+        "brute angry sound must use adult voice pitch 0.8..=1.2 and Hostile source: {angry_sounds:?}"
+    );
+
+    let (mut srv2, mut c2) = boot();
+    c2.sync(&mut srv2, 8);
+    let pid2 = srv2.eid(N);
+    let silent_brute = summon_nbt(
+        &mut srv2,
+        "piglin_brute",
+        "{IsImmuneToZombification:1b,Silent:1b}",
+        6.5,
+        201.0,
+        0.5,
+    );
+    srv2.tick_until("silent piglin brute targets the player", 220, |s| {
+        mob_target(s, silent_brute) == Some(pid2)
+    });
+    c2.sync(&mut srv2, 2);
+    let silent_sounds: Vec<_> = c2
+        .all::<wp::Sound>()
+        .into_iter()
+        .filter(|s| s.sound == angry)
+        .collect();
+    assert!(
+        silent_sounds.is_empty(),
+        "silent piglin brute must not emit angry sound: {silent_sounds:?}"
+    );
+}

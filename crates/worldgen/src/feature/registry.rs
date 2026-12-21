@@ -21,8 +21,60 @@ pub static PLACED_FEATURE: AssetTable = AssetTable::new(|a| a.placed_feature);
 pub static CONFIGURED_FEATURE_TAGS: AssetTable = AssetTable::new(|a| a.configured_feature_tags);
 pub static BLOCK_STATE_PROVIDER: AssetTable = AssetTable::new(|a| a.block_state_provider);
 
+thread_local! {
+    /// Active datapack `worldgen/block_state_provider` documents during
+    /// `FeatureRegistry::build_from_set` so `BlockStateProvider::parse`
+    /// resolves pack-defined holders without leaking memory.
+    static BSP_OVERLAY: std::cell::RefCell<Option<FxHashMap<String, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct BspOverlayGuard;
+
+impl BspOverlayGuard {
+    fn install(set: &mc_data::registry_set::RegistrySet) -> Self {
+        let mut map = FxHashMap::default();
+        for id in set.layer_ids("worldgen/block_state_provider") {
+            if let Some(json) = set.json("worldgen/block_state_provider", &id) {
+                map.insert(id, json.to_string());
+            }
+        }
+        BSP_OVERLAY.with(|slot| *slot.borrow_mut() = Some(map));
+        BspOverlayGuard
+    }
+}
+
+impl Drop for BspOverlayGuard {
+    fn drop(&mut self) {
+        BSP_OVERLAY.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
 /// One `worldgen/block_state_provider` document by id (26.3 turned the reusable
-/// providers into a registry).
+/// providers into a registry). Checks the active datapack overlay first, then
+/// the embedded vanilla table.
+pub fn with_block_state_provider_json<R>(id: &str, f: impl FnOnce(Option<&str>) -> R) -> R {
+    let id = if id.contains(':') {
+        id.to_string()
+    } else {
+        format!("minecraft:{id}")
+    };
+    let hit = BSP_OVERLAY.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|map| map.get(&id).cloned())
+    });
+    if let Some(ref text) = hit {
+        return f(Some(text.as_str()));
+    }
+    let embedded = BLOCK_STATE_PROVIDER
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, body)| *body);
+    f(embedded)
+}
+
+/// One `worldgen/block_state_provider` document by id (embedded vanilla table).
 pub fn block_state_provider_json(id: &str) -> Option<&'static str> {
     let id = if id.contains(':') {
         id.to_string()
@@ -269,6 +321,7 @@ impl FeatureRegistry {
     /// union the packs produce, so ids differ from `mc_data::synced` when
     /// packs add biomes).
     pub fn build_from_set(set: &mc_data::registry_set::RegistrySet) -> FeatureRegistry {
+        let _bsp_guard = BspOverlayGuard::install(set);
         // 1. `feature/*.json` (`Registry<ConfiguredFeature>`)
         //    from the embedded base.
         let mut configured = Vec::with_capacity(CONFIGURED_FEATURE.len());
@@ -639,7 +692,14 @@ fn parse_biome_features(value: &serde_json::Value) -> Vec<Vec<String>> {
                         .map(|entries| {
                             entries
                                 .iter()
-                                .map(|e| e.as_str().unwrap().to_string())
+                                .map(|e| {
+                                    let raw = e.as_str().unwrap();
+                                    if raw.contains(':') {
+                                        raw.to_string()
+                                    } else {
+                                        format!("minecraft:{raw}")
+                                    }
+                                })
                                 .collect()
                         })
                         .unwrap_or_default()
@@ -852,5 +912,32 @@ pub fn possible_biomes_with(
         .into_iter()
         .filter_map(|name| data.biome_id_checked(name))
         .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bsp_overlay_resolves_and_cleans_up_on_drop() {
+        let mut map = FxHashMap::default();
+        map.insert("example:custom_provider".to_string(), r#"{"type":"minecraft:simple_state_provider","state":{"Name":"minecraft:stone"}}"#.to_string());
+        let guard = {
+            BSP_OVERLAY.with(|slot| *slot.borrow_mut() = Some(map));
+            BspOverlayGuard
+        };
+        let found = with_block_state_provider_json("example:custom_provider", |opt| opt.map(str::to_string));
+        assert!(found.as_deref().is_some_and(|s| s.contains("simple_state_provider")));
+        drop(guard);
+        let cleared = with_block_state_provider_json("example:custom_provider", |opt| opt.is_some());
+        assert!(!cleared, "overlay must clear on guard drop");
+    }
+
+    #[test]
+    fn parse_biome_features_qualifies_bare_ids() {
+        let doc = serde_json::json!({ "features": [["bare_feature", "example:custom_feature"]] });
+        let parsed = parse_biome_features(&doc);
+        assert_eq!(parsed, vec![vec!["minecraft:bare_feature".to_string(), "example:custom_feature".to_string()]]);
     }
 }

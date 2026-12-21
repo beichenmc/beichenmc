@@ -830,7 +830,14 @@ mod tests {
                 .unwrap();
         let mut meta = Vec::new();
         write_varint(&mut meta, 77);
-        meta.push(8); // Painting.DATA_PAINTING_VARIANT_ID
+        meta.push(8); // HangingEntity.DATA_DIRECTION (added in 1.21.6)
+        write_varint(
+            &mut meta,
+            crate::metadata::serializer_to_id(ProtocolVersion::V26_3, crate::metadata::Serializer::Direction)
+                .unwrap(),
+        );
+        write_varint(&mut meta, 2); // north
+        meta.push(9); // Painting.DATA_PAINTING_VARIANT_ID (9 in 1.21.6+, 8 in <=1.21.5)
         write_varint(&mut meta, painting_ser_263);
         write_varint(&mut meta, 6); // 1-based holder id = 6 (registry index 5 -> remapped to 2 -> wire 3)
         meta.push(0xFF);
@@ -842,6 +849,202 @@ mod tests {
         let _ser = read_varint(&mut r).unwrap();
         assert_eq!(read_varint(&mut r).unwrap(), 3, "painting variant holder must remap via ConfigState");
         assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn hanging_entity_metadata_shifts_across_1_21_6_direction_field() {
+        let maps = require_via_mappings!();
+        let id_264 = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetEntityData)
+            .unwrap();
+        let dir_264 = crate::metadata::serializer_to_id(
+            ProtocolVersion::V26_4,
+            crate::metadata::Serializer::Direction,
+        )
+        .unwrap();
+        let item_264 = crate::metadata::serializer_to_id(
+            ProtocolVersion::V26_4,
+            crate::metadata::Serializer::ItemStack,
+        )
+        .unwrap();
+        let int_264 = crate::metadata::serializer_to_id(
+            ProtocolVersion::V26_4,
+            crate::metadata::Serializer::Int,
+        )
+        .unwrap();
+        let pv_264 = crate::metadata::serializer_to_id(
+            ProtocolVersion::V26_4,
+            crate::metadata::Serializer::PaintingVariant,
+        )
+        .unwrap();
+        let cookie_264 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, "minecraft:cookie")
+            .unwrap();
+        let cookie_1215 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_21_5, "minecraft:cookie")
+            .unwrap();
+
+        // ItemFrame & GlowItemFrame: 26.4 has 8=Direction, 9=ItemStack(cookie), 10=Int(rotation=3).
+        let mut frame_264 = Vec::new();
+        write_varint(&mut frame_264, 228);
+        frame_264.push(8);
+        write_varint(&mut frame_264, dir_264);
+        write_varint(&mut frame_264, 2); // north
+        frame_264.push(9);
+        write_varint(&mut frame_264, item_264);
+        write_varint(&mut frame_264, 1); // count
+        write_varint(&mut frame_264, cookie_264);
+        write_varint(&mut frame_264, 0); // added components
+        write_varint(&mut frame_264, 0); // removed components
+        frame_264.push(10);
+        write_varint(&mut frame_264, int_264);
+        write_varint(&mut frame_264, 3);
+        frame_264.push(0xFF);
+
+        for et in ["minecraft:item_frame", "minecraft:glow_item_frame"] {
+            // Downgrade to <=1.21.5 drops index 8 (Direction) and shifts 9->8, 10->9.
+            for dst in [ProtocolVersion::V1_21_4, ProtocolVersion::V1_21_5] {
+                let mut sess = ViaSession::new(dst, ProtocolVersion::V26_4);
+                sess.play.entity_types.insert(228, et.into());
+                let out = sess
+                    .translate_clientbound(Phase::Play, id_264, &frame_264)
+                    .unwrap();
+                let mut r = out[0].1.as_slice();
+                assert_eq!(read_varint(&mut r).unwrap(), 228);
+                assert_eq!(read_u8(&mut r).unwrap(), 8, "{et} -> {dst}: item must be at index 8");
+                assert_eq!(
+                    read_varint(&mut r).unwrap(),
+                    crate::metadata::serializer_to_id(dst, crate::metadata::Serializer::ItemStack)
+                        .unwrap()
+                );
+                assert_eq!(read_varint(&mut r).unwrap(), 1);
+                let expected_cookie = maps
+                    .registry_id_by_name(RegistryKind::Item, dst, "minecraft:cookie")
+                    .unwrap();
+                assert_eq!(read_varint(&mut r).unwrap(), expected_cookie);
+                assert_eq!(read_varint(&mut r).unwrap(), 0);
+                assert_eq!(read_varint(&mut r).unwrap(), 0);
+                assert_eq!(read_u8(&mut r).unwrap(), 9, "{et} -> {dst}: rotation must be at index 9");
+                assert_eq!(
+                    read_varint(&mut r).unwrap(),
+                    crate::metadata::serializer_to_id(dst, crate::metadata::Serializer::Int).unwrap()
+                );
+                assert_eq!(read_varint(&mut r).unwrap(), 3);
+                assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+                assert!(r.is_empty());
+            }
+
+            // >=1.21.6 keeps index 8=Direction, 9=ItemStack, 10=Int.
+            for dst in [ProtocolVersion::V1_21_6, ProtocolVersion::V1_21_11] {
+                let mut sess = ViaSession::new(dst, ProtocolVersion::V26_4);
+                sess.play.entity_types.insert(228, et.into());
+                let out = sess
+                    .translate_clientbound(Phase::Play, id_264, &frame_264)
+                    .unwrap();
+                let mut r = out[0].1.as_slice();
+                assert_eq!(read_varint(&mut r).unwrap(), 228);
+                assert_eq!(read_u8(&mut r).unwrap(), 8, "{et} -> {dst}: direction stays at index 8");
+                assert_eq!(
+                    read_varint(&mut r).unwrap(),
+                    crate::metadata::serializer_to_id(dst, crate::metadata::Serializer::Direction)
+                        .unwrap()
+                );
+                assert_eq!(read_varint(&mut r).unwrap(), 2);
+                assert_eq!(read_u8(&mut r).unwrap(), 9);
+                let _ = read_varint(&mut r).unwrap();
+                assert_eq!(read_varint(&mut r).unwrap(), 1);
+                let _ = read_varint(&mut r).unwrap();
+                assert_eq!(read_varint(&mut r).unwrap(), 0);
+                assert_eq!(read_varint(&mut r).unwrap(), 0);
+                assert_eq!(read_u8(&mut r).unwrap(), 10);
+                let _ = read_varint(&mut r).unwrap();
+                assert_eq!(read_varint(&mut r).unwrap(), 3);
+                assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+                assert!(r.is_empty());
+            }
+
+            // Upgrade 1.21.5 -> 26.4 shifts 8->9 and 9->10.
+            let mut frame_1215 = Vec::new();
+            write_varint(&mut frame_1215, 228);
+            frame_1215.push(8);
+            write_varint(
+                &mut frame_1215,
+                crate::metadata::serializer_to_id(
+                    ProtocolVersion::V1_21_5,
+                    crate::metadata::Serializer::ItemStack,
+                )
+                .unwrap(),
+            );
+            write_varint(&mut frame_1215, 1);
+            write_varint(&mut frame_1215, cookie_1215);
+            write_varint(&mut frame_1215, 0);
+            write_varint(&mut frame_1215, 0);
+            frame_1215.push(9);
+            write_varint(
+                &mut frame_1215,
+                crate::metadata::serializer_to_id(
+                    ProtocolVersion::V1_21_5,
+                    crate::metadata::Serializer::Int,
+                )
+                .unwrap(),
+            );
+            write_varint(&mut frame_1215, 5);
+            frame_1215.push(0xFF);
+
+            let mut up = Vec::new();
+            crate::metadata::translate_set_entity_data(
+                &mut frame_1215.as_slice(),
+                &mut up,
+                ProtocolVersion::V1_21_5,
+                ProtocolVersion::V26_4,
+                Some(et),
+            )
+            .unwrap();
+            let mut ur = up.as_slice();
+            assert_eq!(read_varint(&mut ur).unwrap(), 228);
+            assert_eq!(read_u8(&mut ur).unwrap(), 9, "{et} 1.21.5->26.4: item must shift to 9");
+            assert_eq!(read_varint(&mut ur).unwrap(), item_264);
+            assert_eq!(read_varint(&mut ur).unwrap(), 1);
+            assert_eq!(read_varint(&mut ur).unwrap(), cookie_264);
+            assert_eq!(read_varint(&mut ur).unwrap(), 0);
+            assert_eq!(read_varint(&mut ur).unwrap(), 0);
+            assert_eq!(read_u8(&mut ur).unwrap(), 10, "{et} 1.21.5->26.4: rotation must shift to 10");
+            assert_eq!(read_varint(&mut ur).unwrap(), int_264);
+            assert_eq!(read_varint(&mut ur).unwrap(), 5);
+            assert_eq!(read_u8(&mut ur).unwrap(), 0xFF);
+            assert!(ur.is_empty());
+        }
+
+        // Painting upgrade 1.21.5 -> 26.4 shifts 8->9.
+        let mut paint_1215 = Vec::new();
+        write_varint(&mut paint_1215, 77);
+        paint_1215.push(8);
+        write_varint(
+            &mut paint_1215,
+            crate::metadata::serializer_to_id(
+                ProtocolVersion::V1_21_5,
+                crate::metadata::Serializer::PaintingVariant,
+            )
+            .unwrap(),
+        );
+        write_varint(&mut paint_1215, 2);
+        paint_1215.push(0xFF);
+        let mut paint_264 = Vec::new();
+        crate::metadata::translate_set_entity_data(
+            &mut paint_1215.as_slice(),
+            &mut paint_264,
+            ProtocolVersion::V1_21_5,
+            ProtocolVersion::V26_4,
+            Some("minecraft:painting"),
+        )
+        .unwrap();
+        let mut pr = paint_264.as_slice();
+        assert_eq!(read_varint(&mut pr).unwrap(), 77);
+        assert_eq!(read_u8(&mut pr).unwrap(), 9);
+        assert_eq!(read_varint(&mut pr).unwrap(), pv_264);
+        assert_eq!(read_varint(&mut pr).unwrap(), 2);
+        assert_eq!(read_u8(&mut pr).unwrap(), 0xFF);
+        assert!(pr.is_empty());
     }
 
     #[test]
@@ -2724,7 +2927,7 @@ mod security_tests {
         .unwrap();
         let mut meta_263 = Vec::new();
         write_varint(&mut meta_263, 99); // entity id
-        meta_263.push(8); // Painting DATA_PAINTING_VARIANT_ID
+        meta_263.push(9); // Painting DATA_PAINTING_VARIANT_ID (9 in 1.21.6+, 8 in <=1.21.5)
         write_varint(&mut meta_263, pv_ser_263);
         write_varint(&mut meta_263, 0); // inline
         write_varint(&mut meta_263, 4); // width
@@ -2746,6 +2949,7 @@ mod security_tests {
         .unwrap();
         assert!(mr_meta.is_empty());
         assert!(!meta_1205.is_empty());
+        assert_eq!(meta_1205[1], 8, "painting variant must shift from index 9 to 8 for 1.20.5");
     }
 
     #[test]

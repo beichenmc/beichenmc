@@ -358,9 +358,13 @@ pub struct FluidSet(u8);
 impl FluidSet {
     fn bit_for_name(name: &str) -> u8 {
         match name {
-            "minecraft:empty" => 1 << FLUID_EMPTY,
-            "minecraft:water" | "minecraft:flowing_water" => 1 << FLUID_WATER,
-            "minecraft:lava" | "minecraft:flowing_lava" => 1 << FLUID_LAVA,
+            "minecraft:empty" | "empty" => 1 << FLUID_EMPTY,
+            "minecraft:water" | "minecraft:flowing_water" | "#minecraft:water" | "water" | "flowing_water" | "#water" => {
+                1 << FLUID_WATER
+            }
+            "minecraft:lava" | "minecraft:flowing_lava" | "#minecraft:lava" | "lava" | "flowing_lava" | "#lava" => {
+                1 << FLUID_LAVA
+            }
             other => panic!("unknown fluid {other}"),
         }
     }
@@ -678,5 +682,23 @@ pub fn post_process_pos(state: BlockState, pos: BlockPos) -> Option<BlockPos> {
         0 => None,
         1 => Some(pos),
         _ => Some(pos.above(1)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluid_set_accepts_tags_and_bare_names() {
+        for name in ["minecraft:water", "minecraft:flowing_water", "#minecraft:water", "water", "flowing_water", "#water"] {
+            assert_eq!(FluidSet::bit_for_name(name), 1 << FLUID_WATER, "{name}");
+        }
+        for name in ["minecraft:lava", "minecraft:flowing_lava", "#minecraft:lava", "lava", "flowing_lava", "#lava"] {
+            assert_eq!(FluidSet::bit_for_name(name), 1 << FLUID_LAVA, "{name}");
+        }
+        for name in ["minecraft:empty", "empty"] {
+            assert_eq!(FluidSet::bit_for_name(name), 1 << FLUID_EMPTY, "{name}");
+        }
     }
 }

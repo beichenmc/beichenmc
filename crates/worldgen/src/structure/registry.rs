@@ -328,10 +328,12 @@ impl StructureRegistry {
         for (id, json) in layer_documents(&set, "worldgen/processor_list", assets::PROCESSOR_LIST) {
             let json = json.strip_prefix('\u{FEFF}').unwrap_or(&json);
             let v: Value = serde_json::from_str(json).map_err(|e| format!("{id}: {e}"))?;
-            processor_lists.push((
-                id.clone(),
-                StructureProcessorList::from_json(&v).map_err(|e| format!("{id}: {e}"))?,
-            ));
+            match StructureProcessorList::from_json(&v) {
+                Ok(list) => processor_lists.push((id.clone(), list)),
+                Err(why) => {
+                    tracing::warn!("worldgen/processor_list {id}: skipped ({why})");
+                }
+            }
         }
         processor_lists.sort_by(|a, b| a.0.cmp(&b.0));
 

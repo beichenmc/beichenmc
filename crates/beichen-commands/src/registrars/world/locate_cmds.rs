@@ -204,14 +204,19 @@ fn locate_structure(ctx: &mut CommandCtx) -> Result<(), String> {
 /// the biome test of the element or tag. Biome ids are the synced `minecraft:worldgen/biome` ids.
 fn locate_biome(ctx: &mut CommandCtx) -> Result<(), String> {
     let wanted = Wanted::parse(&ctx.parsed.args[0])?;
+    let level = ctx.source_level();
+    let wg_data = ctx.server.level(level).worldgen_data.clone();
     let members: Vec<u16> = match &wanted {
-        Wanted::Element(id) => match mc_data::synced::biome_id(id) {
+        Wanted::Element(id) => match wg_data.biome_id_checked(id) {
             Some(biome) => vec![biome],
             None => return Err(wanted.unknown(BIOME_REGISTRY)),
         },
-        Wanted::Tag(tag) => match mc_data::tags::get(BIOME_REGISTRY, tag) {
-            Some(ids) => ids.iter().filter_map(|&id| u16::try_from(id).ok()).collect(),
-            None => return Err(wanted.unknown(BIOME_REGISTRY)),
+        Wanted::Tag(tag) => match wg_data.biome_tag(tag) {
+            Some(ids) => ids,
+            None => match mc_data::tags::get(BIOME_REGISTRY, tag) {
+                Some(ids) => ids.iter().filter_map(|&id| u16::try_from(id).ok()).collect(),
+                None => return Err(wanted.unknown(BIOME_REGISTRY)),
+            },
         },
     };
     let not_found = || lang_msg("commands.locate.biome.not_found", &[&wanted.printable()]);
@@ -224,7 +229,6 @@ fn locate_biome(ctx: &mut CommandCtx) -> Result<(), String> {
     for id in members {
         allowed[id as usize] = true;
     }
-    let level = ctx.source_level();
     let origin = block_pos_of(ctx.source_position());
     let (min_y, max_y) = {
         let spec = &ctx.server.level(level).spec;
@@ -248,7 +252,7 @@ fn locate_biome(ctx: &mut CommandCtx) -> Result<(), String> {
     let Some(((x, y, z), biome)) = found else {
         return Err(not_found());
     };
-    let name = wanted.found_name(mc_worldgen::biome_source::biome_name(biome));
+    let name = wanted.found_name(wg_data.biome_name(biome));
     show(
         ctx,
         &wanted.printable(),

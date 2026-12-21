@@ -1264,12 +1264,14 @@ pub(super) fn remove_entity_inner(server: &mut beichen_state::ServerState, eid: 
         .and_then(|e| e.vehicle);
     server.level_mut(tr.level).entities.remove(eid);
     if let Some(vehicle) = vehicle {
-        let still_there = match server.entity_of_mut(vehicle) {
-            Some(v) => {
-                v.passengers.retain(|&x| x != eid);
-                true
-            }
-            None => false,
+        let still_there = if let Some(v) = server.entity_of_mut(vehicle) {
+            v.passengers.retain(|&x| x != eid);
+            true
+        } else if let Some(vp) = server.players_mut().players.get_mut(&vehicle) {
+            vp.passengers.retain(|&x| x != eid);
+            true
+        } else {
+            false
         };
         server.players_mut().tracker.mark_riders_dirty(vehicle);
         if still_there {

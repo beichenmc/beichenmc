@@ -331,20 +331,29 @@ fn list_packs(ctx: &mut CommandCtx, which: Option<bool>) -> Result<(), String> {
         *count += unselected.len() as i32;
     };
     let show_enabled = |ctx: &mut CommandCtx, count: &mut i32| {
-        if selection.enabled.is_empty() {
+        let active: Vec<&str> = selection
+            .enabled
+            .iter()
+            .map(String::as_str)
+            .filter(|id| match available.iter().find(|(k, _)| k == id) {
+                Some((_, path)) => mc_data::pack::PackSource::open(path).is_ok(),
+                None => true,
+            })
+            .collect();
+        if active.is_empty() {
             player_cmds::send_feedback(
                 ctx,
                 Text::literal(lang_msg("commands.datapack.list.enabled.none", &[])),
             );
         } else {
-            let list = selection.enabled.join(", ");
+            let list = active.join(", ");
             let line = lang_msg(
                 "commands.datapack.list.enabled.success",
-                &[&selection.enabled.len().to_string(), &list],
+                &[&active.len().to_string(), &list],
             );
             player_cmds::send_feedback(ctx, Text::literal(line));
         }
-        *count += selection.enabled.len() as i32;
+        *count += active.len() as i32;
     };
     match which {
         Some(false) => show_available(ctx, &mut count),

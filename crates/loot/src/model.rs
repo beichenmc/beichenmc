@@ -1868,6 +1868,24 @@ pub fn parse_entity_predicate(v: &Value) -> P<EntityPredicate> {
                     p.equipment.push((slot, parse_item_predicate(sv)?));
                 }
             }
+            "minecraft:slots" => {
+                let m = val
+                    .as_object()
+                    .ok_or_else(|| ParseError("`slots` not an object".into()))?;
+                for (sk, sv) in m {
+                    let slot = match sk.as_str() {
+                        "armor.head" => EquipSlot::Head,
+                        "armor.chest" => EquipSlot::Chest,
+                        "armor.legs" => EquipSlot::Legs,
+                        "armor.feet" => EquipSlot::Feet,
+                        "armor.body" => EquipSlot::Body,
+                        "weapon.mainhand" | "mainhand" => EquipSlot::Mainhand,
+                        "weapon.offhand" | "offhand" => EquipSlot::Offhand,
+                        other => return err(format!("unsupported entity slot `{other}`")),
+                    };
+                    p.equipment.push((slot, parse_item_predicate(sv)?));
+                }
+            }
             "minecraft:vehicle" => p.vehicle = Some(Box::new(parse_entity_predicate(val)?)),
             "minecraft:location" => p.located = Some(parse_entity_location(val)?),
             "minecraft:stepping_on" => p.stepping_on = Some(parse_entity_location(val)?),
@@ -2604,5 +2622,47 @@ fn parse_level_based_value(v: &Value) -> P<LevelBasedValue> {
             }
         }
         _ => err("level-based value must be number or object"),
+    }
+}
+
+#[cfg(test)]
+mod worldgen_pack_compat_tests {
+    use super::*;
+
+    #[test]
+    fn entity_slots_and_snbt_custom_data_parse() {
+        let pred = serde_json::json!({
+            "slots": {
+                "armor.head": { "items": "minecraft:iron_helmet" },
+                "weapon.mainhand": {
+                    "predicates": {
+                        "custom_data": "{example:{tag:'custom_item'}}"
+                    }
+                },
+                "offhand": { "items": "minecraft:shield" }
+            }
+        });
+        let parsed = parse_entity_predicate(&pred).expect("slots + SNBT custom_data must parse");
+        assert_eq!(parsed.equipment.len(), 3);
+    }
+
+    #[test]
+    fn set_lore_allows_entity_for_static_text_only() {
+        let static_fn = serde_json::json!({
+            "type": "minecraft:set_lore",
+            "entity": "this",
+            "mode": "replace_all",
+            "lore": [{ "text": "Static line" }]
+        });
+        assert!(parse_function(&static_fn).is_ok());
+
+        let dynamic_fn = serde_json::json!({
+            "type": "minecraft:set_lore",
+            "entity": "this",
+            "mode": "replace_all",
+            "lore": [{ "selector": "@s" }]
+        });
+        let err = parse_function(&dynamic_fn).unwrap_err();
+        assert!(err.0.contains("entity"), "unexpected error: {}", err.0);
     }
 }

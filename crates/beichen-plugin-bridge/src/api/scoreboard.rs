@@ -187,6 +187,16 @@ pub fn team_params(t: &TeamState) -> cbui::TeamParameters {
 /// Everything is idempotent (packets describe full state, not deltas).
 /// Lives here so the WASM bridge can replay per plugin (`PluginGame::on_join`)
 /// exactly like a game's own join replay (`HostShared`).
+fn for_each_team_replay_packet(state: &PluginState, mut f: impl FnMut(cbui::SetPlayerTeam)) {
+    for (name, t) in &state.teams {
+        f(cbui::SetPlayerTeam::Add {
+            name: name.clone(),
+            parameters: team_params(t),
+            players: t.members.iter().cloned().collect(),
+        });
+    }
+}
+
 pub fn send_mode_state(server: &mut dyn HostOps, state: &PluginState, eid: i32) {
     let Some(p) = server.players().players.get(&eid) else {
         return;
@@ -194,16 +204,7 @@ pub fn send_mode_state(server: &mut dyn HostOps, state: &PluginState, eid: i32) 
     let conn = p.conn.clone();
 
     // Teams — one `Add` per team (parameters + full member list).
-    for (name, t) in &state.teams {
-        conn.send(
-            cbui::SetPlayerTeam::ID,
-            &cbui::SetPlayerTeam::Add {
-                name: name.clone(),
-                parameters: team_params(t),
-                players: t.members.iter().cloned().collect(),
-            },
-        );
-    }
+    for_each_team_replay_packet(state, |pkt| conn.send(cbui::SetPlayerTeam::ID, &pkt));
 
     // Sidebar objective + display slot + rows.
     if !state.sidebar.objective.is_empty() {
@@ -327,6 +328,18 @@ impl Api<'_> {
     /// Ops in a batch are order-significant (Upsert before AddMember).
     pub fn apply_team_ops(&mut self, ops: &[RustTeamOp]) {
         for op in ops {
+            // Check membership before mutating `scoreboard` so `RemoveMember`
+            // never broadcasts a `Leave` that vanilla clients would reject
+            // with `IllegalStateException`.
+            let was_on_team = match op {
+                RustTeamOp::RemoveMember { team, entry } => self
+                    .server
+                    .players()
+                    .scoreboard
+                    .team_of(entry)
+                    .is_some_and(|(t, _)| t == team),
+                _ => false,
+            };
             // Server-wide team table (`Entity.getTeam`, chat, player rows).
             self.server.players_mut().scoreboard.apply(op);
             match op {
@@ -385,6 +398,15 @@ impl Api<'_> {
                     );
                 }
                 RustTeamOp::AddMember { team, entry } => {
+                    // Vanilla scoreboard invariant: an entry belongs to at most
+                    // one team. Evict `entry` from every other team before
+                    // inserting into `team` so `shared.teams` never drifts from
+                    // `Scoreboard` or replays duplicate members in `send_mode_state`.
+                    for (other_name, other_team) in self.shared.teams.iter_mut() {
+                        if other_name != team {
+                            other_team.members.remove(entry);
+                        }
+                    }
                     let st = self.shared.teams.entry(team.clone()).or_insert_with(|| {
                         super::super::ctx::TeamState {
                             prefix: String::new(),
@@ -411,7 +433,7 @@ impl Api<'_> {
                         .get_mut(team)
                         .map(|t| t.members.remove(entry))
                         .unwrap_or(false);
-                    if removed {
+                    if removed && was_on_team {
                         self.broadcast(
                             cbui::SetPlayerTeam::ID,
                             &cbui::SetPlayerTeam::Leave {
@@ -1703,5 +1725,256 @@ mod sidebar_opt_tests {
         assert_eq!(state2_new.lines, state2_ref.lines);
         assert_eq!(state2_new.values, state2_ref.values);
         assert!(Api::sidebar_matches_rows(&state2_new, "uhc", &title2, &page2));
+    }
+}
+
+#[cfg(test)]
+mod team_sync_tests {
+    use super::*;
+    use beichen_plugin_types::host::NametagVisibility;
+    use beichen_state::domains::{DbSlot, EffectQueue, PlayerSet, ServerCore, WorldSet};
+    use beichen_state::gui::GuiState;
+    use beichen_state::hooks::{
+        GameHooks, GameSlot, HostOps, MenuSyncOp, ParticleReq, PassengerOp, PluginCommandPermRule,
+        PluginCommandSpec, ReplayOp,
+    };
+    use beichen_state::level::LevelId;
+    use beichen_state::permissions::PermissionCache;
+    use beichen_state::profile::Profile;
+    use beichen_state::region_jobs::RegionJobs;
+    use beichen_state::schematic_baker::SchematicBaker;
+    use beichen_world::stats::StatCategory;
+    use bytes::Bytes;
+    use mc_data::block::BlockState;
+    use mc_data::math::{BlockPos, ChunkPos, Vec3};
+    use mc_nbt::Compound;
+    use mc_protocol::Decode;
+    use mc_protocol::item::ItemStack;
+    use mc_rules::effects::MobEffectInstance;
+    use std::any::Any;
+    use std::borrow::Cow;
+    use std::sync::{Arc, Mutex};
+    use uuid::Uuid;
+
+    struct FakeTeamHost {
+        players: PlayerSet,
+        broadcasts: Arc<Mutex<Vec<(i32, Bytes)>>>,
+    }
+
+    impl FakeTeamHost {
+        fn new() -> Self {
+            Self {
+                players: PlayerSet {
+                    players: Default::default(),
+                    player_uuid_index: Default::default(),
+                    player_name_index: Default::default(),
+                    conn_eid: Default::default(),
+                    player_push_scratch: Vec::new(),
+                    player_ids_scratch: Vec::new(),
+                    hidden_by_default: Default::default(),
+                    movement_bypass_players: Default::default(),
+                    last_whisper_partner: Default::default(),
+                    advancements: Default::default(),
+                    scoreboard: Default::default(),
+                    team_chat: Default::default(),
+                    chat_team_prefix: None,
+                    tracker: Default::default(),
+                    entity_sync: Default::default(),
+                    custom_bossbars: Default::default(),
+                    wither_bars: Default::default(),
+                    last_attacker: Default::default(),
+                    player_damage_log: Vec::new(),
+                    player_autosave: Default::default(),
+                    pending_permission: Vec::new(),
+                    pending_death_events: Vec::new(),
+                    inventory_baseline: Default::default(),
+                    ender_baseline: Default::default(),
+                    portal_trusted: Default::default(),
+                    bot_count: 0,
+                },
+                broadcasts: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl HostOps for FakeTeamHost {
+        fn core(&self) -> &ServerCore { unimplemented!() }
+        fn core_mut(&mut self) -> &mut ServerCore { unimplemented!() }
+        fn worlds(&self) -> &WorldSet { unimplemented!() }
+        fn worlds_mut(&mut self) -> &mut WorldSet { unimplemented!() }
+        fn players(&self) -> &PlayerSet { &self.players }
+        fn players_mut(&mut self) -> &mut PlayerSet { &mut self.players }
+        fn effects(&self) -> &EffectQueue { unimplemented!() }
+        fn effects_mut(&mut self) -> &mut EffectQueue { unimplemented!() }
+        fn state_split_mut(&mut self) -> (&mut ServerCore, &mut WorldSet, &mut PlayerSet, &mut EffectQueue) { unimplemented!() }
+        fn db_slot(&self) -> &DbSlot { unimplemented!() }
+        fn plugin_guis(&self) -> &GuiState { unimplemented!() }
+        fn plugin_guis_mut(&mut self) -> &mut GuiState { unimplemented!() }
+        fn region_jobs(&self) -> &RegionJobs { unimplemented!() }
+        fn region_jobs_mut(&mut self) -> &mut RegionJobs { unimplemented!() }
+        fn submit_region_job(&mut self, _: beichen_state::region_jobs::Job, _: &[ChunkPos]) -> u64 { unimplemented!() }
+        fn cancel_region_job(&mut self, _: u64) -> bool { unimplemented!() }
+        fn schematic_baker_mut(&mut self) -> &mut SchematicBaker { unimplemented!() }
+        fn tick_profile_mut(&mut self) -> &mut Profile { unimplemented!() }
+        fn tier2(&self) -> &beichen_state::tier2::Tier2Pool { unimplemented!() }
+        fn take_game_slot(&mut self) -> GameSlot { unimplemented!() }
+        fn swap_game_slot(&mut self, _: GameSlot) -> GameSlot { unimplemented!() }
+        fn take_plugin_prewarm(&mut self) -> Option<beichen_state::hooks::PluginPrewarmHandle> { unimplemented!() }
+        fn set_plugin_commands(&mut self, _: Vec<String>) { unimplemented!() }
+        fn set_listen_mask(&mut self, _: beichen_state::hooks::EventMask) {}
+        fn set_game_hooks(&mut self, _: Box<dyn GameHooks>) { unimplemented!() }
+        fn run_command(&mut self, _: Option<i32>, _: &str) -> String { unimplemented!() }
+        fn run_command_as(&mut self, _: Option<i32>, _: &str, _: &str, _: u8) -> String { unimplemented!() }
+        fn request_stop(&mut self) { unimplemented!() }
+        fn has_command_root(&self, _: &str) -> bool { unimplemented!() }
+        fn command_root_names(&self) -> Vec<String> { unimplemented!() }
+        fn register_plugin_command(&mut self, _: &PluginCommandSpec) { unimplemented!() }
+        fn reset_plugin_commands(&mut self) { unimplemented!() }
+        fn broadcast_command_trees(&self) { unimplemented!() }
+        fn set_plugin_command_permission(&mut self, _: &[String], _: PluginCommandPermRule, _: PermissionCache) -> bool { unimplemented!() }
+        fn set_command_hidden(&mut self, _: i32, _: &[String], _: bool) { unimplemented!() }
+        fn set_player_perms(&mut self, _: Uuid, _: Option<beichen_player::PermSnapshot>) -> bool { unimplemented!() }
+        fn send_permission_level(&mut self, _: i32) { unimplemented!() }
+        fn give_item(&mut self, _: i32, _: &str, _: i32) -> anyhow::Result<()> { unimplemented!() }
+        fn set_gamemode(&mut self, _: i32, _: i32) { unimplemented!() }
+        fn teleport_player(&mut self, _: i32, _: LevelId, _: Vec3, _: f32, _: f32) { unimplemented!() }
+        fn hurt_player_generic(&mut self, _: i32, _: f32) { unimplemented!() }
+        fn kill_player_generic(&mut self, _: i32) { unimplemented!() }
+        fn respawn_killed_player(&mut self, _: i32) -> bool { unimplemented!() }
+        fn clear_player_effects(&mut self, _: i32) { unimplemented!() }
+        fn apply_player_effect(&mut self, _: i32, _: MobEffectInstance) { unimplemented!() }
+        fn remove_player_effect(&mut self, _: i32, _: u16) -> bool { unimplemented!() }
+        fn drop_player_item(&mut self, _: i32, _: ItemStack) { unimplemented!() }
+        fn add_item_cooldown(&mut self, _: i32, _: String, _: i32) { unimplemented!() }
+        fn award_stat(&mut self, _: i32, _: StatCategory, _: &str, _: i32) { unimplemented!() }
+        fn swing_main_hand(&mut self, _: i32) { unimplemented!() }
+        fn detect_chat_rate_spam(&mut self, _: i32) { unimplemented!() }
+        fn menu_sync(&mut self, _: i32, _: MenuSyncOp) { unimplemented!() }
+        fn set_hidden_by_default(&mut self, _: Uuid, _: bool) { unimplemented!() }
+        fn set_tab_hidden(&mut self, _: i32, _: i32, _: bool) -> bool { unimplemented!() }
+        fn set_tablist_name(&mut self, _: i32, _: Option<&Text>) { unimplemented!() }
+        fn refresh_status(&self) { unimplemented!() }
+        fn play_threshold(&self) -> Option<usize> { unimplemented!() }
+        fn reeval_entity_viewers(&mut self, _: i32, _: Option<usize>) { unimplemented!() }
+        fn waypoint_hide_changed(&mut self, _: i32) { unimplemented!() }
+        fn send_entity_packet_to_trackers(&self, _: i32, _: i32, _: Bytes, _: bool) { unimplemented!() }
+        fn broadcast_raw(&self, id: i32, body: Bytes) {
+            self.broadcasts.lock().unwrap().push((id, body));
+        }
+        fn spawn_entity(&mut self, _: LevelId, _: beichen_player::entity::store::EntData, _: Vec3, _: Vec3, _: f32, _: f32, _: Option<i32>) -> i32 { unimplemented!() }
+        fn spawn_entity_reserved(&mut self, _: LevelId, _: i32, _: beichen_player::entity::store::EntData, _: Vec3, _: Vec3, _: f32, _: f32, _: Option<i32>) -> i32 { unimplemented!() }
+        fn spawn_item_ctor(&mut self, _: LevelId, _: Vec3, _: i32, _: ItemStack) -> Option<i32> { unimplemented!() }
+        fn spawn_item_entity_at(&mut self, _: LevelId, _: BlockPos, _: ItemStack) { unimplemented!() }
+        fn spawn_experience_orb(&mut self, _: LevelId, _: Vec3, _: i32) -> i32 { unimplemented!() }
+        fn explode_at(&mut self, _: LevelId, _: Vec3, _: f32, _: &str, _: mc_rules::explosion::BlockInteraction) { unimplemented!() }
+        fn summon_mob_with_reason(&mut self, _: LevelId, _: &str, _: Vec3, _: &str) -> Option<i32> { unimplemented!() }
+        fn spawn_dragon_at(&mut self, _: LevelId, _: Vec3, _: bool, _: f32) -> Option<i32> { unimplemented!() }
+        fn summon_entity_from_nbt(&mut self, _: LevelId, _: &str, _: Vec3, _: &Compound) -> Result<i32, String> { unimplemented!() }
+        fn load_nbt_into_entity(&mut self, _: i32, _: &Compound) -> bool { unimplemented!() }
+        fn remove_entity(&mut self, _: i32) { unimplemented!() }
+        fn remove_entity_with_cause(&mut self, _: i32, _: beichen_player::entity::store::RemovalCause) { unimplemented!() }
+        fn mark_entity_removed(&mut self, _: i32, _: beichen_player::entity::store::RemovalCause) { unimplemented!() }
+        fn move_entity_across(&mut self, _: i32, _: LevelId, _: LevelId, _: Vec3, _: Vec3, _: Option<(f32, f32)>, _: bool, _: Option<BlockPos>, _: bool) -> bool { unimplemented!() }
+        fn passenger_op(&mut self, _: PassengerOp) -> bool { unimplemented!() }
+        fn vehicle_of(&self, _: i32) -> Option<i32> { unimplemented!() }
+        fn set_mob_target_player(&mut self, _: i32, _: Option<i32>) -> bool { unimplemented!() }
+        fn mob_nav_move_to(&mut self, _: i32, _: i32, _: f64) -> bool { unimplemented!() }
+        fn sync_mob_attributes(&mut self, _: i32) { unimplemented!() }
+        fn instantiate_entity_chunk(&mut self, _: LevelId, _: ChunkPos, _: Vec<Compound>) -> usize { unimplemented!() }
+        fn roll_loot_table_for(&mut self, _: &str, _: [f64; 3], _: Uuid) -> Option<Vec<ItemStack>> { unimplemented!() }
+        fn eval_loot_table(&mut self, _: &str, _: Option<i32>, _: Option<&ItemStack>, _: bool, _: Option<[f64; 3]>) -> Vec<ItemStack> { unimplemented!() }
+        fn set_block(&mut self, _: LevelId, _: BlockPos, _: BlockState, _: u32) -> Option<BlockState> { unimplemented!() }
+        fn add_level_typed(&mut self, _: &str, _: &str, _: Option<beichen_world::chunkgen::GenerateSpec>) -> Option<LevelId> { unimplemented!() }
+        fn remove_level(&mut self, _: LevelId) -> bool { unimplemented!() }
+        fn cross_level_flush(&mut self) { unimplemented!() }
+        fn queue_block_update(&mut self, _: LevelId, _: BlockPos) { unimplemented!() }
+        fn update_neighbours_on_block_set(&mut self, _: LevelId, _: BlockPos, _: BlockState) { unimplemented!() }
+        fn ack_block_changes_up_to(&mut self, _: i32, _: i32) { unimplemented!() }
+        fn forget_replaced_container_counters(&mut self, _: LevelId) { unimplemented!() }
+        fn sync_border_collision(&mut self, _: LevelId) { unimplemented!() }
+        fn broadcast_level_event(&mut self, _: LevelId, _: i32, _: BlockPos, _: i32) { unimplemented!() }
+        fn break_block_collect_drops(&mut self, _: LevelId, _: BlockPos, _: Option<&ItemStack>) -> Option<Vec<ItemStack>> { unimplemented!() }
+        fn break_block_naturally(&mut self, _: LevelId, _: BlockPos, _: Option<&ItemStack>) -> bool { unimplemented!() }
+        fn try_light_portal(&mut self, _: LevelId, _: BlockPos) -> bool { unimplemented!() }
+        fn chiseled_shelf_set(&mut self, _: LevelId, _: BlockPos, _: usize, _: ItemStack) -> bool { unimplemented!() }
+        fn send_particles(&self, _: ParticleReq<'_>) { unimplemented!() }
+        fn replay_op(&mut self, _: ReplayOp<'_>) -> bool { unimplemented!() }
+        fn add_level(&mut self, _: &str, _: Option<beichen_world::chunkgen::GenerateSpec>) -> Option<LevelId> { unimplemented!() }
+        fn resend_chunks_to_viewers(&mut self, _: LevelId, _: &[ChunkPos]) { unimplemented!() }
+        fn poll_bake_schematic(&mut self, _: u64) -> Result<Option<u64>, String> { unimplemented!() }
+        fn team_inventory_sync(&mut self, _: i32, _: bool) { unimplemented!() }
+        fn as_any(&self) -> &dyn Any { self }
+        fn as_any_mut(&mut self) -> &mut dyn Any { self }
+    }
+
+    #[test]
+    fn switching_teams_evicts_old_member_and_suppresses_stale_leave() {
+        let dir = std::env::temp_dir().join(format!("beichen-team-sync-{}", std::process::id()));
+        let mut ctx = ServerCtx::new("team-sync-test".into(), &dir, None);
+        let mut host = FakeTeamHost::new();
+        let broadcasts = host.broadcasts.clone();
+
+        let ops = vec![
+            RustTeamOp::Upsert {
+                name: "equipo2".to_string(),
+                prefix: String::new(),
+                color: Cow::Borrowed("red"),
+                friendly_fire: false,
+                nametag: NametagVisibility::Always,
+            },
+            RustTeamOp::AddMember {
+                team: "equipo2".to_string(),
+                entry: "p".to_string(),
+            },
+            RustTeamOp::Upsert {
+                name: "espectador".to_string(),
+                prefix: String::new(),
+                color: Cow::Borrowed("gray"),
+                friendly_fire: false,
+                nametag: NametagVisibility::Always,
+            },
+            RustTeamOp::AddMember {
+                team: "espectador".to_string(),
+                entry: "p".to_string(),
+            },
+            RustTeamOp::RemoveMember {
+                team: "equipo2".to_string(),
+                entry: "p".to_string(),
+            },
+        ];
+
+        Api::new(&mut host, &mut ctx.state, "team-sync-test").apply_team_ops(&ops);
+
+        let sent: Vec<cbui::SetPlayerTeam> = broadcasts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| *id == cbui::SetPlayerTeam::ID)
+            .map(|(_, body)| {
+                let mut slice = body.as_ref();
+                cbui::SetPlayerTeam::decode(&mut slice).expect("decode SetPlayerTeam")
+            })
+            .collect();
+
+        assert!(
+            !sent.iter().any(|pkt| matches!(
+                pkt,
+                cbui::SetPlayerTeam::Leave { name, .. } if name == "equipo2"
+            )),
+            "stale Leave for equipo2 must not be broadcast, got {sent:?}"
+        );
+
+        let mut replayed = Vec::new();
+        for_each_team_replay_packet(&ctx.state, |pkt| replayed.push(pkt));
+        let teams_with_p: Vec<String> = replayed
+            .into_iter()
+            .filter_map(|pkt| match pkt {
+                cbui::SetPlayerTeam::Add { name, players, .. } if players.iter().any(|x| x == "p") => {
+                    Some(name)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(teams_with_p, vec!["espectador".to_string()]);
     }
 }

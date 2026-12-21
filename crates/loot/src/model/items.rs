@@ -393,13 +393,29 @@ fn set_writable_book_pages(v: &Value, conditions: Vec<LootCondition>) -> P<LootF
     Ok(LootFunction::SetWritableBookPages { conditions, pages, op })
 }
 
+fn has_dynamic_text_field(v: &Value) -> bool {
+    match v {
+        Value::Object(map) => {
+            map.contains_key("selector")
+                || map.contains_key("score")
+                || map.contains_key("nbt")
+                || map.values().any(has_dynamic_text_field)
+        }
+        Value::Array(items) => items.iter().any(has_dynamic_text_field),
+        _ => false,
+    }
+}
+
 fn set_lore(v: &Value, conditions: Vec<LootCondition>) -> P<LootFunction> {
-    if v.get("entity").is_some_and(|e| !e.is_null()) {
-        // `SetLoreFunction.resolutionContext`: the entity selector resolution needs a command
-        // source, which the loot evaluator does not carry.
+    let raw_lore = req_arr(v, "lore")?;
+    if v.get("entity").is_some_and(|e| !e.is_null())
+        && raw_lore.iter().any(has_dynamic_text_field)
+    {
+        // `SetLoreFunction.resolutionContext`: dynamic selector/score/nbt
+        // resolution needs a command source, which the loot evaluator lacks.
         return err("set_lore `entity` name resolution is not supported");
     }
-    let lore = req_arr(v, "lore")?.iter().map(parse_text_component).collect::<P<Vec<Text>>>()?;
+    let lore = raw_lore.iter().map(parse_text_component).collect::<P<Vec<Text>>>()?;
     if lore.len() > 256 {
         return err(format!("lore has {} lines, maximum is 256", lore.len()));
     }

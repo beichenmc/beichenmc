@@ -11,11 +11,43 @@ pub mod meta;
 pub mod zip;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustc_hash::FxHashMap;
 
 pub use meta::{PackFilterPattern, PackFormatVersion, PackMeta, PackOverlay};
 pub use zip::{ZipArchive, ZipEntry, MAX_ARCHIVE_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_TOTAL_BYTES};
+
+static ALLOW_INCOMPATIBLE_FORMAT: AtomicBool = AtomicBool::new(false);
+
+/// Opt in (or reset to strict default) to loading datapacks whose
+/// `min_format..=max_format` range excludes the server's data pack format.
+pub fn set_allow_incompatible_format(allow: bool) {
+    ALLOW_INCOMPATIBLE_FORMAT.store(allow, Ordering::Release);
+}
+
+/// Whether incompatible datapack formats are currently allowed to load.
+pub fn allow_incompatible_format() -> bool {
+    ALLOW_INCOMPATIBLE_FORMAT.load(Ordering::Acquire)
+}
+
+fn check_pack_format(id: &str, meta: &PackMeta, allow_incompatible: bool) -> Result<(), String> {
+    let target = PackFormatVersion::current_data();
+    if meta.is_compatible(target) {
+        return Ok(());
+    }
+    if allow_incompatible {
+        tracing::warn!(
+            "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{}); loading anyway due to allow_incompatible_datapacks",
+            meta.min_format, meta.max_format, target.major, target.minor
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
+        meta.min_format, meta.max_format, target.major, target.minor
+    ))
+}
 
 /// Maximum single file size read from an unpacked directory pack (16 MiB).
 pub const MAX_DIR_FILE_BYTES: u64 = MAX_ENTRY_BYTES;
@@ -109,8 +141,15 @@ pub enum PackSource {
 }
 
 impl PackSource {
-    /// Open a pack directory or `.zip` archive from disk.
+    /// Open a pack directory or `.zip` archive from disk using the active
+    /// global format-compatibility policy ([`allow_incompatible_format`]).
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_format_check(path, allow_incompatible_format())
+    }
+
+    /// Open a pack directory or `.zip` archive from disk with an explicit
+    /// format-compatibility policy (`false` = strict vanilla range check).
+    pub fn open_with_format_check(path: &Path, allow_incompatible: bool) -> Result<Self, String> {
         let id = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -131,13 +170,7 @@ impl PackSource {
             } else {
                 PackMeta::default()
             };
-            let target = PackFormatVersion::current_data();
-            if !meta.is_compatible(target) {
-                return Err(format!(
-                    "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
-                    meta.min_format, meta.max_format, target.major, target.minor
-                ));
-            }
+            check_pack_format(&id, &meta, allow_incompatible)?;
             return Ok(Self::Zip {
                 id,
                 path: path.to_path_buf(),
@@ -158,13 +191,7 @@ impl PackSource {
             } else {
                 PackMeta::default()
             };
-            let target = PackFormatVersion::current_data();
-            if !meta.is_compatible(target) {
-                return Err(format!(
-                    "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
-                    meta.min_format, meta.max_format, target.major, target.minor
-                ));
-            }
+            check_pack_format(&id, &meta, allow_incompatible)?;
             return Ok(Self::Dir {
                 id,
                 root: path.to_path_buf(),
@@ -186,13 +213,7 @@ impl PackSource {
         } else {
             PackMeta::default()
         };
-        let target = PackFormatVersion::current_data();
-        if !meta.is_compatible(target) {
-            return Err(format!(
-                "datapack `{id}` declares incompatible format {:?}..={:?} (server data format is {}.{})",
-                meta.min_format, meta.max_format, target.major, target.minor
-            ));
-        }
+        check_pack_format(&id, &meta, false)?;
         Ok(Self::Zip {
             id,
             path: PathBuf::from(&archive_placeholder_path()),
@@ -731,5 +752,42 @@ mod tests {
             .collect_layered("tags/function", "json", MAX_ENTRY_BYTES)
             .unwrap();
         assert_eq!(tags.get("demo:tick").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn open_with_format_check_gates_incompatible_zip_and_keeps_overlays() {
+        let zip_bytes = build_zip(&[
+            (
+                "pack.mcmeta",
+                br#"{"pack":{"description":"old","min_format":121,"max_format":121},"overlays":{"entries":[{"directory":"v26_3","min_format":121,"max_format":512}]}}"#,
+                true,
+            ),
+            ("data/demo/test/a.json", br#"{"from":"base"}"#, true),
+            ("v26_3/data/demo/test/a.json", br#"{"from":"overlay"}"#, true),
+        ]);
+        let path = std::env::temp_dir().join(format!(
+            "beichen-fmt-override-{}-{}.zip",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &zip_bytes).unwrap();
+        let rejected = PackSource::open_with_format_check(&path, false);
+        assert!(
+            rejected.as_ref().is_err_and(|e| e.contains("incompatible format")),
+            "expected strict format rejection, got {:?}",
+            rejected.err()
+        );
+        let allowed = PackSource::open_with_format_check(&path, true)
+            .expect("override must load incompatible format");
+        let stack = PackStack::from_sources(vec![allowed]);
+        let entries = stack.collect_latest("test", "json", MAX_ENTRY_BYTES).unwrap();
+        assert_eq!(
+            std::str::from_utf8(entries.entries.get("demo:a").unwrap()).unwrap(),
+            r#"{"from":"overlay"}"#
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

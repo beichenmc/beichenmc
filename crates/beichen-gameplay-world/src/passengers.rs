@@ -1074,22 +1074,26 @@ pub fn broadcast_set_passengers(server: &beichen_state::ServerState, vehicle: i3
     .encode(&mut body);
     let bytes = Bytes::from(body);
     send_entity_packet_to_trackers(server, vehicle, wp::SetPassengers::ID, bytes.clone(), false);
-    // Only reach `self_eid` directly for a player vehicle (players are not in
-    // `tracker.tracked`; their viewers are separate). Entity vehicles are
-    // covered by `send_entity_packet_to_trackers` for every client that tracks
-    // them; an untracked one would make the client log `Received passengers
-    // for unknown entity`, and the tracker pairing re-sends the list instead.
-    if let Some(eid) = self_eid
-        && let Some(p) = server.players().players.get(&eid)
-    {
-        let is_viewer = server
+    // Players are not in `tracker.tracked` for themselves, so when the vehicle
+    // is a player, deliver `SetPassengers` directly to the owner (and to a
+    // distinct player `self_eid` if not already in `seen_by`). Non-player entity
+    // vehicles stay covered by `send_entity_packet_to_trackers` alone so an
+    // untracked vehicle never causes `Received passengers for unknown entity`.
+    if let Some(vp) = server.players().players.get(&vehicle) {
+        let seen_by = server
             .players()
             .tracker
             .tracked
             .get(&vehicle)
-            .is_some_and(|tr| tr.seen_by.contains(&eid));
-        let player_vehicle = server.players().players.contains_key(&vehicle);
-        if player_vehicle && !is_viewer {
+            .map(|tr| &tr.seen_by);
+        if !seen_by.is_some_and(|s| s.contains(&vehicle)) {
+            vp.conn.send_shared(wp::SetPassengers::ID, bytes.clone());
+        }
+        if let Some(eid) = self_eid
+            && eid != vehicle
+            && let Some(p) = server.players().players.get(&eid)
+            && !seen_by.is_some_and(|s| s.contains(&eid))
+        {
             p.conn.send_shared(wp::SetPassengers::ID, bytes);
         }
     }

@@ -8,9 +8,9 @@ use beichen_native_abi::{
     Vec3Dto, event_mask as nm,
 };
 use beichen_state::hooks::{
-    AcquireTradeInfo, DamageInfo, DeathInfo, DeathOutcome, EnchantOffer, EntityAction, EventMask,
-    GameHooks, GuiClick, HostOps, LeavesDecayInfo, LootInfo, PluginAdminOp, PluginProfileStats,
-    PotionEffectAction, RespawnChoice,
+    AcquireTradeInfo, DamageInfo, DeathInfo, DeathOutcome, EnchantOffer, EnchantPreviewOffer,
+    EntityAction, EventMask, GameHooks, GuiClick, HostOps, LeavesDecayInfo, LootInfo,
+    PluginAdminOp, PluginProfileStats, PotionEffectAction, RespawnChoice,
 };
 use beichen_state::level::LevelId;
 use mc_data::block::BlockState;
@@ -2369,6 +2369,38 @@ impl GameHooks for NativePluginGame {
             .as_ref()
             .map(|g| g.loaded_plugin_versions())
             .unwrap_or_default()
+    }
+
+    fn on_hot_save(&mut self, host: &mut dyn HostOps) -> Vec<(String, Vec<u8>)> {
+        self.inner
+            .as_mut()
+            .map_or_else(Vec::new, |g| g.on_hot_save(host))
+    }
+
+    fn on_hot_restore(&mut self, host: &mut dyn HostOps, states: &[(String, Vec<u8>)]) {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.on_hot_restore(host, states);
+        }
+    }
+
+    fn on_enchant_offers(
+        &mut self,
+        host: &mut dyn HostOps,
+        offers: &[EnchantPreviewOffer],
+    ) -> Vec<bool> {
+        self.inner
+            .as_mut()
+            .map_or_else(|| vec![true; offers.len()], |g| g.on_enchant_offers(host, offers))
+    }
+
+    fn on_lunge_cooldown(&mut self, host: &mut dyn HostOps, player: i32, level: i32) -> i32 {
+        self.inner
+            .as_mut()
+            .map_or(0, |g| g.on_lunge_cooldown(host, player, level))
+    }
+
+    fn tick_host_agg(&self) -> (u64, u64) {
+        self.inner.as_ref().map_or((0, 0), |g| g.tick_host_agg())
     }
 }
 

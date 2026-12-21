@@ -1331,7 +1331,7 @@ fn cached_is_raining_at(
     else {
         return false;
     };
-    let Some(climate) = mc_worldgen::biome_source::biome_climates().get(biome as usize) else {
+    let Some(climate) = mc_worldgen::feature::climate::active_climate(biome) else {
         return false;
     };
     climate.has_precipitation

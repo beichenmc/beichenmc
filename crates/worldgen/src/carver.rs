@@ -204,17 +204,25 @@ impl IntProvider {
 
 /// `HeightProvider`: a bare `VerticalAnchor`
 /// decodes to `ConstantHeight`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum HeightProvider {
     /// `ConstantHeight`.
     Constant(VerticalAnchor),
     /// `UniformHeight`.
     Uniform { min: VerticalAnchor, max: VerticalAnchor },
+    /// `BiasedToBottomHeight`.
+    BiasedToBottom { min: VerticalAnchor, max: VerticalAnchor, inner: i32 },
+    /// `VeryBiasedToBottomHeight`.
+    VeryBiasedToBottom { min: VerticalAnchor, max: VerticalAnchor, inner: i32 },
+    /// `TrapezoidHeight`.
+    Trapezoid { min: VerticalAnchor, max: VerticalAnchor, plateau: i32 },
+    /// `WeightedListHeight`.
+    WeightedList { entries: Vec<(HeightProvider, i32)>, total_weight: i32 },
 }
 
 impl HeightProvider {
     pub fn sample(&self, random: &mut WorldgenRandom, min_gen_y: i32, gen_depth: i32, sea_level: i32) -> i32 {
-        match *self {
+        match self {
             Self::Constant(a) => a.resolve(min_gen_y, gen_depth, sea_level),
             Self::Uniform { min, max } => {
                 let lo = min.resolve(min_gen_y, gen_depth, sea_level);
@@ -226,18 +234,100 @@ impl HeightProvider {
                     random.next_int_bound(hi - lo + 1) + lo
                 }
             }
+            Self::BiasedToBottom { min, max, inner } => {
+                let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+                let hi = max.resolve(min_gen_y, gen_depth, sea_level);
+                if hi - lo - inner + 1 <= 0 {
+                    lo
+                } else {
+                    let limit = random.next_int_bound(hi - lo - inner + 1);
+                    random.next_int_bound(limit + inner) + lo
+                }
+            }
+            Self::VeryBiasedToBottom { min, max, inner } => {
+                let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+                let hi = max.resolve(min_gen_y, gen_depth, sea_level);
+                if hi - lo - inner + 1 <= 0 {
+                    lo
+                } else {
+                    let rand_between = |rng: &mut WorldgenRandom, a: i32, b: i32| {
+                        if a >= b { a } else { rng.next_int_bound(b - a + 1) + a }
+                    };
+                    let upper = rand_between(random, lo + inner, hi);
+                    let biased = rand_between(random, lo, upper - 1);
+                    rand_between(random, lo, biased - 1 + inner)
+                }
+            }
+            Self::Trapezoid { min, max, plateau } => {
+                let lo = min.resolve(min_gen_y, gen_depth, sea_level);
+                let hi = max.resolve(min_gen_y, gen_depth, sea_level);
+                if lo > hi {
+                    return lo;
+                }
+                let range = hi - lo;
+                if *plateau >= range {
+                    return random.next_int_bound(range + 1) + lo;
+                }
+                let plateau_start = (range - plateau) / 2;
+                let plateau_end = range - plateau_start;
+                lo + random.next_int_bound(plateau_end + 1)
+                    + random.next_int_bound(plateau_start + 1)
+            }
+            Self::WeightedList { entries, total_weight } => {
+                if *total_weight <= 0 || entries.is_empty() {
+                    return min_gen_y;
+                }
+                let mut pick = random.next_int_bound(*total_weight);
+                for (hp, w) in entries {
+                    pick -= *w;
+                    if pick < 0 {
+                        return hp.sample(random, min_gen_y, gen_depth, sea_level);
+                    }
+                }
+                entries[0].0.sample(random, min_gen_y, gen_depth, sea_level)
+            }
         }
     }
 
     fn parse(v: &Value) -> Result<Self, String> {
         if let Some(ty) = v["type"].as_str() {
-            Ok(match ty {
-                "minecraft:uniform" | "uniform" => Self::Uniform {
+            let norm = if ty.contains(':') { ty.to_string() } else { format!("minecraft:{ty}") };
+            Ok(match norm.as_str() {
+                "minecraft:uniform" => Self::Uniform {
                     min: VerticalAnchor::parse(&v["min_inclusive"])?,
                     max: VerticalAnchor::parse(&v["max_inclusive"])?,
                 },
-                "minecraft:constant" | "constant" => {
+                "minecraft:constant" => {
                     Self::Constant(VerticalAnchor::parse(&v["value"])?)
+                }
+                "minecraft:biased_to_bottom" => Self::BiasedToBottom {
+                    min: VerticalAnchor::parse(&v["min_inclusive"])?,
+                    max: VerticalAnchor::parse(&v["max_inclusive"])?,
+                    inner: v["inner"].as_i64().unwrap_or(1) as i32,
+                },
+                "minecraft:very_biased_to_bottom" => Self::VeryBiasedToBottom {
+                    min: VerticalAnchor::parse(&v["min_inclusive"])?,
+                    max: VerticalAnchor::parse(&v["max_inclusive"])?,
+                    inner: v["inner"].as_i64().unwrap_or(1) as i32,
+                },
+                "minecraft:trapezoid" => Self::Trapezoid {
+                    min: VerticalAnchor::parse(&v["min_inclusive"])?,
+                    max: VerticalAnchor::parse(&v["max_inclusive"])?,
+                    plateau: v["plateau"].as_i64().unwrap_or(0) as i32,
+                },
+                "minecraft:weighted_list" => {
+                    let arr = v["distribution"].as_array().ok_or_else(|| {
+                        format!("height_provider `distribution`: expected a weighted list, got {}", v["distribution"])
+                    })?;
+                    let mut entries = Vec::with_capacity(arr.len());
+                    let mut total_weight = 0i32;
+                    for entry in arr {
+                        let weight = entry["weight"].as_i64().unwrap_or(1) as i32;
+                        let data = if entry.get("data").is_some() { &entry["data"] } else { entry };
+                        entries.push((Self::parse(data)?, weight));
+                        total_weight += weight;
+                    }
+                    Self::WeightedList { entries, total_weight }
                 }
                 other => return Err(format!("unimplemented height_provider {other}")),
             })
@@ -1064,14 +1154,44 @@ impl ConfiguredCarver {
         }
         let mut h = FxHasher::default();
         self.probability.to_bits().hash(&mut h);
-        match self.y {
-            HeightProvider::Constant(a) => { 0u8.hash(&mut h); hash_anchor(&mut h, a); }
-            HeightProvider::Uniform { min, max } => {
-                1u8.hash(&mut h);
-                hash_anchor(&mut h, min);
-                hash_anchor(&mut h, max);
+        fn hash_hp(h: &mut FxHasher, hp: &HeightProvider) {
+            match hp {
+                HeightProvider::Constant(a) => { 0u8.hash(h); hash_anchor(h, *a); }
+                HeightProvider::Uniform { min, max } => {
+                    1u8.hash(h);
+                    hash_anchor(h, *min);
+                    hash_anchor(h, *max);
+                }
+                HeightProvider::BiasedToBottom { min, max, inner } => {
+                    2u8.hash(h);
+                    hash_anchor(h, *min);
+                    hash_anchor(h, *max);
+                    inner.hash(h);
+                }
+                HeightProvider::VeryBiasedToBottom { min, max, inner } => {
+                    3u8.hash(h);
+                    hash_anchor(h, *min);
+                    hash_anchor(h, *max);
+                    inner.hash(h);
+                }
+                HeightProvider::Trapezoid { min, max, plateau } => {
+                    4u8.hash(h);
+                    hash_anchor(h, *min);
+                    hash_anchor(h, *max);
+                    plateau.hash(h);
+                }
+                HeightProvider::WeightedList { entries, total_weight } => {
+                    5u8.hash(h);
+                    total_weight.hash(h);
+                    entries.len().hash(h);
+                    for (sub, w) in entries {
+                        hash_hp(h, sub);
+                        w.hash(h);
+                    }
+                }
             }
         }
+        hash_hp(&mut h, &self.y);
         match &self.kind {
             CarverKind::Cave(c) => {
                 0u8.hash(&mut h);
@@ -2952,5 +3072,44 @@ mod local_front_tests {
         let p = crate::random_state::PrelimCache::new();
         assert_ne!(p.cache_id(), a.cache_id());
         assert_ne!(p.cache_id(), b.cache_id());
+    }
+
+    #[test]
+    fn height_provider_variants_parse_and_sample_in_bounds() {
+        let cases = [
+            serde_json::json!({
+                "type": "biased_to_bottom",
+                "min_inclusive": { "absolute": -16 },
+                "max_inclusive": { "absolute": 48 },
+                "inner": 4
+            }),
+            serde_json::json!({
+                "type": "minecraft:very_biased_to_bottom",
+                "min_inclusive": { "absolute": -16 },
+                "max_inclusive": { "absolute": 48 },
+                "inner": 4
+            }),
+            serde_json::json!({
+                "type": "minecraft:trapezoid",
+                "min_inclusive": { "absolute": -16 },
+                "max_inclusive": { "absolute": 48 },
+                "plateau": 12
+            }),
+            serde_json::json!({
+                "type": "minecraft:weighted_list",
+                "distribution": [
+                    { "weight": 2, "data": { "absolute": -8 } },
+                    { "weight": 1, "data": { "type": "uniform", "min_inclusive": { "absolute": 0 }, "max_inclusive": { "absolute": 16 } } }
+                ]
+            }),
+        ];
+        let mut rng = WorldgenRandom::new(mc_random::RandomSource::create(0x1234_5678));
+        for spec in &cases {
+            let hp = HeightProvider::parse(spec).unwrap_or_else(|e| panic!("{spec}: {e}"));
+            for _ in 0..64 {
+                let y = hp.sample(&mut rng, -64, 384, 63);
+                assert!((-16..=48).contains(&y), "sample {y} out of range for {spec}");
+            }
+        }
     }
 }

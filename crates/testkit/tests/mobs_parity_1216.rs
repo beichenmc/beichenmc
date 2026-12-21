@@ -807,3 +807,49 @@ fn piglin_plays_the_conversion_sound_before_zombifying() {
         "the piglin plays the conversion sound before zombifying"
     );
 }
+
+/// `AbstractPiglin.finishConversion` plays
+/// `minecraft:entity.piglin_brute.converted_to_zombified` before a piglin brute
+/// turns into a zombified piglin.
+#[test]
+fn piglin_brute_plays_the_conversion_sound_before_zombifying() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    srv.player_mut(N).gamemode = GAMEMODE_CREATIVE;
+    c.sync(&mut srv, 4);
+    let brute = srv.summon_eid(
+        "minecraft:piglin_brute",
+        3.5,
+        201.0,
+        0.5,
+        r#"{Tags:["pb"],PersistenceRequired:1b}"#,
+    );
+    if let EntData::Mob(mob) = &mut srv.server.entity_of_mut(brute).expect("piglin_brute").data {
+        if let MobVariant::PiglinBrute { time_in_overworld, .. } = &mut mob.variant {
+            *time_in_overworld = 300;
+        }
+    }
+    c.sync(&mut srv, 2);
+    assert!(
+        srv.server
+            .entity_of(brute)
+            .is_some_and(|e| e.kind.type_name() == "minecraft:zombified_piglin"),
+        "the piglin brute converts after the overworld timer exceeds 300"
+    );
+    let sounds: Vec<_> = c
+        .all::<wp::Sound>()
+        .into_iter()
+        .filter(|s| {
+            s.sound
+                == mc_protocol::item::SoundEvent::named(
+                    "minecraft:entity.piglin_brute.converted_to_zombified",
+                )
+        })
+        .collect();
+    assert!(
+        !sounds.is_empty(),
+        "the piglin brute plays its conversion sound before zombifying"
+    );
+}

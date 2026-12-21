@@ -310,6 +310,10 @@ pub struct WorldSpec {
     pub region_zlib_level: Option<u32>,
     /// Datapack directories applied to the worldgen/loot registries.
     pub datapacks: Vec<String>,
+    /// Opt-in override allowing datapacks whose declared `min_format..=max_format`
+    /// excludes the server's data pack format (`[world] allow_incompatible_datapacks`,
+    /// default `false`). `BEICHEN_ALLOW_INCOMPATIBLE_DATAPACKS=1|true|yes` also enables it.
+    pub allow_incompatible_datapacks: bool,
 }
 
 /// Serde view of the profile file — kept separate so `Profile` can hold a
@@ -343,6 +347,7 @@ struct WorldFile {
     gen_cache_budget_mb: Option<u64>,
     region_zlib_level: Option<u32>,
     datapacks: Vec<String>,
+    allow_incompatible_datapacks: bool,
     generate_missing: bool,
 }
 
@@ -357,6 +362,7 @@ impl Default for WorldFile {
             gen_cache_budget_mb: None,
             region_zlib_level: None,
             datapacks: Vec::new(),
+            allow_incompatible_datapacks: false,
             generate_missing: false,
         }
     }
@@ -555,6 +561,7 @@ impl Profile {
                     .unwrap_or(beichen_world::chunkgen::DEFAULT_CACHE_BUDGET_MB),
                 region_zlib_level: file.world.region_zlib_level,
                 datapacks: file.world.datapacks,
+                allow_incompatible_datapacks: file.world.allow_incompatible_datapacks,
             },
         })
     }
