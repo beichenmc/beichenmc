@@ -450,10 +450,13 @@ struct PendingVelocity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MovementDiag {
     pub pos: Vec3,
+    pub vel_y: f64,
     pub block_below: &'static str,
     pub support: bool,
     pub self_g: bool,
     pub cli_g: bool,
+    pub declared_input: Option<DeclaredInput>,
+    pub pending_combined_edge: Option<(i8, i8, bool, bool, bool)>,
     pub extra_boxes: usize,
 }
 
@@ -505,6 +508,10 @@ pub struct MovementVerifier {
     /// `declared_input` (packet-ordering catch-up). Blocks re-granting the same combined
     /// edge every tick so it stays a one-shot transition allowance, not an always-on input.
     pending_combined_edge: Option<(i8, i8, bool, bool, bool)>,
+    /// Snapshot of `ctx.declared_input` when `pending_combined_edge` was granted,
+    /// so a subsequent changed/mismatched `PlayerInput` clears the spent edge
+    /// instead of deadlocking until the player repeats the exact 4-tuple.
+    pending_combined_edge_decl: Option<DeclaredInput>,
     /// Queue of server-sent teleports awaiting client ack.
     pending_teleports: VecDeque<Vec3>,
     /// Queue of server-sent knockback/explosion velocities awaiting client execution.
@@ -590,6 +597,7 @@ impl MovementVerifier {
             prediction_collision: (false, false),
             fall_recovery_used: false,
             pending_combined_edge: None,
+            pending_combined_edge_decl: None,
             pending_teleports: VecDeque::with_capacity(8),
             pending_velocities: VecDeque::with_capacity(8),
             ticks_since_reset: 0,
@@ -670,6 +678,7 @@ impl MovementVerifier {
         pos: Vec3,
         support: bool,
         cli_g: bool,
+        declared_input: Option<DeclaredInput>,
         extra_boxes: usize,
     ) {
         let block_below = world
@@ -682,10 +691,13 @@ impl MovementVerifier {
             .name();
         self.last_diag = Some(MovementDiag {
             pos,
+            vel_y: self.vel.y,
             block_below,
             support,
             self_g: self.on_ground,
             cli_g,
+            declared_input,
+            pending_combined_edge: self.pending_combined_edge,
             extra_boxes,
         });
     }
@@ -858,6 +870,7 @@ impl MovementVerifier {
         self.prediction_collision = (false, false);
         self.fall_recovery_used = false;
         self.pending_combined_edge = None;
+        self.pending_combined_edge_decl = None;
         self.pending_velocities.clear();
         self.ticks_since_reset = 0;
         self.spider_ticks = 0;
@@ -1380,7 +1393,7 @@ impl MovementVerifier {
                 });
             }
             if actual_delta.y.abs() > max_v {
-                self.record_move_diag(world, client.pos, real_on_ground, client.on_ground, ctx.extra_boxes.len());
+                self.record_move_diag(world, client.pos, real_on_ground, client.on_ground, ctx.declared_input, ctx.extra_boxes.len());
                 out.push(Finding {
                     check: CheckKind::Fly,
                     severity: (actual_delta.y.abs() / max_v).min(10.0),
@@ -1716,11 +1729,16 @@ impl MovementVerifier {
             && let Some(p) = self.pending_combined_edge
         {
             let (dga, dgs) = di.axes();
-            if (dga, dgs) == (p.0, p.1)
+            let caught_up = (dga, dgs) == (p.0, p.1)
                 && (di.sprint || client.sprinting) == p.2
-                && di.jump == p.3
-            {
+                && di.jump == p.3;
+            // Clear on catch-up OR once a fresh/changed `declared_input` packet
+            // arrives (e.g. player released Space before the next `PlayerInput`),
+            // while keeping unchanged stale input spent against alternating-axes abuse.
+            let changed_input = self.pending_combined_edge_decl != Some(di);
+            if caught_up || changed_input {
                 self.pending_combined_edge = None;
+                self.pending_combined_edge_decl = None;
             }
         }
 
@@ -1765,6 +1783,7 @@ impl MovementVerifier {
             }
             if best.via_combined_edge {
                 self.pending_combined_edge = Some(best.input);
+                self.pending_combined_edge_decl = ctx.declared_input;
             }
         }
 
@@ -2149,6 +2168,7 @@ impl MovementVerifier {
                                 client.pos,
                                 real_on_ground,
                                 client.on_ground,
+                                ctx.declared_input,
                                 ctx.extra_boxes.len(),
                             );
                             out.push(Finding {
@@ -2169,6 +2189,7 @@ impl MovementVerifier {
                             client.pos,
                             real_on_ground,
                             client.on_ground,
+                            ctx.declared_input,
                             ctx.extra_boxes.len(),
                         );
                         out.push(Finding {
@@ -2197,6 +2218,7 @@ impl MovementVerifier {
                         client.pos,
                         real_on_ground,
                         client.on_ground,
+                        ctx.declared_input,
                         ctx.extra_boxes.len(),
                     );
                     out.push(Finding {
@@ -2223,6 +2245,7 @@ impl MovementVerifier {
                 client.pos,
                 real_on_ground,
                 client.on_ground,
+                ctx.declared_input,
                 ctx.extra_boxes.len(),
             );
             out.push(Finding {
@@ -6243,5 +6266,177 @@ mod bedrock_tests {
             let f = v.verify_tick(&dry_world, &cm, &ctx, &cfg);
             assert!(!f.contains(CheckKind::AntiKb), "cobweb KB falsely flagged AntiKb on tick {t}: {f:?}");
         }
+    }
+
+    #[test]
+    fn combined_edge_early_space_release_clears_and_allows_subsequent_jump() {
+        use super::tests::FlatWorld;
+        use crate::v_add;
+        let world = FlatWorld::stone();
+        let cfg = MovementConfig::default();
+        let step_ctx = PlayerContext::default();
+        let idle_decl = PlayerContext {
+            declared_input: Some(DeclaredInput::default()),
+            ..Default::default()
+        };
+        let released_space_decl = PlayerContext {
+            declared_input: Some(DeclaredInput {
+                forward: true,
+                sprint: true,
+                jump: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut v = MovementVerifier::new(Vec3::new(0.5, 64.0, 0.5), true);
+        let (a1, nv1) = step_player_tick(
+            &world, player_aabb(v.pos, step_ctx.half_extents), v.pos, Vec3::ZERO, true,
+            false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+            &step_ctx, EntityCtx::moving(v.pos.y, false),
+        );
+        let mut pos = v_add(v.pos, a1);
+        let mut vel = nv1;
+        let cm1 = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: 1 };
+        assert!(v.verify_tick(&world, &cm1, &idle_decl, &cfg).is_empty());
+        assert!(v.pending_combined_edge.is_some());
+
+        // Player releases Space before the next `PlayerInput` arrives: the changed
+        // (mismatched) `declared_input` must clear `pending_combined_edge`.
+        let (a2, nv2) = step_player_tick(
+            &world, player_aabb(pos, step_ctx.half_extents), pos, vel, false,
+            false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+            &step_ctx, EntityCtx::moving(pos.y, false),
+        );
+        pos = v_add(pos, a2);
+        vel = nv2;
+        let cm2 = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: true, sneaking: false, tick: 2 };
+        let f2 = v.verify_tick(&world, &cm2, &released_space_decl, &cfg);
+        assert!(f2.is_empty(), "early space release flagged: {f2:?}");
+        assert!(v.pending_combined_edge.is_none(), "changed declared_input must clear pending_combined_edge");
+
+        // Land and perform another sprint-jump onset with stale `idle_decl`: must succeed.
+        let mut tick = 2u64;
+        while pos.y > 64.001 && tick < 30 {
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, step_ctx.half_extents), pos, vel, false,
+                false, false, false, false, None, 0.0, 1, 0, true, false, false, false,
+                &step_ctx, EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            tick += 1;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: pos.y <= 64.001, sprinting: true, sneaking: false, tick };
+            let _ = v.verify_tick(&world, &cm, &released_space_decl, &cfg);
+        }
+        assert!(pos.y <= 64.001, "arc must land, y={}", pos.y);
+        let (a_next, _) = step_player_tick(
+            &world, player_aabb(pos, step_ctx.half_extents), pos, vel, true,
+            false, false, false, false, None, 0.0, 1, 0, true, true, false, false,
+            &step_ctx, EntityCtx::moving(pos.y, false),
+        );
+        let cm_next = ClientMove { pos: v_add(pos, a_next), y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick: tick + 1 };
+        let f_next = v.verify_tick(&world, &cm_next, &idle_decl, &cfg);
+        assert!(
+            !f_next.contains(CheckKind::Fly) && !f_next.contains(CheckKind::Spider) && !f_next.contains(CheckKind::Speed),
+            "subsequent sprint-jump after early space release must not FP: {f_next:?}"
+        );
+    }
+
+    #[test]
+    fn vanilla_walk_stop_walk_and_consecutive_jumps_zero_fp_at_alert_vl_5() {
+        use super::tests::FlatWorld;
+        use crate::v_add;
+        let world = FlatWorld::stone();
+        let cfg = crate::config::AnticheatConfig::default();
+        assert_eq!(cfg.settings(CheckKind::Fly).alert_vl, 5.0);
+        let mut engine = crate::engine::AnticheatEngine::new(cfg);
+        let pid = crate::PlayerId(42);
+        let mut pos = Vec3::new(0.5, 64.0, 0.5);
+        let mut vel = Vec3::ZERO;
+        let mut on_ground = true;
+        let mut tick = 0u64;
+        let step_ctx = PlayerContext::default();
+        let tcp = crate::timing::TcpTelemetry::default();
+        engine.add_player(pid, pos, on_ground);
+
+        let mut push_step = |forward: bool, sprint: bool, jump: bool| -> (Vec<_>, bool) {
+            let di = DeclaredInput { forward, sprint, jump, ..Default::default() };
+            let fwd = i8::from(forward);
+            let (a, nv) = step_player_tick(
+                &world, player_aabb(pos, step_ctx.half_extents), pos, vel, on_ground,
+                false, false, false, false, None, 0.0, fwd, 0, sprint, jump, false, false,
+                &step_ctx, EntityCtx::moving(pos.y, false),
+            );
+            pos = v_add(pos, a);
+            vel = nv;
+            on_ground = pos.y <= 64.0001;
+            tick += 1;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground, sprinting: sprint, sneaking: false, tick };
+            let ctx = PlayerContext { declared_input: Some(di), ..Default::default() };
+            (engine.on_move(pid, &world, &cm, &ctx, tick * 50_000, Some(tcp)), on_ground)
+        };
+
+        // Walk 10t -> stop 5t -> walk 10t -> 3 consecutive sprint-jumps.
+        let mut alerts = Vec::new();
+        for _ in 0..10 {
+            alerts.extend(push_step(true, false, false).0);
+        }
+        for _ in 0..5 {
+            alerts.extend(push_step(false, false, false).0);
+        }
+        for _ in 0..10 {
+            alerts.extend(push_step(true, true, false).0);
+        }
+        for _ in 0..3 {
+            let (evs, mut grounded) = push_step(true, true, true);
+            alerts.extend(evs);
+            let mut guard = 0;
+            while !grounded && guard < 40 {
+                let (evs, g) = push_step(true, true, false);
+                alerts.extend(evs);
+                grounded = g;
+                guard += 1;
+            }
+        }
+        alerts.retain(|ev| !matches!(ev.action, crate::engine::Action::LogOnly));
+        assert!(alerts.is_empty(), "vanilla walk-stop-walk + jumps produced alerts: {alerts:?}");
+
+        // Genuine mid-air Fly cheat must still fire Alert at alert_vl=5.0.
+        let mut fly_caught = false;
+        let mut seen_fly = Vec::new();
+        for i in 1..=40 {
+            pos = Vec3::new(pos.x, pos.y + 0.42, pos.z);
+            tick += 1;
+            let cm = ClientMove { pos, y_rot: 0.0, x_rot: 0.0, on_ground: false, sprinting: false, sneaking: false, tick };
+            let ctx = PlayerContext { declared_input: Some(DeclaredInput::default()), ..Default::default() };
+            let evs = engine.on_move(pid, &world, &cm, &ctx, tick * 50_000 + i, Some(tcp));
+            if evs.iter().any(|e| e.check == CheckKind::Fly && !matches!(e.action, crate::engine::Action::LogOnly)) {
+                fly_caught = true;
+                break;
+            }
+            seen_fly.extend(evs);
+        }
+        assert!(fly_caught, "genuine Fly cheat must still alert at alert_vl=5.0; seen={seen_fly:?}");
+
+        // Genuine horizontal Speed cheat must still fire Alert at alert_vl=5.0.
+        let sp_pid = crate::PlayerId(43);
+        let mut sp_pos = Vec3::new(0.5, 64.0, 0.5);
+        engine.add_player(sp_pid, sp_pos, true);
+        let mut speed_caught = false;
+        for i in 1..=40 {
+            sp_pos = Vec3::new(sp_pos.x, sp_pos.y, sp_pos.z + 0.9);
+            let cm = ClientMove { pos: sp_pos, y_rot: 0.0, x_rot: 0.0, on_ground: true, sprinting: true, sneaking: false, tick: i };
+            let ctx = PlayerContext {
+                declared_input: Some(DeclaredInput { forward: true, sprint: true, ..Default::default() }),
+                ..Default::default()
+            };
+            let evs = engine.on_move(sp_pid, &world, &cm, &ctx, i * 50_000, Some(tcp));
+            if evs.iter().any(|e| e.check == CheckKind::Speed && !matches!(e.action, crate::engine::Action::LogOnly)) {
+                speed_caught = true;
+                break;
+            }
+        }
+        assert!(speed_caught, "genuine Speed cheat must still alert at alert_vl=5.0");
     }
 }

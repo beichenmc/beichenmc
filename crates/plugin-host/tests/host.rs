@@ -237,6 +237,35 @@ fn many_fast_host_imports_do_not_consume_the_call_budget() {
 }
 
 #[test]
+fn profiler_off_slow_host_import_exceeding_budget_and_wall_cap_does_not_trap() {
+    let mut limits = Limits::default();
+    // 2 ms budget -> 200 ms wall safety cap (WALL_SAFETY_FACTOR = 100).
+    // 3 × 80 ms = 240 ms of host-import wall time must be excluded even with
+    // profiling disabled so the plugin stays enabled.
+    limits.call_budget = Duration::from_millis(2);
+    let (mut host, state) = host_with_limits(FakeState::default(), limits);
+    host.set_profiling(false);
+    state.lock().sleep_ms = 80;
+    host.load_file(plugin_wasm("probe")).unwrap();
+    beichen_plugin_host::stats::reset_longest_host();
+
+    let t0 = Instant::now();
+    assert!(
+        host.dispatch_command_to("probe", &cmd_sender("hen"), "probe", &["slow".to_string()]),
+        "slow-import command must complete without trapping"
+    );
+    assert!(
+        host.is_enabled("probe"),
+        "profiler-off slow host import must NOT trap or disable the plugin"
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(240),
+        "fixture must exceed the 200 ms wall cap: {:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
 fn call_budget_traps_a_spinning_handler() {
     let mut limits = Limits::default();
     limits.call_budget = Duration::from_millis(20);
@@ -244,6 +273,8 @@ fn call_budget_traps_a_spinning_handler() {
     let (mut host, _state) = host_with_limits(FakeState::default(), limits);
     host.load_file(plugin_wasm("badloop")).unwrap();
 
+    // First and second transient budget interrupts abort only that call while
+    // keeping the plugin enabled (commands and handlers remain registered).
     let t0 = Instant::now();
     let _ = host.dispatch(chat("hen", "x"), |_| {});
     assert!(
@@ -251,7 +282,26 @@ fn call_budget_traps_a_spinning_handler() {
         "epoch deadline did not trap the spin: {:?}",
         t0.elapsed()
     );
-    assert!(!host.is_enabled("badloop"), "spinning plugin must be disabled");
+    assert!(
+        host.is_enabled("badloop"),
+        "single transient budget interrupt must NOT permanently disable the plugin"
+    );
+    assert!(
+        host.has_enabled_handler(beichen_plugin_host::EventKind::AsyncChat),
+        "handlers must remain registered after a single transient interrupt"
+    );
+    assert!(host.take_disabled_plugins().is_empty());
+
+    let _ = host.dispatch(chat("hen", "x2"), |_| {});
+    assert!(host.is_enabled("badloop"), "second consecutive interrupt still aborts only that call");
+    assert!(host.take_disabled_plugins().is_empty());
+
+    // Third consecutive budget interrupt permanently disables the plugin.
+    let _ = host.dispatch(chat("hen", "x3"), |_| {});
+    assert!(
+        !host.is_enabled("badloop"),
+        "sustained consecutive budget interrupts must disable the spinning plugin"
+    );
     assert_eq!(host.take_disabled_plugins(), ["badloop"], "trap is reported once");
     assert!(host.take_disabled_plugins().is_empty());
 }
@@ -325,7 +375,10 @@ fn metered_host_plugin_without_fuel_is_still_bounded_by_the_call_budget() {
         "epoch deadline did not trap the spin on a metered host: {:?}",
         t0.elapsed()
     );
-    assert!(!host.is_enabled("badloop"), "spinning plugin must be disabled");
+    assert!(host.is_enabled("badloop"), "first interrupt keeps plugin enabled");
+    let _ = host.dispatch(chat("hen", "x2"), |_| {});
+    let _ = host.dispatch(chat("hen", "x3"), |_| {});
+    assert!(!host.is_enabled("badloop"), "spinning plugin must be disabled after repeated interrupts");
 }
 
 // ---------- trap isolation ----------
@@ -357,8 +410,12 @@ fn event_trap_disables_only_the_spinning_plugin() {
     host.load_file(plugin_wasm("badloop")).unwrap();
     host.load_file(plugin_wasm("mutator")).unwrap();
 
+    let _ = host.dispatch(chat("hen", "hola"), |_| {});
+    assert!(host.is_enabled("badloop"), "first interrupt must not disable badloop");
+    assert!(host.is_enabled("mutator"), "mutator must survive");
+    let _ = host.dispatch(chat("hen", "hola"), |_| {});
     let out = host.dispatch(chat("hen", "hola"), |_| {});
-    assert!(!host.is_enabled("badloop"), "spin trap must disable badloop");
+    assert!(!host.is_enabled("badloop"), "repeated spin interrupts must disable badloop");
     assert!(host.is_enabled("mutator"), "mutator must survive");
     match &out {
         Event::AsyncChat(c) => assert_eq!(c.message, "[muted]"),
@@ -391,8 +448,12 @@ fn has_enabled_handler_tracks_load_and_disable() {
     assert!(host.has_enabled_handler(EventKind::AsyncChat));
     assert!(!host.has_enabled_handler(EventKind::PlayerJoin));
 
-    // The spin trap disables badloop: once no enabled plugin listens to
+    // Repeated budget interrupts disable badloop: once no enabled plugin listens to
     // the kind, the flag goes false (the bridge falls back to inner).
+    let _ = host.dispatch(chat("hen", "x"), |_| {});
+    assert!(host.is_enabled("badloop"));
+    assert!(host.has_enabled_handler(EventKind::AsyncChat));
+    let _ = host.dispatch(chat("hen", "x"), |_| {});
     let _ = host.dispatch(chat("hen", "x"), |_| {});
     assert!(!host.is_enabled("badloop"));
     assert!(!host.has_enabled_handler(EventKind::AsyncChat));

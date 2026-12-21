@@ -118,3 +118,77 @@ fn team_mates_of_the_blast_source_are_spared_only_while_friendly_fire_is_off() {
         "with friendly fire on the same blast hurts the team-mate"
     );
 }
+
+/// Wind-charge burst -> >40 tick arc -> land at `launch_y` takes 0 fall damage.
+#[test]
+fn wind_charge_long_arc_and_lava_preserve_impulse_protection() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = connect_at(&mut srv, WIND, 0.5);
+    c.sync(&mut srv, 4);
+    let launch_pos = srv.player(WIND).pos;
+
+    let wind_eid = srv.eid(WIND);
+    let charge = srv.summon_eid("minecraft:wind_charge", 0.5, 201.0, 0.5, "");
+    entities::explode_at_owned(
+        &mut srv.server,
+        LevelId::OVERWORLD,
+        centre(),
+        1.2,
+        "minecraft:wind_charge",
+        BlockInteraction::Keep,
+        Some(charge),
+        Some(wind_eid),
+        false,
+    );
+    assert!(!srv.player(WIND).dead, "wind charge must not kill launcher");
+    assert_eq!(srv.player(WIND).impulse_grace, 40);
+    assert_eq!(srv.player(WIND).impulse_impact, Some(launch_pos));
+    entities::remove_entity(&mut srv.server, charge);
+    let hp_before_land = srv.health(WIND);
+
+    // Launch high and spend >40 ticks airborne so `impulse_grace` runs out mid-flight.
+    srv.tp(WIND, 0.5, 216.0, 0.5);
+    c.pos = Vec3::new(0.5, 216.0, 0.5);
+    c.on_ground = false;
+    c.sync(&mut srv, 1);
+    srv.tick_n(45);
+    assert_eq!(srv.player(WIND).impulse_grace, 0, "grace expired mid-flight (pos={:?} dead={} on_ground={})", srv.player(WIND).pos, srv.player(WIND).dead, srv.player(WIND).on_ground);
+    assert_eq!(srv.player(WIND).impulse_impact, Some(launch_pos), "impact pos preserved mid-flight");
+
+    // Land back at `launch_y` with accumulated fall distance.
+    srv.player_mut(WIND).fall_distance = 15.0;
+    srv.tp(WIND, 0.5, 201.0, 0.5);
+    c.pos = Vec3::new(0.5, 201.0, 0.5);
+    c.on_ground = true;
+    c.sync(&mut srv, 3);
+    assert_eq!(srv.health(WIND), hp_before_land, "landing back at launch_y after >40t arc must deal 0 fall damage");
+}
+
+/// Falling into lava with `fall_distance > 0` and expired `impulse_grace` must
+/// not drop `impulse_impact` before lava stops the fall (since lava does not zero `fall_distance`).
+#[test]
+fn lava_fall_with_expired_impulse_grace_keeps_impulse_impact() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    srv.cmd("setblock 0 202 0 minecraft:lava");
+    let mut c = connect_at(&mut srv, WIND, 0.5);
+    c.sync(&mut srv, 4);
+    let launch_pos = Vec3::new(0.5, 201.0, 0.5);
+    {
+        let p = srv.player_mut(WIND);
+        p.impulse_impact = Some(launch_pos);
+        p.impulse_grace = 0;
+        p.fall_distance = 8.0;
+        p.delta = Vec3::new(0.0, -0.5, 0.0);
+    }
+    srv.tp(WIND, 0.5, 202.2, 0.5);
+    c.pos = Vec3::new(0.5, 202.2, 0.5);
+    c.on_ground = false;
+    c.sync(&mut srv, 1);
+    assert_eq!(
+        srv.player(WIND).impulse_impact,
+        Some(launch_pos),
+        "entering lava without clearing fall_distance must keep impulse_impact"
+    );
+}

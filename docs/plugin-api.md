@@ -24,6 +24,7 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:arena@0.1.0` | `crates/plugin-host/wit-arena/` | none | Copy-on-write arena region snapshots, Sponge `.schem` template baking, 3D replay recording, and custom entity/loot helpers. |
 | `beichenmc:team-nametag@0.1.0` | `crates/plugin-host/wit-team-nametag/` | none | Scoreboard team floating nametag visibility (`team-nametag.set-nametag-visibility`). |
 | `beichenmc:skin-mask@0.1.0` | `crates/plugin-host/wit-skin-mask/` | none | Presentation-only player skin masking (`skin-mask.set-skin-hidden`): suppress or restore a player's `textures` property in outgoing player-info entries. |
+| `beichenmc:skin-mask-bypass@0.1.0` | `crates/plugin-host/wit-skin-mask-bypass/` | none | Per-viewer bypass for presentation-only skin masking (`skin-mask-bypass.set-skin-mask-bypass`): keep real `textures` in outgoing player-info entries for authorized viewers. |
 | `beichenmc:udp@0.1.0` | `crates/plugin-host/wit-udp/` | `[egress] allow-udp-bind = [...]` | Bounded off-tick UDP datagram sockets (refused by default). |
 | `beichenmc:world-nbt@0.1.0` | `crates/plugin-host/wit-world-nbt/` | `[world-nbt] allow = true` | Raw NBT access for block entities, quart-granular biomes, entity spawning/merging, passengers, markers, and client block acks (refused by default). |
 | `beichenmc:biome-blocks@0.1.0` | `crates/plugin-host/wit-biome-blocks/` | `[world-nbt] allow = true` | Per-block (1x1x1) biome painting (`biome-blocks.set-biome-blocks`) for MC 26.4+ block-resolution biome storage (refused by default). |
@@ -523,6 +524,12 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 | WIT function | Description |
 |---|---|
 | `skin-mask.set-skin-hidden(player: string, hidden: bool)` | Suppress (`hidden = true`) or restore (`hidden = false`) a player's skin textures in the player-info entries sent to viewers, and re-broadcast the entry to online viewers immediately. Presentation only: the authoritative login profile is never modified and no property is fabricated, so revealing restores the real `textures` property. Repeating the current state (or naming an offline player) is a no-op. |
+
+#### `beichenmc:skin-mask-bypass@0.1.0`
+
+| WIT function | Description |
+|---|---|
+| `skin-mask-bypass.set-skin-mask-bypass(viewer: string, bypass: bool)` | Grant (`bypass = true`) or revoke (`bypass = false`) a viewer's bypass of presentation-only skin masking. While enabled, outgoing player-info entries sent to `viewer` retain real `textures` even for subjects with `skin_hidden = true`. Changing the flag immediately refreshes currently skin-hidden subjects visible to that viewer only; repeating the current state (or naming an offline/invalid player) is a no-op. |
 
 #### `beichenmc:udp@0.1.0`
 

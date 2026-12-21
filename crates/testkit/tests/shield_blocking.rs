@@ -268,3 +268,61 @@ fn all_axe_tiers_disable_a_raised_shield_and_block_reraise() {
     assert_eq!(cooldown[0].group.to_string(), "minecraft:shield");
     assert_eq!(cooldown[0].duration_ticks, 100);
 }
+
+/// A non-fully-blocked shield hit (`!fully_blocked`) runs `blockedByItem` with
+/// knockback strength `0.5` directed *away* from the attacker on both X and Z axes.
+/// Before the sign fix, `blocked_by_item` passed `(victim - attacker)` instead of
+/// `(attacker - victim)`, reducing/inverting the knockback from `+0.65` to `+0.15`
+/// (or `-0.5` before the follow-up `0.4` hit).
+#[test]
+fn partially_blocked_shield_hit_knocks_defender_away_on_x_and_z() {
+    let cases = [
+        ((0.5, 201.0, 0.5), (2.5, 201.0, 0.5), 1.0_f64, 0.0_f64),
+        ((2.5, 201.0, 0.5), (0.5, 201.0, 0.5), -1.0_f64, 0.0_f64),
+        ((0.5, 201.0, 0.5), (0.5, 201.0, 2.5), 0.0_f64, 1.0_f64),
+        ((0.5, 201.0, 2.5), (0.5, 201.0, 0.5), 0.0_f64, -1.0_f64),
+    ];
+    for (att_pos, vic_pos, sx, sz) in cases {
+        let mut srv = TestServer::new().expect("boot");
+        srv.setup_platform();
+        let mut a = FakeClient::connect(&mut srv, A);
+        let mut v = FakeClient::connect(&mut srv, V);
+        srv.give(A, "diamond_sword", 1);
+        a.hold(&mut srv, "diamond_sword");
+        srv.tp(A, att_pos.0, att_pos.1, att_pos.2);
+        srv.tp(V, vic_pos.0, vic_pos.1, vic_pos.2);
+        srv.give(V, "shield", 1);
+        a.sync(&mut srv, 4);
+        v.sync(&mut srv, 4);
+        v.to_offhand(&mut srv, "shield");
+        v.look_at(&mut srv, mc_data::math::Vec3 { x: att_pos.0, y: att_pos.1 + 1.2, z: att_pos.2 });
+        a.look_at(&mut srv, mc_data::math::Vec3 { x: vic_pos.0, y: vic_pos.1 + 1.2, z: vic_pos.2 });
+        v.use_item(&mut srv, 1);
+        v.sync(&mut srv, 6);
+        assert!(srv.player(V).use_item_stack.is_some(), "shield raised for {att_pos:?}->{vic_pos:?}");
+
+        // Fast-PvP hurt cooldown path: when a hit lands while `damage_cooldown_time > 10`
+        // and `damage <= last_hurt`, `shield_disarmed_check` is true while `fully_blocked`
+        // and `apply_knockback` remain false — isolating the `blocked_by_item` 0.5 KB vector.
+        {
+            let vp = srv.player_mut(V);
+            vp.damage_cooldown_time = 20;
+            vp.last_hurt = 7.0;
+            vp.delta = mc_data::math::Vec3::ZERO;
+        }
+        let veid = srv.eid(V);
+        a.attack(&mut srv, veid);
+        let dv = srv.player(V).delta;
+        if sx != 0.0 {
+            assert!(
+                dv.x * sx > 0.2,
+                "expected away-from-attacker KB on X (sign {sx}) for {att_pos:?}->{vic_pos:?}, got {dv:?}"
+            );
+        } else {
+            assert!(
+                dv.z * sz > 0.2,
+                "expected away-from-attacker KB on Z (sign {sz}) for {att_pos:?}->{vic_pos:?}, got {dv:?}"
+            );
+        }
+    }
+}

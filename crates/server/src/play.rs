@@ -348,7 +348,7 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                 // never overwrite the declared sprint key here. Until the
                 // first real on-foot input packet this stays gated, so legacy /
                 // translated clients get no fabricated all-zero input.
-                pl.declared_input = Some(movement::PlayerDeclaredInput {
+                let decl = Some(movement::PlayerDeclaredInput {
                     forward: p.forward,
                     backward: p.backward,
                     left: p.left,
@@ -357,6 +357,10 @@ pub fn handle(server: &mut Server, eid: i32, pkt: ServerboundPlay) {
                     shift: p.shift,
                     sprint: p.sprint,
                 });
+                pl.declared_input = decl;
+                if let Some(pend) = pl.ac_pending_move.as_mut() {
+                    pend.declared_input = decl;
+                }
                 if pl.vehicle.is_none() {
                     server
                         .0
@@ -1473,7 +1477,7 @@ pub(crate) fn move_player(
     let delta = Vec3 { x: target.x - start.x, y: target.y - start.y, z: target.z - start.z };
     let server_allows_flight = server.0.core.config.allow_flight;
     let prof_fluids = crate::movement_profile::Guard::new(crate::movement_profile::FLUIDS);
-    let (in_water, in_liquid, in_cobweb, on_climbable, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
+    let (in_water, in_lava, in_liquid, in_cobweb, on_climbable, impulse_reset, may_be_floating) = match server.0.players.players.get(&eid) {
         Some(p0) => {
             let world = &server.level(p0.level).world;
             let cached = beichen_world::state::CachedWorld4x4::new(world);
@@ -1520,9 +1524,9 @@ pub(crate) fn move_player(
                 && !levitating
                 && !fall_flying
                 && !spin;
-            (in_water, in_liquid, in_cobweb, on_climbable, reset, may_be_floating)
+            (in_water, in_lava, in_liquid, in_cobweb, on_climbable, reset, may_be_floating)
         }
-        None => (false, false, false, false, false, false),
+        None => (false, false, false, false, false, false, false),
     };
     // Gate `no_blocks_around_player` on the exact flight-check predicate (>98% skipped!).
     let no_blocks = if may_be_floating {
@@ -1708,7 +1712,16 @@ pub(crate) fn move_player(
     // that is not a banked landing — grabbing a ladder, touching water,
     // gliding — still clears an expired impact immediately, since the player
     // never took the fall the impulse was protecting against.
-    if impulse_reset && p.impulse_grace == 0 && !(on_ground && p.last_fall_distance > 0.0) {
+    let lava_fall_preserved = in_lava
+        && !in_water
+        && !in_cobweb
+        && !on_climbable
+        && (p.fall_distance > 0.0 || p.last_fall_distance > 0.0);
+    if impulse_reset
+        && p.impulse_grace == 0
+        && !(on_ground && p.last_fall_distance > 0.0)
+        && !lava_fall_preserved
+    {
         p.impulse_impact = None;
     }
     server.0.sync_waypoint_transmitter_pos(move_level, eid, target);
@@ -1919,14 +1932,23 @@ pub(crate) fn move_player(
     let prof_anticheat = crate::movement_profile::Guard::new(crate::movement_profile::ANTICHEAT);
     let mut ac_setback = None;
     if server.0.services.anticheat.engine.config.enabled {
-        let (ac_sprinting, ac_sneaking, ac_level) = match server.0.players.players.get(&eid) {
-            Some(p) => (
-                (p.shared_flag_bits & shared_flags::SPRINTING) != 0,
-                p.input_shift || (p.shared_flag_bits & shared_flags::SHIFT) != 0,
-                p.level,
-            ),
-            None => (false, false, beichen_world::LevelId::OVERWORLD),
-        };
+        let (ac_sprinting, ac_sneaking, ac_level, ac_declared_input, ac_use_item) =
+            match server.0.players.players.get(&eid) {
+                Some(p) => (
+                    (p.shared_flag_bits & shared_flags::SPRINTING) != 0,
+                    p.input_shift || (p.shared_flag_bits & shared_flags::SHIFT) != 0,
+                    p.level,
+                    p.declared_input,
+                    crate::anticheat_bridge::snapshot_use_item(p),
+                ),
+                None => (
+                    false,
+                    false,
+                    beichen_world::LevelId::OVERWORLD,
+                    None,
+                    (false, 0.2, false),
+                ),
+            };
         // Colliders captured by this move's physics sweep (spare taken
         // only when filled this call, so a rejected earlier move's
         // boxes can never leak into this snapshot).
@@ -1955,6 +1977,8 @@ pub(crate) fn move_player(
             level: ac_level,
             tick: server.0.core.tick_count,
             ts_us: server.0.services.anticheat.now_us(),
+            declared_input: ac_declared_input,
+            use_item: ac_use_item,
             extra_boxes: ac_extra_boxes,
         };
         ac_setback = crate::anticheat_bridge::submit_move(server, eid, ac_move);

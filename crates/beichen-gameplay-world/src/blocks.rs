@@ -881,8 +881,8 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
     let broke = {
         let mut ctx = server.level_ctx(level);
         ctx.companion_loot = companion_loot.as_mut();
-        ctx.destroy_block_with_drop_exp(
-            pos, false, false, Some(player_id), None, None, break_event_exclude,
+        ctx.destroy_block_with_drop_exp_bypass(
+            pos, false, false, Some(player_id), None, None, break_event_exclude, creative,
         )
     };
     if !broke {

@@ -2686,23 +2686,33 @@ fn tick_mob_parallel(
         // routes every llama with a live stand/despawn countdown through
         // Stage 0 `horse::pre_tick` (which owns both countdowns and the
         // discard), so a pure-local repeat here would double-count.
+        let mut cleared_stand_flags: Option<i8> = None;
         if let EntData::Mob(mob) = &mut e.data {
             match &mut mob.variant {
-                MobVariant::Horse { stand_counter, standing, .. }
-                | MobVariant::Donkey { stand_counter, standing, .. }
-                | MobVariant::Mule { stand_counter, standing, .. }
-                | MobVariant::SkeletonHorse { stand_counter, standing, .. }
-                | MobVariant::ZombieHorse { stand_counter, standing, .. }
-                | MobVariant::Llama { stand_counter, standing, .. } => {
+                MobVariant::Horse { stand_counter, standing, tame, bred, eating, mouth_open, .. }
+                | MobVariant::Donkey { stand_counter, standing, tame, bred, eating, mouth_open, .. }
+                | MobVariant::Mule { stand_counter, standing, tame, bred, eating, mouth_open, .. }
+                | MobVariant::SkeletonHorse { stand_counter, standing, tame, bred, eating, mouth_open, .. }
+                | MobVariant::ZombieHorse { stand_counter, standing, tame, bred, eating, mouth_open, .. }
+                | MobVariant::Llama { stand_counter, standing, tame, bred, eating, mouth_open, .. } => {
                     if *stand_counter > 0 {
                         *stand_counter -= 1;
                         if *stand_counter <= 0 {
                             *standing = false;
+                            cleared_stand_flags = Some(crate::mobs::horse_flags(
+                                *tame, *bred, *eating, false, *mouth_open,
+                            ));
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(byte) = cleared_stand_flags {
+            e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+                18,
+                mc_protocol::metadata::EntityDataValue::Byte(byte),
+            ));
         }
     }
 

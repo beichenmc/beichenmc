@@ -43,6 +43,11 @@ impl HostOps for Server {
     }
 
     #[inline]
+    fn refresh_skin_masked_for_viewer(&mut self, viewer_uuid: Uuid) {
+        self.refresh_skin_masked_for_viewer(viewer_uuid);
+    }
+
+    #[inline]
     fn core(&self) -> &ServerCore {
         &self.0.core
     }

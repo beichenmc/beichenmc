@@ -168,3 +168,123 @@ fn a_spawned_llama_randomizes_only_its_health() {
     assert!((speed - 0.174_999_997_019_767_76).abs() < 1e-9, "speed base");
     assert!((jump - 0.5).abs() < 1e-9, "jump base");
 }
+
+/// Natural / NBT-free horse spawns must roll both coat (`0..7`) and markings
+/// (`0..5`) into `MobVariant::Horse.variant` (`(coat & 0xFF) | (markings << 8)`),
+/// sharing the pack coat via `GroupData` while still varying markings.
+#[test]
+fn a_spawned_horse_rolls_coat_and_markings_variant() {
+    let (mut srv, _c) = boot();
+    let mut coats = std::collections::BTreeSet::new();
+    let mut markings = std::collections::BTreeSet::new();
+    for i in 0..20 {
+        let x = coord(i as f64 * 2.5);
+        let out = srv.cmd(&format!("summon minecraft:horse {x} 201.0 8.5"));
+        assert!(out.contains("Summoned"), "summon: {out}");
+        let eid = srv.eids_of("minecraft:horse").last().copied().expect("horse");
+        let v = match &srv.server.entity_of(eid).expect("horse").data {
+            EntData::Mob(m) => match m.variant {
+                beichen_player::entity::living::MobVariant::Horse { variant, .. } => variant,
+                _ => panic!("not horse"),
+            },
+            _ => panic!("not mob"),
+        };
+        let coat = v & 0xFF;
+        let marking = (v >> 8) & 0xFF;
+        assert!((0..7).contains(&coat), "coat out of range: {coat}");
+        assert!((0..5).contains(&marking), "marking out of range: {marking}");
+        coats.insert(coat);
+        markings.insert(marking);
+    }
+    assert!(coats.len() > 1, "expected varied coats across 20 summons, got {coats:?}");
+    assert!(markings.len() > 1, "expected varied markings across 20 summons, got {markings:?}");
+
+    // Pack spawns sharing `GroupData` share the coat while rolling markings independently.
+    let diff = beichen_server::gameplay::spawning::difficulty_instance(&srv.server, beichen_server::level::LevelId::OVERWORLD, mc_data::math::BlockPos::new(0, 201, 0));
+    let mut group = None;
+    let mut pack_coats = std::collections::BTreeSet::new();
+    for i in 0..6 {
+        let eid = srv.summon("minecraft:horse", i as f64 * 2.0, 201.0, 14.5, "{}");
+        group = beichen_server::gameplay::spawning::finalize_spawn(&mut srv.server, eid, &diff, group);
+        let v = match &srv.server.entity_of(eid).expect("horse").data {
+            EntData::Mob(m) => match m.variant {
+                beichen_player::entity::living::MobVariant::Horse { variant, .. } => variant,
+                _ => panic!("not horse"),
+            },
+            _ => panic!("not mob"),
+        };
+        pack_coats.insert(v & 0xFF);
+    }
+    assert_eq!(pack_coats.len(), 1, "pack horses sharing GroupData must share one coat: {pack_coats:?}");
+}
+
+/// Non-food interaction on an untamed horse invokes `make_mad`: it must rear
+/// (`standing = true`, `stand_counter = 20`), emit metadata 18 with bit 32,
+/// play `minecraft:entity.horse.angry`, and clear bit 32 after 20 ticks.
+#[test]
+fn horse_make_mad_rears_emits_meta_18_angry_sound_and_clears_after_20_ticks() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+    let (mut srv, mut c) = boot();
+    srv.give("SpawnA", "stick", 1);
+    c.hold(&mut srv, "stick");
+    let out = srv.cmd("summon minecraft:horse 2.5 201.0 0.5");
+    assert!(out.contains("Summoned"), "summon: {out}");
+    let eid = srv.eids_of("minecraft:horse").last().copied().expect("horse");
+    c.sync(&mut srv, 4);
+    c.clear_journal();
+
+    c.interact_entity(&mut srv, eid, 0);
+    c.sync(&mut srv, 1);
+
+    let (standing, stand_counter) = match &srv.server.entity_of(eid).expect("horse").data {
+        EntData::Mob(m) => match m.variant {
+            beichen_player::entity::living::MobVariant::Horse { standing, stand_counter, .. } => (standing, stand_counter),
+            _ => panic!("not horse"),
+        },
+        _ => panic!("not mob"),
+    };
+    assert!(standing, "make_mad must set standing = true");
+    assert!((1..=20).contains(&stand_counter), "make_mad must arm stand_counter = 20 (got {stand_counter} after sync)");
+
+    let meta_bit32 = |client: &FakeClient| -> Option<bool> {
+        let mut last = None;
+        for pkt in client.all::<wp::SetEntityData>() {
+            if pkt.id != eid {
+                continue;
+            }
+            for item in pkt.items {
+                if item.index == 18 {
+                    if let mc_protocol::metadata::EntityDataValue::Byte(b) = item.value {
+                        last = Some((b & 32) != 0);
+                    }
+                }
+            }
+        }
+        last
+    };
+    assert_eq!(meta_bit32(&c), Some(true), "make_mad must emit metadata 18 with bit 32 set");
+
+    let heard_angry = c.all::<wp::Sound>().iter().any(|s| {
+        let name = match &s.sound {
+            mc_protocol::item::SoundEvent::Reference(id) => {
+                mc_data::registry::entry_name("minecraft:sound_event", id - 1).unwrap_or("")
+            }
+            mc_protocol::item::SoundEvent::Direct { name, .. } => return name.to_string() == "minecraft:entity.horse.angry",
+        };
+        name == "minecraft:entity.horse.angry"
+    });
+    assert!(heard_angry, "make_mad must play minecraft:entity.horse.angry");
+
+    c.clear_journal();
+    c.sync(&mut srv, 22);
+    let (standing_after, counter_after) = match &srv.server.entity_of(eid).expect("horse").data {
+        EntData::Mob(m) => match m.variant {
+            beichen_player::entity::living::MobVariant::Horse { standing, stand_counter, .. } => (standing, stand_counter),
+            _ => panic!("not horse"),
+        },
+        _ => panic!("not mob"),
+    };
+    assert!(!standing_after, "standing must clear after 20 ticks");
+    assert_eq!(counter_after, 0, "stand_counter must reach 0");
+    assert_eq!(meta_bit32(&c), Some(false), "clearing standing must emit metadata 18 with bit 32 cleared");
+}

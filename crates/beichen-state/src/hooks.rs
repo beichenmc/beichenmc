@@ -425,6 +425,10 @@ pub trait HostOps {
     /// server overrides it. Used by presentation changes that must
     /// reach clients immediately (skin masking) without a respawn.
     fn refresh_player_info(&mut self, _uuid: Uuid) {}
+    /// Re-send player-info entries for all currently `skin_hidden` subjects
+    /// to `viewer_uuid` only (respecting `viewer.skin_mask_bypass`).
+    /// Default: no-op for hosts without a live player roster layer.
+    fn refresh_skin_masked_for_viewer(&mut self, _viewer_uuid: Uuid) {}
     fn set_game_hooks(&mut self, game: Box<dyn GameHooks>);
 
     // ---- Default-derived domain helpers (zero Server boilerplate) ----

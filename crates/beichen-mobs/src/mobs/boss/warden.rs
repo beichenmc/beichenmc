@@ -1159,7 +1159,7 @@ fn try_spawn_warden(server: &mut beichen_state::ServerState, level: LevelId, sta
         // `EntityType.create`'s snapTo yaw (`EntityType`) and the
         // TRIGGERED half of `Warden.finalizeSpawn` (`Warden`).
         let yaw = random.next_float() * 360.0;
-        let feet = Vec3::new(cell.x as f64 + 0.5, cell.y as f64, cell.z as f64);
+        let feet = Vec3::new(cell.x as f64 + 0.5, cell.y as f64, cell.z as f64 + 0.5);
         let Some(eid) = crate::mobs::spawn_mob_inner(
             server,
             level,

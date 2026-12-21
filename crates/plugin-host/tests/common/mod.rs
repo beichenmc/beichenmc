@@ -2882,6 +2882,18 @@ impl beichen_plugin_host::skin_mask::beichenmc::skin_mask::skin_mask::Host for F
     }
 }
 
+impl beichen_plugin_host::skin_mask_bypass::beichenmc::skin_mask_bypass::skin_mask_bypass::Host
+    for FakeCtx
+{
+    fn set_skin_mask_bypass(&mut self, viewer: String, bypass: bool) -> R<()> {
+        self.state
+            .lock()
+            .calls
+            .push(format!("set-skin-mask-bypass {viewer} {bypass}"));
+        Ok(())
+    }
+}
+
 impl beichen_plugin_host::bedrock::beichenmc::bedrock::types::Host for FakeCtx {}
 
 impl beichen_plugin_host::bedrock::beichenmc::bedrock::host::Host for FakeCtx {

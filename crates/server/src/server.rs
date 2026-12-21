@@ -3367,6 +3367,7 @@ impl Server {
             hidden_entities: Default::default(),
             hidden_tab_entries: Default::default(),
             skin_hidden: false,
+            skin_mask_bypass: false,
             hidden_by_default: false,
             container_silent_viewers: None,
             hidden_command_paths: Vec::new(),
@@ -3690,17 +3691,32 @@ impl Server {
             entries: info_entries_all(self, &player),
         });
 
-        // Tell existing players about the newcomer.
-        let mut body2 = Vec::with_capacity(64);
-        wp::PlayerInfoUpdate {
-            actions: info_add_actions(),
-            entries: vec![info_entry_add(&player)],
-        }
-        .encode(&mut body2);
-        let add_shared = Bytes::from(body2);
+        // Tell existing players about the newcomer. When the newcomer is
+        // skin-hidden, authorized bypass viewers still receive real textures.
         if !newcomer_hidden {
+            let mut body_masked = Vec::with_capacity(64);
+            wp::PlayerInfoUpdate {
+                actions: info_add_actions(),
+                entries: vec![info_entry_add_for(&player, false)],
+            }
+            .encode(&mut body_masked);
+            let add_masked = Bytes::from(body_masked);
+            let mut add_unmasked: Option<Bytes> = None;
             for other in self.0.players.players.values() {
-                other.conn.send_shared(wp::PlayerInfoUpdate::ID, add_shared.clone());
+                if player.skin_hidden && other.skin_mask_bypass {
+                    let buf = add_unmasked.get_or_insert_with(|| {
+                        let mut b = Vec::with_capacity(64);
+                        wp::PlayerInfoUpdate {
+                            actions: info_add_actions(),
+                            entries: vec![info_entry_add_for(&player, true)],
+                        }
+                        .encode(&mut b);
+                        Bytes::from(b)
+                    });
+                    other.conn.send_shared(wp::PlayerInfoUpdate::ID, buf.clone());
+                } else {
+                    other.conn.send_shared(wp::PlayerInfoUpdate::ID, add_masked.clone());
+                }
             }
         }
 
@@ -4501,8 +4517,17 @@ impl Server {
         if viewer == subject {
             return false;
         }
+        let viewer_bypass = self
+            .0
+            .players
+            .players
+            .get(&viewer)
+            .is_some_and(|v| v.skin_mask_bypass);
         let Some(subject_p) = self.0.players.players.get(&subject) else { return false };
-        let (uuid, entry) = (subject_p.identity.uuid, info_entry_add(subject_p));
+        let (uuid, entry) = (
+            subject_p.identity.uuid,
+            info_entry_add_for(subject_p, viewer_bypass),
+        );
         let Some(v) = self.0.players.players.get_mut(&viewer) else { return false };
         let changed = if hidden {
             v.hidden_tab_entries.insert(subject)
@@ -9392,17 +9417,79 @@ impl Server {
     pub(crate) fn refresh_player_info(&mut self, uuid: uuid::Uuid) {
         let Some(p) = self.0.players.players.values().find(|p| p.identity.uuid == uuid) else { return };
         let remove = wp::PlayerInfoRemove { profile_ids: vec![uuid] };
-        let mut add = Vec::with_capacity(64);
-        wp::PlayerInfoUpdate { actions: info_add_actions(), entries: vec![info_entry_add(p)] }
-            .encode(&mut add);
-        let add = Bytes::from(add);
+        let mut add_masked = Vec::with_capacity(64);
+        wp::PlayerInfoUpdate {
+            actions: info_add_actions(),
+            entries: vec![info_entry_add_for(p, false)],
+        }
+        .encode(&mut add_masked);
+        let add_masked = Bytes::from(add_masked);
+        let mut add_unmasked: Option<Bytes> = None;
         let subject = p.eid;
         for other in self.0.players.players.values() {
             // A viewer that hid the subject's tab entry gets no refresh; the subject's own client does.
             if other.identity.uuid == uuid || !other.hidden_tab_entries.contains(&subject) {
                 other.conn.send(wp::PlayerInfoRemove::ID, &remove);
-                other.conn.send_shared(wp::PlayerInfoUpdate::ID, add.clone());
+                if p.skin_hidden && other.skin_mask_bypass {
+                    let buf = add_unmasked.get_or_insert_with(|| {
+                        let mut b = Vec::with_capacity(64);
+                        wp::PlayerInfoUpdate {
+                            actions: info_add_actions(),
+                            entries: vec![info_entry_add_for(p, true)],
+                        }
+                        .encode(&mut b);
+                        Bytes::from(b)
+                    });
+                    other.conn.send_shared(wp::PlayerInfoUpdate::ID, buf.clone());
+                } else {
+                    other.conn.send_shared(wp::PlayerInfoUpdate::ID, add_masked.clone());
+                }
             }
+        }
+    }
+
+    /// Re-send player-info entries for all currently `skin_hidden` subjects
+    /// to `viewer_uuid` alone, applying the viewer's current `skin_mask_bypass`.
+    pub(crate) fn refresh_skin_masked_for_viewer(&mut self, viewer_uuid: uuid::Uuid) {
+        let Some(viewer) = self
+            .0
+            .players
+            .players
+            .values()
+            .find(|p| p.identity.uuid == viewer_uuid)
+        else {
+            return;
+        };
+        let bypass = viewer.skin_mask_bypass;
+        let viewer_conn = viewer.conn.clone();
+        let actions = info_add_actions();
+        let mut packets = Vec::new();
+        for p in self.0.players.players.values() {
+            if !p.skin_hidden {
+                continue;
+            }
+            if p.identity.uuid != viewer_uuid && viewer.hidden_tab_entries.contains(&p.eid) {
+                continue;
+            }
+            packets.push((
+                p.identity.uuid,
+                info_entry_add_for(p, bypass),
+            ));
+        }
+        for (subject_uuid, entry) in packets {
+            viewer_conn.send(
+                wp::PlayerInfoRemove::ID,
+                &wp::PlayerInfoRemove {
+                    profile_ids: vec![subject_uuid],
+                },
+            );
+            viewer_conn.send(
+                wp::PlayerInfoUpdate::ID,
+                &wp::PlayerInfoUpdate {
+                    actions: actions.clone(),
+                    entries: vec![entry],
+                },
+            );
         }
     }
 
@@ -9412,6 +9499,13 @@ impl Server {
     /// `true` when the mask state changed (duplicates are no-ops).
     pub fn set_player_skin_hidden(&mut self, uuid: uuid::Uuid, hidden: bool) -> bool {
         beichen_gameplay_world::skin_mask::set_skin_hidden(self, uuid, hidden)
+    }
+
+    /// `skin-mask-bypass.set-skin-mask-bypass`: grant or revoke a viewer's
+    /// bypass of presentation-only skin masking and refresh currently
+    /// skin-hidden subjects for that viewer alone.
+    pub fn set_player_skin_mask_bypass(&mut self, viewer_uuid: uuid::Uuid, bypass: bool) -> bool {
+        beichen_gameplay_world::skin_mask::set_skin_mask_bypass(self, viewer_uuid, bypass)
     }
 }
 
@@ -9451,15 +9545,20 @@ pub(crate) fn info_add_actions_pub() -> Vec<wp::PlayerInfoAction> {
 }
 
 fn info_entry_add(p: &Player) -> wp::PlayerInfoEntry {
+    info_entry_add_for(p, false)
+}
+
+fn info_entry_add_for(p: &Player, viewer_bypasses_skin_mask: bool) -> wp::PlayerInfoEntry {
     wp::PlayerInfoEntry {
         profile_id: p.identity.uuid,
         profile: Some(GameProfile {
             uuid: p.identity.uuid,
             name: p.identity.name.clone(),
             // `skin-mask.set-skin-hidden`: a masked player's entry omits
-            // the `textures` property (presentation only — the identity
-            // keeps its authoritative properties for the reveal).
-            properties: if p.skin_hidden {
+            // the `textures` property unless the viewer holds an explicit
+            // bypass (`skin-mask-bypass.set-skin-mask-bypass`). Presentation
+            // only — the identity keeps its authoritative properties.
+            properties: if p.skin_hidden && !viewer_bypasses_skin_mask {
                 p.identity
                     .properties
                     .iter()
@@ -9499,13 +9598,14 @@ fn info_add_actions() -> Vec<wp::PlayerInfoAction> {
 }
 
 fn info_entries_all(server: &Server, include: &Player) -> Vec<wp::PlayerInfoEntry> {
+    let bypass = include.skin_mask_bypass;
     let mut v: Vec<wp::PlayerInfoEntry> = server
         .players.players
         .values()
         .filter(|p| !include.hidden_tab_entries.contains(&p.eid))
-        .map(info_entry_add)
+        .map(|p| info_entry_add_for(p, bypass))
         .collect();
-    v.push(info_entry_add(include));
+    v.push(info_entry_add_for(include, bypass));
     v
 }
 

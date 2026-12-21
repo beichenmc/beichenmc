@@ -2557,6 +2557,13 @@ impl Api<'_> {
     pub fn set_player_skin_hidden(&mut self, uuid: Uuid, hidden: bool) {
         beichen_gameplay_world::skin_mask::set_skin_hidden(self.server, uuid, hidden);
     }
+
+    /// `skin-mask-bypass.set-skin-mask-bypass` — grant or revoke a viewer's
+    /// bypass of presentation-only skin masking and refresh currently
+    /// skin-hidden subjects for that viewer alone.
+    pub fn set_player_skin_mask_bypass(&mut self, viewer_uuid: Uuid, bypass: bool) {
+        beichen_gameplay_world::skin_mask::set_skin_mask_bypass(self.server, viewer_uuid, bypass);
+    }
 }
 
 impl beichen_plugin_host::skin_mask::beichenmc::skin_mask::skin_mask::Host for ServerCtx {
@@ -2565,6 +2572,17 @@ impl beichen_plugin_host::skin_mask::beichenmc::skin_mask::skin_mask::Host for S
         // cosmetic, so the call simply does nothing.
         if let Ok(uuid) = player.parse::<Uuid>() {
             self.api()?.set_player_skin_hidden(uuid, hidden);
+        }
+        Ok(())
+    }
+}
+
+impl beichen_plugin_host::skin_mask_bypass::beichenmc::skin_mask_bypass::skin_mask_bypass::Host
+    for ServerCtx
+{
+    fn set_skin_mask_bypass(&mut self, viewer: String, bypass: bool) -> R<()> {
+        if let Ok(uuid) = viewer.parse::<Uuid>() {
+            self.api()?.set_player_skin_mask_bypass(uuid, bypass);
         }
         Ok(())
     }

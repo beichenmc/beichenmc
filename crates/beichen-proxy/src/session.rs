@@ -2096,6 +2096,8 @@ fn attempt_s2c_cache(
                             pkt_id,
                             src = %backend_ver,
                             dst = %client_ver,
+                            body_len = body.len(),
+                            hex_prefix = %format_hex_prefix(body, 64),
                             err = %e,
                             "S2C play packet translation error (dropped packet to keep session alive)"
                         );
@@ -2109,6 +2111,42 @@ fn attempt_s2c_cache(
     // Flights kept completing/restarting under us: give up on the cache for
     // this packet rather than spin; live translation is always correct.
     S2cCacheAttempt::LiveTranslate
+}
+
+/// Format a bounded lowercase hex prefix (at most `max_bytes` bytes) for
+/// translation-error diagnostics without flooding logs.
+fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let n = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(n * 2);
+    for b in &bytes[..n] {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TransferPolicyAction {
+    SwitchServer(String),
+    DropUnmatched(String),
+    DropMalformed,
+}
+
+/// When `accepts-transfers = false`, allow backend Play `ClientboundTransfer`
+/// packets whose host matches a configured `[forced-hosts]` route to perform
+/// an internal proxy server switch instead of dropping the player transfer.
+fn resolve_forced_host_transfer(cfg: &crate::config::ProxyConfig, body: &[u8]) -> TransferPolicyAction {
+    let mut r = body;
+    let Ok(host) = mc_protocol::read_utf8(&mut r, 32767) else {
+        return TransferPolicyAction::DropMalformed;
+    };
+    let clean = crate::config::ProxyConfig::normalize_handshake_host(&host);
+    if let Some(backends) = cfg.forced_route_for_host(&clean)
+        && let Some(first) = backends.into_iter().next()
+    {
+        return TransferPolicyAction::SwitchServer(first);
+    }
+    TransferPolicyAction::DropUnmatched(clean)
 }
 
 /// Live translation for a parked cacheable packet whose flight wait timed
@@ -2131,6 +2169,8 @@ fn live_translate_cacheable(
             pkt_id,
             src = %backend_ver,
             dst = %client_ver,
+            body_len = body.len(),
+            hex_prefix = %format_hex_prefix(body, 64),
             err = %e,
             "S2C play packet translation error (dropped packet to keep session alive)"
         ),
@@ -2804,10 +2844,44 @@ async fn bridge_play(
                     *active_resource_packs = false;
                 }
 
-                // Enforce `advanced.accepts-transfers` policy on Play ClientboundTransfer
+                // Enforce `advanced.accepts-transfers` policy on Play ClientboundTransfer.
+                // Hosts matching configured `[forced-hosts]` route internally via SwitchServer
+                // instead of dropping the player transfer silently.
                 if Some(pkt.id) == b_transfer && !accepts_transfers {
-                    tracing::debug!(player = %username, "dropped Play ClientboundTransfer (accepts-transfers = false)");
-                    continue;
+                    let transfer_action = resolve_forced_host_transfer(&state.config.read(), &pkt.body);
+                    match transfer_action {
+                        TransferPolicyAction::SwitchServer(target) => {
+                            tracing::info!(
+                                player = %username,
+                                target = %target,
+                                "redirecting Play ClientboundTransfer to forced-host backend"
+                            );
+                            close_s2c_bundle_if_open(
+                                client,
+                                c_bundle,
+                                &mut in_s2c_bundle,
+                                &mut deferred_bundle_s2c,
+                            );
+                            let _ = client.flush_all_pending().await;
+                            backend.shutdown().await;
+                            return Ok(PlayLoopExit::SwitchTo(target));
+                        }
+                        TransferPolicyAction::DropUnmatched(host) => {
+                            tracing::warn!(
+                                player = %username,
+                                host = %host,
+                                "dropped Play ClientboundTransfer (accepts-transfers = false; unmatched forced-host)"
+                            );
+                            continue;
+                        }
+                        TransferPolicyAction::DropMalformed => {
+                            tracing::warn!(
+                                player = %username,
+                                "dropped malformed Play ClientboundTransfer (accepts-transfers = false)"
+                            );
+                            continue;
+                        }
+                    }
                 }
 
                 // Intercept proxy-internal plugin messages from backend (`beichen:restart_limbo` + BungeeCord)!
@@ -3128,6 +3202,8 @@ async fn bridge_play(
                                     pkt_id = pkt.id,
                                     src = %backend_ver,
                                     dst = %client_ver,
+                                    body_len = pkt.body.len(),
+                                    hex_prefix = %format_hex_prefix(&pkt.body, 64),
                                     err = %e,
                                     "S2C play packet translation error (dropped packet to keep session alive)"
                                 );
@@ -4986,6 +5062,47 @@ mod tests {
             inspect_c2s_custom_payload(&oversized, "beichen:tcp_info"),
             C2sCustomPayloadAction::Drop
         );
+    }
+
+    #[test]
+    fn forced_host_transfer_redirects_when_accepts_transfers_disabled() {
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.advanced.accepts_transfers = false;
+        cfg.forced_hosts
+            .insert("24h.example.test".to_owned(), vec!["meetups".to_owned(), "fallback".to_owned()]);
+
+        let encode_transfer = |host: &str, port: i32| {
+            let mut body = Vec::new();
+            mc_protocol::write_utf8(&mut body, host, 32767);
+            VarInt(port).encode(&mut body);
+            body
+        };
+
+        assert_eq!(
+            resolve_forced_host_transfer(&cfg, &encode_transfer("24h.example.test", 25565)),
+            TransferPolicyAction::SwitchServer("meetups".to_owned())
+        );
+        assert_eq!(
+            resolve_forced_host_transfer(&cfg, &encode_transfer("  24H.EXAMPLE.TEST.  ", 25565)),
+            TransferPolicyAction::SwitchServer("meetups".to_owned())
+        );
+        assert_eq!(
+            resolve_forced_host_transfer(&cfg, &encode_transfer("evil.example.test.", 25565)),
+            TransferPolicyAction::DropUnmatched("evil.example.test".to_owned())
+        );
+        assert_eq!(
+            resolve_forced_host_transfer(&cfg, &[0xFF]),
+            TransferPolicyAction::DropMalformed
+        );
+    }
+
+    #[test]
+    fn format_hex_prefix_is_bounded() {
+        let bytes: Vec<u8> = (0u8..128).collect();
+        let hex = format_hex_prefix(&bytes, 16);
+        assert_eq!(hex.len(), 32);
+        assert_eq!(hex, "000102030405060708090a0b0c0d0e0f");
+        assert_eq!(format_hex_prefix(&[0xde, 0xad], 64), "dead");
     }
 
     #[test]

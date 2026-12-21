@@ -43,3 +43,29 @@ pub fn set_skin_hidden(server: &mut dyn HostOps, uuid: Uuid, hidden: bool) -> bo
     }
     changed
 }
+
+/// Set or clear the per-viewer skin-mask bypass flag for `viewer_uuid` and
+/// refresh every currently `skin_hidden` subject for that viewer alone.
+/// Returns `true` when the state changed; repeating the current state — or
+/// naming an offline viewer — is a deduped no-op with no packets sent.
+pub fn set_skin_mask_bypass(server: &mut dyn HostOps, viewer_uuid: Uuid, bypass: bool) -> bool {
+    let changed = {
+        let Some(viewer) = server
+            .players_mut()
+            .players
+            .values_mut()
+            .find(|p| p.identity.uuid == viewer_uuid)
+        else {
+            return false;
+        };
+        if viewer.skin_mask_bypass == bypass {
+            return false;
+        }
+        viewer.skin_mask_bypass = bypass;
+        true
+    };
+    if changed {
+        server.refresh_skin_masked_for_viewer(viewer_uuid);
+    }
+    changed
+}

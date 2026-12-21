@@ -917,11 +917,44 @@ fn item_use_effects(stack: &ItemStack) -> (f32, bool) {
     (0.2, false)
 }
 
+/// Capture `(using_item, speed_multiplier, can_sprint)` for a movement packet snapshot.
+pub(crate) fn snapshot_use_item(p: &Player) -> (bool, f32, bool) {
+    let hand_slot = if p.use_item_hand == 1 {
+        45
+    } else {
+        36 + (p.inventory.selected as usize).min(8)
+    };
+    let held_item = p
+        .inventory
+        .slots
+        .get(hand_slot)
+        .and_then(|s| s.0.as_ref())
+        .map(|s| s.item);
+    match p.use_item_stack.as_ref() {
+        Some(s)
+            if p.use_item_duration > 0
+                && held_item == Some(s.item)
+                && s.item.name() != "minecraft:ender_eye"
+                && !crate::gameplay::spear::is_kinetic_weapon(s) =>
+        {
+            let (mult, can_sprint) = item_use_effects(s);
+            if mult >= 0.999 && can_sprint {
+                (false, 1.0, true)
+            } else {
+                (true, mult, can_sprint)
+            }
+        }
+        _ => (false, 0.2, false),
+    }
+}
+
 fn build_player_context(
     p: &mut Player,
     pose_id: i32,
     extra_boxes: Vec<Aabb>,
     has_seen_player_input: bool,
+    declared_input_snap: Option<player::movement::PlayerDeclaredInput>,
+    use_item_snap: (bool, f32, bool),
 ) -> PlayerContext {
     let may_fly = p
         .may_fly
@@ -949,39 +982,26 @@ fn build_player_context(
     // (excludes 0-duration items like ender_eye, kinetic weapons like spears, items with
     // `use_effects { speed_multiplier: 1.0, can_sprint: true }`, and stale `use_item_stack`
     // entries whose hand slot was already cleared/replaced by a plugin).
-    let hand_slot = if p.use_item_hand == 1 {
-        45
-    } else {
-        36 + (p.inventory.selected as usize).min(8)
-    };
-    let held_item = p
-        .inventory
-        .slots
-        .get(hand_slot)
-        .and_then(|s| s.0.as_ref())
-        .map(|s| s.item);
-    let (using_item, use_item_speed_multiplier, use_item_can_sprint) =
-        match p.use_item_stack.as_ref() {
-            Some(s)
-                if p.use_item_duration > 0
-                    && held_item == Some(s.item)
-                    && s.item.name() != "minecraft:ender_eye"
-                    && !crate::gameplay::spear::is_kinetic_weapon(s) =>
-            {
-                let (mult, can_sprint) = item_use_effects(s);
-                if mult >= 0.999 && can_sprint {
-                    (false, 1.0, true)
-                } else {
-                    (true, mult, can_sprint)
-                }
-            }
-            _ => (false, 0.2, false),
-        };
+    let (using_item, use_item_speed_multiplier, use_item_can_sprint) = use_item_snap;
     let entity_push = p.expected_dist.x.abs() > 1.0e-6 || p.expected_dist.z.abs() > 1.0e-6;
     // Protocol 775 `ServerboundPlayerInput` only after a real on-foot input
     // packet (see `declared_input_of`); `None` keeps the engine on its grid
     // search so pre-1.21.2 translated clients never get an all-false input.
-    let declared_input = declared_input_of(p, has_seen_player_input);
+    let declared_input = if has_seen_player_input {
+        declared_input_snap.map(|d| DeclaredInput {
+            forward: d.forward,
+            backward: d.backward,
+            left: d.left,
+            right: d.right,
+            jump: d.jump,
+            shift: d.shift,
+            sprint: d.sprint,
+        })
+    } else if p.conn.is_bedrock() {
+        declared_input_of(p, false)
+    } else {
+        None
+    };
     let base_speed = {
         let bs = match p.attributes.get("movement_speed") {
             Some(inst) => {
@@ -1299,7 +1319,14 @@ fn evaluate_pending_move(
         // captured from the accepted move's physics sweep, never a
         // second collider query here.
         let ctx = if mv.has_pos {
-            Some(build_player_context(p, mv.pose_id, mv.extra_boxes, has_seen_input))
+            Some(build_player_context(
+                p,
+                mv.pose_id,
+                mv.extra_boxes,
+                has_seen_input,
+                mv.declared_input,
+                mv.use_item,
+            ))
         } else {
             None
         };
@@ -1876,14 +1903,17 @@ fn dispatch_events(
                 .and_then(|p| p.movement.last_diag())
                 .map(|d| {
                     format!(
-                        " pos=({:.2},{:.2},{:.2}) below={} sup={} self_g={} cli_g={} xboxes={}",
+                        " pos=({:.2},{:.2},{:.2}) vel_y={:.4} below={} sup={} self_g={} cli_g={} decl={:?} pce={:?} xboxes={}",
                         d.pos.x,
                         d.pos.y,
                         d.pos.z,
+                        d.vel_y,
                         d.block_below,
                         d.support,
                         d.self_g,
                         d.cli_g,
+                        d.declared_input.map(DeclaredInput::bitmask),
+                        d.pending_combined_edge,
                         d.extra_boxes
                     )
                 })

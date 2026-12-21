@@ -114,3 +114,73 @@ fn skin_mask_suppresses_textures_until_revealed() {
         "late joiner gets the masked entry: {late_props:?}"
     );
 }
+
+#[test]
+fn skin_mask_bypass_viewer_retains_real_textures() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+
+    let mut subject = FakeClient::connect(&mut srv, "BypassSubject");
+    subject.sync(&mut srv, 8);
+    let subject_uuid = srv.player("BypassSubject").identity.uuid;
+    srv.server
+        .players_mut()
+        .players
+        .values_mut()
+        .find(|p| p.identity.uuid == subject_uuid)
+        .expect("subject online")
+        .identity
+        .properties
+        .push(mc_protocol::item::ProfileProperty {
+            name: "textures".to_string(),
+            value: "c3BlY3RhdG9yLXJlYWw=".to_string(),
+            signature: None,
+        });
+
+    let mut normal = FakeClient::connect(&mut srv, "NormalViewer");
+    normal.sync(&mut srv, 8);
+    let mut bypass = FakeClient::connect(&mut srv, "StaffBypass");
+    bypass.sync(&mut srv, 8);
+    let bypass_uuid = srv.player("StaffBypass").identity.uuid;
+
+    // Mask the subject: both viewers initially omit textures.
+    assert!(srv.server.set_player_skin_hidden(subject_uuid, true));
+    normal.sync(&mut srv, 4);
+    bypass.sync(&mut srv, 4);
+    assert!(!latest_props(&normal, subject_uuid).iter().any(|(n, _)| n == "textures"));
+    assert!(!latest_props(&bypass, subject_uuid).iter().any(|(n, _)| n == "textures"));
+
+    let normal_removes = normal.all::<wp::PlayerInfoRemove>().len();
+    let bypass_removes = bypass.all::<wp::PlayerInfoRemove>().len();
+
+    // Grant bypass to StaffBypass: only StaffBypass receives the refresh with real textures.
+    assert!(srv.server.set_player_skin_mask_bypass(bypass_uuid, true));
+    assert!(!srv.server.set_player_skin_mask_bypass(bypass_uuid, true)); // duplicate no-op
+    normal.sync(&mut srv, 4);
+    bypass.sync(&mut srv, 4);
+    assert_eq!(normal.all::<wp::PlayerInfoRemove>().len(), normal_removes);
+    assert_eq!(bypass.all::<wp::PlayerInfoRemove>().len(), bypass_removes + 1);
+    assert!(!latest_props(&normal, subject_uuid).iter().any(|(n, _)| n == "textures"));
+    assert!(has_textures(
+        &latest_props(&bypass, subject_uuid),
+        "c3BlY3RhdG9yLXJlYWw="
+    ));
+
+    // A full reveal -> re-mask keeps the bypass viewer unmasked and the normal viewer masked.
+    assert!(srv.server.set_player_skin_hidden(subject_uuid, false));
+    assert!(srv.server.set_player_skin_hidden(subject_uuid, true));
+    normal.sync(&mut srv, 4);
+    bypass.sync(&mut srv, 4);
+    assert!(!latest_props(&normal, subject_uuid).iter().any(|(n, _)| n == "textures"));
+    assert!(has_textures(
+        &latest_props(&bypass, subject_uuid),
+        "c3BlY3RhdG9yLXJlYWw="
+    ));
+
+    // Revoking bypass sends the masked entry back to StaffBypass only.
+    assert!(srv.server.set_player_skin_mask_bypass(bypass_uuid, false));
+    normal.sync(&mut srv, 4);
+    bypass.sync(&mut srv, 4);
+    assert!(!latest_props(&bypass, subject_uuid).iter().any(|(n, _)| n == "textures"));
+    assert!(!latest_props(&normal, subject_uuid).iter().any(|(n, _)| n == "textures"));
+}

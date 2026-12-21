@@ -277,3 +277,39 @@ fn tracker_round_trips_through_the_player_nbt() {
     assert_eq!(back.cooldown_ticks, 77);
     assert_eq!(back.ticks_since_last_warning, 12);
 }
+
+/// Build 1-block-wide E-W corridors inside the ±5 window around `NEAR` so every
+/// valid cell has a solid stone wall immediately north (`cell.z - 1`). Before
+/// adding `+ 0.5` to `feet.z`, the 0.9×2.9 box extended into `cell.z - 1` and
+/// rejected 100% of candidate spawns.
+#[test]
+fn triggered_warden_spawns_centered_on_z_with_solid_wall_north() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let stone = mc_data::block::Block::from_name("minecraft:stone").expect("stone").default_state();
+    for dz in [-5, -3, -1, 1, 3, 5] {
+        for dx in -6..=6 {
+            for y in 201..=208 {
+                srv.server
+                    .overworld_mut()
+                    .world
+                    .set_block(BlockPos::new(NEAR.x + dx, y, NEAR.z + dz), stone);
+            }
+        }
+    }
+    srv.player_mut(N).warden_spawn_tracker.set_warning_level(3);
+    let level = warn_cycle(&mut srv, &mut c);
+    assert_eq!(level, 4);
+    let warden = find_warden(&srv).expect("warden must spawn inside 1-block corridors with wall at cell.z - 1");
+    let feet = srv.server.entity_of(warden).expect("warden").feet_pos();
+    assert!(
+        (feet.x - (feet.x.floor() + 0.5)).abs() < 1e-6 && (feet.z - (feet.z.floor() + 0.5)).abs() < 1e-6,
+        "warden must spawn centered at (x+0.5, y, z+0.5), got {feet:?}"
+    );
+    let north = BlockPos::new(feet.x.floor() as i32, feet.y.floor() as i32, feet.z.floor() as i32 - 1);
+    assert_eq!(
+        srv.server.overworld().world.block_state(north).block().name(),
+        "minecraft:stone",
+        "north neighbor at cell.z - 1 must be solid stone"
+    );
+}

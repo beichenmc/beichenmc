@@ -388,3 +388,32 @@ fn composter_level(srv: &TestServer, pos: (i32, i32, i32)) -> i32 {
         .and_then(|(_, v)| v.parse::<i32>().ok())
         .unwrap_or(0)
 }
+
+/// Breaking a claimed lectern via player `dig` clears `JOB_SITE` and drops the
+/// zero-XP librarian's profession to `minecraft:none` on the very same tick
+/// (`reset_profession` runs after `villager_tick`/`validate_pois`).
+#[test]
+fn player_break_block_drops_librarian_profession_on_same_tick() {
+    let (mut srv, mut c) = boot();
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    srv.cmd("setblock 1 201 2 minecraft:lectern");
+    let v = srv.summon(
+        "minecraft:villager",
+        2.5,
+        201.0,
+        2.5,
+        r#"{VillagerData:{type:"minecraft:plains",profession:"minecraft:none",level:1}}"#,
+    );
+    srv.tick_n(40);
+    assert_eq!(job_site(&srv, v), Some((1, 201, 2)));
+    assert_eq!(profession(&srv, v), "minecraft:librarian");
+
+    c.start_dig(&mut srv, mc_data::math::BlockPos::new(1, 201, 2), 1);
+    srv.tick_n(1);
+    assert_eq!(job_site(&srv, v), None, "player break clears JOB_SITE memory");
+    assert_eq!(
+        profession(&srv, v),
+        "minecraft:none",
+        "profession drops to none on the same tick after validate_pois"
+    );
+}

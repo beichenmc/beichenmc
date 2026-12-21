@@ -821,12 +821,25 @@ fn set_chested(server: &mut beichen_state::ServerState, eid: i32, value: bool) {
     push_flags(server, eid);
 }
 
-/// `AbstractHorse.makeMad`: `setEating(false)`,
-/// `setStanding(false)` and the mad entity event 6.
+/// `AbstractHorse.makeMad`: `standIfPossible` (clears eating, sets standing
+/// and `stand_counter = 20`), pushes metadata 18, plays the species angry sound
+/// when one exists, and broadcasts the mad entity event 6.
 fn make_mad(server: &mut beichen_state::ServerState, eid: i32) {
-    if let Some(m) = interact::mob_mut(server, eid) {
-        set_eating(m, false);
-        set_standing(m, false);
+    let name = if let Some(m) = interact::mob_mut(server, eid) {
+        stand_if_possible(m);
+        Some(m.type_name())
+    } else {
+        None
+    };
+    push_flags(server, eid);
+    if let Some(sound) = name.and_then(|n| match n {
+        "minecraft:horse" => Some("minecraft:entity.horse.angry"),
+        "minecraft:donkey" => Some("minecraft:entity.donkey.angry"),
+        "minecraft:mule" => Some("minecraft:entity.mule.angry"),
+        "minecraft:llama" | "minecraft:trader_llama" => Some("minecraft:entity.llama.angry"),
+        _ => None,
+    }) {
+        interact::play_mob_sound_default(server, eid, sound);
     }
     crate::entities::broadcast_entity_event(server, eid, mc_data::entity_event::TAMING_FAILED);
 }

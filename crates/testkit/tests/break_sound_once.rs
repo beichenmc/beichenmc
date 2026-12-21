@@ -142,3 +142,68 @@ fn creative_weapons_do_not_break_blocks() {
         );
     }
 }
+
+/// Under Paper knobs with `allow_permanent_block_break_exploits = false`,
+/// a Creative player must still be able to break permanent blocks (`barrier`,
+/// `bedrock`, `command_block`, `structure_block`), while Survival breaks and
+/// TNT explosions remain blocked.
+#[test]
+fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_tnt_cannot() {
+    let mut srv = TestServer::with_profile("paper").expect("boot paper");
+    srv.setup_platform();
+    srv.server.core.knobs.paper_global.allow_permanent_block_break_exploits = false;
+    let mut c = FakeClient::connect(&mut srv, BREAKER);
+    srv.tp(BREAKER, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    let blocks = [
+        (BlockPos::new(2, 201, 0), "minecraft:barrier"),
+        (BlockPos::new(2, 201, 1), "minecraft:bedrock"),
+        (BlockPos::new(2, 201, -1), "minecraft:command_block"),
+        (BlockPos::new(3, 201, 0), "minecraft:structure_block"),
+    ];
+    for (pos, name) in blocks {
+        let st = mc_data::block::Block::from_name(name).expect(name).default_state();
+        srv.server.overworld_mut().world.set_block(pos, st);
+    }
+
+    // Survival player cannot break any permanent block.
+    srv.player_mut(BREAKER).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 2);
+    for (pos, name) in blocks {
+        c.dig(&mut srv, pos, 1);
+        assert_eq!(
+            srv.server.overworld().world.block_state(pos).block().name(),
+            name,
+            "survival must not break {name}"
+        );
+    }
+
+    // Explosions cannot break any permanent block.
+    beichen_server::gameplay::entities::explode_at(
+        &mut srv.server,
+        beichen_server::level::LevelId::OVERWORLD,
+        mc_data::math::Vec3::new(2.5, 201.5, 0.5),
+        4.0,
+        "minecraft:explosion",
+        mc_rules::explosion::BlockInteraction::Destroy,
+    );
+    for (pos, name) in blocks {
+        assert_eq!(
+            srv.server.overworld().world.block_state(pos).block().name(),
+            name,
+            "explosion must not break {name}"
+        );
+    }
+
+    // Creative player CAN break all permanent blocks.
+    srv.player_mut(BREAKER).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    c.sync(&mut srv, 2);
+    for (pos, name) in blocks {
+        c.start_dig(&mut srv, pos, 1);
+        assert!(
+            srv.server.overworld().world.block_state(pos).is_air(),
+            "creative player must break {name} under allow_permanent_block_break_exploits = false"
+        );
+    }
+}

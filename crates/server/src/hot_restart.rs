@@ -1085,6 +1085,7 @@ pub fn adopt_hot_players(
             hidden_entities: ps.hidden_entities.iter().copied().collect(),
             hidden_tab_entries: ps.hidden_tab_entries.iter().copied().collect(),
             skin_hidden: false,
+            skin_mask_bypass: false,
             hidden_by_default: ps.hidden_by_default,
             container_silent_viewers: None,
             hidden_command_paths: ps.hidden_command_paths.clone(),
@@ -1170,7 +1171,7 @@ pub fn adopt_hot_players(
                 pd.root.get("current_explosion_impact_pos"),
             )
             .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()),
-            impulse_grace: 0,
+            impulse_grace: pd.root.get_int("current_impulse_context_reset_grace_time").unwrap_or(0),
             auto_spin_prev_pos: pos,
             fall_fly_ticks: 0,
             camera: None,

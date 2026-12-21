@@ -1032,7 +1032,7 @@ pub(super) fn blocked_by_item(
             });
             if let Some(ap) = attacker_pos {
                 let Some(v) = server.players_mut().players.get_mut(&victim_eid) else { return };
-                let (vx, vz) = (v.pos.x - ap.x, v.pos.z - ap.z);
+                let (vx, vz) = (ap.x - v.pos.x, ap.z - v.pos.z);
                 let on_ground = v.on_ground;
                 let delta = v.delta;
                 let kb_res = v.attributes.value("knockback_resistance");

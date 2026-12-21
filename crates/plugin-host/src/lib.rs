@@ -43,6 +43,12 @@ use std::thread::JoinHandle;
 /// of CPU and waited ~1 s of wall time under saturation. 100× is still a hard backstop.
 const WALL_SAFETY_FACTOR: u32 = 100;
 
+/// Consecutive CPU-budget epoch interrupts required before permanently
+/// disabling a plugin. A single transient interrupt aborts only that call
+/// so commands and handlers survive rare main-thread spikes; fatal traps
+/// (panics, out-of-fuel, unreachable, host errors) still disable immediately.
+const MAX_CONSECUTIVE_BUDGET_INTERRUPTS: u32 = 3;
+
 /// CPU time consumed by the calling thread (`CLOCK_THREAD_CPUTIME_ID`). A guest runs on the thread that
 /// calls it, so this is the time the guest's own execution took, not the wall time it was on the CPU
 /// or waiting for it. Returns zero if the clock is unavailable, which leaves only the wall safety cap.
@@ -1456,6 +1462,16 @@ pub mod skin_mask {
     });
 }
 
+/// Optional versioned per-viewer skin-mask bypass extension (keeps
+/// `beichenmc:skin-mask@0.1.0` frozen and backward-compatible).
+pub mod skin_mask_bypass {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-skin-mask-bypass",
+        imports: { default: trappable },
+    });
+}
+
 /// Optional capability-gated off-tick UDP socket extension.
 pub mod udp {
     wasmtime::component::bindgen!({
@@ -1633,6 +1649,7 @@ use gui_context::beichenmc::gui_context::gui_context as gui_context_wit;
 use item_meta::beichenmc::item_meta::item_meta as item_meta_wit;
 use runtime_tuning::beichenmc::runtime_tuning::runtime_tuning as runtime_tuning_wit;
 use skin_mask::beichenmc::skin_mask::skin_mask as skin_mask_wit;
+use skin_mask_bypass::beichenmc::skin_mask_bypass::skin_mask_bypass as skin_mask_bypass_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
@@ -1934,6 +1951,7 @@ pub trait PluginCtx:
     + runtime_tuning_wit::Host
     + team_nametag_wit::Host
     + skin_mask_wit::Host
+        + skin_mask_bypass_wit::Host
     + udp_wit::Host
     + world_nbt_wit::Host
     + biome_blocks_wit::Host
@@ -1976,6 +1994,7 @@ impl<T> PluginCtx for T where
         + runtime_tuning_wit::Host
         + team_nametag_wit::Host
         + skin_mask_wit::Host
+        + skin_mask_bypass_wit::Host
         + udp_wit::Host
         + world_nbt_wit::Host
         + biome_blocks_wit::Host
@@ -2509,7 +2528,12 @@ struct LoadedPlugin<C: 'static> {
     enchant: Option<enchant::EnchantExtension>,
     /// Optional `beichenmc:lunge@0.1.0` guest export (`None` for legacy guests).
     lunge: Option<lunge::LungeExtension>,
-    /// Whether `store.call_hook(...)` has been installed (lazy: only when profiling is enabled).
+    /// Compiled component handle (cheap Arc clone) kept so a transient
+    /// CPU-budget interrupt can replace the poisoned Wasmtime component
+    /// instance in place while preserving the host context `C`.
+    component: Component,
+    /// Whether `store.call_hook(...)` has been installed (always true so host
+    /// import wall time is excluded from guest CPU budgets in production too).
     call_hook_installed: bool,
     /// Optional `beichenmc:hot-restart@0.1.0` guest export (`None` for legacy guests).
     hot_restart: Option<hot_restart::HotRestartExtension>,
@@ -2521,6 +2545,8 @@ struct LoadedPlugin<C: 'static> {
     enabled: bool,
     calls: u64,
     traps: u64,
+    /// Consecutive CPU-budget epoch interrupts since the last completed call.
+    consecutive_interrupts: u32,
     /// Per-plugin [`Limits`] (manifest `[limits]`); every guest call arms
     /// the store with these, not the host defaults.
     limits: Limits,
@@ -2546,6 +2572,10 @@ pub struct PluginHost<C: 'static> {
     /// Loaded plugin slots (`None` = unloaded tombstone, reused on next load so
     /// handler/scheduler `plugin_idx` values never shift).
     plugins: Vec<Option<LoadedPlugin<C>>>,
+    /// Slots whose component instance was poisoned by a transient CPU-budget
+    /// interrupt during a dispatch loop and must be freshly re-instantiated
+    /// immediately once the loop exits (avoiding shifting `active_handlers`).
+    pending_reinstantiations: Vec<usize>,
     /// Sorted by `(priority, plugin load order, registration order)`.
     handlers: Vec<Handler>,
     /// Enabled, unmuted handlers grouped by `(kind_index, band_index)` in dispatch order.
@@ -2687,6 +2717,7 @@ impl<C: PluginCtx> PluginHost<C> {
         runtime_tuning_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         team_nametag_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         skin_mask_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        skin_mask_bypass_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         biome_blocks_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -2743,6 +2774,7 @@ impl<C: PluginCtx> PluginHost<C> {
             limits,
             factory: Box::new(factory),
             plugins: Vec::new(),
+            pending_reinstantiations: Vec::new(),
             handlers: Vec::new(),
             active_handlers: Vec::new(),
             kind_bands: vec![[0..0, 0..0, 0..0]; events::NUM_KINDS],
@@ -3174,16 +3206,16 @@ impl<C: PluginCtx> PluginHost<C> {
         self.refresh_handlers();
     }
 
-    /// Install the profiling `call_hook` on `store` (lazy: only attached when
-    /// `stats::profiling()` is turned on so normal unprofiled execution takes
-    /// Wasmtime's inline `self.call_hook.is_none()` fast path with zero `clock_gettime`).
+    /// Install the host-window accounting `call_hook` on `store`.
+    ///
+    /// Always attached so EVERY host import's wall time is subtracted from
+    /// `guest_cpu` and `guest_wall` even when `/profiler` is off; profiler
+    /// stats recording stays gated on `stats::profiling()` (plus >= 20 ms
+    /// stall windows for slow-tick attribution).
     fn install_call_hook(store: &mut Store<StoreData<C>>) {
         store.call_hook(
             move |mut store: wasmtime::StoreContextMut<'_, StoreData<C>>,
                   hook: wasmtime::CallHook| {
-                if !stats::profiling() {
-                    return Ok(());
-                }
                 if hook.entering_host() {
                     let d = store.data_mut();
                     if d.host_depth == 0 {
@@ -3197,8 +3229,8 @@ impl<C: PluginCtx> PluginHost<C> {
                         if d.host_depth == 0 {
                             if let Some(t) = d.host_started.take() {
                                 let elapsed = t.elapsed();
-                                d.host_wall += elapsed;
-                                if elapsed >= Duration::from_micros(50) || stats::profiling() {
+                                d.host_wall = d.host_wall.saturating_add(elapsed);
+                                if stats::profiling() || elapsed >= Duration::from_millis(20) {
                                     stats::record_host_window(elapsed);
                                 }
                             }
@@ -3231,6 +3263,36 @@ impl<C: PluginCtx> PluginHost<C> {
         component: Component,
         pre: Option<wasmtime::component::InstancePre<StoreData<C>>>,
         limits: Limits,
+        prepare: impl FnOnce(&mut C),
+    ) -> wasmtime::Result<()> {
+        self.load_component_into_slot_with_ctx(
+            plugin_idx,
+            file,
+            name,
+            component,
+            pre,
+            limits,
+            None,
+            0,
+            0,
+            0,
+            prepare,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_component_into_slot_with_ctx(
+        &mut self,
+        plugin_idx: usize,
+        file: &Path,
+        name: String,
+        component: Component,
+        pre: Option<wasmtime::component::InstancePre<StoreData<C>>>,
+        limits: Limits,
+        existing_ctx: Option<C>,
+        prev_calls: u64,
+        prev_traps: u64,
+        consecutive_interrupts: u32,
         prepare: impl FnOnce(&mut C),
     ) -> wasmtime::Result<()> {
         // Publish this component's compiled image so the sampling profiler
@@ -3288,7 +3350,10 @@ impl<C: PluginCtx> PluginHost<C> {
             .memories(2)
             .build();
 
-        let ctx = (self.factory)(&name);
+        let ctx = match existing_ctx {
+            Some(c) => c,
+            None => (self.factory)(&name),
+        };
         let data = StoreData {
             ctx,
             plugin: name.clone(),
@@ -3311,34 +3376,18 @@ impl<C: PluginCtx> PluginHost<C> {
         };
         let mut store = Store::new(&self.engine, data);
         store.limiter(|d| &mut d.limits);
-        // C1: attach `store.call_hook` lazily ONLY when profiling is active so
-        // unprofiled hot paths take Wasmtime's inline `call_hook.is_none()` fast path
-        // with zero `clock_gettime` and zero `Box<dyn FnMut>` dispatch per host import.
-        let call_hook_installed = if stats::profiling() {
-            Self::install_call_hook(&mut store);
-            true
-        } else {
-            false
-        };
+        // Always attach `store.call_hook` so ALL host imports are excluded from
+        // guest CPU/wall call budgets in production (even when `/profiler` is off).
+        Self::install_call_hook(&mut store);
+        let call_hook_installed = true;
         store.epoch_deadline_callback(move |mut store: wasmtime::StoreContextMut<'_, StoreData<C>>| {
             let d = store.data_mut();
             let now = std::time::Instant::now();
             let cpu_now = thread_cpu_now();
-            let pending_host = stats::take_pending_host_wall();
-            if !pending_host.is_zero() {
-                d.host_wall = d.host_wall.saturating_add(pending_host);
-            } else if !stats::profiling() && stats::has_host_name() {
-                if let Some((prev_wall, prev_cpu)) = d.last_epoch_check {
-                    let wall_delta = now.saturating_duration_since(prev_wall);
-                    let cpu_delta = cpu_now.saturating_sub(prev_cpu);
-                    // Detect stalled/blocking host imports (wall jumped far past an epoch
-                    // tick while thread CPU barely moved) for slow-tick attribution without
-                    // needing a per-import `call_hook`.
-                    if wall_delta >= Duration::from_millis(20) && cpu_delta * 2 < wall_delta {
-                        stats::record_host_window(wall_delta);
-                    }
-                }
-            }
+            // Drain (without adding) `PENDING_HOST_WALL`: `call_hook` is always
+            // installed on every store and already measures all outermost host
+            // import windows, so adding it here would double-count exempt imports.
+            let _ = stats::take_pending_host_wall();
             d.last_epoch_check = Some((now, cpu_now));
             let guest_wall = match d.call_start {
                 Some(t0) => now.saturating_duration_since(t0).saturating_sub(d.host_wall),
@@ -3379,6 +3428,7 @@ impl<C: PluginCtx> PluginHost<C> {
         let metered = self.limits.fuel_per_call.is_some();
         Self::arm(&limits, metered, &mut store, limits.load_budget);
 
+        let component_handle = component.clone();
         let instance = match {
             let _guest = GuestGuard::enter(&self.in_guest);
             match pre {
@@ -3485,14 +3535,16 @@ impl<C: PluginCtx> PluginHost<C> {
             damage,
             enchant,
             lunge,
+            component: component_handle,
             call_hook_installed,
             hot_restart,
             name,
             file: file.to_path_buf(),
             load_gen,
             enabled: true,
-            calls: 0,
-            traps: 0,
+            calls: prev_calls,
+            traps: prev_traps,
+            consecutive_interrupts,
             limits,
         };
         if plugin_idx < self.plugins.len() {
@@ -3710,18 +3762,12 @@ impl<C: PluginCtx> PluginHost<C> {
         store.set_epoch_deadline(initial_deadline);
         stats::clear_host_name();
         stats::clear_pending_host_wall();
-        let eager = stats::profiling() || budget <= Duration::from_millis(2);
+        // Latch both wall and thread CPU baselines eagerly before entering the
+        // guest call so guest CPU attribution never misses work before the
+        // first epoch tick (and host-import windows subtract cleanly from zero).
         let d = store.data_mut();
-        d.call_cpu_start = if eager {
-            Some((thread_cpu_now(), Duration::ZERO))
-        } else {
-            None
-        };
-        d.call_start = if eager {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+        d.call_cpu_start = Some((thread_cpu_now(), Duration::ZERO));
+        d.call_start = Some(std::time::Instant::now());
         d.last_epoch_check = None;
         d.budget = budget;
         d.host_wall = Duration::ZERO;
@@ -3867,27 +3913,36 @@ impl<C: PluginCtx> PluginHost<C> {
                     _ => unreachable!(),
                 }
             }
-            let pending_host = stats::take_pending_host_wall();
-            if !pending_host.is_zero() {
-                let d = p.store.data_mut();
-                d.host_wall = d.host_wall.saturating_add(pending_host);
-            }
+            // Drain without double-counting (`call_hook` measures all host imports).
+            let _ = stats::take_pending_host_wall();
             let measured_wall = p.store.data().call_start.map(|t0| t0.elapsed());
             if let Some(wall) = measured_wall {
                 if wall >= std::time::Duration::from_millis(100) {
                     let d = p.store.data();
-                    tracing::warn!(
-                        plugin = %d.plugin,
-                        kind = ?h.kind,
-                        wall_ms = wall.as_millis() as u64,
-                        host_ms = d.host_wall.as_millis() as u64,
-                        "slow on-event call (wall vs host-import time)"
-                    );
+                    if let Event::DialogResponse(dr) = event {
+                        tracing::warn!(
+                            plugin = %d.plugin,
+                            kind = ?h.kind,
+                            action_id = %dr.action_id,
+                            wall_ms = wall.as_millis() as u64,
+                            host_ms = d.host_wall.as_millis() as u64,
+                            "slow on-event call (wall vs host-import time)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            plugin = %d.plugin,
+                            kind = ?h.kind,
+                            wall_ms = wall.as_millis() as u64,
+                            host_ms = d.host_wall.as_millis() as u64,
+                            "slow on-event call (wall vs host-import time)"
+                        );
+                    }
                 }
             }
             match res {
                 Ok(returned) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, format!("event:{kind:?}"), &mut p.store, measured_wall);
                     }
@@ -3897,11 +3952,11 @@ impl<C: PluginCtx> PluginHost<C> {
                     }
                 }
                 Err(e) => {
-                    let why = format!("on-event trapped: {e:#}");
-                    self.disable(h.plugin, why);
+                    self.handle_call_error_deferred(h.plugin, "on-event", e);
                 }
             }
         }
+        self.flush_pending_reinstantiations();
     }
 
     /// Whether plugin `plugin_idx` is loaded, enabled, and exports the optional
@@ -3981,6 +4036,7 @@ impl<C: PluginCtx> PluginHost<C> {
         let out = match res {
             Ok(verdicts) => {
                 p.calls += 1;
+                p.consecutive_interrupts = 0;
                 if stats::profiling() {
                     Self::record_entry(&p.name, "tick-batch".into(), &mut p.store, measured_wall);
                 }
@@ -3988,8 +4044,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 merge_tick_batch_verdicts(moves.len(), verdicts)
             }
             Err(e) => {
-                let why = format!("on-tick-batch trapped: {e:#}");
-                self.disable(plugin_idx, why);
+                self.handle_call_error(plugin_idx, "on-tick-batch", e);
                 Vec::new()
             }
         };
@@ -4076,6 +4131,7 @@ impl<C: PluginCtx> PluginHost<C> {
             match result {
                 Ok(ticks) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "lunge:cooldown".into(), &mut p.store, None);
                     }
@@ -4084,7 +4140,7 @@ impl<C: PluginCtx> PluginHost<C> {
                         max_ticks = ticks;
                     }
                 }
-                Err(e) => self.disable(i, format!("lunge-cooldown-ticks trapped: {e:#}")),
+                Err(e) => self.handle_call_error(i, "lunge-cooldown-ticks", e),
             }
         }
         max_ticks
@@ -4115,6 +4171,7 @@ impl<C: PluginCtx> PluginHost<C> {
             match result {
                 Ok(replies) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "enchant:offers".into(), &mut p.store, None);
                     }
@@ -4125,7 +4182,7 @@ impl<C: PluginCtx> PluginHost<C> {
                         }
                     }
                 }
-                Err(e) => self.disable(i, format!("enchant-offers-allowed trapped: {e:#}")),
+                Err(e) => self.handle_call_error(i, "enchant-offers-allowed", e),
             }
         }
         verdicts
@@ -4146,12 +4203,13 @@ impl<C: PluginCtx> PluginHost<C> {
             match result {
                 Ok(()) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "damage:committed".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                 }
-                Err(e) => self.disable(i, format!("on-committed trapped: {e:#}")),
+                Err(e) => self.handle_call_error(i, "on-committed", e),
             }
         }
     }
@@ -4311,6 +4369,7 @@ impl<C: PluginCtx> PluginHost<C> {
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "block-physics:piston".into(), &mut p.store, None);
                     }
@@ -4321,8 +4380,7 @@ impl<C: PluginCtx> PluginHost<C> {
                     }
                 }
                 Err(e) => {
-                    let why = format!("on-block-piston trapped: {e:#}");
-                    self.disable(i, why);
+                    self.handle_call_error(i, "on-block-piston", e);
                 }
             }
         }
@@ -4359,6 +4417,7 @@ impl<C: PluginCtx> PluginHost<C> {
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "block-physics:from-to".into(), &mut p.store, None);
                     }
@@ -4369,8 +4428,7 @@ impl<C: PluginCtx> PluginHost<C> {
                     }
                 }
                 Err(e) => {
-                    let why = format!("on-block-from-to trapped: {e:#}");
-                    self.disable(i, why);
+                    self.handle_call_error(i, "on-block-from-to", e);
                 }
             }
         }
@@ -4407,6 +4465,7 @@ impl<C: PluginCtx> PluginHost<C> {
             match res {
                 Ok(vetoed) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "block-physics:spread".into(), &mut p.store, None);
                     }
@@ -4417,8 +4476,7 @@ impl<C: PluginCtx> PluginHost<C> {
                     }
                 }
                 Err(e) => {
-                    let why = format!("on-block-spread trapped: {e:#}");
-                    self.disable(i, why);
+                    self.handle_call_error(i, "on-block-spread", e);
                 }
             }
         }
@@ -4455,6 +4513,7 @@ impl<C: PluginCtx> PluginHost<C> {
         let out = match res {
             Ok(handled) => {
                 p.calls += 1;
+                p.consecutive_interrupts = 0;
                 if stats::profiling() {
                     Self::record_entry(&p.name, format!("command:{label}"), &mut p.store, None);
                 }
@@ -4462,8 +4521,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 handled
             }
             Err(e) => {
-                let why = format!("on-command trapped: {e:#}");
-                self.disable(i, why);
+                self.handle_call_error(i, "on-command", e);
                 false
             }
         };
@@ -4499,6 +4557,7 @@ impl<C: PluginCtx> PluginHost<C> {
         match res {
             Ok(completions) => {
                 p.calls += 1;
+                p.consecutive_interrupts = 0;
                 if stats::profiling() {
                     Self::record_entry(&p.name, "tab-complete".into(), &mut p.store, None);
                 }
@@ -4506,8 +4565,7 @@ impl<C: PluginCtx> PluginHost<C> {
                 completions
             }
             Err(e) => {
-                let why = format!("on-tab-complete trapped: {e:#}");
-                self.disable(i, why);
+                self.handle_call_error(i, "on-tab-complete", e);
                 Vec::new()
             }
         }
@@ -4553,14 +4611,14 @@ impl<C: PluginCtx> PluginHost<C> {
             match res {
                 Ok(()) => {
                     p.calls += 1;
+                    p.consecutive_interrupts = 0;
                     if stats::profiling() {
                         Self::record_entry(&p.name, "task".into(), &mut p.store, None);
                     }
                     p.store.data_mut().drain_stdio();
                 }
                 Err(e) => {
-                    let why = format!("on-task trapped: {e:#}");
-                    self.disable(plugin, why);
+                    self.handle_call_error(plugin, "on-task", e);
                 }
             }
         }
@@ -4593,6 +4651,109 @@ impl<C: PluginCtx> PluginHost<C> {
             if let Err(e) = res {
                 let why = format!("on-disable trapped: {e:#}");
                 self.disable(i, why);
+            }
+        }
+    }
+
+    /// Whether `err` is an epoch CPU/wall budget interrupt (transient) rather
+    /// than a fatal guest trap (panic, unreachable, out-of-fuel, host error).
+    fn is_budget_interrupt(err: &wasmtime::Error) -> bool {
+        if err.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
+            return true;
+        }
+        err.chain()
+            .any(|cause| cause.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt))
+    }
+
+    /// Handle a guest call error inside a dispatch loop where `active_handlers`
+    /// must not shift until the loop ends.
+    fn handle_call_error_deferred(&mut self, index: usize, entry: &str, err: wasmtime::Error) {
+        if Self::is_budget_interrupt(&err) {
+            let (plugin, streak) = {
+                let Some(p) = self.plugins[index].as_mut() else {
+                    return;
+                };
+                p.traps += 1;
+                p.consecutive_interrupts = p.consecutive_interrupts.saturating_add(1);
+                p.store.data_mut().drain_stdio();
+                (p.name.clone(), p.consecutive_interrupts)
+            };
+            if streak < MAX_CONSECUTIVE_BUDGET_INTERRUPTS {
+                tracing::warn!(
+                    plugin = %plugin,
+                    entry,
+                    consecutive_interrupts = streak,
+                    max_consecutive_interrupts = MAX_CONSECUTIVE_BUDGET_INTERRUPTS,
+                    err = %err,
+                    "wasm guest call aborted by CPU budget interrupt (re-instantiating plugin to clear component poison)"
+                );
+                if !self.pending_reinstantiations.contains(&index) {
+                    self.pending_reinstantiations.push(index);
+                }
+                return;
+            }
+            let why = format!(
+                "{entry} trapped ({streak} consecutive budget interrupts): {err:#}"
+            );
+            self.disable(index, why);
+        } else {
+            let why = format!("{entry} trapped: {err:#}");
+            self.disable(index, why);
+        }
+    }
+
+    /// Handle a guest call error outside a borrowed handler loop: immediately
+    /// re-instantiates on transient budget interrupts (< max consecutive).
+    fn handle_call_error(&mut self, index: usize, entry: &str, err: wasmtime::Error) {
+        self.handle_call_error_deferred(index, entry, err);
+        self.flush_pending_reinstantiations();
+    }
+
+    /// Replace any component instance poisoned by a transient CPU-budget
+    /// interrupt with a fresh instance from its cached `Component`, preserving
+    /// the existing host context `C` (capabilities, permissions, server ptr),
+    /// counters, and consecutive interrupt streak.
+    fn flush_pending_reinstantiations(&mut self) {
+        if self.pending_reinstantiations.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending_reinstantiations);
+        for index in pending {
+            let Some(old) = self.plugins.get_mut(index).and_then(Option::take) else {
+                continue;
+            };
+            if !old.enabled {
+                self.plugins[index] = Some(old);
+                continue;
+            }
+            let name = old.name;
+            let file = old.file;
+            let component = old.component;
+            let limits = old.limits;
+            let prev_calls = old.calls;
+            let prev_traps = old.traps;
+            let streak = old.consecutive_interrupts;
+            let existing_ctx = old.store.into_data().ctx;
+            self.rollback_registrations(index);
+            if let Err(e) = self.load_component_into_slot_with_ctx(
+                index,
+                &file,
+                name.clone(),
+                component,
+                None,
+                limits,
+                Some(existing_ctx),
+                prev_calls,
+                prev_traps,
+                streak,
+                |_| {},
+            ) {
+                tracing::warn!(
+                    plugin = %name,
+                    err = %e,
+                    "failed to re-instantiate plugin after transient budget interrupt; disabling"
+                );
+                self.newly_disabled.push(name);
             }
         }
     }
@@ -4690,11 +4851,8 @@ impl<C: PluginCtx> PluginHost<C> {
         store: &mut Store<StoreData<C>>,
         measured_wall: Option<Duration>,
     ) {
-        let pending_host = stats::take_pending_host_wall();
-        if !pending_host.is_zero() {
-            let d = store.data_mut();
-            d.host_wall = d.host_wall.saturating_add(pending_host);
-        }
+        // Drain without double-counting (`call_hook` measures all host imports).
+        let _ = stats::take_pending_host_wall();
         let d = store.data();
         let host_wall = d.host_wall;
         let guest_cpu = match d.call_cpu_start {

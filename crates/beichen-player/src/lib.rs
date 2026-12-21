@@ -573,6 +573,11 @@ pub struct Player {
     /// authoritative `identity.properties` are never touched, so
     /// clearing the flag restores the real textures on the next entry.
     pub skin_hidden: bool,
+    /// Per-viewer bypass for presentation-only skin masking
+    /// (`skin-mask-bypass.set-skin-mask-bypass`): while set, outgoing
+    /// player-info entries sent to THIS viewer retain real `textures` even
+    /// for subjects with `skin_hidden == true`.
+    pub skin_mask_bypass: bool,
     /// `Server::set_hidden_by_default` for this player: a flagged player (a vanished staff member) is no enemy of any
     /// mob, so no mob acquires it as a target (`player_entity_ref`). Kept in step with the server's set.
     pub hidden_by_default: bool,

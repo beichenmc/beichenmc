@@ -170,6 +170,7 @@ fn a_cured_zombie_villager_rolls_no_spawn_equipment() {
         zombie_can_spawn_jockey: true,
         ageable_group_size: 0,
         llama_variant: None,
+        horse_variant: None,
         spider_effect: None,
         tropical_variant: None,
         axolotl_variants: None,

@@ -7381,6 +7381,9 @@ pub struct GroupData {
     /// `Llama.LlamaGroupData.variant` (`Llama`): the llama
     /// variant every member of one pack shares.
     pub llama_variant: Option<i32>,
+    /// `Horse.HorseGroupData.variant` (`Horse`): the coat
+    /// variant (`0..7`) every member of one pack shares.
+    pub horse_variant: Option<i32>,
     /// `Spider.SpiderEffectsGroupData.effect` (`Spider`): the hard-mode effect every spider of one pack
     /// takes, by registry name; `None` for no effect.
     pub spider_effect: Option<&'static str>,
@@ -7806,6 +7809,7 @@ fn spawn_strider_jockey(server: &mut beichen_state::ServerState, strider: i32, d
                 zombie_can_spawn_jockey: false,
                 ageable_group_size: 0,
                 llama_variant: None,
+                horse_variant: None,
                 spider_effect: None,
                 tropical_variant: None,
                 axolotl_variants: None,
@@ -7955,6 +7959,8 @@ pub(crate) fn finalize_spawn_unsynced(
     // `Horse.randomizeAttributes` (`Horse`): the health/speed/jump
     // triple, drawn after the shared `Mob.finalizeSpawn` rolls.
     let mut horse_attrs: Option<(f64, f64, f64)> = None;
+    // `Horse.finalizeSpawn` packed coat & markings roll (`coat & 0xFF | markings << 8`).
+    let mut horse_variant: Option<i32> = None;
     // `Llama.finalizeSpawn` strength and variant roll, applied to the mob below.
     let mut llama_roll: Option<(i32, i32)> = None;
     // Piglin-family `finalizeSpawn` state (`Piglin`,
@@ -8023,6 +8029,7 @@ pub(crate) fn finalize_spawn_unsynced(
                 zombie_can_spawn_jockey: true,
                 ageable_group_size: 0,
                 llama_variant: None,
+                horse_variant: None,
                 spider_effect: None,
                 tropical_variant: None,
                 axolotl_variants: None,
@@ -8077,6 +8084,7 @@ pub(crate) fn finalize_spawn_unsynced(
                 zombie_can_spawn_jockey: true,
                 ageable_group_size: 0,
                 llama_variant: None,
+                horse_variant: None,
                 spider_effect: None,
                 tropical_variant: None,
                 axolotl_variants: None,
@@ -8353,6 +8361,16 @@ pub(crate) fn finalize_spawn_unsynced(
                     + random.next_double() * 0.2
                     + random.next_double() * 0.2,
             ));
+            let coat = match out.and_then(|g| g.horse_variant) {
+                Some(c) => c,
+                None => random.next_int_bound(7),
+            };
+            let markings = random.next_int_bound(5);
+            horse_variant = Some((coat & 0xFF) | ((markings & 0xFF) << 8));
+            out = Some(GroupData {
+                horse_variant: Some(coat),
+                ..out.unwrap_or_default()
+            });
         }
         "minecraft:skeleton_horse" => {
             // `SkeletonHorse.randomizeAttributes` (`SkeletonHorse`)
@@ -8712,6 +8730,11 @@ pub(crate) fn finalize_spawn_unsynced(
                     mob.living.attributes.ensure(&attr::JUMP_STRENGTH).set_base_value(jump);
                 }
                 mob.attr_idx = beichen_player::entity::living::AttrIdx::from_map(&mob.living.attributes);
+            }
+            if let Some(packed) = horse_variant {
+                if let beichen_player::entity::living::MobVariant::Horse { variant, .. } = &mut mob.variant {
+                    *variant = packed;
+                }
             }
             // `Llama.setStrength`/`setVariant` (`Llama`,
             // ): the roll taken in the arm above.

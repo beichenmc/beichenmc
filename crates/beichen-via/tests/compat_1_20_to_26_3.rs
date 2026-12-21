@@ -2546,3 +2546,222 @@ fn layer8_264_command_context_vector_properties_downgrade_rewrite_and_upgrade() 
         "26.3 rewrite must keep stripped mixed nodes aligned"
     );
 }
+
+#[test]
+fn death_packet_bundle_v26_4_translates_cleanly_to_1_21_4_1_21_11_and_26_3() {
+    let maps = require_via_mappings!();
+    let src = ProtocolVersion::V26_4;
+
+    let custom_name_id = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, src, "minecraft:custom_name")
+        .expect("custom_name component id in 26.4");
+    let lore_id = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, src, "minecraft:lore")
+        .expect("lore component id in 26.4");
+    let tooltip_display_id = maps
+        .registry_id_by_name(RegistryKind::DataComponentType, src, "minecraft:tooltip_display")
+        .expect("tooltip_display component id in 26.4");
+    let sword_id = maps
+        .registry_id_by_name(RegistryKind::Item, src, "minecraft:diamond_sword")
+        .expect("diamond_sword item id in 26.4");
+
+    // 1) PlayerCombatKill with team prefix/suffix, custom-named weapon hover, and show_entity hover
+    let mut killer_hover = Compound::new();
+    killer_hover.insert("action", Tag::String("show_entity".into()));
+    killer_hover.insert("id", Tag::String("minecraft:player".into()));
+    killer_hover.insert("uuid", Tag::IntArray(vec![1, 2, 3, 4]));
+    let mut killer_name = Compound::new();
+    killer_name.insert("text", Tag::String("Killer".into()));
+    killer_hover.insert("name", Tag::Compound(killer_name));
+
+    let mut team_prefix = Compound::new();
+    team_prefix.insert("text", Tag::String("[Red] ".into()));
+    let mut killer_comp = Compound::new();
+    killer_comp.insert("text", Tag::String("Killer".into()));
+    killer_comp.insert("hover_event", Tag::Compound(killer_hover));
+    let mut team_suffix = Compound::new();
+    team_suffix.insert("text", Tag::String(" [MVP]".into()));
+
+    let mut weapon_hover = Compound::new();
+    weapon_hover.insert("action", Tag::String("show_item".into()));
+    weapon_hover.insert("id", Tag::String("minecraft:diamond_sword".into()));
+    let mut weapon_comp = Compound::new();
+    weapon_comp.insert("text", Tag::String("Excalibur".into()));
+    weapon_comp.insert("hover_event", Tag::Compound(weapon_hover));
+
+    let mut kill_msg = Compound::new();
+    kill_msg.insert("translate", Tag::String("death.attack.player.item".into()));
+    kill_msg.insert(
+        "with",
+        Tag::List(List::from_vec(vec![
+            Tag::Compound({
+                let mut victim = Compound::new();
+                victim.insert("text", Tag::String("Victim".into()));
+                victim
+            }),
+            Tag::Compound({
+                let mut killer_full = Compound::new();
+                killer_full.insert("text", Tag::String("".into()));
+                killer_full.insert(
+                    "extra",
+                    Tag::List(List::from_vec(vec![
+                        Tag::Compound(team_prefix),
+                        Tag::Compound(killer_comp),
+                        Tag::Compound(team_suffix),
+                    ])),
+                );
+                killer_full
+            }),
+            Tag::Compound(weapon_comp),
+        ])),
+    );
+
+    let mut kill_pkt = Vec::new();
+    write_varint(&mut kill_pkt, 42); // player_id
+    write_text_ver(&mut kill_pkt, &Tag::Compound(kill_msg), src).expect("encode kill text");
+
+    // 2) SetHealth(0.0)
+    let mut set_health_pkt = Vec::new();
+    set_health_pkt.extend_from_slice(&0.0f32.to_be_bytes()); // health
+    write_varint(&mut set_health_pkt, 20); // food
+    set_health_pkt.extend_from_slice(&5.0f32.to_be_bytes()); // saturation
+
+    // 3) EntityEvent(DEATH = 3)
+    let mut entity_event_pkt = Vec::new();
+    entity_event_pkt.extend_from_slice(&42i32.to_be_bytes()); // entity_id
+    entity_event_pkt.push(3u8); // DEATH
+
+    // 4) ContainerSetContent with a custom-named sword + lore + tooltip_display (26.4 split_lines bool!)
+    let mut content_pkt = Vec::new();
+    write_varint(&mut content_pkt, 0); // container_id = player inventory
+    write_varint(&mut content_pkt, 7); // state_id
+    write_varint(&mut content_pkt, 2); // 2 slots
+    // Slot 0: diamond_sword with 3 components
+    write_varint(&mut content_pkt, 1); // count
+    write_varint(&mut content_pkt, sword_id);
+    write_varint(&mut content_pkt, 3); // added_count
+    write_varint(&mut content_pkt, 0); // removed_count
+    // custom_name
+    write_varint(&mut content_pkt, custom_name_id);
+    let mut cname = Compound::new();
+    cname.insert("text", Tag::String("Excalibur".into()));
+    write_text_ver(&mut content_pkt, &Tag::Compound(cname), src).expect("encode custom_name");
+    // lore
+    write_varint(&mut content_pkt, lore_id);
+    write_varint(&mut content_pkt, 1);
+    let mut lore_line = Compound::new();
+    lore_line.insert("text", Tag::String("Sharp edge".into()));
+    write_text_ver(&mut content_pkt, &Tag::Compound(lore_line), src).expect("encode lore");
+    // tooltip_display (26.4 wire: split_lines bool, hide_tooltip bool, hidden VarInt[])
+    write_varint(&mut content_pkt, tooltip_display_id);
+    write_bool(&mut content_pkt, true); // split_lines
+    write_bool(&mut content_pkt, false); // hide_tooltip
+    write_varint(&mut content_pkt, 1); // 1 hidden component
+    write_varint(&mut content_pkt, lore_id);
+    // Slot 1: empty
+    write_varint(&mut content_pkt, 0);
+    // Carried: empty
+    write_varint(&mut content_pkt, 0);
+
+    // 5) PlayerCombatEnd
+    let mut combat_end_pkt = Vec::new();
+    write_varint(&mut combat_end_pkt, 100); // duration
+
+    // 6) Respawn (real 26.4 CommonPlayerSpawnInfo wire: no hashed_seed, no is_debug, VarInt modes)
+    let mut respawn_pkt = Vec::new();
+    write_varint(&mut respawn_pkt, 0); // dimension_type registry id
+    write_str(&mut respawn_pkt, "minecraft:overworld"); // dimension_name
+    write_varint(&mut respawn_pkt, 0); // game_mode = survival
+    write_varint(&mut respawn_pkt, 0); // previous_game_mode = none (0 => None, v+1 => Some(v))
+    write_bool(&mut respawn_pkt, false); // is_flat
+    write_bool(&mut respawn_pkt, false); // has_death_location
+    write_varint(&mut respawn_pkt, 0); // portal_cooldown
+    write_varint(&mut respawn_pkt, 63); // sea_level
+    respawn_pkt.push(0u8); // data_kept
+
+    let bundle: &[(PlayClientbound, &[u8])] = &[
+        (PlayClientbound::PlayerCombatKill, &kill_pkt),
+        (PlayClientbound::SetHealth, &set_health_pkt),
+        (PlayClientbound::EntityEvent, &entity_event_pkt),
+        (PlayClientbound::ContainerSetContent, &content_pkt),
+        (PlayClientbound::PlayerCombatEnd, &combat_end_pkt),
+        (PlayClientbound::Respawn, &respawn_pkt),
+    ];
+
+    for dst in [
+        ProtocolVersion::V1_21_4,
+        ProtocolVersion::V1_21_11,
+        ProtocolVersion::V26_3,
+    ] {
+        let mut via = ViaSession::new(dst, src);
+        for (kind, body) in bundle {
+            let src_id = maps
+                .play_s2c(src, *kind)
+                .unwrap_or_else(|| panic!("src id missing for {kind:?}"));
+            let out_pkts = via
+                .translate_clientbound(Phase::Play, src_id, body)
+                .unwrap_or_else(|e| panic!("failed {kind:?} {src} -> {dst}: {e}"));
+            assert_eq!(out_pkts.len(), 1, "expected 1 output packet for {kind:?} {src} -> {dst}");
+            let (dst_id, out_body) = &out_pkts[0];
+            let expected_dst_id = maps
+                .play_s2c(dst, *kind)
+                .unwrap_or_else(|| panic!("dst id missing for {kind:?} in {dst}"));
+            assert_eq!(*dst_id, expected_dst_id, "dst id mismatch for {kind:?} {src} -> {dst}");
+
+            // Assert full byte decode of target packet body (no trailing garbage or truncation).
+            let mut r = out_body.as_slice();
+            match kind {
+                PlayClientbound::PlayerCombatKill => {
+                    assert_eq!(read_varint(&mut r).expect("player_id"), 42);
+                    let _ = read_text_ver(&mut r, dst).expect("kill text decode");
+                }
+                PlayClientbound::SetHealth => {
+                    assert_eq!(read_f32(&mut r).expect("health"), 0.0);
+                    assert_eq!(read_varint(&mut r).expect("food"), 20);
+                    assert_eq!(read_f32(&mut r).expect("saturation"), 5.0);
+                }
+                PlayClientbound::EntityEvent => {
+                    assert_eq!(read_i32(&mut r).expect("entity_id"), 42);
+                    assert_eq!(read_u8(&mut r).expect("event"), 3);
+                }
+                PlayClientbound::ContainerSetContent => {
+                    assert_eq!(read_varint(&mut r).expect("cid"), 0);
+                    assert_eq!(read_varint(&mut r).expect("state_id"), 7);
+                    assert_eq!(read_varint(&mut r).expect("slot count"), 2);
+                    // Round-trip translate back from dst -> dst to validate every byte of slot 0, slot 1, carried.
+                    let mut check = Vec::new();
+                    translate_slot(&mut r, &mut check, dst, dst).expect("slot 0 decode");
+                    translate_slot(&mut r, &mut check, dst, dst).expect("slot 1 decode");
+                    translate_slot(&mut r, &mut check, dst, dst).expect("carried decode");
+                }
+                PlayClientbound::PlayerCombatEnd => {
+                    assert_eq!(read_varint(&mut r).expect("duration"), 100);
+                }
+                PlayClientbound::Respawn => {
+                    let _ = read_varint(&mut r).expect("dim_type");
+                    assert_eq!(read_str(&mut r).expect("dim_name"), "minecraft:overworld");
+                    assert_eq!(read_i64(&mut r).expect("seed"), 0); // synthesized when translating from 26.4
+                    if dst >= ProtocolVersion::V26_3 {
+                        assert_eq!(read_varint(&mut r).expect("gamemode"), 0);
+                        assert_eq!(read_varint(&mut r).expect("prev_gamemode"), 0);
+                    } else {
+                        assert_eq!(read_u8(&mut r).expect("gamemode"), 0);
+                        assert_eq!(read_i8(&mut r).expect("prev_gamemode"), -1);
+                    }
+                    let _ = read_bool(&mut r).expect("is_debug");
+                    let _ = read_bool(&mut r).expect("is_flat");
+                    assert!(!read_bool(&mut r).expect("has_death_loc"));
+                    assert_eq!(read_varint(&mut r).expect("portal_cooldown"), 0);
+                    assert_eq!(read_varint(&mut r).expect("sea_level"), 63);
+                    assert_eq!(read_u8(&mut r).expect("data_kept"), 0);
+                }
+                other => panic!("unexpected packet {other:?}"),
+            }
+            assert!(
+                r.is_empty(),
+                "trailing bytes after decoding {kind:?} {src} -> {dst}: {} bytes left",
+                r.len()
+            );
+        }
+    }
+}

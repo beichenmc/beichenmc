@@ -163,6 +163,7 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-arena"))
         .chain(wit_files("wit-team-nametag"))
         .chain(wit_files("wit-skin-mask"))
+        .chain(wit_files("wit-skin-mask-bypass"))
         .chain(wit_files("wit-udp"))
         .chain(wit_files("wit-world-nbt"))
         .chain(wit_files("wit-biome-blocks"))
@@ -424,6 +425,14 @@ fn skin_mask_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-skin-mask")),
         "dc2f238220e45c3eb8523be7c67f53f01a12422157f1e02ceb08cdfca160d0a7"
+    );
+}
+
+#[test]
+fn skin_mask_bypass_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-skin-mask-bypass")),
+        "271aa323de758ea4858752cc28f1e5f567795b1431d11ad45850baa96229ec61"
     );
 }
 

@@ -829,7 +829,36 @@ impl LevelCtx<'_> {
         exp_override: Option<i32>,
         particles_except: Option<EntityId>,
     ) -> bool {
-        self.destroy_block_announced(pos, drop, drop_exp, breaker, tool, exp_override, particles_except, true)
+        self.destroy_block_announced(
+            pos, drop, drop_exp, breaker, tool, exp_override, particles_except, true, false,
+        )
+    }
+
+    /// Same as [`Self::destroy_block_with_drop_exp`], allowing callers to bypass
+    /// the permanent-block `is_destroyable` guard (used only for Creative player breaks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn destroy_block_with_drop_exp_bypass(
+        &mut self,
+        pos: BlockPos,
+        drop: bool,
+        drop_exp: bool,
+        breaker: Option<EntityId>,
+        tool: Option<&ItemStack>,
+        exp_override: Option<i32>,
+        particles_except: Option<EntityId>,
+        bypass_indestructible: bool,
+    ) -> bool {
+        self.destroy_block_announced(
+            pos,
+            drop,
+            drop_exp,
+            breaker,
+            tool,
+            exp_override,
+            particles_except,
+            true,
+            bypass_indestructible,
+        )
     }
 
     /// `Level.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState())` for a block an explosion hits
@@ -837,7 +866,7 @@ impl LevelCtx<'_> {
     /// run `Level.destroyBlock` here, so there is no break event (`Block.spawnDestroyParticles`, `Block`)
     /// and no `BLOCK_DESTROY` game event; the block-entity side effects of the removal still run.
     pub fn explosion_remove_block(&mut self, pos: BlockPos) -> bool {
-        self.destroy_block_announced(pos, false, false, None, None, None, None, false)
+        self.destroy_block_announced(pos, false, false, None, None, None, None, false, false)
     }
 
     /// The shared body of `Level.destroyBlock` (`Level`). `announce` gates the two halves a plain
@@ -853,13 +882,14 @@ impl LevelCtx<'_> {
         exp_override: Option<i32>,
         particles_except: Option<EntityId>,
         announce: bool,
+        bypass_indestructible: bool,
     ) -> bool {
         use beichen_world::update::flags;
         let state = self.level.world.block_state(pos);
         if state.is_air() {
             return false;
         }
-        if !is_destroyable(self.sim.knobs, state.block()) {
+        if !bypass_indestructible && !is_destroyable(self.sim.knobs, state.block()) {
             return false;
         }
         // `Level.destroyBlock` (`Level`) runs `Block.spawnDestroyParticles`, whose default is

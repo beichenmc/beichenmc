@@ -219,6 +219,7 @@ pub fn spawn_bot(
         hidden_entities: Default::default(),
         hidden_tab_entries: Default::default(),
         skin_hidden: false,
+        skin_mask_bypass: false,
         hidden_by_default: false,
         container_silent_viewers: None,
         hidden_command_paths: Vec::new(),

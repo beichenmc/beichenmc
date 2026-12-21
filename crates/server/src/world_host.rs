@@ -55,6 +55,9 @@ pub(crate) static WORLD_UPCALLS: WorldUpcalls = WorldUpcalls {
     refresh_player_info: |s, uuid| {
         Server::refresh_player_info(Server::from_state_mut(s), uuid);
     },
+    refresh_skin_masked_for_viewer: |s, viewer_uuid| {
+        Server::refresh_skin_masked_for_viewer(Server::from_state_mut(s), viewer_uuid);
+    },
     give_item_stack: |s, player_id, item_name, count, patch| {
         Server::give_item_stack(Server::from_state_mut(s), player_id, item_name, count, patch)
     },

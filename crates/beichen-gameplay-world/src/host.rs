@@ -82,6 +82,7 @@ pub struct WorldUpcalls {
     pub teleport_player_keeping_seat: fn(&mut ServerState, i32, LevelId, Vec3, f32, f32, i32),
     pub send_connection_teleport: fn(&mut ServerState, i32, Vec3, f32, f32),
     pub refresh_player_info: fn(&mut ServerState, Uuid),
+    pub refresh_skin_masked_for_viewer: fn(&mut ServerState, Uuid),
     pub give_item_stack:
         fn(&mut ServerState, i32, &str, i32, DataComponentPatch) -> anyhow::Result<ItemStack>,
     pub find_nearby_player_positions:
@@ -170,6 +171,7 @@ pub trait WorldOps {
     fn teleport_player_keeping_seat(&mut self, id: i32, to: LevelId, pos: Vec3, y_rot: f32, x_rot: f32, relatives: i32);
     fn send_connection_teleport(&mut self, id: i32, pos: Vec3, y_rot: f32, x_rot: f32);
     fn refresh_player_info(&mut self, uuid: Uuid);
+    fn refresh_skin_masked_for_viewer(&mut self, viewer_uuid: Uuid);
     fn give_item_stack(&mut self, player_id: i32, item_name: &str, count: i32, patch: DataComponentPatch) -> anyhow::Result<ItemStack>;
     fn find_nearby_player_positions(&mut self, level: LevelId, lo: (f64, f64), hi: (f64, f64)) -> Vec<(i32, f64, f64)>;
 
@@ -292,6 +294,10 @@ impl WorldOps for ServerState {
     #[inline]
     fn refresh_player_info(&mut self, uuid: Uuid) {
         (upcalls().refresh_player_info)(self, uuid);
+    }
+    #[inline]
+    fn refresh_skin_masked_for_viewer(&mut self, viewer_uuid: Uuid) {
+        (upcalls().refresh_skin_masked_for_viewer)(self, viewer_uuid);
     }
     #[inline]
     fn give_item_stack(&mut self, player_id: i32, item_name: &str, count: i32, patch: DataComponentPatch) -> anyhow::Result<ItemStack> {

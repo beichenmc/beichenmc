@@ -56,6 +56,15 @@ pub mod bindings {
         pub use beichenmc::skin_mask::skin_mask::set_skin_hidden;
     }
 
+    pub mod skin_mask_bypass {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-skin-mask-bypass",
+        });
+
+        pub use beichenmc::skin_mask_bypass::skin_mask_bypass::set_skin_mask_bypass;
+    }
+
     pub mod udp {
         wit_bindgen::generate!({
             world: "extension",

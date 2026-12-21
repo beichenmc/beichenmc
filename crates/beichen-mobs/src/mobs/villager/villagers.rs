@@ -195,11 +195,11 @@ pub fn post_travel(server: &mut beichen_state::ServerState, eid: i32) {
     poi_competitor_scan(server, eid);
     yield_job_site(server, eid);
     assign_profession_from_job_site(server, eid);
-    // `ResetProfession` (CORE moment 10) fires the villager that lost its job
-    // site and never traded above level 1.
-    reset_profession(server, eid);
     work_at_poi_and_restock(server, eid);
     villager_tick(server, eid);
+    // Run `ResetProfession` after `villager_tick` (`validate_pois`) so a lost
+    // job site drops the profession on the same tick instead of lagging by 1.
+    reset_profession(server, eid);
 }
 
 /// `Villager.customServerAiStep`'s raid cue (`Villager`):

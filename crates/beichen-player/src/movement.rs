@@ -200,6 +200,12 @@ pub struct AcPendingMove {
     pub tick: u64,
     /// Anticheat monotonic timestamp at packet time.
     pub ts_us: u64,
+    /// Declared movement keys captured at packet time (updated if a late
+    /// `ServerboundPlayerInput` arrives before `ClientTickEnd`).
+    pub declared_input: Option<PlayerDeclaredInput>,
+    /// Item-use slowdown snapshot `(using_item, speed_multiplier, can_sprint)`
+    /// captured at packet time so a stale flush never mixes tick N with N+1.
+    pub use_item: (bool, f32, bool),
     /// Solid entity colliders the server physics validated this move
     /// against (boats/shulkers), captured during the accepted move so
     /// the deferred evaluation never re-queries entity colliders.
@@ -247,6 +253,8 @@ mod tests {
             level,
             tick: 7,
             ts_us: 1_000,
+            declared_input: None,
+            use_item: (false, 0.2, false),
             extra_boxes: Vec::new(),
         }
     }
