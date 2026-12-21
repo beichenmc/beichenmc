@@ -256,8 +256,8 @@ mod tests {
 
     fn node(id: &str, displayed: bool, children: Vec<usize>) -> AdvancementNode {
         let display = displayed.then(|| DisplayInfo {
-            title: String::new(),
-            description: String::new(),
+            title: mc_protocol::text::Text::literal(""),
+            description: mc_protocol::text::Text::literal(""),
             icon: ItemTemplate { item: "minecraft:stone".into(), count: 1, components: None },
             frame: AdvancementType::Task,
             background: None,

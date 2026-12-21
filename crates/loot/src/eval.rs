@@ -1994,12 +1994,20 @@ impl<'m, 'c, R: LootRng> Eval<'m, 'c, R> {
         if stack.is_empty() {
             return stack;
         }
-        let Some((result_item, result_count)) = smelt_result(stack.item) else {
+        let Some(mut out) = (if let Some(lookup) = SMELTING_LOOKUP.get() {
+            lookup(&stack)
+        } else {
+            smelt_result(stack.item).map(|(item, count)| {
+                let mut s = fresh_stack(item);
+                s.count = count;
+                s
+            })
+        }) else {
             return stack;
         };
+        let result_count = out.count.max(1);
         let new_count = (if *use_input_count { stack.count } else { 1 }) * result_count;
-        let mut out = fresh_stack(result_item);
-        out.count = new_count.min(result_item.max_stack_size() as i32);
+        out.count = new_count.min(out.item.max_stack_size() as i32);
         out
     }
 
@@ -2930,6 +2938,17 @@ fn block_state_component(entries: &[(String, String)]) -> DataComponent {
     DataComponent::BlockItemState(entries.to_vec())
 }
 
+/// Active smelting recipe lookup (`RecipeManager.getRecipeFor(SMELTING, input)`),
+/// installed by the server so `furnace_smelt` observes datapack overrides and masks.
+pub type SmeltingLookup = fn(&ItemStack) -> Option<ItemStack>;
+
+static SMELTING_LOOKUP: std::sync::OnceLock<SmeltingLookup> = std::sync::OnceLock::new();
+
+/// Install the active smelting lookup used by `furnace_smelt`. Later calls are ignored.
+pub fn set_smelting_lookup(lookup: SmeltingLookup) {
+    let _ = SMELTING_LOOKUP.set(lookup);
+}
+
 /// The persistent component codec (`DataComponentPatch.CODEC` decode of one component: bare name, NBT value),
 /// which lives in `beichen-world`, above this crate. The server installs it once at startup.
 pub type ComponentDecoder = fn(&str, &mc_nbt::Tag) -> Option<DataComponent>;
@@ -2942,6 +2961,10 @@ pub fn set_component_decoder(decoder: ComponentDecoder) {
     let _ = COMPONENT_DECODER.set(decoder);
 }
 
+pub(crate) fn decode_component(short: &str, tag: &mc_nbt::Tag) -> Option<DataComponent> {
+    COMPONENT_DECODER.get().and_then(|decode| decode(short, tag))
+}
+
 /// A `set_components` value: typed by one of the JSON arms, or the raw NBT of a component they do not model.
 enum SetComponent {
     Typed(DataComponent),
@@ -2951,7 +2974,6 @@ enum SetComponent {
 /// Minimal JSON → component for `set_components`. Covers the scalar / enchantment / NBT-backed
 /// component kinds; every other component is returned raw for the persistent codec.
 fn json_to_component(name: &str, value: &serde_json::Value) -> Option<SetComponent> {
-    use serde_json::Value as V;
     let short = name.strip_prefix("minecraft:").unwrap_or(name);
     Some(SetComponent::Typed(match short {
         "enchantments" | "stored_enchantments" => {
@@ -2974,12 +2996,9 @@ fn json_to_component(name: &str, value: &serde_json::Value) -> Option<SetCompone
         }
         "enchantment_glint_override" => DataComponent::Bool(value.as_bool()?),
         "unbreakable" | "creative_slot_lock" | "glider" => DataComponent::Unit,
-        "custom_name" | "item_name" => match value {
-            V::String(s) => DataComponent::Component(Box::new(
-                mc_protocol::text::Text::literal(s.clone()),
-            )),
-            _ => return None,
-        },
+        "custom_name" | "item_name" => DataComponent::Component(Box::new(
+            mc_protocol::text::Text::from_nbt(&mc_nbt::json_to_nbt(value)).ok()?,
+        )),
         "dyed_color" => DataComponent::DyedColor(value.as_i64()? as i32),
         "item_model" | "tooltip_style" | "note_block_sound" => {
             let s = value.as_str()?;

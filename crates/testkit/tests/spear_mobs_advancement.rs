@@ -62,7 +62,7 @@ fn charge_step(srv: &mut TestServer, aeid: i32) {
 fn done(srv: &TestServer, eid: i32, id: &str) -> bool {
     let t = advancements::tree();
     let idx = t.index_of(id).unwrap_or_else(|| panic!("{id} missing"));
-    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(t, idx))
+    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(&t, idx))
 }
 
 /// Charge until the delay has passed and the stab has landed (or 40 ticks), then report

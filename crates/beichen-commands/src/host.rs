@@ -217,6 +217,10 @@ pub trait CommandHost: HostOps {
         crate::functions::reload_functions(self.as_command_host_mut(), dispatcher);
     }
 
+    /// Resync online clients after `/reload` or `/datapack enable|disable`
+    /// rebuilds recipes, recipe-book displays, and advancements.
+    fn after_datapack_reload(&mut self) {}
+
     // ------------------------------------------------------------------
     // Plugin/game dispatch, clocks, chat, sound
     // ------------------------------------------------------------------

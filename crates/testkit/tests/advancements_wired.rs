@@ -41,7 +41,7 @@ fn boot() -> (TestServer, FakeClient) {
 fn done(srv: &TestServer, eid: i32, id: &str) -> bool {
     let t = tree();
     let idx = t.index_of(id).unwrap_or_else(|| panic!("{id} missing"));
-    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(t, idx))
+    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(&t, idx))
 }
 
 fn criterion_done(srv: &TestServer, eid: i32, id: &str, criterion: &str) -> bool {
@@ -554,7 +554,7 @@ fn a_wind_charge_launch_completes_who_needs_rockets() {
     let t = tree();
     let idx = t.index_of("minecraft:adventure/who_needs_rockets").expect("advancement");
     srv.tick_until("the fall starts above the blast", 200, |s| {
-        advancements::state_of(s, pid).is_some_and(|st| st.is_done(t, idx))
+        advancements::state_of(s, pid).is_some_and(|st| st.is_done(&t, idx))
     });
     assert!(
         done(&srv, pid, "minecraft:adventure/who_needs_rockets"),
@@ -647,7 +647,7 @@ fn sneaking_past_a_sculk_sensor_completes_avoid_vibration() {
     let t = tree();
     let idx = t.index_of("minecraft:adventure/avoid_vibration").expect("advancement");
     srv.tick_until("avoid_vibration fires", 60, |s| {
-        advancements::state_of(s, pid).is_some_and(|st| st.is_done(t, idx))
+        advancements::state_of(s, pid).is_some_and(|st| st.is_done(&t, idx))
     });
     assert!(
         done(&srv, pid, "minecraft:adventure/avoid_vibration"),

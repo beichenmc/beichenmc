@@ -34,7 +34,7 @@ pub const BURN_COOL_SPEED: i32 = 2;
 #[derive(Clone, Debug)]
 pub struct CookingOutput {
     /// `RecipeHolder.id()` — `minecraft:<file stem>`.
-    pub id: &'static str,
+    pub id: std::borrow::Cow<'static, str>,
     /// `AbstractCookingRecipe.cookingTime()`.
     pub cooking_time: i32,
     /// `AbstractCookingRecipe.experience()`.
@@ -342,7 +342,7 @@ pub fn server_tick<A: LevelAccess, R: CookingRecipes>(
                                 scaled_cook_time(recipe.cooking_time, f.speed_multiplier);
                             let result = recipe.result.clone();
                             burn(&mut f.items, &result);
-                            f.set_recipe_used(recipe.id);
+                            f.set_recipe_used(&recipe.id);
                             changed = true;
                         }
                     } else {
@@ -493,7 +493,7 @@ mod tests {
         fn find_recipe(&self, input: &ItemStack) -> Option<CookingOutput> {
             if input.item.name() == "minecraft:iron_ore" {
                 Some(CookingOutput {
-                    id: "minecraft:iron_ingot_from_smelting_iron_ore",
+                    id: std::borrow::Cow::Borrowed("minecraft:iron_ingot_from_smelting_iron_ore"),
                     cooking_time: 200,
                     experience: 0.7,
                     result: ItemStack {

@@ -93,7 +93,7 @@ fn the_stonecutter_selection_is_id_ordered_per_input() {
     for row in stonecutting::recipes() {
         let Some(input) = representative(&row.input) else { continue };
         let selected = stonecutting::select_by_input(&input);
-        let ids: Vec<&str> = selected.iter().map(|r| r.id).collect();
+        let ids: Vec<&str> = selected.iter().map(|r| r.id.as_ref()).collect();
         let mut sorted = ids.clone();
         sorted.sort_unstable();
         assert_eq!(

@@ -155,10 +155,14 @@ static MANAGER: LazyLock<Vec<ManagerRecipe>> = LazyLock::new(|| {
         out.push(ManagerRecipe { id: r.id(), table: TableRef::Crafting(i) });
     }
     for (i, r) in cooking::recipes().iter().enumerate() {
-        out.push(ManagerRecipe { id: r.id, table: TableRef::Cooking(i) });
+        if let std::borrow::Cow::Borrowed(id) = r.id {
+            out.push(ManagerRecipe { id, table: TableRef::Cooking(i) });
+        }
     }
     for (i, r) in stonecutting::recipes().iter().enumerate() {
-        out.push(ManagerRecipe { id: r.id, table: TableRef::Stonecutting(i) });
+        if let std::borrow::Cow::Borrowed(id) = r.id {
+            out.push(ManagerRecipe { id, table: TableRef::Stonecutting(i) });
+        }
     }
     out.sort_unstable_by(|a, b| a.id.cmp(b.id));
     out
@@ -203,10 +207,10 @@ pub fn learnable_recipe_ids() -> Vec<String> {
         }
     }
     for r in cooking::datapack_recipes() {
-        out.push(r.id.to_owned());
+        out.push(r.id.to_string());
     }
     for r in stonecutting::datapack_recipes() {
-        out.push(r.id.to_owned());
+        out.push(r.id.to_string());
     }
     out.sort();
     out.dedup();
@@ -222,7 +226,7 @@ pub fn recipe_by_id(id: &str) -> Option<Recipe> {
         return Some(r);
     }
     if let Some(r) = recipes::datapack_recipes().into_iter().find(|r| r.id() == id) {
-        return Some(r.clone());
+        return Some((*r).clone());
     }
     if let Some(&mr) = MANAGER.iter().find(|m| m.id == id) {
         if recipes::is_vanilla_disabled(id) {
@@ -753,9 +757,9 @@ pub(crate) fn rebuild_datapack_displays() {
         if r.is_special() {
             continue;
         }
-        let category = book_category(r, book_meta(r.id()).as_ref());
-        let requirements = crafting_requirements(r);
-        for display in recipe_displays(r) {
+        let category = book_category(&r, book_meta(r.id()).as_ref());
+        let requirements = crafting_requirements(&r);
+        for display in recipe_displays(&r) {
             table.push(ServerDisplayInfo {
                 display: up::RecipeDisplayEntry {
                     id: next_id,
@@ -774,12 +778,12 @@ pub(crate) fn rebuild_datapack_displays() {
         table.push(ServerDisplayInfo {
             display: up::RecipeDisplayEntry {
                 id: next_id,
-                display: cooking_display(r),
+                display: cooking_display(&r),
                 group: None,
                 category,
                 crafting_requirements: Some(vec![ingredient_holder_set(&r.input)]),
             },
-            recipe_id: r.id.to_owned(),
+            recipe_id: r.id.to_string(),
         });
         next_id += 1;
     }
@@ -787,12 +791,12 @@ pub(crate) fn rebuild_datapack_displays() {
         table.push(ServerDisplayInfo {
             display: up::RecipeDisplayEntry {
                 id: next_id,
-                display: stonecutter_display(r),
+                display: stonecutter_display(&r),
                 group: None,
                 category: *category::STONECUTTER,
                 crafting_requirements: Some(vec![ingredient_holder_set(&r.input)]),
             },
-            recipe_id: r.id.to_owned(),
+            recipe_id: r.id.to_string(),
         });
         next_id += 1;
     }
@@ -1014,9 +1018,97 @@ pub fn stonecutter_entries() -> &'static [up::StonecutterEntry] {
     &STONECUTTER_ENTRIES
 }
 
-/// The `ClientboundUpdateRecipesPacket` body.
+/// The `ClientboundUpdateRecipesPacket` body, including any active datapack
+/// smithing, cooking, and stonecutting recipes (and skipping masked vanilla
+/// stonecutter entries).
 pub fn update_recipes_packet() -> up::UpdateRecipes {
-    up::UpdateRecipes { item_sets: property_sets().to_vec(), stonecutter_recipes: stonecutter_entries().to_vec() }
+    let dp_craft = recipes::datapack_recipes();
+    let dp_cook = cooking::datapack_recipes();
+    let dp_cut = stonecutting::datapack_recipes();
+    let dp_craft_refs: Vec<&Recipe> = dp_craft.iter().map(|r| r.as_ref()).collect();
+    let dp_cook_refs: Vec<&cooking::CookingRecipe> = dp_cook.iter().map(|r| r.as_ref()).collect();
+    let dp_cut_refs: Vec<&stonecutting::StonecuttingRecipe> = dp_cut.iter().map(|r| r.as_ref()).collect();
+    let any_disabled = recipes::has_disabled_vanilla();
+    build_update_recipes_packet(
+        &dp_craft_refs,
+        &dp_cook_refs,
+        &dp_cut_refs,
+        any_disabled,
+        recipes::is_vanilla_disabled,
+    )
+}
+
+fn build_update_recipes_packet(
+    dp_craft: &[&Recipe],
+    dp_cook: &[&cooking::CookingRecipe],
+    dp_cut: &[&stonecutting::StonecuttingRecipe],
+    any_disabled: bool,
+    is_disabled: impl Fn(&str) -> bool,
+) -> up::UpdateRecipes {
+    if dp_craft.is_empty() && dp_cook.is_empty() && dp_cut.is_empty() && !any_disabled {
+        return up::UpdateRecipes {
+            item_sets: property_sets().to_vec(),
+            stonecutter_recipes: stonecutter_entries().to_vec(),
+        };
+    }
+
+    let mut item_sets = property_sets().to_vec();
+    for r in dp_craft {
+        match r {
+            Recipe::SmithingTransform { template, base, addition, .. } => {
+                if let Some(t) = template {
+                    item_sets[2].1.items.extend(t.item_ids().into_iter().map(i32::from));
+                }
+                item_sets[1].1.items.extend(base.item_ids().into_iter().map(i32::from));
+                if let Some(a) = addition {
+                    item_sets[0].1.items.extend(a.item_ids().into_iter().map(i32::from));
+                }
+            }
+            Recipe::SmithingTrim { template, base, addition, .. } => {
+                item_sets[2].1.items.extend(template.item_ids().into_iter().map(i32::from));
+                item_sets[1].1.items.extend(base.item_ids().into_iter().map(i32::from));
+                item_sets[0].1.items.extend(addition.item_ids().into_iter().map(i32::from));
+            }
+            _ => {}
+        }
+    }
+    for r in dp_cook {
+        let slot = match r.kind {
+            CookingKind::Smelting => 3,
+            CookingKind::Blasting => 4,
+            CookingKind::Smoking => 5,
+            CookingKind::Campfire => 6,
+        };
+        item_sets[slot].1.items.extend(r.input.item_ids().into_iter().map(i32::from));
+    }
+    for (_, set) in &mut item_sets {
+        set.items.sort_unstable();
+        set.items.dedup();
+    }
+
+    let mut stonecutter_recipes: Vec<up::StonecutterEntry> = stonecutting::recipes()
+        .iter()
+        .filter(|r| !any_disabled || !is_disabled(&r.id))
+        .map(|r| up::StonecutterEntry {
+            input: ingredient_holder_set(&r.input),
+            option_display: up::SlotDisplay::ItemStack(mc_protocol::item::ItemStackTemplate {
+                item: r.result.item.0 as i32,
+                count: r.result.count,
+                patch: r.result.patch.clone(),
+            }),
+        })
+        .collect();
+    for r in dp_cut {
+        stonecutter_recipes.push(up::StonecutterEntry {
+            input: ingredient_holder_set(&r.input),
+            option_display: up::SlotDisplay::ItemStack(mc_protocol::item::ItemStackTemplate {
+                item: r.result.item.0 as i32,
+                count: r.result.count,
+                patch: r.result.patch.clone(),
+            }),
+        });
+    }
+    up::UpdateRecipes { item_sets, stonecutter_recipes }
 }
 
 /// Prewarm the tables (called from [`crate::prewarm`] on the boot thread).
@@ -1345,5 +1437,60 @@ mod custom_family_tests {
             assert!(placement_info(&recipe).is_none(), "{id} has no placement");
             assert!(displays_for_recipe(id).is_empty(), "{id} is not listed");
         }
+    }
+
+    #[test]
+    fn update_recipes_packet_includes_datapack_entries_and_respects_filter() {
+        let echo = Item::from_name("minecraft:echo_shard").unwrap();
+        let amethyst = Item::from_name("minecraft:amethyst_shard").unwrap();
+        let diamond = Item::from_name("minecraft:diamond").unwrap();
+        let wooden_sword = Item::from_name("minecraft:wooden_sword").unwrap();
+        let iron_sword = Item::from_name("minecraft:iron_sword").unwrap();
+        let paper = Item::from_name("minecraft:paper").unwrap();
+
+        let smelt = cooking::CookingRecipe {
+            id: std::borrow::Cow::Borrowed("test:smelt_echo"),
+            kind: CookingKind::Smelting,
+            input: Ingredient::Items(vec![echo]),
+            result: recipes::ResultSpec { item: diamond, count: 1, patch: Default::default() },
+            cooking_time: 200,
+            experience: 0.0,
+        };
+        let cut = stonecutting::StonecuttingRecipe {
+            id: std::borrow::Cow::Borrowed("test:cut_echo"),
+            input: Ingredient::Items(vec![echo]),
+            result: recipes::ResultSpec { item: amethyst, count: 2, patch: Default::default() },
+        };
+        let smith = Recipe::SmithingTransform {
+            id: "test:smith_echo".into(),
+            template: Some(Ingredient::Items(vec![paper])),
+            base: Ingredient::Items(vec![wooden_sword]),
+            addition: Some(Ingredient::Items(vec![echo])),
+            result: recipes::ResultSpec { item: iron_sword, count: 1, patch: Default::default() },
+        };
+
+        let pkt = build_update_recipes_packet(
+            &[&smith],
+            &[&smelt],
+            &[&cut],
+            true,
+            |id| id == "minecraft:andesite_slab_from_andesite_stonecutting",
+        );
+        let echo_id = echo.0 as i32;
+        let amethyst_id = amethyst.0 as i32;
+        assert!(pkt.item_sets[0].1.items.contains(&echo_id), "smithing_addition must include datapack item");
+        assert!(pkt.item_sets[3].1.items.contains(&echo_id), "furnace_input must include datapack item");
+        assert!(
+            pkt.stonecutter_recipes.iter().any(|e| matches!(
+                &e.option_display,
+                up::SlotDisplay::ItemStack(t) if t.item == amethyst_id && t.count == 2
+            )),
+            "stonecutter entries must include datapack recipe"
+        );
+        assert_eq!(
+            pkt.stonecutter_recipes.len(),
+            stonecutting::recipes().len(),
+            "one filtered vanilla stonecutter entry replaced by one datapack entry"
+        );
     }
 }

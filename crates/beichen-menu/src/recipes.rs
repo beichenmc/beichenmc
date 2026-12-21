@@ -23,6 +23,35 @@ use mc_protocol::item::{DataComponent, ItemStack, WrittenBookContent};
 
 use crate::click::MapSource;
 
+/// Handle to either a static vanilla recipe row or an `Arc`-backed datapack
+/// recipe row dropped cleanly on the next `/reload` (zero leak, zero vanilla clone).
+#[derive(Debug)]
+pub enum TableEntry<T: 'static> {
+    Static(&'static T),
+    Dynamic(Arc<T>),
+}
+
+impl<T: 'static> Clone for TableEntry<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(r) => Self::Static(r),
+            Self::Dynamic(a) => Self::Dynamic(Arc::clone(a)),
+        }
+    }
+}
+
+impl<T: 'static> std::ops::Deref for TableEntry<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Static(r) => r,
+            Self::Dynamic(a) => a,
+        }
+    }
+}
+
 /// An `Ingredient` — a holder-set of items. `Item(item)` for `"id"`,
 /// `Tag(name)` for `"#tag"`, `AnyOf` for `[..]` lists
 /// (`Ingredient.CODEC` = nonEmptyHolderSet).
@@ -67,6 +96,27 @@ pub struct ResultSpec {
     pub patch: mc_protocol::item::DataComponentPatch,
 }
 
+fn overlay_patch(
+    base: &mc_protocol::item::DataComponentPatch,
+    extra: &mc_protocol::item::DataComponentPatch,
+) -> mc_protocol::item::DataComponentPatch {
+    let mut patch = base.clone();
+    for &id in extra.removed() {
+        patch.added_mut().retain(|(i, _)| *i != id);
+        if !patch.removed().contains(&id) {
+            patch.removed_mut().push(id);
+        }
+    }
+    for (id, value) in extra.added() {
+        patch.removed_mut().retain(|i| *i != *id);
+        match patch.added_mut().iter_mut().find(|(i, _)| *i == *id) {
+            Some((_, v)) => *v = value.clone(),
+            None => patch.added_mut().push((*id, value.clone())),
+        }
+    }
+    patch
+}
+
 impl ResultSpec {
     /// `ItemStackTemplate.create()` — result item + count + patch.
     pub fn create(&self) -> ItemStack {
@@ -78,12 +128,14 @@ impl ResultSpec {
     }
 
     /// `ItemStackTemplate.apply(count, input.getComponentsPatch())` —
-    /// result item, count param, the INPUT's patch (smithing and the other non-transmute kinds).
+    /// result item, count param, the INPUT's patch with this template's own
+    /// added/removed components overlaid on top (smithing and the other
+    /// non-transmute kinds).
     pub fn with_input_patch(&self, count: i32, input: &ItemStack) -> ItemStack {
         ItemStack {
             item: self.item,
             count,
-            patch: input.patch.clone(),
+            patch: overlay_patch(&input.patch, &self.patch),
         }
     }
 }
@@ -111,21 +163,11 @@ impl TransmuteResult {
     /// builds the stack from `additionalPatch` (the input's patch), then applies the template's
     /// own components on top: added entries replace, removed entries drop.
     pub fn with_input_patch(&self, count: i32, input: &ItemStack) -> ItemStack {
-        let mut patch = input.patch.clone();
-        for &id in self.patch.removed() {
-            patch.added_mut().retain(|(i, _)| *i != id);
-            if !patch.removed().contains(&id) {
-                patch.removed_mut().push(id);
-            }
+        ItemStack {
+            item: self.item.unwrap_or(input.item),
+            count,
+            patch: overlay_patch(&input.patch, &self.patch),
         }
-        for (id, value) in self.patch.added() {
-            patch.removed_mut().retain(|i| *i != *id);
-            match patch.added_mut().iter_mut().find(|(i, _)| *i == *id) {
-                Some((_, v)) => *v = value.clone(),
-                None => patch.added_mut().push((*id, value.clone())),
-            }
-        }
-        ItemStack { item: self.item.unwrap_or(input.item), count, patch }
     }
 }
 
@@ -401,40 +443,34 @@ fn parse_components(v: Option<&serde_json::Value>) -> mc_protocol::item::DataCom
     let mut patch = mc_protocol::item::DataComponentPatch::default();
     if let Some(serde_json::Value::Object(comps)) = v {
         for (name, val) in comps {
+            if let Some(removed) = name.strip_prefix('!') {
+                let full = if removed.contains(':') {
+                    removed.to_string()
+                } else {
+                    format!("minecraft:{removed}")
+                };
+                if !patch.remove_named(&full) {
+                    tracing::warn!("recipes: unknown removed component `{name}` skipped");
+                }
+                continue;
+            }
             if let Some(dc) = component_from_json(name, val) {
                 patch.set_named(name, dc);
+            } else {
+                tracing::warn!("recipes: unsupported result component `{name}` skipped");
             }
         }
     }
     patch
 }
 
-/// Encode the few JSON `components` we support into wire `DataComponent`s.
-/// Currently: `suspicious_stew_effects` (the only component-bearing crafting
-/// result in the vanilla set). Returns None = skip the component.
+/// Decode a JSON `components` entry using the persistent item-component codec
+/// (`beichen_world::item_components::component_from_nbt`), matching the shape
+/// saved on disk and produced by loot/commands. Returns `None` = skip.
 fn component_from_json(name: &str, val: &serde_json::Value) -> Option<mc_protocol::item::DataComponent> {
-    use mc_protocol::item::DataComponent;
-    match name.strip_prefix("minecraft:").unwrap_or(name) {
-        "suspicious_stew_effects" => {
-            let arr = val.as_array()?;
-            let entries: Vec<(String, i32)> = arr
-                .iter()
-                .map(|e| {
-                    let id = e.get("id")?.as_str()?.to_string();
-                    let duration = e.get("duration").and_then(|d| d.as_i64()).unwrap_or(160) as i32;
-                    Some((id, duration))
-                })
-                .collect::<Option<_>>()?;
-            suspicious_stew_component(&entries)
-        }
-        "custom_name" | "item_name" => {
-            let t = mc_nbt::json_to_nbt(val);
-            mc_protocol::text::Text::from_nbt(&t)
-                .ok()
-                .map(|t| DataComponent::Component(Box::new(t)))
-        }
-        _ => None,
-    }
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    let tag = mc_nbt::json_to_nbt(val);
+    beichen_world::item_components::component_from_nbt(short, &tag)
 }
 
 fn parse_recipe(v: &serde_json::Value) -> Option<Recipe> {
@@ -932,7 +968,7 @@ static DISABLED_VANILLA: LazyLock<RwLock<HashSet<String>>> =
 
 /// Datapack-loaded crafting/smithing recipes (`data/<ns>/recipe/**/*.json`).
 static HAS_DATAPACK_RECIPES: AtomicBool = AtomicBool::new(false);
-static DATAPACK_RECIPES: RwLock<Vec<&'static Recipe>> = RwLock::new(Vec::new());
+static DATAPACK_RECIPES: RwLock<Vec<Arc<Recipe>>> = RwLock::new(Vec::new());
 
 /// Vanilla recipe ids overridden or `filter.block`-masked by active datapacks.
 static HAS_DATAPACK_MASKED: AtomicBool = AtomicBool::new(false);
@@ -998,7 +1034,7 @@ pub fn has_disabled_vanilla() -> bool {
 }
 
 /// Snapshot of active datapack crafting/smithing recipes.
-pub fn datapack_recipes() -> Vec<&'static Recipe> {
+pub fn datapack_recipes() -> Vec<Arc<Recipe>> {
     if !HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -1011,9 +1047,9 @@ pub fn datapack_recipes() -> Vec<&'static Recipe> {
 /// Load datapack `data/<ns>/recipe/**/*.json` overlays and `filter.block` masks
 /// across crafting, smithing, cooking, stonecutting, and the recipe book (`P1-09`).
 pub fn load_datapack_recipes_from_stack(stack: &mc_data::pack::PackStack) {
-    let mut crafting_out: Vec<&'static Recipe> = Vec::new();
-    let mut cooking_out: Vec<&'static crate::cooking::CookingRecipe> = Vec::new();
-    let mut stonecutting_out: Vec<&'static crate::stonecutting::StonecuttingRecipe> = Vec::new();
+    let mut crafting_out: Vec<Arc<Recipe>> = Vec::new();
+    let mut cooking_out: Vec<Arc<crate::cooking::CookingRecipe>> = Vec::new();
+    let mut stonecutting_out: Vec<Arc<crate::stonecutting::StonecuttingRecipe>> = Vec::new();
     let mut masked: HashSet<String> = HashSet::new();
 
     if !stack.is_empty() {
@@ -1056,21 +1092,21 @@ pub fn load_datapack_recipes_from_stack(stack: &mc_data::pack::PackStack) {
                 | "minecraft:smoking"
                 | "minecraft:campfire_cooking" => {
                     if let Some(r) = crate::cooking::parse_cooking_recipe(&json) {
-                        cooking_out.push(Box::leak(Box::new(r)));
+                        cooking_out.push(Arc::new(r));
                     } else {
                         tracing::error!("Failed to parse cooking recipe {id}");
                     }
                 }
                 "minecraft:stonecutting" => {
                     if let Some(r) = crate::stonecutting::parse_stonecutting_recipe(&json) {
-                        stonecutting_out.push(Box::leak(Box::new(r)));
+                        stonecutting_out.push(Arc::new(r));
                     } else {
                         tracing::error!("Failed to parse stonecutting recipe {id}");
                     }
                 }
                 _ => {
                     if let Some(r) = parse_recipe(&json) {
-                        crafting_out.push(Box::leak(Box::new(r)));
+                        crafting_out.push(Arc::new(r));
                     } else {
                         tracing::error!("Failed to parse crafting/smithing recipe {id} (type={ty:?})");
                     }
@@ -1085,12 +1121,12 @@ pub fn load_datapack_recipes_from_stack(stack: &mc_data::pack::PackStack) {
             }
         }
         for r in crate::cooking::recipes() {
-            if !masked.contains(r.id) && stack.is_vanilla_filtered("recipe", r.id, "json") {
+            if !masked.contains(r.id.as_ref()) && stack.is_vanilla_filtered("recipe", &r.id, "json") {
                 masked.insert(r.id.to_string());
             }
         }
         for r in crate::stonecutting::recipes() {
-            if !masked.contains(r.id) && stack.is_vanilla_filtered("recipe", r.id, "json") {
+            if !masked.contains(r.id.as_ref()) && stack.is_vanilla_filtered("recipe", &r.id, "json") {
                 masked.insert(r.id.to_string());
             }
         }
@@ -2033,7 +2069,7 @@ fn find_crafting_in<M: MapSource + ?Sized>(input: &CraftInput, mut maps: Option<
     if HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
         let dp = datapack_recipes();
         for r in dp {
-            if let Some(stack) = craft_result(r, input, maps.as_deref_mut()) {
+            if let Some(stack) = craft_result(&r, input, maps.as_deref_mut()) {
                 return Some((r.id().to_string(), stack));
             }
         }
@@ -2339,8 +2375,8 @@ pub struct SmithingInput<'a> {
 }
 
 /// `RecipeType.SMITHING` lookup (`RecipeManager.getRecipeFor(SMITHING)`).
-pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStack)> {
-    let eval_smithing = |r: &'static Recipe| -> Option<(&'static Recipe, ItemStack)> {
+pub fn find_smithing(input: &SmithingInput) -> Option<(TableEntry<Recipe>, ItemStack)> {
+    let eval_smithing = |r: &Recipe| -> Option<ItemStack> {
         match r {
             Recipe::SmithingTransform { template, base, addition, result, .. } => {
                 let t_ok = match template {
@@ -2354,7 +2390,7 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
                 if t_ok && base.test(input.base) && a_ok {
                     let stack = result.with_input_patch(result.count, input.base);
                     if !stack.is_empty() {
-                        return Some((r, stack));
+                        return Some(stack);
                     }
                 }
             }
@@ -2364,7 +2400,7 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
                     && addition.test(input.addition)
                 {
                     if let Some(stack) = apply_trim(input.base, input.addition, pattern) {
-                        return Some((r, stack));
+                        return Some(stack);
                     }
                 }
             }
@@ -2374,8 +2410,8 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
     };
     if HAS_DATAPACK_RECIPES.load(Ordering::Relaxed) {
         for r in datapack_recipes() {
-            if let Some(hit) = eval_smithing(r) {
-                return Some(hit);
+            if let Some(stack) = eval_smithing(&r) {
+                return Some((TableEntry::Dynamic(r), stack));
             }
         }
     }
@@ -2386,8 +2422,8 @@ pub fn find_smithing(input: &SmithingInput) -> Option<(&'static Recipe, ItemStac
         if any_disabled && is_vanilla_disabled(r.id()) {
             continue;
         }
-        if let Some(hit) = eval_smithing(r) {
-            return Some(hit);
+        if let Some(stack) = eval_smithing(r) {
+            return Some((TableEntry::Static(r), stack));
         }
     }
     None
@@ -3527,5 +3563,136 @@ mod repair_and_pick_all_26_3_tests {
             .find_map(|r| matches(r, &inp).map(|st| (r.id().to_string(), st.item, st.count)));
         assert_eq!(fast, slow);
         assert_eq!(fast.as_ref().unwrap().1, Item::from_name("minecraft:wooden_pickaxe").unwrap());
+    }
+
+    #[test]
+    fn recipe_result_preserves_datapack_components_and_removals() {
+        let cookie_json = serde_json::json!({
+            "_id": "test:golden_cookie",
+            "type": "minecraft:crafting_shaped",
+            "category": "misc",
+            "pattern": ["NGN", "BCB", "NDN"],
+            "key": {
+                "N": "minecraft:nether_wart",
+                "G": "minecraft:gold_block",
+                "B": "minecraft:blaze_powder",
+                "C": "minecraft:cookie",
+                "D": "minecraft:diamond_block"
+            },
+            "result": {
+                "id": "minecraft:cookie",
+                "count": 1,
+                "components": {
+                    "minecraft:custom_name": {
+                        "text": "Golden Cookie",
+                        "color": "gold",
+                        "bold": true,
+                        "italic": false
+                    },
+                    "minecraft:enchantment_glint_override": true,
+                    "minecraft:custom_data": { "event": "cookie" },
+                    "minecraft:food": {
+                        "nutrition": 2,
+                        "saturation": 0.4,
+                        "can_always_eat": true
+                    },
+                    "minecraft:use_cooldown": {
+                        "seconds": 15,
+                        "cooldown_group": "test:golden_cookie"
+                    }
+                }
+            }
+        });
+        let Recipe::Shaped { result, .. } = parse_recipe(&cookie_json).expect("cookie recipe parses") else {
+            panic!("expected shaped recipe");
+        };
+        let stack = result.create();
+        let expected_name = mc_protocol::text::Text::from_nbt(&mc_nbt::json_to_nbt(&serde_json::json!({
+            "text": "Golden Cookie",
+            "color": "gold",
+            "bold": true,
+            "italic": false
+        })))
+        .expect("styled text parses");
+        assert_eq!(stack.patch.get_named("custom_name"), Some(&DataComponent::Component(Box::new(expected_name))));
+        assert_eq!(stack.patch.get_named("enchantment_glint_override"), Some(&DataComponent::Bool(true)));
+        match stack.patch.get_named("custom_data") {
+            Some(DataComponent::Nbt(mc_nbt::Tag::Compound(c))) => {
+                assert_eq!(c.get_str("event"), Some("cookie"));
+            }
+            other => panic!("expected custom_data compound, got {other:?}"),
+        }
+        assert_eq!(
+            stack.patch.get_named("food"),
+            Some(&DataComponent::Food { nutrition: 2, saturation: 0.4, can_always_eat: true }),
+        );
+        assert_eq!(
+            stack.patch.get_named("use_cooldown"),
+            Some(&DataComponent::UseCooldown {
+                seconds: 15.0,
+                cooldown_group: Some("test:golden_cookie".parse().unwrap()),
+            }),
+        );
+
+        let removal_json = serde_json::json!({
+            "_id": "test:inedible_cookie",
+            "type": "minecraft:crafting_shapeless",
+            "ingredients": ["minecraft:cookie"],
+            "result": {
+                "id": "minecraft:cookie",
+                "components": { "!minecraft:food": {} }
+            }
+        });
+        let Recipe::Shapeless { result, .. } = parse_recipe(&removal_json).expect("removal recipe parses") else {
+            panic!("expected shapeless recipe");
+        };
+        let food_id = mc_protocol::item::component_id("food").expect("food component id");
+        assert!(result.create().patch.removed().contains(&food_id));
+    }
+
+    #[test]
+    fn smithing_transform_overlays_result_components_onto_base() {
+        let json = serde_json::json!({
+            "_id": "test:gilded_sword_smithing",
+            "type": "minecraft:smithing_transform",
+            "template": "minecraft:paper",
+            "base": "minecraft:diamond_sword",
+            "addition": "minecraft:gold_ingot",
+            "result": {
+                "id": "minecraft:netherite_sword",
+                "components": {
+                    "minecraft:enchantment_glint_override": true,
+                    "minecraft:custom_data": { "tier": "gilded" },
+                    "!minecraft:custom_name": {}
+                }
+            }
+        });
+        let recipe = parse_recipe(&json).expect("smithing recipe parses");
+        let Recipe::SmithingTransform { result, .. } = recipe else {
+            panic!("expected smithing transform");
+        };
+        let mut base = ItemStack {
+            item: Item::from_name("minecraft:diamond_sword").unwrap(),
+            count: 1,
+            patch: Default::default(),
+        };
+        base.patch.set_named(
+            "custom_name",
+            mc_protocol::item::DataComponent::Component(Box::new(mc_protocol::text::Text::literal("Old"))),
+        );
+        base.patch.set_named(
+            "damage",
+            mc_protocol::item::DataComponent::Int(12),
+        );
+        let out = result.with_input_patch(result.count, &base);
+        assert_eq!(out.item.name(), "minecraft:netherite_sword");
+        assert_eq!(out.patch.get_named("damage"), Some(&mc_protocol::item::DataComponent::Int(12)));
+        assert_eq!(
+            out.patch.get_named("enchantment_glint_override"),
+            Some(&mc_protocol::item::DataComponent::Bool(true))
+        );
+        assert!(out.patch.get_named("custom_data").is_some());
+        let name_id = mc_protocol::item::component_id("custom_name").expect("custom_name id");
+        assert!(out.patch.removed().contains(&name_id));
     }
 }

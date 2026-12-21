@@ -274,10 +274,16 @@ fn potion_contents_predicate_matches_one_potion_or_a_list() {
 #[test]
 fn predicates_not_yet_implemented_and_malformed_values_are_reported_and_remove_nothing() {
     let (mut srv, _c) = stocked();
-    let out = srv.cmd(&format!("clear {N} *[minecraft:jukebox_playable~{{}}]"));
-    assert!(out.contains("Item predicate 'minecraft:jukebox_playable' is not supported yet"), "{out}");
+    srv.cmd(&format!("give {N} minecraft:music_disc_cat 1"));
+    srv.cmd(&format!("give {N} minecraft:villager_spawn_egg[minecraft:villager/variant=\"minecraft:desert\"] 1"));
+    assert!(srv.cmd(&format!("clear {N} *[minecraft:jukebox_playable~{{song:\"minecraft:13\"}}]")).contains("No items were found"));
+    assert!(srv.cmd(&format!("clear {N} *[minecraft:jukebox_playable~{{song:\"minecraft:cat\"}}]")).contains("Removed 1 item(s)"));
+    assert!(srv.cmd(&format!("clear {N} *[minecraft:villager/variant~\"minecraft:plains\"]")).contains("No items were found"));
+    assert!(srv.cmd(&format!("clear {N} *[minecraft:villager/variant~[\"minecraft:plains\",\"minecraft:desert\"]]")).contains("Removed 1 item(s)"));
     let out = srv.cmd(&format!("clear {N} *[minecraft:damage~5]"));
     assert!(out.contains("Malformed 'minecraft:damage' predicate"), "{out}");
+    let out = srv.cmd(&format!("clear {N} *[minecraft:custom_name~\"nope\"]"));
+    assert!(out.contains("Unknown"), "{out}");
     assert!(srv.cmd(&format!("clear {N}")).contains("Removed 15 item(s)"));
 }
 

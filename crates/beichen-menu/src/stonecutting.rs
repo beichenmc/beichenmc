@@ -6,17 +6,18 @@
 //! Rows are embedded from `assets/stonecutting.json` in vanilla recipe-id
 //! order (the `RecipeManager` TreeMap order `RecipeMap.getRecipesFor` scans).
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mc_protocol::item::ItemStack;
 
-use crate::recipes::{parse_ingredient, parse_result, Ingredient, ResultSpec};
+use crate::recipes::{parse_ingredient, parse_result, Ingredient, ResultSpec, TableEntry};
 
 /// One `StonecutterRecipe`.
 #[derive(Clone, Debug)]
 pub struct StonecuttingRecipe {
-    pub id: &'static str,
+    pub id: Cow<'static, str>,
     pub input: Ingredient,
     pub result: ResultSpec,
 }
@@ -40,22 +41,22 @@ pub(crate) fn parse_stonecutting_recipe(v: &serde_json::Value) -> Option<Stonecu
     let result = v.get("result").and_then(parse_result)?;
     let id = v.get("_id").and_then(|s| s.as_str())?;
     Some(StonecuttingRecipe {
-        id: id.to_owned().leak(),
+        id: Cow::Owned(id.to_owned()),
         input,
         result,
     })
 }
 
 static HAS_DATAPACK_STONECUTTING: AtomicBool = AtomicBool::new(false);
-static DATAPACK_STONECUTTING: RwLock<Vec<&'static StonecuttingRecipe>> = RwLock::new(Vec::new());
+static DATAPACK_STONECUTTING: RwLock<Vec<Arc<StonecuttingRecipe>>> = RwLock::new(Vec::new());
 
-pub(crate) fn set_datapack_recipes(list: Vec<&'static StonecuttingRecipe>) {
+pub(crate) fn set_datapack_recipes(list: Vec<Arc<StonecuttingRecipe>>) {
     let has = !list.is_empty();
     *DATAPACK_STONECUTTING.write().unwrap_or_else(|e| e.into_inner()) = list;
     HAS_DATAPACK_STONECUTTING.store(has, Ordering::Release);
 }
 
-pub fn datapack_recipes() -> Vec<&'static StonecuttingRecipe> {
+pub fn datapack_recipes() -> Vec<Arc<StonecuttingRecipe>> {
     if !HAS_DATAPACK_STONECUTTING.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -84,7 +85,7 @@ static RECIPES: LazyLock<Vec<StonecuttingRecipe>> = LazyLock::new(|| {
             tracing::warn!("dropped stonecutting recipe without an id: {v}");
             continue;
         };
-        out.push(StonecuttingRecipe { id: id.to_owned().leak(), input, result });
+        out.push(StonecuttingRecipe { id: Cow::Borrowed(id.to_owned().leak()), input, result });
     }
     tracing::info!("loaded {} stonecutting recipes", out.len());
     out
@@ -98,23 +99,23 @@ pub fn recipes() -> &'static [StonecuttingRecipe] {
 /// `SelectableRecipe.SingleInputSet.selectByInput(item)` — the recipes whose
 /// ingredient matches, in recipe-id order (the order the menu's
 /// `selectedRecipeIndex` indexes into).
-pub fn select_by_input(input: &ItemStack) -> Vec<&'static StonecuttingRecipe> {
-    let mut out: Vec<&'static StonecuttingRecipe> = Vec::new();
+pub fn select_by_input(input: &ItemStack) -> Vec<TableEntry<StonecuttingRecipe>> {
+    let mut out: Vec<TableEntry<StonecuttingRecipe>> = Vec::new();
     if HAS_DATAPACK_STONECUTTING.load(Ordering::Relaxed) {
         let dp = DATAPACK_STONECUTTING.read().unwrap_or_else(|e| e.into_inner());
-        for &r in dp.iter() {
+        for r in dp.iter() {
             if r.matches(input) {
-                out.push(r);
+                out.push(TableEntry::Dynamic(Arc::clone(r)));
             }
         }
     }
     let any_disabled = crate::recipes::has_disabled_vanilla();
     for r in RECIPES.iter() {
-        if any_disabled && crate::recipes::is_vanilla_disabled(r.id) {
+        if any_disabled && crate::recipes::is_vanilla_disabled(&r.id) {
             continue;
         }
         if r.matches(input) {
-            out.push(r);
+            out.push(TableEntry::Static(r));
         }
     }
     out
@@ -134,7 +135,7 @@ pub fn accepts_input(input: &ItemStack) -> bool {
     }
     let any_disabled = crate::recipes::has_disabled_vanilla();
     RECIPES.iter().any(|r| {
-        !(any_disabled && crate::recipes::is_vanilla_disabled(r.id)) && r.matches(input)
+        !(any_disabled && crate::recipes::is_vanilla_disabled(&r.id)) && r.matches(input)
     })
 }
 

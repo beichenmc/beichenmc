@@ -1353,7 +1353,7 @@ impl Pred {
                         let progress = state.and_then(|s| s.progress(id));
                         match check {
                             AdvancementExpect::Done(want) => {
-                                state.is_some_and(|s| s.is_done(tree, idx)) == *want
+                                state.is_some_and(|s| s.is_done(&tree, idx)) == *want
                             }
                             AdvancementExpect::Criteria(criteria) => criteria.iter().all(|(name, want)| {
                                 progress

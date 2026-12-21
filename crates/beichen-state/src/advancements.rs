@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mc_advancements::{Advancement, AdvancementTree, PlayerAdvancements};
 use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
@@ -11,19 +11,41 @@ use rustc_hash::FxHashMap;
 use uuid::Uuid;
 
 static HAS_CUSTOM_TREE: AtomicBool = AtomicBool::new(false);
-static CUSTOM_TREE: RwLock<Option<&'static AdvancementTree>> = RwLock::new(None);
+static CUSTOM_TREE: RwLock<Option<Arc<AdvancementTree>>> = RwLock::new(None);
+
+/// Active advancement tree handle (borrowed static vanilla tree, or an `Arc`
+/// datapack overlay dropped cleanly on the next `/reload`).
+#[derive(Clone)]
+pub enum ActiveTree {
+    Static(&'static AdvancementTree),
+    Custom(Arc<AdvancementTree>),
+}
+
+impl std::ops::Deref for ActiveTree {
+    type Target = AdvancementTree;
+
+    #[inline]
+    fn deref(&self) -> &AdvancementTree {
+        match self {
+            Self::Static(t) => t,
+            Self::Custom(t) => t,
+        }
+    }
+}
 
 /// The active advancement tree: the datapack-overlaid tree when installed by
 /// `/reload`, otherwise the vanilla tree parsed once.
 #[inline]
-pub fn tree() -> &'static AdvancementTree {
+pub fn tree() -> ActiveTree {
     if HAS_CUSTOM_TREE.load(Ordering::Relaxed)
-        && let Some(t) = *CUSTOM_TREE.read().unwrap_or_else(|e| e.into_inner())
+        && let Some(t) = CUSTOM_TREE.read().unwrap_or_else(|e| e.into_inner()).clone()
     {
-        return t;
+        return ActiveTree::Custom(t);
     }
-    AdvancementTree::vanilla()
-        .unwrap_or_else(|e| panic!("vanilla advancement data is malformed: {e}"))
+    ActiveTree::Static(
+        AdvancementTree::vanilla()
+            .unwrap_or_else(|e| panic!("vanilla advancement data is malformed: {e}")),
+    )
 }
 
 /// Install (or clear) the active datapack advancement tree.
@@ -31,8 +53,7 @@ pub fn install_tree(custom: Option<AdvancementTree>) {
     let mut guard = CUSTOM_TREE.write().unwrap_or_else(|e| e.into_inner());
     match custom {
         Some(t) => {
-            let leaked: &'static AdvancementTree = Box::leak(Box::new(t));
-            *guard = Some(leaked);
+            *guard = Some(Arc::new(t));
             HAS_CUSTOM_TREE.store(true, Ordering::Release);
         }
         None => {
@@ -50,7 +71,13 @@ pub fn load_tree_from_stack(stack: &PackStack) -> Option<AdvancementTree> {
         return None;
     }
     let collected = stack.collect_latest_lenient("advancement", "json", MAX_ENTRY_BYTES);
-    let vanilla = mc_advancements::tree::vanilla_entries().ok()?;
+    let vanilla = match mc_advancements::tree::vanilla_entries() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("advancements reload: failed to load vanilla advancements: {e}");
+            return None;
+        }
+    };
     let any_filtered = vanilla
         .iter()
         .any(|(id, _)| stack.is_vanilla_filtered("advancement", id, "json"));
@@ -306,7 +333,7 @@ impl AdvancementStore {
             .map(|(&uuid, st)| {
                 (
                     uuid,
-                    st.advancements.to_save(old_tree, mc_data::DATA_VERSION),
+                    st.advancements.to_save(&old_tree, mc_data::DATA_VERSION),
                 )
             })
             .collect();
@@ -314,15 +341,15 @@ impl AdvancementStore {
         let new_tree = tree();
         for (uuid, data) in saved {
             if let Some(st) = self.players.get_mut(&uuid) {
-                st.advancements = PlayerAdvancements::from_save(new_tree, &data)
-                    .unwrap_or_else(|_| PlayerAdvancements::new(new_tree));
+                st.advancements = PlayerAdvancements::from_save(&new_tree, &data)
+                    .unwrap_or_else(|_| PlayerAdvancements::new(&new_tree));
             }
         }
     }
 
     pub fn state_mut(&mut self, uuid: Uuid) -> &mut PlayerState {
         self.players.entry(uuid).or_insert_with(|| PlayerState {
-            advancements: PlayerAdvancements::new(tree()),
+            advancements: PlayerAdvancements::new(&tree()),
             recipes: RecipeSet::new(),
             recipe_highlight: RecipeSet::new(),
             book_settings: Default::default(),

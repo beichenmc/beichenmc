@@ -555,7 +555,7 @@ fn worldgen_zip_datapack_loads_through_registry_and_worldgen() {
 #[test]
 fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_schedule() {
     let mut srv = TestServer::new().expect("boot");
-    let _c = FakeClient::connect(&mut srv, "AuditTester");
+    let mut c = FakeClient::connect(&mut srv, "AuditTester");
     srv.tick_n(2);
     let world = srv.server.core.config.world_dir.clone();
 
@@ -647,6 +647,10 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
             "data/audit/tags/function/ping_tag.json",
             r#"{"values":["audit:scheduled_ping"]}"#,
         ),
+        (
+            "data/audit/damage_type/frostbite.json",
+            r#"{"message_id":"audit.frostbite","scaling":"never","exhaustion":0.0}"#,
+        ),
     ];
     for (rel, body) in files {
         let p = pack.join(rel);
@@ -654,8 +658,23 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
         fs::write(p, body).unwrap();
     }
 
+    let tags_before = c.count(mc_data::packets::play::clientbound::UPDATE_TAGS);
     let en = srv.cmd("datapack enable audit_all");
     assert!(en.contains("audit_all"), "enable failed: {en}");
+    c.sync(&mut srv, 2);
+    assert!(
+        c.count(mc_data::packets::play::clientbound::UPDATE_TAGS) > tags_before,
+        "live /datapack enable must resend play UpdateTags (138)"
+    );
+    let synced_regs = srv
+        .server
+        .services
+        .shared_net
+        .pack_synced_registries()
+        .expect("pack synced registries must be populated");
+    let dmg = synced_regs.get("minecraft:damage_type").expect("damage_type overlay");
+    assert!(dmg.ids.iter().any(|id| id == "audit:frostbite"));
+    assert!(dmg.data.contains_key("audit:frostbite"));
 
     // 26.4 accepts a tag even in a registry with no built-in tags. Ensure
     // applying it changes both effects, not just the command feedback.
@@ -736,6 +755,12 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
     let cooked = beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &dirt)
         .expect("datapack smelting recipe must match dirt");
     assert_eq!(cooked.id, "audit:smelt_dirt_gold");
+    srv.cmd("give AuditTester minecraft:dirt 2");
+    let smelt_mod = srv.cmd("item modify entity AuditTester container.0 {type:\"minecraft:furnace_smelt\"}");
+    assert!(
+        srv.count_item("AuditTester", "minecraft:gold_ingot") >= 2,
+        "furnace_smelt loot function must use datapack smelting recipe ({smelt_mod})"
+    );
     let rec_out = srv.cmd("recipe give AuditTester audit:dirt_to_diamond");
     assert!(
         rec_out.contains("Unlocked")
@@ -751,13 +776,14 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
     };
     let iron_id = beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &raw_iron)
         .expect("vanilla raw_iron smelting")
-        .id;
-    beichen_menu::recipes::disable_vanilla(iron_id);
+        .id
+        .clone();
+    beichen_menu::recipes::disable_vanilla(&iron_id);
     assert!(
         beichen_menu::cooking::find_cooking(beichen_menu::cooking::CookingKind::Smelting, &raw_iron).is_none(),
         "disable_vanilla must hide cooking recipe {iron_id}"
     );
-    beichen_menu::recipes::enable_vanilla(iron_id);
+    beichen_menu::recipes::enable_vanilla(&iron_id);
 
     // P2-15: `/schedule clear #tag` succeeds and prevents tag from firing
     srv.cmd("schedule function #audit:ping_tag 3t");
@@ -778,5 +804,9 @@ fn datapack_audit_fixes_tags_reload_predicates_macros_advancements_recipes_sched
     assert!(
         srv.server.services.shared_net.worldgen().is_none(),
         "disabling last worldgen pack must clear worldgen overlay"
+    );
+    assert!(
+        srv.server.services.shared_net.pack_synced_registries().is_none(),
+        "disabling last pack with synced registries must clear pack_synced_registries"
     );
 }

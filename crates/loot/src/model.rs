@@ -1586,23 +1586,12 @@ pub(crate) fn parse_int_bounds(v: &Value) -> P<Bounds<i32>> {
     }
 }
 
-/// `ComponentSerialization.CODEC` subset used by loot functions (`set_name`):
-/// a plain string, `{"text": …}` or `{"translate": …}`. Styled/array
-/// components are not produced by vanilla loot tables.
+/// `ComponentSerialization.CODEC` for loot functions (`set_name`, `set_lore`,
+/// `written_book_content`): plain strings, `{"text": …}`, `{"translate": …}`,
+/// styled objects, and component lists.
 fn parse_text_component(v: &Value) -> P<Text> {
-    match v {
-        Value::String(s) => Ok(Text::literal(s.clone())),
-        Value::Object(o) => {
-            if let Some(key) = o.get("translate").and_then(Value::as_str) {
-                return Ok(Text::translatable(key));
-            }
-            if let Some(s) = o.get("text").and_then(Value::as_str) {
-                return Ok(Text::literal(s));
-            }
-            err("unsupported text component in loot function")
-        }
-        _ => err("text component must be a string or object"),
-    }
+    let tag = mc_nbt::json_to_nbt(v);
+    Text::from_nbt(&tag).map_err(|e| ParseError(format!("invalid text component in loot function: {e}")))
 }
 
 /// `HolderSet<Item>`-style field: `"id"`, `"#tag"`, or `["id","#tag",…]`.
@@ -1683,6 +1672,11 @@ pub(crate) fn component_value(name: &str, tag: &mc_nbt::Tag) -> Option<DataCompo
         // prototype carries the empty `{}`.
         "potion_contents" => {
             let c = tag.as_compound()?;
+            if c.contains_key("custom_effects")
+                && let Some(decoded) = crate::eval::decode_component(short, tag)
+            {
+                return Some(decoded);
+            }
             let potion = match c.get("potion") {
                 Some(mc_nbt::Tag::String(p)) => {
                     Some(i32::from(mc_data::registry::protocol_id("minecraft:potion", &ns(p))?))
@@ -1743,7 +1737,7 @@ pub(crate) fn component_value(name: &str, tag: &mc_nbt::Tag) -> Option<DataCompo
             }
             DataComponent::BannerPatterns(layers)
         }
-        _ => return None,
+        _ => return crate::eval::decode_component(short, tag),
     })
 }
 
@@ -1770,19 +1764,10 @@ fn dye_color_id(name: &str) -> Option<i32> {
     })
 }
 
-/// `ComponentSerialization` text: a plain string (literal) or the
-/// `{"translate": …}` compound vanilla writes (`item_name`'s default and the
-/// ominous banner override). Anything richer is a parse error upstream.
+/// `ComponentSerialization` text: plain string, list, or compound (`{"text": …}`,
+/// `{"translate": …}`, styling fields, `extra`).
 fn text_component(tag: &mc_nbt::Tag) -> Option<Text> {
-    match tag {
-        mc_nbt::Tag::String(s) => Some(Text::literal(s.clone())),
-        mc_nbt::Tag::Compound(c) => match (c.get("translate"), c.get("literal")) {
-            (Some(mc_nbt::Tag::String(key)), _) => Some(Text::translatable(key.clone())),
-            (_, Some(mc_nbt::Tag::String(lit))) => Some(Text::literal(lit.clone())),
-            _ => None,
-        },
-        _ => None,
-    }
+    Text::from_nbt(tag).ok()
 }
 
 /// `EnchantmentsPredicate.codec` — list of `EnchantmentPredicate`.

@@ -120,3 +120,44 @@ fn award_on_a_multi_criterion_advancement_completes_only_at_requirements() {
     let again = pa.award(t, gc, "has_the_recipe", NOW);
     assert!(again.granted && !again.completed, "already done: granted but not a new completion");
 }
+
+#[test]
+fn consume_item_advancement_accepts_styled_custom_name_component() {
+    let adv_json = serde_json::json!({
+        "criteria": {
+            "by_data": {
+                "trigger": "minecraft:consume_item",
+                "conditions": {
+                    "item": {
+                        "items": "minecraft:cookie",
+                        "predicates": {
+                            "minecraft:custom_data": { "event": "cookie" }
+                        }
+                    }
+                }
+            },
+            "by_name": {
+                "trigger": "minecraft:consume_item",
+                "conditions": {
+                    "item": {
+                        "items": "minecraft:cookie",
+                        "components": {
+                            "minecraft:custom_name": {
+                                "text": "Golden Cookie",
+                                "color": "gold",
+                                "bold": true,
+                                "italic": false
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "requirements": [["by_data", "by_name"]],
+        "rewards": { "function": "test:consume/cookie" }
+    });
+    let adv = mc_advancements::Advancement::from_json(&adv_json).expect("advancement parses");
+    let (built, warnings) = AdvancementTree::build_lenient(vec![("test:ate_cookie".into(), adv)]);
+    assert!(warnings.is_empty(), "expected zero warnings, got {warnings:?}");
+    assert!(built.get("test:ate_cookie").is_some());
+}

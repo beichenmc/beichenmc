@@ -243,6 +243,7 @@ impl PlayerAdvancements {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let tag_rows = tree.recipe_tag_listeners();
         for &(idx, ord) in tree.recipe_listeners(recipe) {
             if self.done_advs.get(idx) || self.done_criteria.get(tree.criterion_bit(idx, ord)) {
                 continue;
@@ -250,6 +251,17 @@ impl PlayerAdvancements {
             let (name, inst) = &tree.node(idx).triggers[ord];
             if accepts(inst) {
                 out.push((idx, name.as_str()));
+            }
+        }
+        if !tag_rows.is_empty() {
+            for &(idx, ord) in tag_rows {
+                if self.done_advs.get(idx) || self.done_criteria.get(tree.criterion_bit(idx, ord)) {
+                    continue;
+                }
+                let (name, inst) = &tree.node(idx).triggers[ord];
+                if !out.iter().any(|&(i, n)| i == idx && n == name.as_str()) && accepts(inst) {
+                    out.push((idx, name.as_str()));
+                }
             }
         }
         out

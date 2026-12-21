@@ -68,7 +68,7 @@ use mc_data::pack::{utf8_strip_bom, PackStack, MAX_ENTRY_BYTES};
 use mc_protocol::item::ItemStack;
 use rustc_hash::FxHashMap;
 
-pub use eval::{set_component_decoder, ComponentDecoder};
+pub use eval::{set_component_decoder, set_smelting_lookup, ComponentDecoder, SmeltingLookup};
 pub use eval::{
     set_reference_accepts,
     add_enchantment, enchantment_level, number_get_float, number_get_float_in_context, number_get_int,

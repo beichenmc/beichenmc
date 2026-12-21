@@ -1174,6 +1174,41 @@ impl Server {
         }
     }
 
+    pub(crate) fn send_update_recipes(&self, player: &Player) {
+        // Cache the pre-framed packet per (compression threshold, recipe
+        // generation) so join storms and `/reload` broadcasts send 0-copy
+        // `Bytes` while `/reload` and plugin recipe changes invalidate it
+        // immediately.
+        if player.conn.is_bedrock() {
+            player.conn.send(up::UpdateRecipes::ID, &beichen_menu::recipebook::update_recipes_packet());
+            return;
+        }
+        let threshold = player.conn.threshold();
+        let recipe_gen = beichen_menu::recipes::generation();
+        thread_local! {
+            static RECIPES_FRAME_CACHE: std::cell::RefCell<Option<(Option<usize>, u64, Bytes)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let frame = RECIPES_FRAME_CACHE.with(|c| {
+            let mut slot = c.borrow_mut();
+            if let Some((cached_th, cached_gen, ref bytes)) = *slot
+                && cached_th == threshold
+                && cached_gen == recipe_gen
+            {
+                return bytes.clone();
+            }
+            let pkt = beichen_menu::recipebook::update_recipes_packet();
+            let encoded = crate::net::frame_fill(
+                up::UpdateRecipes::ID,
+                |b| pkt.encode(b),
+                threshold,
+            );
+            *slot = Some((threshold, recipe_gen, encoded.clone()));
+            encoded
+        });
+        player.conn.send_frame(&frame);
+    }
+
     pub(crate) fn emit_permission_level(&self, player: &Player) {
         let level = player.op_level.min(4);
         player.conn.send(wp::EntityEvent::ID, &wp::EntityEvent {
@@ -3592,34 +3627,7 @@ impl Server {
         //    the synchronized `RecipePropertySet`s + the stonecutter entries
         //    (`RecipeManager.getSynchronizedItemProperties` /
         //    `getSynchronizedStonecutterRecipes`).
-        //    ET2: static across the server lifetime — cache the pre-framed
-        //    packet per compression threshold so join storms send 0-copy `Bytes`.
-        if player.conn.is_bedrock() {
-            player.conn.send(up::UpdateRecipes::ID, &beichen_menu::recipebook::update_recipes_packet());
-        } else {
-            let threshold = player.conn.threshold();
-            thread_local! {
-                static RECIPES_FRAME_CACHE: std::cell::RefCell<Option<(Option<usize>, Bytes)>> =
-                    const { std::cell::RefCell::new(None) };
-            }
-            let frame = RECIPES_FRAME_CACHE.with(|c| {
-                let mut slot = c.borrow_mut();
-                if let Some((cached_th, ref bytes)) = *slot
-                    && cached_th == threshold
-                {
-                    return bytes.clone();
-                }
-                let pkt = beichen_menu::recipebook::update_recipes_packet();
-                let encoded = crate::net::frame_fill(
-                    up::UpdateRecipes::ID,
-                    |b| pkt.encode(b),
-                    threshold,
-                );
-                *slot = Some((threshold, encoded.clone()));
-                encoded
-            });
-            player.conn.send_frame(&frame);
-        }
+        self.send_update_recipes(&player);
 
         // 6) `EntityEvent` op level + filtered command tree.
         //    Vanilla `PlayerList.sendPlayerPermissionLevel` (`PlayerList`,

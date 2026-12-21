@@ -24,7 +24,10 @@
 //! Predicates (`ContextAwarePredicate`, `ItemPredicate`, `DamageSourcePredicate`) are evaluated by
 //! `mc-loot`, the same matchers the loot tables use.
 
+use std::sync::{Arc, RwLock};
+
 use mc_data::block::BlockState;
+use rustc_hash::{FxHashMap, FxHashSet};
 use mc_loot::{
     block_predicate_matches, conditions_match, damage_predicate_matches, damage_source_matches,
     item_predicate_matches, location_predicate_matches, mob_effects_match,
@@ -59,18 +62,117 @@ fn trigger_block_predicate(c: &Value, trigger: &str) -> Result<Option<BlockPredi
         .map_err(|e| ParseError(format!("{trigger} blocks/state: {e}")))
 }
 
+/// String-keyed datapack tag overlay for advancement triggers whose registries
+/// are not embedded in `mc_data::tags` (`minecraft:recipe`, `minecraft:loot_table`,
+/// `minecraft:potion`). Keyed by `registry -> tag_id -> resolved member ids`.
+pub type TriggerTagMap = FxHashMap<String, FxHashMap<String, FxHashSet<String>>>;
+
+static TRIGGER_TAGS: RwLock<Option<Arc<TriggerTagMap>>> = RwLock::new(None);
+
+/// Install or clear the resolved `#tag` sets used by `recipe_unlocked`,
+/// `recipe_crafted`, `player_generates_container_loot`, and `brewed_potion`.
+pub fn set_trigger_tags(tags: Option<TriggerTagMap>) {
+    *TRIGGER_TAGS.write().unwrap_or_else(|e| e.into_inner()) = tags.map(Arc::new);
+}
+
+fn holder_matches(registry: &str, entries: &[String], target: &str) -> bool {
+    let mut has_tag = false;
+    for entry in entries {
+        if entry == target {
+            return true;
+        }
+        if entry.starts_with('#') {
+            has_tag = true;
+        }
+    }
+    if !has_tag {
+        return false;
+    }
+    let Some(map) = TRIGGER_TAGS.read().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return false;
+    };
+    let Some(reg_tags) = map.get(registry) else {
+        return false;
+    };
+    entries.iter().any(|entry| {
+        entry
+            .strip_prefix('#')
+            .and_then(|tag| reg_tags.get(tag))
+            .is_some_and(|members| members.contains(target))
+    })
+}
+
+/// One element predicate of `PotionsPredicate.effects`.
+#[derive(Debug, Clone)]
+pub struct PotionEffectPred {
+    pub id: Option<String>,
+    pub amplifier: Bounds<i32>,
+    pub duration: Bounds<i32>,
+    pub ambient: Option<bool>,
+    pub visible: Option<bool>,
+}
+
+fn parse_potion_effects(v: &Value) -> Result<Vec<PotionEffectPred>, ParseError> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ParseError("brewed_potion: `effects` must be a list".into()))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        let obj = elem
+            .as_object()
+            .ok_or_else(|| ParseError("brewed_potion: effect entry must be an object".into()))?;
+        let id = match obj.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(ident(s)),
+            Some(_) => return Err(ParseError("brewed_potion: effect `id` must be a string".into())),
+        };
+        let amplifier = match obj.get("amplifier") {
+            None | Some(Value::Null) => Bounds::any(),
+            Some(a) => parse_int_bounds_json(a)
+                .map_err(|e| ParseError(format!("brewed_potion effect amplifier: {e}")))?,
+        };
+        let duration = match obj.get("duration") {
+            None | Some(Value::Null) => Bounds::any(),
+            Some(d) => parse_int_bounds_json(d)
+                .map_err(|e| ParseError(format!("brewed_potion effect duration: {e}")))?,
+        };
+        let ambient = obj.get("ambient").and_then(Value::as_bool);
+        let visible = obj.get("visible").and_then(Value::as_bool);
+        out.push(PotionEffectPred { id, amplifier, duration, ambient, visible });
+    }
+    Ok(out)
+}
+
+fn potion_effects_match(preds: &[PotionEffectPred], potion_name: &str) -> bool {
+    if preds.is_empty() {
+        return true;
+    }
+    let effects = mc_rules::consumables::POTIONS
+        .iter()
+        .find(|p| p.name == potion_name)
+        .map_or(&[][..], |p| p.effects);
+    preds.iter().all(|pred| {
+        effects.iter().any(|&(eff_id, dur, amp)| {
+            pred.id.as_deref().is_none_or(|want| want == eff_id)
+                && pred.amplifier.matches(amp)
+                && pred.duration.matches(dur)
+                && pred.ambient.is_none_or(|a| !a)
+                && pred.visible.is_none_or(|v| v)
+        })
+    })
+}
+
 /// A `RegistryCodecs.holderSet` field of a trigger condition (`Recipe.LIST_CODEC`,
-/// `LootTable.LIST_CODEC`, `PotionsPredicate.potions`): a bare id, or an array of them —
+/// `LootTable.LIST_CODEC`, `PotionsPredicate.potions`): a bare id, a `#tag`, or an array of them —
 /// `HolderSet.CODEC` collapses a one-element set to the id. Every id is namespaced with the
-/// vanilla default. A `#tag` entry is rejected: the port resolves no recipe/loot-table/potion
-/// tag, so the criterion loads as `Unmodelled` instead of matching nothing.
+/// vanilla default.
 fn holder_set_ids(v: &Value, what: &str) -> Result<Vec<String>, ParseError> {
     let one = |v: &Value| -> Result<String, ParseError> {
         let s = v
             .as_str()
             .ok_or_else(|| ParseError(format!("{what}: not a string or a list of strings")))?;
-        if s.starts_with('#') {
-            return Err(ParseError(format!("{what}: tag `{s}` is not modelled")));
+        if let Some(tag) = s.strip_prefix('#') {
+            return Ok(format!("#{}", ident(tag)));
         }
         Ok(ident(s))
     };
@@ -405,8 +507,12 @@ pub enum Conditions {
         entity: Option<Vec<LootCondition>>,
     },
     /// `brewed_potion` (`BrewedPotionTrigger.TriggerInstance`): the 26.3 `PotionsPredicate`
-    /// `potions` holder set. The `effects` half is not modelled (the criterion is `Unmodelled`).
-    BrewedPotion { player: Option<Vec<LootCondition>>, potions: Option<Vec<String>> },
+    /// `potions` holder set and optional `effects` list.
+    BrewedPotion {
+        player: Option<Vec<LootCondition>>,
+        potions: Option<Vec<String>>,
+        effects: Option<Vec<PotionEffectPred>>,
+    },
     EnchantedItem { player: Option<Vec<LootCondition>>, item: Option<ItemPredicate>, levels: Bounds<i32> },
     /// `construct_beacon` (`ConstructBeaconTrigger.TriggerInstance`): `level` bounds.
     ConstructBeacon { player: Option<Vec<LootCondition>>, level: Bounds<i32> },
@@ -758,27 +864,25 @@ impl TriggerInstance {
                 },
             },
             TriggerKind::BrewedPotion => {
-                // 26.3 `PotionsPredicate` (`PotionsPredicate`): an optional
-                // `potions` holder set and an optional `effects` collection predicate.
-                // `effects` needs mob-effect instance predicates the port does not model, so a
-                // criterion carrying it loads as `Unmodelled` (it never fires).
-                let potions = match get("potion") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(vec![ident(s)]),
+                // 26.3 `PotionsPredicate`: optional `potions` holder set and
+                // optional `effects` collection predicate.
+                let (potions, effects) = match get("potion") {
+                    None | Some(Value::Null) => (None, None),
+                    Some(Value::String(s)) => (Some(holder_set_ids(&Value::String(s.clone()), "brewed_potion potions")?), None),
                     Some(Value::Object(o)) => {
-                        if o.contains_key("effects") {
-                            return Err(ParseError(
-                                "brewed_potion: the `effects` half of PotionsPredicate is not modelled".into(),
-                            ));
-                        }
-                        match o.get("potions") {
+                        let potions = match o.get("potions") {
                             None | Some(Value::Null) => None,
                             Some(v) => Some(holder_set_ids(v, "brewed_potion potions")?),
-                        }
+                        };
+                        let effects = match o.get("effects") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(parse_potion_effects(v)?),
+                        };
+                        (potions, effects)
                     }
                     Some(_) => return Err(ParseError("brewed_potion: `potion` must be a string or an object".into())),
                 };
-                Conditions::BrewedPotion { player, potions }
+                Conditions::BrewedPotion { player, potions, effects }
             }
             TriggerKind::ConstructBeacon => Conditions::ConstructBeacon {
                 player,
@@ -1293,7 +1397,7 @@ pub fn matches<R: LootRng>(
         (Conditions::RecipeUnlocked { player: p, recipes }, Event::RecipeUnlocked { recipe: r }) => {
             // `RecipeUnlockedTrigger.TriggerInstance.matches` (`RecipeUnlockedTrigger`):
             // `this.recipes.stream().anyMatch(holder -> holder.is(recipe.id()))`, then the player.
-            recipes.iter().any(|x| x == r) && player_ok(p, rng)
+            holder_matches("minecraft:recipe", recipes, r) && player_ok(p, rng)
         }
         (Conditions::ChangedDimension { player: p, from, to }, Event::ChangedDimension { from: f, to: t }) => {
             from.as_deref().is_none_or(|x| x == *f) && to.as_deref().is_none_or(|x| x == *t) && player_ok(p, rng)
@@ -1335,7 +1439,7 @@ pub fn matches<R: LootRng>(
         (Conditions::LootTableUsed { player: p, loot_tables }, Event::GeneratedContainerLoot { table }) => {
             // `LootTableTrigger.TriggerInstance.matches` (`LootTableTrigger`):
             // the holder set contains the key, then the player predicate.
-            loot_tables.iter().any(|t| t == table) && player_ok(p, rng)
+            holder_matches("minecraft:loot_table", loot_tables, table) && player_ok(p, rng)
         }
         (Conditions::UsedEnderEye { player: p, distance }, Event::UsedEnderEye { sqr_distance }) => {
             // `UsedEnderEyeTrigger.TriggerInstance.matches` (`UsedEnderEyeTrigger`):
@@ -1373,7 +1477,7 @@ pub fn matches<R: LootRng>(
             // `RecipeCraftedTrigger.TriggerInstance.matches`: the recipe holder set contains the
             // id, then each ingredient predicate must consume one distinct used stack
             // (`RecipeCraftedTrigger`).
-            if !recipes.iter().any(|x| x == r) {
+            if !holder_matches("minecraft:recipe", recipes, r) {
                 return false;
             }
             let ctx = ctx_for(player, scope);
@@ -1471,11 +1575,11 @@ pub fn matches<R: LootRng>(
                 .is_none_or(|preds| conditions_match(preds, &projectile_ctx, rng))
                 && player_ok(p, rng)
         }
-        (Conditions::BrewedPotion { player: p, potions }, Event::BrewedPotion { potion: brewed }) => {
-            // `BrewedPotionTrigger.TriggerInstance.matches` (`BrewedPotionTrigger`) with
-            // `PotionsPredicate.matches` (`PotionsPredicate`): a `potions` holder set
-            // accepts the brewed potion when it contains it; absent accepts any.
-            potions.as_ref().is_none_or(|set| set.iter().any(|want| want == brewed)) && player_ok(p, rng)
+        (Conditions::BrewedPotion { player: p, potions, effects }, Event::BrewedPotion { potion: brewed }) => {
+            // `BrewedPotionTrigger.TriggerInstance.matches` with `PotionsPredicate.matches`.
+            potions.as_ref().is_none_or(|set| holder_matches("minecraft:potion", set, brewed))
+                && effects.as_ref().is_none_or(|preds| potion_effects_match(preds, brewed))
+                && player_ok(p, rng)
         }
         (Conditions::ConstructBeacon { player: p, level }, Event::ConstructBeacon { levels }) => {
             // `ConstructBeaconTrigger.TriggerInstance.matches`: the pyramid level.
@@ -1871,8 +1975,7 @@ mod tests {
     }
 
     /// 26.3 `BrewedPotionTrigger.TriggerInstance.potion` is a `PotionsPredicate`
-    /// (`PotionsPredicate`): an optional `potions` holder set; the `effects` half is
-    /// not modelled, so a criterion carrying it loads as `Unmodelled`.
+    /// with optional `potions` holder set (incl. `#tag`) and optional `effects` list.
     #[test]
     fn brewed_potion_parses_the_26_3_potions_object() {
         let inst = TriggerInstance::parse(
@@ -1880,7 +1983,9 @@ mod tests {
             Some(&json!({"potion": {"potions": "minecraft:swiftness"}})),
         )
         .expect("brewed_potion with a potions set parses");
-        let Conditions::BrewedPotion { potions: Some(set), .. } = &inst.conditions else { panic!("brewed_potion") };
+        let Conditions::BrewedPotion { potions: Some(set), effects: None, .. } = &inst.conditions else {
+            panic!("brewed_potion")
+        };
         assert_eq!(set, &vec!["minecraft:swiftness".to_string()]);
         let player = EntityInfo::default();
         let scope = scope();
@@ -1888,14 +1993,21 @@ mod tests {
         assert!(matches(&inst.conditions, &player, &Event::BrewedPotion { potion: "minecraft:swiftness" }, &scope, &mut rng));
         assert!(!matches(&inst.conditions, &player, &Event::BrewedPotion { potion: "minecraft:awkward" }, &scope, &mut rng));
 
-        let effects = TriggerInstance::parse("minecraft:brewed_potion", Some(&json!({"potion": {"effects": []}})))
-            .expect("parse wrapper");
-        assert!(matches!(effects.conditions, Conditions::Unmodelled));
+        let empty_effects = TriggerInstance::parse("minecraft:brewed_potion", Some(&json!({"potion": {"effects": []}})))
+            .expect("empty effects parses");
+        assert!(matches(&empty_effects.conditions, &player, &Event::BrewedPotion { potion: "minecraft:awkward" }, &scope, &mut rng));
+
+        let speed_effect = TriggerInstance::parse(
+            "minecraft:brewed_potion",
+            Some(&json!({"potion": {"effects": [{"id": "minecraft:speed", "duration": {"min": 100}}]}})),
+        )
+        .expect("speed effect parses");
+        assert!(matches(&speed_effect.conditions, &player, &Event::BrewedPotion { potion: "minecraft:swiftness" }, &scope, &mut rng));
+        assert!(!matches(&speed_effect.conditions, &player, &Event::BrewedPotion { potion: "minecraft:awkward" }, &scope, &mut rng));
     }
 
     /// 26.3 `RecipeUnlockedTrigger.TriggerInstance.recipes` is a holder set
-    /// (`RecipeUnlockedTrigger`, `Recipe.LIST_CODEC`): a bare id or an array, and
-    /// `matches` accepts any member.
+    /// (`RecipeUnlockedTrigger`, `Recipe.LIST_CODEC`): a bare id, array, or `#tag`.
     #[test]
     fn recipe_unlocked_accepts_a_holder_set() {
         let inst = TriggerInstance::parse(
@@ -1912,8 +2024,17 @@ mod tests {
         assert!(!matches(&inst.conditions, &player, &Event::RecipeUnlocked { recipe: "minecraft:c" }, &scope, &mut rng));
 
         let tag = TriggerInstance::parse("minecraft:recipe_unlocked", Some(&json!({"recipes": "#minecraft:smithing"})))
-            .expect("parse wrapper");
-        assert!(matches!(tag.conditions, Conditions::Unmodelled));
+            .expect("parse tag");
+        let mut tag_map = TriggerTagMap::default();
+        let mut reg_map = FxHashMap::default();
+        let mut members = FxHashSet::default();
+        members.insert("minecraft:netherite_sword_smithing".to_string());
+        reg_map.insert("minecraft:smithing".to_string(), members);
+        tag_map.insert("minecraft:recipe".to_string(), reg_map);
+        set_trigger_tags(Some(tag_map));
+        assert!(matches(&tag.conditions, &player, &Event::RecipeUnlocked { recipe: "minecraft:netherite_sword_smithing" }, &scope, &mut rng));
+        assert!(!matches(&tag.conditions, &player, &Event::RecipeUnlocked { recipe: "minecraft:stick" }, &scope, &mut rng));
+        set_trigger_tags(None);
     }
 
     /// 26.3 `LootTableTrigger.TriggerInstance.loot_tables` is a holder set

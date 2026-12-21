@@ -766,3 +766,37 @@ fn set_damage_skips_an_unbreakable_item() {
     let out = run(modifier, unbreakable);
     assert_eq!(damage_of(&out), 0, "an unbreakable item is not damageable: set_damage leaves it");
 }
+
+#[test]
+fn set_components_accepts_styled_custom_name_object() {
+    let name_json = json!({
+        "text": "Golden Cookie",
+        "color": "gold",
+        "bold": true,
+        "italic": false
+    });
+    let modifier = json!({
+        "function": "minecraft:set_components",
+        "components": {
+            "minecraft:custom_name": name_json
+        }
+    });
+    let out = run(modifier, stack("minecraft:cookie", 1));
+    let expected = mc_protocol::text::Text::from_nbt(&mc_nbt::json_to_nbt(&name_json)).expect("styled text parses");
+    assert_eq!(out.patch.get_named("custom_name"), Some(&DataComponent::Component(Box::new(expected))));
+}
+
+#[test]
+fn set_name_and_set_lore_preserve_styling_and_lists() {
+    let styled_name = json!({"text": "Relic Blade", "color": "aqua", "bold": true, "italic": false});
+    let name_mod = json!({"function": "minecraft:set_name", "name": styled_name});
+    let out = run(name_mod, stack("minecraft:iron_sword", 1));
+    let expected_name = mc_protocol::text::Text::from_nbt(&mc_nbt::json_to_nbt(&styled_name)).unwrap();
+    assert_eq!(out.patch.get_named("custom_name"), Some(&DataComponent::Component(Box::new(expected_name))));
+
+    let line1 = json!([{"text": "Line ", "color": "gray"}, {"text": "1", "color": "yellow", "bold": true}]);
+    let lore_mod = json!({"function": "minecraft:set_lore", "lore": [line1], "mode": "replace_all"});
+    let out = run(lore_mod, stack("minecraft:iron_sword", 1));
+    let expected_line = mc_protocol::text::Text::from_nbt(&mc_nbt::json_to_nbt(&line1)).unwrap();
+    assert_eq!(out.patch.get_named("lore"), Some(&DataComponent::Lore(vec![expected_line])));
+}

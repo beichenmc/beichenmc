@@ -389,19 +389,57 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
             "minecraft:attribute" | "minecraft:entity_type" | "minecraft:mob_effect"
             | "minecraft:particle_type" | "minecraft:point_of_interest_type"));
     }
-    let dialogs: std::collections::HashMap<String, mc_nbt::Compound> =
-        crate::enchantment_packs::collect_registry_json_from_stack(&stack, "dialog")
-            .into_iter()
-            .filter_map(|(id, tag)| match tag {
-                mc_nbt::Tag::Compound(c) => Some((id, c)),
-                _ => None,
-            })
-            .collect();
+    let mut dialogs: std::collections::HashMap<String, mc_nbt::Compound> =
+        std::collections::HashMap::new();
+    let mut pack_synced: beichen_net::PackSyncedRegistries = rustc_hash::FxHashMap::default();
+    if !stack.is_empty() {
+        for reg in mc_data::synced::ALL.iter() {
+            if matches!(
+                reg.name,
+                "minecraft:enchantment" | "minecraft:worldgen/biome" | "minecraft:dimension_type"
+            ) {
+                continue;
+            }
+            let dir = reg.name.strip_prefix("minecraft:").unwrap_or(reg.name);
+            let collected = crate::enchantment_packs::collect_registry_json_from_stack(&stack, dir);
+            if collected.is_empty() {
+                continue;
+            }
+            if reg.name == "minecraft:dialog" {
+                for (id, tag) in &collected {
+                    if let mc_nbt::Tag::Compound(c) = tag {
+                        dialogs.insert(id.clone(), c.clone());
+                    }
+                }
+            }
+            let mut ids: Vec<String> = reg.entries.iter().map(|s| (*s).to_string()).collect();
+            let mut seen: rustc_hash::FxHashSet<String> = ids.iter().cloned().collect();
+            let mut data: rustc_hash::FxHashMap<String, mc_nbt::Tag> =
+                rustc_hash::FxHashMap::default();
+            for (id, tag) in collected {
+                if seen.insert(id.clone()) {
+                    ids.push(id.clone());
+                }
+                data.insert(id, tag);
+            }
+            pack_synced.insert(
+                reg.name.to_string(),
+                beichen_net::PackSyncedRegistry { ids, data },
+            );
+        }
+    }
+    let pack_synced_arc = if pack_synced.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(pack_synced))
+    };
     parse.dialogs.extend(dialogs.keys().cloned());
     dispatcher.set_parse_registries(parse);
     let library = load_library_from_stack(&stack, dispatcher);
 
-    // P1-08: rebuild datapack advancement tree and remap loaded players by advancement id.
+    // P1-08: rebuild datapack advancement tree, string-keyed trigger tags
+    // (`tags/recipe`, `tags/loot_table`, `tags/potion`), and remap loaded players.
+    mc_advancements::triggers::set_trigger_tags(collect_trigger_tags(&stack));
     let adv_tree = beichen_state::advancements::load_tree_from_stack(&stack);
     server.players_mut().advancements.reload_tree(adv_tree);
 
@@ -448,6 +486,10 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
         .services()
         .shared_net
         .set_enchantment_sync(ids, pack_ench_arc);
+    server
+        .services()
+        .shared_net
+        .set_pack_synced_registries(pack_synced_arc);
     tracing::info!(
         "reload: {} pack(s), {} function(s), {} tag(s), {} loot_table override(s)",
         stack.packs().len(),
@@ -456,6 +498,101 @@ pub fn reload_functions(server: &mut dyn CommandHost, dispatcher: &Dispatcher) {
         loot_overrides,
     );
     server.core_mut().functions = library;
+    server.after_datapack_reload();
+}
+
+/// Resolve string-keyed datapack tag layers (`tags/recipe`, `tags/loot_table`,
+/// `tags/potion`) used by advancement triggers (`replace: true` and nested `#tag`
+/// expansion with cycle protection).
+fn collect_trigger_tags(
+    stack: &mc_data::pack::PackStack,
+) -> Option<mc_advancements::triggers::TriggerTagMap> {
+    if stack.is_empty() {
+        return None;
+    }
+    let mut out = mc_advancements::triggers::TriggerTagMap::default();
+    for (layer, registry) in [
+        ("tags/recipe", "minecraft:recipe"),
+        ("tags/loot_table", "minecraft:loot_table"),
+        ("tags/potion", "minecraft:potion"),
+    ] {
+        let layered =
+            stack.collect_layered_lenient(layer, "json", mc_data::pack::MAX_ENTRY_BYTES);
+        if layered.is_empty() {
+            continue;
+        }
+        let mut raw: rustc_hash::FxHashMap<String, Vec<String>> = rustc_hash::FxHashMap::default();
+        let mut keys: Vec<String> = layered.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(docs) = layered.get(&key) else {
+                continue;
+            };
+            let mut entries = raw.remove(&key).unwrap_or_default();
+            for bytes in docs {
+                let Ok(text) = mc_data::pack::utf8_strip_bom(bytes.clone()) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                if v.get("replace").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                    entries.clear();
+                }
+                if let Some(arr) = v.get("values").and_then(serde_json::Value::as_array) {
+                    for item in arr {
+                        let s = match item {
+                            serde_json::Value::String(s) => s.as_str(),
+                            serde_json::Value::Object(m) => {
+                                match m.get("id").and_then(serde_json::Value::as_str) {
+                                    Some(id) => id,
+                                    None => continue,
+                                }
+                            }
+                            _ => continue,
+                        };
+                        entries.push(s.to_string());
+                    }
+                }
+            }
+            raw.insert(key, entries);
+        }
+        let mut resolved: rustc_hash::FxHashMap<String, rustc_hash::FxHashSet<String>> =
+            rustc_hash::FxHashMap::default();
+        for key in raw.keys() {
+            let mut members = rustc_hash::FxHashSet::default();
+            let mut seen_tags = rustc_hash::FxHashSet::default();
+            let mut queue = std::collections::VecDeque::new();
+            seen_tags.insert(key.clone());
+            if let Some(list) = raw.get(key) {
+                queue.extend(list.iter().cloned());
+            }
+            while let Some(tok) = queue.pop_front() {
+                if let Some(r) = tok.strip_prefix('#') {
+                    let full = if r.contains(':') {
+                        r.to_string()
+                    } else {
+                        format!("minecraft:{r}")
+                    };
+                    if seen_tags.insert(full.clone())
+                        && let Some(nested) = raw.get(&full)
+                    {
+                        queue.extend(nested.iter().cloned());
+                    }
+                } else {
+                    let full = if tok.contains(':') {
+                        tok
+                    } else {
+                        format!("minecraft:{tok}")
+                    };
+                    members.insert(full);
+                }
+            }
+            resolved.insert(key.clone(), members);
+        }
+        out.insert(registry.to_string(), resolved);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The datapack directories functions load from: the profile's

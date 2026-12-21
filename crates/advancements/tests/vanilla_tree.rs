@@ -204,6 +204,22 @@ fn defaults_follow_vanilla_codec() {
     assert!(adv.parent.is_none());
 }
 
+#[test]
+fn display_accepts_literal_and_styled_text_components() {
+    let v = serde_json::json!({
+        "criteria": {"a": {"trigger": "minecraft:impossible"}},
+        "display": {
+            "icon": {"id": "minecraft:cookie"},
+            "title": {"text": "Custom Tab", "color": "gold", "bold": true},
+            "description": "Plain description"
+        }
+    });
+    let adv = Advancement::from_json(&v).expect("styled display parses");
+    let d = adv.display.as_ref().unwrap();
+    assert_eq!(d.title.to_plain(), "Custom Tab");
+    assert_eq!(d.description.to_plain(), "Plain description");
+}
+
 /// Every criterion of the vanilla tree whose trigger the server never raises: a registry key the
 /// port does not model (an `Unmodelled` criterion with no predicate reason) or a criterion whose
 /// predicates the loot parser rejects (`TriggerInstance::unmodelled`).

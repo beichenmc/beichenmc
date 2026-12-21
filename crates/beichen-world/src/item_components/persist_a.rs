@@ -116,9 +116,10 @@ pub(super) fn to_nbt(name: &str, comp: &DataComponent) -> Option<Tag> {
         }
         // `ItemEnchantments.CODEC` (`ItemEnchantments`): a flat map of enchantment id → level.
         ("enchantments" | "stored_enchantments", DataComponent::Enchantments(levels)) => {
+            let reg = mc_rules::enchant::active_registry();
             let mut c = Compound::new();
             for (id, level) in levels {
-                c.insert(synced_name("minecraft:enchantment", *id)?, Tag::Int(*level));
+                c.insert(reg.name_of(*id)?.to_string(), Tag::Int(*level));
             }
             Tag::Compound(c)
         }
@@ -592,9 +593,10 @@ fn writable_book_from_nbt(c: &Compound) -> Option<WritableBookContent> {
 /// `ItemEnchantments.CODEC` (`ItemEnchantments`): a flat map of
 /// enchantment id → level, `intRange(1, 255)`.
 fn enchantments_from_nbt(c: &Compound) -> Option<Vec<(i32, i32)>> {
+    let reg = mc_rules::enchant::active_registry();
     let mut out = Vec::with_capacity(c.len());
     for (name, level) in c.iter() {
-        let id = synced_id("minecraft:enchantment", &full_name(name))?;
+        let id = reg.id_of(&full_name(name))?;
         let level = int_of(level)?;
         if !(1..=255).contains(&level) {
             return None;

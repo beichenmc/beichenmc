@@ -207,7 +207,7 @@ fn sound_seen(c: &FakeClient, name: &str) -> bool {
 fn done(srv: &TestServer, eid: i32, id: &str) -> bool {
     let t = advancements::tree();
     let idx = t.index_of(id).unwrap_or_else(|| panic!("{id} missing"));
-    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(t, idx))
+    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(&t, idx))
 }
 
 fn criterion_done(srv: &TestServer, eid: i32, id: &str, criterion: &str) -> bool {

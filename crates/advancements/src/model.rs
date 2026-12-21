@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use mc_protocol::text::Text;
 use serde_json::Value;
 
 /// Vanilla `CriteriaTriggers` registry keys (`CriteriaTriggers`, 58 `register` calls).
@@ -131,13 +132,14 @@ pub struct ItemTemplate {
     pub components: Option<Value>,
 }
 
-/// `DisplayInfo` (`DisplayInfo`). `title`/`description` are the translation keys of
-/// the `{"translate": …}` components vanilla writes. `x`/`y` are not in the JSON: the
-/// tree layout computes them (`TreeNodePosition.finalizePosition`, see `tree.rs`).
+/// `DisplayInfo` (`DisplayInfo`). `title`/`description` accept any vanilla JSON
+/// text component (plain string, `{"text": …}`, `{"translate": …}`, styled
+/// objects, or component lists). `x`/`y` are not in the JSON: the tree layout
+/// computes them (`TreeNodePosition.finalizePosition`, see `tree.rs`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DisplayInfo {
-    pub title: String,
-    pub description: String,
+    pub title: Text,
+    pub description: Text,
     pub icon: ItemTemplate,
     pub frame: AdvancementType,
     /// `ClientAsset.ResourceTexture` id (`minecraft:gui/advancements/backgrounds/stone`).
@@ -280,19 +282,18 @@ fn opt_bool(o: &serde_json::Map<String, Value>, k: &str, default: bool) -> P<boo
     }
 }
 
-/// `ComponentSerialization` for the only form vanilla advancements use: `{"translate": key}`.
-fn translation_key(v: &Value, what: &str) -> P<String> {
-    v.get("translate")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| ParseError(format!("{what}: only {{\"translate\": key}} text components are supported")))
+/// `ComponentSerialization` text component for advancement `title`/`description`.
+fn parse_display_text(v: &Value, what: &str) -> P<Text> {
+    let tag = mc_nbt::json_to_nbt(v);
+    Text::from_nbt(&tag)
+        .map_err(|e| ParseError(format!("{what}: invalid text component: {e}")))
 }
 
 fn parse_display(v: &Value) -> P<DisplayInfo> {
     let o = v.as_object().ok_or_else(|| ParseError("display must be an object".into()))?;
     let icon = parse_item_template(o.get("icon").ok_or_else(|| ParseError("display.icon missing".into()))?)?;
-    let title = translation_key(o.get("title").ok_or_else(|| ParseError("display.title missing".into()))?, "title")?;
-    let description = translation_key(
+    let title = parse_display_text(o.get("title").ok_or_else(|| ParseError("display.title missing".into()))?, "title")?;
+    let description = parse_display_text(
         o.get("description").ok_or_else(|| ParseError("display.description missing".into()))?,
         "description",
     )?;

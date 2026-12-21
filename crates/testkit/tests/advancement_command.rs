@@ -23,7 +23,7 @@ fn boot() -> (TestServer, FakeClient) {
 fn done(srv: &TestServer, eid: i32, id: &str) -> bool {
     let t = tree();
     let idx = t.index_of(id).unwrap_or_else(|| panic!("{id} missing"));
-    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(t, idx))
+    advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(&t, idx))
 }
 
 fn criterion_done(srv: &TestServer, eid: i32, id: &str, criterion: &str) -> bool {
@@ -87,7 +87,7 @@ fn everything_grants_and_revokes_the_whole_tree() {
     // advancement, including the ones already done (the first tick completes the crafting-table recipe).
     let out = srv.cmd(&format!("advancement grant {N} everything"));
     assert_eq!(out, format!("Granted {total} advancements to {N}"));
-    assert!((0..total).all(|i| advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(t, i))));
+    assert!((0..total).all(|i| advancements::state_of(&srv.server, eid).is_some_and(|s| s.is_done(&t, i))));
     // `grant everything` flushes silently: the packet carries `showAdvancements = false`
     // (AdvancementCommands, Action.perform).
     c.until(&mut srv, "silent grant update", 200, |c| {
@@ -96,7 +96,7 @@ fn everything_grants_and_revokes_the_whole_tree() {
 
     let out = srv.cmd(&format!("advancement revoke {N} everything"));
     assert_eq!(out, format!("Revoked {total} advancements from {N}"));
-    assert!((0..total).all(|i| advancements::state_of(&srv.server, eid).is_some_and(|s| !s.is_done(t, i))));
+    assert!((0..total).all(|i| advancements::state_of(&srv.server, eid).is_some_and(|s| !s.is_done(&t, i))));
 }
 
 #[test]

@@ -35,7 +35,7 @@ use uuid::Uuid;
 
 use beichen_player::conn::ConnExt;
 
-pub use beichen_state::advancements::{AdvancementStore, PlayerState, tree};
+pub use beichen_state::advancements::{ActiveTree, AdvancementStore, PlayerState, tree};
 
 fn file_path(server: &beichen_state::ServerState, uuid: Uuid) -> PathBuf {
     beichen_world::playerdata::advancements_path(&server.overworld().world.dir, &uuid)
@@ -72,15 +72,15 @@ pub fn on_join(
     let advancements = match text {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text)
             .map_err(|e| e.to_string())
-            .and_then(|v| PlayerAdvancements::from_save(tree(), &v).map_err(|e| e.to_string()))
+            .and_then(|v| PlayerAdvancements::from_save(&tree(), &v).map_err(|e| e.to_string()))
         {
             Ok(pa) => pa,
             Err(e) => {
                 tracing::warn!("advancements: ignoring unreadable {}: {e}", path.display());
-                PlayerAdvancements::new(tree())
+                PlayerAdvancements::new(&tree())
             }
         },
-        Err(_) => PlayerAdvancements::new(tree()),
+        Err(_) => PlayerAdvancements::new(&tree()),
     };
     let book = playerdata.get_compound("recipeBook");
     let read_list = |name: &str| -> beichen_state::advancements::RecipeSet {
@@ -146,7 +146,7 @@ pub fn forget(server: &mut beichen_state::ServerState, uuid: Uuid) {
 pub fn save_player(server: &beichen_state::ServerState, eid: i32) {
     let Some(uuid) = uuid_of(server, eid) else { return };
     let Some(st) = server.players().advancements.players.get(&uuid) else { return };
-    let value = st.advancements.to_save(tree(), mc_data::DATA_VERSION);
+    let value = st.advancements.to_save(&tree(), mc_data::DATA_VERSION);
     let path = file_path(server, uuid);
     let text = serde_json::to_string_pretty(&value).expect("json value serializes");
     beichen_world::fswriter::write_text_file(path, text, "advancements");
@@ -343,7 +343,7 @@ pub fn award(server: &mut beichen_state::ServerState, eid: i32, id: &str, criter
     let Some(idx) = tree.index_of(id) else { return none };
     let now = now_ms();
     let st = server.players_mut().advancements.state_mut(uuid);
-    let out = st.advancements.award(tree, idx, criterion, now);
+    let out = st.advancements.award(&tree, idx, criterion, now);
     if out.completed {
         complete(server, eid, idx);
     }
@@ -355,7 +355,7 @@ pub fn revoke(server: &mut beichen_state::ServerState, eid: i32, id: &str, crite
     let Some(uuid) = uuid_of(server, eid) else { return false };
     let tree = tree();
     let Some(idx) = tree.index_of(id) else { return false };
-    server.players_mut().advancements.state_mut(uuid).advancements.revoke(tree, idx, criterion)
+    server.players_mut().advancements.state_mut(uuid).advancements.revoke(&tree, idx, criterion)
 }
 
 /// `AdvancementCommands.Action` (`AdvancementCommands`): what `/advancement grant|revoke` does.
@@ -389,7 +389,7 @@ pub fn command_targets(idx: usize, parents: bool, children: bool) -> Vec<usize> 
     }
     out.push(idx);
     if children {
-        push_descendants(tree, idx, &mut out);
+        push_descendants(&tree, idx, &mut out);
     }
     out
 }
@@ -408,7 +408,8 @@ pub fn all_advancements() -> Vec<usize> {
 
 /// `Advancement.name(holder)`: the decorated `[title]`, or the id when the advancement has no display.
 pub fn advancement_name(idx: usize) -> Text {
-    let node = tree().node(idx);
+    let tree = tree();
+    let node = tree.node(idx);
     match node.advancement.display.as_ref() {
         Some(d) => name_component(d),
         None => Text::literal(node.id.clone()),
@@ -416,9 +417,9 @@ pub fn advancement_name(idx: usize) -> Text {
 }
 
 /// Send the pending advancement changes now (`PlayerAdvancements.flushDirty(player, show)`).
-fn flush_now(server: &mut beichen_state::ServerState, eid: i32, show: bool) {
+pub fn flush_now(server: &mut beichen_state::ServerState, eid: i32, show: bool) {
     let Some(uuid) = uuid_of(server, eid) else { return };
-    let update = server.players_mut().advancements.players.get_mut(&uuid).and_then(|st| st.advancements.flush_dirty(tree(), show));
+    let update = server.players_mut().advancements.players.get_mut(&uuid).and_then(|st| st.advancements.flush_dirty(&tree(), show));
     if let Some(u) = update {
         send_update(server, eid, &u);
     }
@@ -451,7 +452,7 @@ fn perform_one(server: &mut beichen_state::ServerState, eid: i32, action: Action
     let tree = tree();
     let node = tree.node(idx);
     let names = {
-        let progress = server.players_mut().advancements.state_mut(uuid).advancements.get_or_start(tree, idx);
+        let progress = server.players_mut().advancements.state_mut(uuid).advancements.get_or_start(&tree, idx);
         match action {
             Action::Grant if progress.is_done(&node.advancement.requirements) => return false,
             Action::Grant => progress.remaining(),
@@ -577,11 +578,13 @@ fn frame_color(d: &DisplayInfo) -> &'static str {
 /// `Advancement.decorateName`: `[title]`, coloured by frame, hover = title + "\n" + description.
 fn name_component(d: &DisplayInfo) -> Text {
     let color = frame_color(d);
-    let tooltip = Text::translatable(d.title.clone())
+    let tooltip = d
+        .title
+        .clone()
         .named(color)
         .then(Text::literal("\n"))
-        .then(Text::translatable(d.description.clone()));
-    let title = Text::translatable(d.title.clone()).hover(HoverEvent::ShowText(Box::new(tooltip)));
+        .then(d.description.clone());
+    let title = d.title.clone().hover(HoverEvent::ShowText(Box::new(tooltip)));
     Text::literal("[").then(title).then(Text::literal("]")).named(color)
 }
 
@@ -800,8 +803,8 @@ pub fn trigger(server: &mut beichen_state::ServerState, eid: i32, event: &Event<
             triggers::matches(&inst.conditions, &info, event, &scope, &mut rng)
         };
         match event {
-            Event::RecipeUnlocked { recipe } => st.advancements.matching_recipe(tree, recipe, accepts),
-            _ => st.advancements.matching(tree, kind, accepts),
+            Event::RecipeUnlocked { recipe } => st.advancements.matching_recipe(&tree, recipe, accepts),
+            _ => st.advancements.matching(&tree, kind, accepts),
         }
     };
     for (idx, criterion) in hits {
@@ -1727,7 +1730,7 @@ pub fn seen(server: &mut beichen_state::ServerState, eid: i32, action: i32, tab:
     let id = ns_id(tab);
     let Some(idx) = tree.index_of(&id) else { return };
     let Some(uuid) = uuid_of(server, eid) else { return };
-    let Some(sel) = server.players_mut().advancements.state_mut(uuid).advancements.set_selected_tab(tree, Some(idx)) else { return };
+    let Some(sel) = server.players_mut().advancements.state_mut(uuid).advancements.set_selected_tab(&tree, Some(idx)) else { return };
     if let Some(p) = server.players().players.get(&eid) {
         p.conn.send(up::SelectAdvancementsTab::ID, &up::SelectAdvancementsTab { tab: sel.as_deref().map(ident) });
     }
@@ -1801,8 +1804,8 @@ fn holder_entry(server: &beichen_state::ServerState, node: &AdvancementNode) -> 
 fn display_packet(server: &beichen_state::ServerState, d: &DisplayInfo) -> up::DisplayInfo {
     let item = mc_data::item::Item::from_name(&d.icon.item).map(|i| i.0 as i32).unwrap_or(0);
     up::DisplayInfo {
-        title: Text::translatable(d.title.clone()),
-        description: Text::translatable(d.description.clone()),
+        title: d.title.clone(),
+        description: d.description.clone(),
         icon: mc_protocol::item::ItemStackTemplate {
             item,
             count: d.icon.count,

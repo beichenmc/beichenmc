@@ -159,9 +159,9 @@ fn save_file_round_trips_through_quit_and_join() {
     advancements::on_join(&mut srv.server, eid, None, &root);
     let t = tree();
     let state = advancements::state_of(&srv.server, eid).expect("state reloaded");
-    assert!(state.is_done(t, t.index_of("minecraft:story/root").unwrap()));
-    assert!(state.is_done(t, t.index_of("minecraft:story/mine_stone").unwrap()));
-    assert!(!state.is_done(t, t.index_of("minecraft:story/upgrade_tools").unwrap()));
+    assert!(state.is_done(&t, t.index_of("minecraft:story/root").unwrap()));
+    assert!(state.is_done(&t, t.index_of("minecraft:story/mine_stone").unwrap()));
+    assert!(!state.is_done(&t, t.index_of("minecraft:story/upgrade_tools").unwrap()));
 }
 
 /// A player a guest hid by default (a vanished staff member) is awarded the advancement (the award and its event

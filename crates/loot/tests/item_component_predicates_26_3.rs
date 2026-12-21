@@ -227,3 +227,27 @@ fn unknown_predicate_keys_are_parse_errors() {
     assert!(parses_err(partial("minecraft:not_a_component", json!({}))));
     assert!(parses_err(partial("minecraft:damage", json!({"durability": "x"}))));
 }
+
+#[test]
+fn exact_custom_name_matches_styled_text_compound() {
+    let name_json = json!({
+        "text": "Golden Cookie",
+        "color": "gold",
+        "bold": true,
+        "italic": false
+    });
+    let expected = Text::from_nbt(&mc_nbt::json_to_nbt(&name_json)).expect("styled text parses");
+    let matching = with(stack("minecraft:cookie", 1), "custom_name", DataComponent::Component(Box::new(expected)));
+    let pred = json!({
+        "items": "minecraft:cookie",
+        "components": { "minecraft:custom_name": name_json }
+    });
+    assert!(matches(pred.clone(), &matching));
+
+    let unstyled = with(
+        stack("minecraft:cookie", 1),
+        "custom_name",
+        DataComponent::Component(Box::new(Text::literal("Golden Cookie"))),
+    );
+    assert!(!matches(pred, &unstyled));
+}

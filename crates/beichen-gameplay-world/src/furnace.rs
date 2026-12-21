@@ -44,7 +44,7 @@ impl CookingRecipes for VanillaRecipes {
     fn find_recipe(&self, input: &ItemStack) -> Option<CookingOutput> {
         let r = beichen_menu::cooking::find_cooking(self.kind, input)?;
         Some(CookingOutput {
-            id: r.id,
+            id: r.id.clone(),
             cooking_time: r.cooking_time,
             experience: r.experience,
             result: r.assemble(),

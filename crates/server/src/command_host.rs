@@ -1047,6 +1047,41 @@ impl CommandHost for Server {
         let _ = self.swap_game_slot(slot);
         res
     }
+
+    fn after_datapack_reload(&mut self) {
+        use beichen_player::ConnExt;
+        let eids: Vec<i32> = self.players().players.keys().copied().collect();
+        if eids.is_empty() {
+            return;
+        }
+        let tags_pkt = self.services().shared_net.update_tags_packet();
+        let mut tags_frames: Vec<(Option<usize>, bytes::Bytes)> = Vec::new();
+        for eid in eids {
+            if let Some(player) = self.players().players.get(&eid) {
+                self.send_update_recipes(player);
+                if player.conn.is_bedrock() {
+                    player.conn.send(mc_data::packets::play::clientbound::UPDATE_TAGS, &tags_pkt);
+                } else {
+                    let threshold = player.conn.threshold();
+                    let frame = match tags_frames.iter().find(|(t, _)| *t == threshold) {
+                        Some((_, f)) => f.clone(),
+                        None => {
+                            let encoded = crate::net::frame_fill(
+                                mc_data::packets::play::clientbound::UPDATE_TAGS,
+                                |b| mc_protocol::Encode::encode(&tags_pkt, b),
+                                threshold,
+                            );
+                            tags_frames.push((threshold, encoded.clone()));
+                            encoded
+                        }
+                    };
+                    player.conn.send_frame(&frame);
+                }
+            }
+            crate::gameplay::advancements::send_initial_recipe_book(self, eid);
+            crate::gameplay::advancements::flush_now(self, eid, true);
+        }
+    }
 }
 
 /// Source-compatible inherent forwarders for datapack function helpers that

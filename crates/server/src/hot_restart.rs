@@ -75,6 +75,13 @@ impl StandbyBoot {
         beichen_gameplay_world::register_upcalls(&crate::world_host::WORLD_UPCALLS);
         beichen_mobs::register_upcalls(&crate::mob_host::MOB_UPCALLS);
         beichen_world::item_components::install_loot_component_decoder();
+        mc_loot::set_smelting_lookup(|stack| {
+            beichen_menu::cooking::find_cooking(
+                beichen_menu::cooking::CookingKind::Smelting,
+                stack,
+            )
+            .map(|r| r.assemble())
+        });
 
         let mut profile = ServerProfile::load(
             &config.profiles_dir,

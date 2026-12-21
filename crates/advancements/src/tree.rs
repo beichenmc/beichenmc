@@ -38,6 +38,8 @@ pub struct AdvancementTree {
     index: Arc<HashMap<String, usize>>,
     roots: Vec<usize>,
     recipe_listeners: HashMap<String, Vec<(usize, usize)>>,
+    /// `RecipeUnlocked` criteria whose holder set includes `#tag` entries.
+    recipe_tag_listeners: Vec<(usize, usize)>,
     /// Immutable per-trigger-kind listener tables shared across all players, in
     /// ascending `(node_idx, criterion_ord)` order.
     default_listeners: [Box<[(u32, u32)]>; TriggerKind::COUNT],
@@ -185,6 +187,7 @@ impl AdvancementTree {
         // declared recipe ids (`RecipeUnlockedTrigger`).
         // Rows are already in listener order: tree index, then criterion name.
         let mut recipe_listeners: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut recipe_tag_listeners: Vec<(usize, usize)> = Vec::new();
         let mut default_vecs: [Vec<(u32, u32)>; TriggerKind::COUNT] =
             std::array::from_fn(|_| Vec::new());
         let mut criteria_offsets = Vec::with_capacity(nodes.len());
@@ -199,7 +202,12 @@ impl AdvancementTree {
                 }
                 if let Conditions::RecipeUnlocked { recipes, .. } = &trigger.conditions {
                     let row = (idx, ord);
+                    let mut has_tag = false;
                     for recipe in recipes {
+                        if recipe.starts_with('#') {
+                            has_tag = true;
+                            continue;
+                        }
                         if let Some(rows) = recipe_listeners.get_mut(recipe) {
                             if rows.last() != Some(&row) {
                                 rows.push(row);
@@ -207,6 +215,9 @@ impl AdvancementTree {
                         } else {
                             recipe_listeners.insert(recipe.clone(), vec![row]);
                         }
+                    }
+                    if has_tag {
+                        recipe_tag_listeners.push(row);
                     }
                 }
             }
@@ -220,6 +231,7 @@ impl AdvancementTree {
             index: Arc::new(index),
             roots,
             recipe_listeners,
+            recipe_tag_listeners,
             default_listeners,
             default_listener_counts,
             criteria_offsets: criteria_offsets.into_boxed_slice(),
@@ -273,6 +285,10 @@ impl AdvancementTree {
 
     pub(crate) fn recipe_listeners(&self, recipe: &str) -> &[(usize, usize)] {
         self.recipe_listeners.get(recipe).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn recipe_tag_listeners(&self) -> &[(usize, usize)] {
+        &self.recipe_tag_listeners
     }
 
     #[inline]

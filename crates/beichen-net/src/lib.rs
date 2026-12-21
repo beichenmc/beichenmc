@@ -1197,6 +1197,10 @@ pub struct NetShared {
     /// Pack-provided (new or replaced) `minecraft:enchantment` NBT payloads,
     /// always sent on the wire even when the client acknowledged `minecraft:core`.
     enchantment_data: Mutex<Option<Arc<FxHashMap<String, mc_nbt::Tag>>>>,
+    /// Pack-provided overlays for all other synced registries (`damage_type`,
+    /// `trim_material`, `trim_pattern`, `banner_pattern`, `painting_variant`,
+    /// `jukebox_song`, `instrument`, `chat_type`, `dialog`, mob variants, etc.).
+    pack_registries: Mutex<Option<Arc<PackSyncedRegistries>>>,
     /// Non-biome datapack tag overlay published in `UpdateTags` (P1-01).
     tag_overlay: Mutex<Option<Arc<mc_data::tags::TagOverlay>>>,
     /// `true` once the game listener has bound: `main` prints vanilla's boot-completion
@@ -1245,6 +1249,7 @@ impl NetShared {
             worldgen: Mutex::new(None),
             enchantment_ids: Mutex::new(None),
             enchantment_data: Mutex::new(None),
+            pack_registries: Mutex::new(None),
             tag_overlay: Mutex::new(None),
             listener_up: tokio::sync::watch::channel(false).0,
             session_id: Mutex::new(None),
@@ -1477,6 +1482,36 @@ impl NetShared {
         self.enchantment_data.lock().clone()
     }
 
+    /// Install or clear pack-provided overlays for non-worldgen, non-enchantment
+    /// synced registries (updating component wire-id bounds and clearing removed ones).
+    pub fn set_pack_synced_registries(&self, regs: Option<Arc<PackSyncedRegistries>>) {
+        let mut guard = self.pack_registries.lock();
+        if let Some(prev) = guard.as_ref() {
+            for name in prev.keys() {
+                if !regs.as_ref().is_some_and(|next| next.contains_key(name)) {
+                    mc_protocol::item::clear_registry_len(name);
+                }
+            }
+        }
+        if let Some(next) = regs.as_ref() {
+            for (name, entry) in next.iter() {
+                mc_protocol::item::set_registry_len(name, entry.ids.len());
+            }
+        }
+        *guard = regs;
+    }
+
+    pub fn pack_synced_registries(&self) -> Option<Arc<PackSyncedRegistries>> {
+        self.pack_registries.lock().clone()
+    }
+
+    /// Build the current `UpdateTags` payload from the active worldgen and tag overlays.
+    pub fn update_tags_packet(&self) -> cfgpkt::UpdateTags {
+        let overlay = self.worldgen();
+        let tag_overlay = self.tag_overlay();
+        build_update_tags(overlay.as_deref(), tag_overlay.as_deref())
+    }
+
     /// Install or clear the non-biome datapack tag overlay used in `UpdateTags`.
     pub fn set_tag_overlay(&self, overlay: Option<Arc<mc_data::tags::TagOverlay>>) {
         *self.tag_overlay.lock() = overlay;
@@ -1553,6 +1588,7 @@ impl NetShared {
         let overlay = self.worldgen();
         let enchant_ids = self.enchantment_ids();
         let enchant_data = self.enchantment_data();
+        let pack_registries = self.pack_synced_registries();
         let tag_overlay = self.tag_overlay();
         let mut guard = self.config_frames.lock();
         let fresh = match guard.as_mut() {
@@ -1561,6 +1597,7 @@ impl NetShared {
                     && same_arc(&c.overlay, &overlay)
                     && same_arc(&c.enchant_ids, &enchant_ids)
                     && same_arc(&c.enchant_data, &enchant_data)
+                    && same_arc(&c.pack_registries, &pack_registries)
                     && same_arc(&c.tag_overlay, &tag_overlay) =>
             {
                 c
@@ -1570,6 +1607,7 @@ impl NetShared {
                     overlay,
                     enchant_ids,
                     enchant_data,
+                    pack_registries,
                     tag_overlay,
                     threshold,
                     full: None,
@@ -1586,6 +1624,7 @@ impl NetShared {
             fresh.overlay.as_deref(),
             fresh.enchant_ids.as_deref(),
             fresh.enchant_data.as_deref(),
+            fresh.pack_registries.as_deref(),
             fresh.tag_overlay.as_deref(),
             threshold,
             negotiated,
@@ -1663,10 +1702,23 @@ impl NetShared {
 /// entry — tens of ms — while `negotiated` carries ids only, so the usual negotiated join must never pay for it.
 /// The overlay and the enchantment order are compared by `Arc` identity: the overlay is set once at startup and
 /// `/reload` installs a new enchantment list, so a new `Arc` rebuilds the frames.
+/// Pack-provided overlay for one synced registry (`ids` preserves vanilla indices
+/// with pack-new entries appended; `data` holds NBT payloads for pack-new and
+/// pack-replaced entries sent even when `minecraft:core` is negotiated).
+#[derive(Debug, Clone)]
+pub struct PackSyncedRegistry {
+    pub ids: Vec<String>,
+    pub data: FxHashMap<String, mc_nbt::Tag>,
+}
+
+/// Map of synced registry name (e.g. `"minecraft:damage_type"`) to its pack overlay.
+pub type PackSyncedRegistries = FxHashMap<String, PackSyncedRegistry>;
+
 struct ConfigFramesCache {
     overlay: Option<Arc<mc_data::registry_set::RegistrySet>>,
     enchant_ids: Option<Arc<Vec<String>>>,
     enchant_data: Option<Arc<FxHashMap<String, mc_nbt::Tag>>>,
+    pack_registries: Option<Arc<PackSyncedRegistries>>,
     tag_overlay: Option<Arc<mc_data::tags::TagOverlay>>,
     threshold: Option<usize>,
     full: Option<Arc<Vec<Bytes>>>,
@@ -1705,26 +1757,74 @@ fn packet_body(id: i32, packet: &impl Encode) -> Vec<u8> {
     body
 }
 
+/// Build the `UpdateTags` packet body shared by configuration sync and live `/reload`.
+pub fn build_update_tags(
+    overlay: Option<&mc_data::registry_set::RegistrySet>,
+    tag_overlay: Option<&mc_data::tags::TagOverlay>,
+) -> cfgpkt::UpdateTags {
+    let tags = mc_data::tags::pack_registries()
+        .filter(|r| !r.tags.is_empty() || tag_overlay.is_some_and(|ov| ov.registry_tags(r.name).is_some()))
+        .map(|r| {
+            // The biome registry's tag ids shift with the overlay
+            // (pack biomes interleave), so send the merged tags.
+            if r.name == "minecraft:worldgen/biome" {
+                if let Some(set) = overlay {
+                    let tags: Vec<(mc_protocol::Identifier, Vec<i32>)> = set
+                        .biome_tags()
+                        .into_iter()
+                        .map(|(n, ids)| (n.parse().unwrap(), ids.into_iter().map(i32::from).collect()))
+                        .collect();
+                    return (r.name.parse().unwrap(), tags);
+                }
+            }
+            if let Some(merged) = tag_overlay.and_then(|ov| ov.registry_tags(r.name)) {
+                let tags: Vec<(mc_protocol::Identifier, Vec<i32>)> = merged
+                    .iter()
+                    .filter_map(|(n, ids)| n.parse().ok().map(|id| (id, ids.to_vec())))
+                    .collect();
+                return (r.name.parse().unwrap(), tags);
+            }
+            (
+                r.name.parse().unwrap(),
+                r.tags
+                    .iter()
+                    .map(|(n, ids)| (n.parse().unwrap(), ids.to_vec()))
+                    .collect::<Vec<(mc_protocol::Identifier, Vec<i32>)>>(),
+            )
+        })
+        .collect();
+    cfgpkt::UpdateTags { tags }
+}
+
 /// Bodies of the packets `SynchronizeRegistriesTask` sends for one variant, in send order (see [`ConfigFrames`]).
 fn config_registry_bodies(
     overlay: Option<&mc_data::registry_set::RegistrySet>,
     enchant_ids: Option<&Vec<String>>,
     enchant_data: Option<&FxHashMap<String, mc_nbt::Tag>>,
+    pack_registries: Option<&PackSyncedRegistries>,
     tag_overlay: Option<&mc_data::tags::TagOverlay>,
     negotiated: bool,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut bodies = Vec::with_capacity(mc_data::synced::ALL.len() + 1);
     // W11: with a datapack worldgen overlay the two terrain
     // registries (biome, dimension_type) carry the pack's entries
-    // and the overlaid ids; every other registry stays static.
+    // and the overlaid ids; enchantment and other pack-provided synced
+    // registries carry their pack entries and replacement NBT payloads.
     for reg in mc_data::synced::ALL.iter() {
         let owned = overlay.and_then(|s| s.synced_registry(reg.name));
-        // `minecraft:enchantment` carries the pack's entries too.
-        let dyn_ids: Option<&Vec<String>> = if reg.name == "minecraft:enchantment" {
-            enchant_ids
-        } else {
+        let pack_reg = if reg.name == "minecraft:enchantment" || owned.is_some() {
             None
+        } else {
+            pack_registries.and_then(|m| m.get(reg.name))
         };
+        let (dyn_ids, dyn_data): (Option<&Vec<String>>, Option<&FxHashMap<String, mc_nbt::Tag>>) =
+            if reg.name == "minecraft:enchantment" {
+                (enchant_ids, enchant_data)
+            } else if let Some(pr) = pack_reg {
+                (Some(&pr.ids), Some(&pr.data))
+            } else {
+                (None, None)
+            };
         let count = dyn_ids
             .map(Vec::len)
             .or_else(|| owned.map(|o| o.entries.len()))
@@ -1741,8 +1841,8 @@ fn config_registry_bodies(
             // Per-entry known-pack stripping (`RegistrySynchronization.packRegistry`):
             // only entries byte-identical to `minecraft:core` may omit `data` when
             // `negotiated == true`. Pack-new and pack-replaced entries ALWAYS carry data.
-            let data = if reg.name == "minecraft:enchantment" {
-                if let Some(pack_tag) = enchant_data.and_then(|m| m.get(name)) {
+            let data = if dyn_ids.is_some() || dyn_data.is_some() {
+                if let Some(pack_tag) = dyn_data.and_then(|m| m.get(name)) {
                     Some(pack_tag.clone())
                 } else if negotiated {
                     None
@@ -1801,38 +1901,10 @@ fn config_registry_bodies(
         ));
     }
     // UpdateTags rides on the same task completion in vanilla.
-    let tags = mc_data::tags::pack_registries()
-        .filter(|r| !r.tags.is_empty() || tag_overlay.is_some_and(|ov| ov.registry_tags(r.name).is_some()))
-        .map(|r| {
-            // The biome registry's tag ids shift with the overlay
-            // (pack biomes interleave), so send the merged tags.
-            if r.name == "minecraft:worldgen/biome" {
-                if let Some(set) = overlay {
-                    let tags: Vec<(mc_protocol::Identifier, Vec<i32>)> = set
-                        .biome_tags()
-                        .into_iter()
-                        .map(|(n, ids)| (n.parse().unwrap(), ids.into_iter().map(i32::from).collect()))
-                        .collect();
-                    return (r.name.parse().unwrap(), tags);
-                }
-            }
-            if let Some(merged) = tag_overlay.and_then(|ov| ov.registry_tags(r.name)) {
-                let tags: Vec<(mc_protocol::Identifier, Vec<i32>)> = merged
-                    .iter()
-                    .filter_map(|(n, ids)| n.parse().ok().map(|id| (id, ids.to_vec())))
-                    .collect();
-                return (r.name.parse().unwrap(), tags);
-            }
-            (
-                r.name.parse().unwrap(),
-                r.tags
-                    .iter()
-                    .map(|(n, ids)| (n.parse().unwrap(), ids.to_vec()))
-                    .collect::<Vec<(mc_protocol::Identifier, Vec<i32>)>>(),
-            )
-        })
-        .collect();
-    bodies.push(packet_body(cfgpkt::UpdateTags::ID, &cfgpkt::UpdateTags { tags }));
+    bodies.push(packet_body(
+        cfgpkt::UpdateTags::ID,
+        &build_update_tags(overlay, tag_overlay),
+    ));
     Ok(bodies)
 }
 
@@ -1861,12 +1933,13 @@ fn config_variant(
     overlay: Option<&mc_data::registry_set::RegistrySet>,
     enchant_ids: Option<&Vec<String>>,
     enchant_data: Option<&FxHashMap<String, mc_nbt::Tag>>,
+    pack_registries: Option<&PackSyncedRegistries>,
     tag_overlay: Option<&mc_data::tags::TagOverlay>,
     threshold: Option<usize>,
     negotiated: bool,
 ) -> anyhow::Result<Vec<Bytes>> {
     frame_bodies(
-        &config_registry_bodies(overlay, enchant_ids, enchant_data, tag_overlay, negotiated)?,
+        &config_registry_bodies(overlay, enchant_ids, enchant_data, pack_registries, tag_overlay, negotiated)?,
         threshold,
     )
 }
@@ -5860,10 +5933,10 @@ mod config_frame_cache_tests {
     #[test]
     fn config_frames_match_io_send_bytes_for_both_variants() {
         for threshold in [None, Some(0), Some(256)] {
-            let full = config_variant(None, None, None, None, threshold, false).unwrap();
-            let negotiated = config_variant(None, None, None, None, threshold, true).unwrap();
-            let expected_full = io_send_frames(&config_registry_bodies(None, None, None, None, false).unwrap(), threshold);
-            let expected_neg = io_send_frames(&config_registry_bodies(None, None, None, None, true).unwrap(), threshold);
+            let full = config_variant(None, None, None, None, None, threshold, false).unwrap();
+            let negotiated = config_variant(None, None, None, None, None, threshold, true).unwrap();
+            let expected_full = io_send_frames(&config_registry_bodies(None, None, None, None, None, false).unwrap(), threshold);
+            let expected_neg = io_send_frames(&config_registry_bodies(None, None, None, None, None, true).unwrap(), threshold);
             assert_eq!(full, expected_full, "full variant, threshold {threshold:?}");
             assert_eq!(negotiated, expected_neg, "negotiated variant, threshold {threshold:?}");
         }
@@ -5875,7 +5948,7 @@ mod config_frame_cache_tests {
         for threshold in [None, Some(256)] {
             for negotiated in [false, true] {
                 let cached = shared.config_frames_for(threshold, negotiated).unwrap();
-                let fresh = config_variant(None, None, None, None, threshold, negotiated).unwrap();
+                let fresh = config_variant(None, None, None, None, None, threshold, negotiated).unwrap();
                 assert_eq!(*cached, fresh, "negotiated={negotiated}, threshold {threshold:?}");
                 let again = shared.config_frames_for(threshold, negotiated).unwrap();
                 assert!(Arc::ptr_eq(&cached, &again), "a second join reuses the cache");
@@ -5925,10 +5998,73 @@ mod config_frame_cache_tests {
         let after_neg = shared.config_frames_for(None, true).unwrap();
         assert!(!Arc::ptr_eq(&before_full, &after_full), "a new enchantment list rebuilds the frames");
         assert!(!Arc::ptr_eq(&before_neg, &after_neg), "the negotiated variant rebuilds too");
-        assert_eq!(*after_full, config_variant(None, Some(&ids), None, None, None, false).unwrap());
-        assert_eq!(*after_neg, config_variant(None, Some(&ids), None, None, None, true).unwrap());
+        assert_eq!(*after_full, config_variant(None, Some(&ids), None, None, None, None, false).unwrap());
+        assert_eq!(*after_neg, config_variant(None, Some(&ids), None, None, None, None, true).unwrap());
         assert_ne!(*before_full, *after_full, "the new order reaches the registry data");
         mc_protocol::item::clear_registry_len("minecraft:enchantment");
+    }
+
+    #[test]
+    fn config_frames_follow_pack_synced_registries() {
+        let shared = net();
+        let before = shared.config_frames_for(None, true).unwrap();
+        let dmg_reg = mc_data::synced::ALL
+            .iter()
+            .find(|r| r.name == "minecraft:damage_type")
+            .expect("damage_type registry");
+        let mut ids: Vec<String> = dmg_reg.entries.iter().map(|s| (*s).to_string()).collect();
+        ids.push("test:frostbite".to_string());
+        let mut payload = mc_nbt::Compound::new();
+        payload.put_str("message_id", "test.frostbite");
+        let mut data = FxHashMap::default();
+        data.insert("test:frostbite".to_string(), mc_nbt::Tag::Compound(payload));
+        let mut map = PackSyncedRegistries::default();
+        map.insert("minecraft:damage_type".to_string(), PackSyncedRegistry { ids, data });
+        shared.set_pack_synced_registries(Some(Arc::new(map)));
+        let after = shared.config_frames_for(None, true).unwrap();
+        assert!(!Arc::ptr_eq(&before, &after), "pack registry overlay must invalidate config frames");
+        let bodies = config_registry_bodies(
+            None,
+            None,
+            None,
+            shared.pack_synced_registries().as_deref(),
+            None,
+            true,
+        )
+        .unwrap();
+        let found = bodies.iter().any(|b| {
+            let mut r = b.as_slice();
+            if VarInt::decode(&mut r).ok().map(|v| v.0) != Some(cfgpkt::RegistryData::ID) {
+                return false;
+            }
+            let Ok(reg) = mc_protocol::Identifier::decode(&mut r) else {
+                return false;
+            };
+            if reg.to_string() != "minecraft:damage_type" {
+                return false;
+            }
+            let Ok(count) = VarInt::decode(&mut r).map(|v| v.0 as usize) else {
+                return false;
+            };
+            let mut hit = false;
+            for _ in 0..count {
+                let Ok(id) = mc_protocol::Identifier::decode(&mut r) else {
+                    return false;
+                };
+                let Ok(has_data) = bool::decode(&mut r) else {
+                    return false;
+                };
+                if has_data && mc_protocol::nbt_helpers::read_tag(&mut r).is_err() {
+                    return false;
+                }
+                if id.to_string() == "test:frostbite" && has_data {
+                    hit = true;
+                }
+            }
+            hit
+        });
+        shared.set_pack_synced_registries(None);
+        assert!(found, "negotiated RegistryData must include pack-added damage_type payload");
     }
 
     #[test]
@@ -5978,6 +6114,7 @@ mod config_frame_cache_tests {
             Some(&set),
             Some(&ench_ids),
             Some(&ench_data),
+            None,
             Some(&tag_ov),
             true,
         )

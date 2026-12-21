@@ -19,14 +19,15 @@
 //! `minecraft:block/fast_cooking` block (smoker, blast furnace). Both files
 //! come from `tools/extractor/gen_cooking.js`.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use mc_data::item::Item;
 use mc_protocol::item::ItemStack;
 use rustc_hash::FxHashMap;
 
-use crate::recipes::{parse_ingredient, parse_result, Ingredient, ResultSpec};
+use crate::recipes::{parse_ingredient, parse_result, Ingredient, ResultSpec, TableEntry};
 
 /// `RecipeType` of one cooking family — picks the recipe table a furnace
 /// consults (`AbstractFurnaceBlockEntity.quickCheck`).
@@ -58,7 +59,7 @@ impl CookingKind {
 #[derive(Clone, Debug)]
 pub struct CookingRecipe {
     /// `ResourceKey<Recipe<?>>` — `minecraft:<file stem>`.
-    pub id: &'static str,
+    pub id: Cow<'static, str>,
     pub kind: CookingKind,
     pub input: Ingredient,
     pub result: ResultSpec,
@@ -106,7 +107,7 @@ pub(crate) fn parse_cooking_recipe(v: &serde_json::Value) -> Option<CookingRecip
         .unwrap_or(default_time);
     let experience = v.get("experience").and_then(|e| e.as_f64()).unwrap_or(0.0) as f32;
     Some(CookingRecipe {
-        id: id.to_owned().leak(),
+        id: Cow::Owned(id.to_owned()),
         kind,
         input,
         result,
@@ -116,15 +117,15 @@ pub(crate) fn parse_cooking_recipe(v: &serde_json::Value) -> Option<CookingRecip
 }
 
 static HAS_DATAPACK_COOKING: AtomicBool = AtomicBool::new(false);
-static DATAPACK_COOKING: RwLock<Vec<&'static CookingRecipe>> = RwLock::new(Vec::new());
+static DATAPACK_COOKING: RwLock<Vec<Arc<CookingRecipe>>> = RwLock::new(Vec::new());
 
-pub(crate) fn set_datapack_recipes(list: Vec<&'static CookingRecipe>) {
+pub(crate) fn set_datapack_recipes(list: Vec<Arc<CookingRecipe>>) {
     let has = !list.is_empty();
     *DATAPACK_COOKING.write().unwrap_or_else(|e| e.into_inner()) = list;
     HAS_DATAPACK_COOKING.store(has, Ordering::Release);
 }
 
-pub fn datapack_recipes() -> Vec<&'static CookingRecipe> {
+pub fn datapack_recipes() -> Vec<Arc<CookingRecipe>> {
     if !HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
         return Vec::new();
     }
@@ -144,7 +145,12 @@ static RECIPES: LazyLock<Vec<CookingRecipe>> = LazyLock::new(|| {
     let mut out = Vec::with_capacity(json.len());
     for v in &json {
         match parse_cooking_recipe(v) {
-            Some(r) => out.push(r),
+            Some(mut r) => {
+                // Static vanilla table is constructed once per process; leak once
+                // so `ManagerRecipe` keeps `&'static str` ids with zero reload leaks.
+                r.id = Cow::Borrowed(Box::leak(r.id.into_owned().into_boxed_str()));
+                out.push(r);
+            }
             None => tracing::warn!("dropped cooking recipe: {v}"),
         }
     }
@@ -183,7 +189,9 @@ static COOKING_LUT: LazyLock<[Box<[Option<&'static CookingRecipe>]>; 4]> = LazyL
 static RECIPE_BY_ID: LazyLock<FxHashMap<&'static str, &'static CookingRecipe>> = LazyLock::new(|| {
     let mut map = FxHashMap::with_capacity_and_hasher(RECIPES.len(), Default::default());
     for r in RECIPES.iter() {
-        map.entry(r.id).or_insert(r);
+        if let Cow::Borrowed(id) = r.id {
+            map.entry(id).or_insert(r);
+        }
     }
     map
 });
@@ -191,14 +199,14 @@ static RECIPE_BY_ID: LazyLock<FxHashMap<&'static str, &'static CookingRecipe>> =
 /// `RecipeManager.CachedCheck.getRecipeFor` / `RecipeMap.getRecipesFor` →
 /// `findFirst` — the first recipe of `kind` whose ingredient matches.
 /// Datapack cooking recipes are checked first; disabled/masked vanilla ids are skipped.
-pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<&'static CookingRecipe> {
+pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<TableEntry<CookingRecipe>> {
     if input.is_empty() {
         return None;
     }
     if HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
         let dp = DATAPACK_COOKING.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&r) = dp.iter().find(|r| r.kind == kind && r.matches(input)) {
-            return Some(r);
+        if let Some(r) = dp.iter().find(|r| r.kind == kind && r.matches(input)) {
+            return Some(TableEntry::Dynamic(Arc::clone(r)));
         }
     }
     let any_disabled = crate::recipes::has_disabled_vanilla();
@@ -206,28 +214,32 @@ pub fn find_cooking(kind: CookingKind, input: &ItemStack) -> Option<&'static Coo
         return COOKING_LUT[kind as usize]
             .get(input.item.0 as usize)
             .copied()
-            .flatten();
+            .flatten()
+            .map(TableEntry::Static);
     }
-    RECIPES.iter().find(|r| {
-        r.kind == kind
-            && !crate::recipes::is_vanilla_disabled(r.id)
-            && r.matches(input)
-    })
+    RECIPES
+        .iter()
+        .find(|r| {
+            r.kind == kind
+                && !crate::recipes::is_vanilla_disabled(&r.id)
+                && r.matches(input)
+        })
+        .map(TableEntry::Static)
 }
 
 /// `RecipeManager.byKey` — recipe id → row (used by the furnace XP award,
 /// which stores ids in `RecipesUsed`).
-pub fn recipe_by_id(id: &str) -> Option<&'static CookingRecipe> {
+pub fn recipe_by_id(id: &str) -> Option<TableEntry<CookingRecipe>> {
     if HAS_DATAPACK_COOKING.load(Ordering::Relaxed) {
         let dp = DATAPACK_COOKING.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&r) = dp.iter().find(|r| r.id == id) {
-            return Some(r);
+        if let Some(r) = dp.iter().find(|r| r.id == id) {
+            return Some(TableEntry::Dynamic(Arc::clone(r)));
         }
     }
     if crate::recipes::has_disabled_vanilla() && crate::recipes::is_vanilla_disabled(id) {
         return None;
     }
-    RECIPE_BY_ID.get(id).copied()
+    RECIPE_BY_ID.get(id).copied().map(TableEntry::Static)
 }
 
 /// `RecipePropertySet` membership for a cooking input set — `AbstractFurnaceMenu
@@ -381,8 +393,8 @@ mod tests {
         for kind in [CookingKind::Smelting, CookingKind::Blasting, CookingKind::Smoking, CookingKind::Campfire] {
             for id in 0..Item::count() {
                 let s = ItemStack { item: Item(id as u16), count: 1, patch: Default::default() };
-                let fast = find_cooking(kind, &s).map(|r| r.id);
-                let slow = recipes().iter().find(|r| r.kind == kind && r.matches(&s)).map(|r| r.id);
+                let fast = find_cooking(kind, &s).map(|r| r.id.clone());
+                let slow = recipes().iter().find(|r| r.kind == kind && r.matches(&s)).map(|r| r.id.clone());
                 assert_eq!(fast, slow, "mismatch for kind={kind:?} item={}", s.item.name());
             }
         }

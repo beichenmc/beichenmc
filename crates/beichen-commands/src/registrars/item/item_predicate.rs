@@ -27,7 +27,8 @@ use mc_nbt::{Compound, Tag};
 use std::sync::Arc;
 
 use mc_protocol::item::{
-    component_id, AttributeModifierEntry, DataComponent, EquipmentSlotGroup, FireworkExplosion, ItemStack, ItemStackTemplate,
+    component_id, AttributeModifierEntry, DataComponent, EquipmentSlotGroup, FireworkExplosion, Holder, ItemStack,
+    ItemStackTemplate,
 };
 use mc_protocol::text::Text;
 use mc_protocol::Identifier;
@@ -57,9 +58,8 @@ const PREDICATE_IDS: [&str; 15] = [
     "minecraft:jukebox_playable",
     "minecraft:villager/variant",
 ];
-/// The predicates `sub_predicate` decodes. Other `DataComponentPredicates` are reported as not
-/// supported yet rather than matched wrongly.
-const SUPPORTED_PREDICATE_IDS: [&str; 13] = [
+/// The predicates `sub_predicate` decodes (all 15 registered `DataComponentPredicates`).
+const SUPPORTED_PREDICATE_IDS: [&str; 15] = [
     "minecraft:damage",
     "minecraft:custom_data",
     "minecraft:enchantments",
@@ -73,11 +73,15 @@ const SUPPORTED_PREDICATE_IDS: [&str; 13] = [
     "minecraft:written_book_content",
     "minecraft:writable_book_content",
     "minecraft:attribute_modifiers",
+    "minecraft:jukebox_playable",
+    "minecraft:villager/variant",
 ];
 const ENCHANTMENT_REGISTRY: &str = "minecraft:enchantment";
 const POTION_REGISTRY: &str = "minecraft:potion";
 const TRIM_MATERIAL_REGISTRY: &str = "minecraft:trim_material";
 const TRIM_PATTERN_REGISTRY: &str = "minecraft:trim_pattern";
+const JUKEBOX_SONG_REGISTRY: &str = "minecraft:jukebox_song";
+const VILLAGER_TYPE_REGISTRY: &str = "minecraft:villager_type";
 
 /// A parsed `ItemPredicateArgument`: the conditions that must all hold (`Util.allOf`).
 #[derive(Debug, Clone)]
@@ -195,6 +199,10 @@ enum Sub {
     Container(Option<Collection<Arc<mc_loot::ItemPredicate>>>),
     /// `BundlePredicate.matches`: the bundle's items.
     Bundle(Option<Collection<Arc<mc_loot::ItemPredicate>>>),
+    /// `JukeboxPlayablePredicate.matches`: the optional `song` holder set.
+    JukeboxPlayable(Option<Holders>),
+    /// `VillagerTypePredicate.matches`: the `villager/variant` holder set.
+    VillagerVariant(Holders),
 }
 
 impl Sub {
@@ -277,6 +285,18 @@ impl Sub {
                     let stacks: Vec<ItemStack> = templates.iter().map(template_stack).collect();
                     items.as_ref().is_none_or(|c| c.matches(&stacks, |p, s| item_matches(p, s)))
                 }
+                _ => false,
+            },
+            Sub::JukeboxPlayable(song) => match typed(stack, id) {
+                Some(DataComponent::JukeboxPlayable(holder)) => match (song, holder) {
+                    (None, _) => true,
+                    (Some(set), Holder::Reference(ref_id)) => set.contains(ref_id - 1),
+                    (Some(_), Holder::Direct(_)) => false,
+                },
+                _ => false,
+            },
+            Sub::VillagerVariant(variants) => match typed(stack, id) {
+                Some(DataComponent::RegistryEntry(v)) => variants.contains(v),
                 _ => false,
             },
         }
@@ -394,6 +414,11 @@ fn sub_predicate(id: &str, tag: &Tag) -> Result<Sub, String> {
             let c = compound_of(tag)?;
             Sub::Bundle(c.get("items").map(|t| collection(id, t, item_element)).transpose()?)
         }
+        "minecraft:jukebox_playable" => {
+            let c = compound_of(tag)?;
+            Sub::JukeboxPlayable(c.get("song").map(|t| holders(JUKEBOX_SONG_REGISTRY, t)).transpose()?)
+        }
+        "minecraft:villager/variant" => Sub::VillagerVariant(holders(VILLAGER_TYPE_REGISTRY, tag)?),
         other => return Err(format!("{other} is not supported yet")),
     })
 }
