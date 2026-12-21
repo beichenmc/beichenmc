@@ -156,6 +156,12 @@ impl LevelAccess for LevelCtx<'_> {
     fn dimension_spec(&self) -> beichen_world::dimension::DimensionSpec {
         self.level.spec
     }
+    fn fluid_rules_at(&self, pos: BlockPos) -> Option<beichen_world::fluid_regions::FluidRegionRules> {
+        self.level.fluid_regions.rules_at(pos)
+    }
+    fn lava_flow_allowed(&self, from_pos: BlockPos, to_pos: BlockPos) -> bool {
+        self.level.fluid_regions.lava_flow_allowed(from_pos, to_pos)
+    }
     fn grass_spread_rate(&self) -> i32 {
         self.sim.knobs.paper_world.tick_rates.grass_spread
     }

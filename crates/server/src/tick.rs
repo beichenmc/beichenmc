@@ -325,6 +325,10 @@ fn pace_loop(server: &mut Server) -> Result<(), String> {
     });
     let mut next = Instant::now();
     let mut checkpoint_pending = false;
+    const RATE_WINDOW_TICKS: u64 = 100;
+    let mut rate_window_start = next;
+    let mut rate_window_ticks: u64 = 0;
+    let mut rate_window_pace = server.core.tickrate.pace();
     while !server.core.stopping.load(Ordering::Relaxed)
         && !server.core.handoff_armed.load(Ordering::Acquire)
     {
@@ -363,13 +367,49 @@ fn pace_loop(server: &mut Server) -> Result<(), String> {
             // tick's wait, which a sprint tick does not have.
             server.core.tickrate.end_tick_work();
             server.core.stats.push(t0.elapsed().as_nanos() as u64);
+            rate_window_start = Instant::now();
+            rate_window_ticks = 0;
             continue;
         }
         let tick_dur = t0.elapsed();
         server.core.stats.push(tick_dur.as_nanos() as u64);
-        next += server.core.tickrate.pace();
+        let pace = server.core.tickrate.pace();
+        next += pace;
         // The instant `elapsed()` just read, without a second clock read.
         let now = t0 + tick_dur;
+        if pace != rate_window_pace {
+            rate_window_pace = pace;
+            rate_window_start = now;
+            rate_window_ticks = 0;
+        } else {
+            rate_window_ticks += 1;
+            if rate_window_ticks >= RATE_WINDOW_TICKS {
+                let elapsed = now.saturating_duration_since(rate_window_start);
+                let expected = pace.saturating_mul(rate_window_ticks as u32);
+                if elapsed > expected + Duration::from_millis(500) {
+                    let lost = elapsed - expected;
+                    let tps = if elapsed.is_zero() {
+                        0.0
+                    } else {
+                        rate_window_ticks as f64 / elapsed.as_secs_f64()
+                    };
+                    let (wall_ns, cpu_ns, runq_ns) = server.services.tick_profile.last_tick_split();
+                    tracing::warn!(
+                        "tick rate behind: {} ticks in {:.0} ms ({:.1} TPS, lost {:.0} ms; last tick wall {:.1} ms cpu {:.1} runq {:.1} blocked {:.1})",
+                        rate_window_ticks,
+                        elapsed.as_secs_f64() * 1e3,
+                        tps,
+                        lost.as_secs_f64() * 1e3,
+                        wall_ns as f64 / 1e6,
+                        cpu_ns as f64 / 1e6,
+                        runq_ns as f64 / 1e6,
+                        wall_ns.saturating_sub(cpu_ns + runq_ns) as f64 / 1e6,
+                    );
+                }
+                rate_window_start = now;
+                rate_window_ticks = 0;
+            }
+        }
         if now < next {
             server.wait_until_next_tick(next);
         } else {

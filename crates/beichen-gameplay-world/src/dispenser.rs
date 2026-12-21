@@ -1370,17 +1370,20 @@ fn dispense_fluid_bucket(server: &mut beichen_state::ServerState, level: LevelId
     result
 }
 
-/// `Items.BUCKET` (`DispenseItemBehavior`): `pickupBlock` at the target; a picked liquid becomes
+/// `Items.BUCKET` (`DispenseItemBehavior`): `pickupBlock` at the target; the picked contents become
 /// the filled bucket (`FLUID_PICKUP`, then `consumeWithRemainder`). Nothing to pick up falls back to the
 /// default drop.
 fn dispense_empty_bucket(server: &mut beichen_state::ServerState, level: LevelId, pos: BlockPos, facing: u8, items: &mut [ItemStack], slot: usize, stack: &ItemStack) -> ItemStack {
     let (dx, dy, dz) = dir::step(facing);
     let target = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
-    let Some(kind) = fluid_world::pickup_fluid(&mut server.level_ctx(level), target) else {
+    let name = if let Some(kind) = fluid_world::pickup_fluid(&mut server.level_ctx(level), target) {
+        if kind.is_lava() { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
+    } else if buckets::pickup_powder_snow(server, level, target).is_some() {
+        "minecraft:powder_snow_bucket"
+    } else {
         return default_dispense(server, level, pos, facing, stack);
     };
     server.level_ctx(level).game_event_at(GameEvent::FLUID_PICKUP, target, GameEventCtx::of_source(None));
-    let name = if kind.is_lava() { "minecraft:lava_bucket" } else { "minecraft:water_bucket" };
     let filled = ItemStack { item: mc_data::item::Item::from_name(name).expect("filled bucket"), count: 1, patch: Default::default() };
     let result = consume_with_remainder(server, level, pos, facing, items, slot, stack, filled);
     broadcast_level_event(server, level, 1000, pos, 0);

@@ -1514,9 +1514,16 @@ fn entity_fire_immune_local(e: &NonPlayerEntity) -> bool {
 
 #[inline(always)]
 fn entity_can_freeze_fast(e: &NonPlayerEntity) -> bool {
-    match e.kind {
+    let type_ok = match e.kind {
         EntityKind::Mob(type_id) => (entity_type_flags(type_id) & ETF_CAN_FREEZE) != 0,
         other => entity_can_freeze(other.type_name()),
+    };
+    if !type_ok {
+        return false;
+    }
+    match &e.data {
+        EntData::Mob(m) => !beichen_state::entity_util::has_freeze_immune_wearable(&m.living.equipment),
+        _ => true,
     }
 }
 
@@ -5215,6 +5222,8 @@ fn run_mob_ai_step_parallel(
     e.no_gravity = no_gravity_now;
 
     let is_vindicator = matches!(mob.variant, MobVariant::Vindicator { .. });
+    let mut bat_meta_resting: Option<bool> = None;
+    let mut bat_takeoff_pos: Option<BlockPos> = None;
     match mob.variant {
         MobVariant::ZombifiedPiglin { .. } => zombie::custom_server_ai_step(
             mob,
@@ -5239,8 +5248,35 @@ fn run_mob_ai_step_parallel(
         | MobVariant::Ocelot { .. }
         | MobVariant::Fox { .. }
         | MobVariant::Parrot { .. } => pets::custom_server_ai_step(mob, &mut ws.tmp_actions, &mut ai_rng),
-        MobVariant::Bat { .. }
-        | MobVariant::Axolotl { .. }
+        MobVariant::Bat { .. } => {
+            let (_, h) = mob.dims();
+            let feet_now = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
+            let player_near_4 = shared
+                .player_grid
+                .nearest_dist_sqr(feet_now.x, feet_now.y, feet_now.z)
+                .is_some_and(|d2| d2 <= 16.0);
+            let outcome = misc::bat_custom_server_ai_step(
+                mob,
+                feet_now,
+                &mut e.vel,
+                &mut e.y_rot,
+                e.on_ground,
+                |p| cached.block_state(p),
+                cached.world().range.min_y,
+                cached.world().range.max_y(),
+                player_near_4,
+                &mut ai_rng,
+            );
+            bat_meta_resting = outcome.meta_resting;
+            if outcome.takeoff_event {
+                bat_takeoff_pos = Some(BlockPos::new(
+                    feet_now.x.floor() as i32,
+                    feet_now.y.floor() as i32,
+                    feet_now.z.floor() as i32,
+                ));
+            }
+        }
+        MobVariant::Axolotl { .. }
         | MobVariant::Armadillo { .. }
         | MobVariant::Turtle { .. }
         | MobVariant::PolarBear { .. }
@@ -5276,6 +5312,17 @@ fn run_mob_ai_step_parallel(
     }
 
     let has_spear = mob.ai.state.is_using_item;
+    if let Some(resting) = bat_meta_resting {
+        e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+            16,
+            mc_protocol::metadata::EntityDataValue::Byte(i8::from(resting)),
+        ));
+    }
+    if let Some(bp) = bat_takeoff_pos {
+        if !e.silent {
+            out.effects.push_level_event(snap.level_id, 1025, bp, 0, None);
+        }
+    }
     let action_start = out.actions.len() as u32;
     let action_len = ws.tmp_actions.len() as u32;
     if action_len > 0 {
@@ -5671,11 +5718,11 @@ fn travel_and_post_parallel(
         }
     }
 
-    let (gravity, step_height, half, omnidirectional) = match &mut e.data {
+    let (gravity, step_height, half, omnidirectional, is_allay) = match &mut e.data {
         EntData::Mob(mob) => {
             let (w, h) = mob.dims();
             (
-                if mob.ai.state.no_gravity {
+                if mob.ai.state.no_gravity || (matches!(mob.variant, MobVariant::Bat { .. }) && !mob.no_ai) {
                     0.0
                 } else {
                     mob.attr_idx.gravity(&mob.living.attributes)
@@ -5686,6 +5733,7 @@ fn travel_and_post_parallel(
                     mob.variant,
                     MobVariant::Bee { .. } | MobVariant::Parrot { .. } | MobVariant::SulfurCube { .. }
                 ),
+                matches!(mob.variant, MobVariant::Allay { .. }),
             )
         }
         _ => return,
@@ -5815,6 +5863,8 @@ fn travel_and_post_parallel(
     };
     let speed_in = if fluid_travel {
         0.0
+    } else if is_allay && !e.on_ground {
+        speed as f64
     } else {
         mc_physics::friction_influenced_speed(e.on_ground, block_friction, speed, false) as f64
     };
@@ -6151,7 +6201,14 @@ fn travel_and_post_parallel(
                     spider_meta_climbing = Some(climbing);
                 }
             }
-            MobVariant::Zombie { .. } | MobVariant::Husk { .. } => {
+            // The serial hook advances both independent trackers. Include the
+            // first dry tick so it can clear partial freezing progress, too.
+            MobVariant::Zombie { .. } | MobVariant::Husk { .. }
+                if e.is_in_powder_snow || mob.frostbite_converting || mob.frostbite_affliction_time > 0 =>
+            {
+                need_server_post = true;
+            }
+            MobVariant::Zombie { .. } | MobVariant::Husk { .. } | MobVariant::Frostbite { .. } => {
                 let (w, h) = mob.dims();
                 let f = Vec3::new(new_pos.x, new_pos.y - h as f64 / 2.0, new_pos.z);
                 let eye = Vec3::new(f.x, f.y + mob.eye_height() as f64, f.z);
@@ -6180,6 +6237,7 @@ fn travel_and_post_parallel(
                 if eye_in_water || mob.converting {
                     need_server_post = true;
                 } else {
+                    mob.frostbite_affliction_time = -1;
                     mob.affliction_time = -1;
                     mob.converting = false;
                     mob.conversion_time = -1;

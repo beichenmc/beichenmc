@@ -143,3 +143,41 @@ fn random_draws_in_range_and_named_sequences_reset_deterministically() {
     let out = srv.cmd("random reset *");
     assert!(out.contains("Reset 1 random sequence(s)"), "{out}");
 }
+
+#[test]
+fn ride_mount_forces_second_passenger_on_horse_and_pig() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    srv.tick_n(2);
+
+    let camel = srv.summon_eid("minecraft:camel", 0.5, 201.0, 0.5, "{NoAI:1b}");
+    let horse = srv.summon_eid("minecraft:horse", 4.5, 201.0, 0.5, "{NoAI:1b}");
+    let pig = srv.summon_eid("minecraft:pig", 8.5, 201.0, 0.5, "{NoAI:1b}");
+
+    let riders: Vec<i32> = (0..7)
+        .map(|i| srv.summon_eid("minecraft:chicken", 12.5 + i as f64, 201.0, 0.5, "{NoAI:1b}"))
+        .collect();
+    let rider_uuid = |srv: &TestServer, eid: i32| {
+        srv.server.entity_of(eid).expect("rider").uuid.to_string()
+    };
+    let vehicle_uuid = |srv: &TestServer, eid: i32| {
+        srv.server.entity_of(eid).expect("vehicle").uuid.to_string()
+    };
+
+    for &r in &riders[0..3] {
+        let out = srv.cmd(&format!("ride {} mount {}", rider_uuid(&srv, r), vehicle_uuid(&srv, camel)));
+        assert!(out.contains("started riding"), "camel mount failed: {out}");
+    }
+    for &r in &riders[3..5] {
+        let out = srv.cmd(&format!("ride {} mount {}", rider_uuid(&srv, r), vehicle_uuid(&srv, horse)));
+        assert!(out.contains("started riding"), "horse mount failed: {out}");
+    }
+    for &r in &riders[5..7] {
+        let out = srv.cmd(&format!("ride {} mount {}", rider_uuid(&srv, r), vehicle_uuid(&srv, pig)));
+        assert!(out.contains("started riding"), "pig mount failed: {out}");
+    }
+
+    assert_eq!(srv.server.entity_of(camel).unwrap().passengers.len(), 3, "camel passengers");
+    assert_eq!(srv.server.entity_of(horse).unwrap().passengers.len(), 2, "horse passengers");
+    assert_eq!(srv.server.entity_of(pig).unwrap().passengers.len(), 2, "pig passengers");
+}

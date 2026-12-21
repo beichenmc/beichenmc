@@ -297,17 +297,115 @@ impl LiveHeightmaps {
     }
 
     /// `ProtoChunk.setBlockState`'s heightmap block (`ProtoChunk`):
-    /// prime every map that does not exist yet, then `update` all of them.
+    /// prime every map that does not exist yet in a SINGLE fused top-down scan
+    /// using `HeightmapType::opaque_mask` (up to 4× fewer section/block reads).
     #[inline(always)]
     fn prime_missing(&mut self, chunk: &ProtoChunkSections) {
         if self.all_primed {
             return;
         }
-        for index in 0..LIVE_MAPS.len() {
-            if !self.primed[index] {
-                self.prime(index, chunk);
+        self.prime_missing_cold(chunk);
+    }
+
+    fn prime_missing_cold(&mut self, chunk: &ProtoChunkSections) {
+        const LIVE_HBITS: [u8; 4] = [
+            1u8 << (HeightmapType::OceanFloor as u8),
+            1u8 << (HeightmapType::WorldSurface as u8),
+            1u8 << (HeightmapType::MotionBlocking as u8),
+            1u8 << (HeightmapType::MotionBlockingNoLeaves as u8),
+        ];
+        let mut need_hmask = 0u8;
+        let mut need_count = 0usize;
+        let mut single_idx = 0usize;
+        for i in 0..4 {
+            if !self.primed[i] {
+                need_hmask |= LIVE_HBITS[i];
+                need_count += 1;
+                single_idx = i;
             }
         }
+        if need_count == 0 {
+            self.all_primed = true;
+            return;
+        }
+        if need_count == 1 {
+            self.prime(single_idx, chunk);
+            self.all_primed = true;
+            return;
+        }
+        let min_y = self.min_y;
+        let Some(top_sec) = chunk.highest_non_empty_section() else {
+            for i in 0..4 {
+                if !self.primed[i] {
+                    self.data[i].fill(min_y);
+                    self.primed[i] = true;
+                }
+            }
+            self.all_primed = true;
+            return;
+        };
+        let sections = chunk.raw_sections();
+        let air_raw = BlockState::AIR.0;
+        let p0 = self.primed[0];
+        let p1 = self.primed[1];
+        let p2 = self.primed[2];
+        let p3 = self.primed[3];
+        for z in 0..16usize {
+            let z_off = z << 4;
+            for x in 0..16usize {
+                let col_off = z_off | x;
+                let mut rem = need_hmask;
+                let mut v0 = min_y;
+                let mut v1 = min_y;
+                let mut v2 = min_y;
+                let mut v3 = min_y;
+                'scan: for sec_i in (0..=top_sec).rev() {
+                    let Some(sec) = sections[sec_i].as_deref() else {
+                        continue;
+                    };
+                    let base_y = min_y + ((sec_i as i32) << 4);
+                    for ly in (0..16usize).rev() {
+                        let raw = sec[(ly << 8) | col_off];
+                        if raw != air_raw {
+                            let om = HeightmapType::opaque_mask(BlockState(raw));
+                            let hit = om & rem;
+                            if hit != 0 {
+                                let y1 = base_y + ly as i32 + 1;
+                                if (hit & LIVE_HBITS[0]) != 0 {
+                                    v0 = y1;
+                                }
+                                if (hit & LIVE_HBITS[1]) != 0 {
+                                    v1 = y1;
+                                }
+                                if (hit & LIVE_HBITS[2]) != 0 {
+                                    v2 = y1;
+                                }
+                                if (hit & LIVE_HBITS[3]) != 0 {
+                                    v3 = y1;
+                                }
+                                rem &= !hit;
+                                if rem == 0 {
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !p0 {
+                    self.data[0][col_off] = v0;
+                }
+                if !p1 {
+                    self.data[1][col_off] = v1;
+                }
+                if !p2 {
+                    self.data[2][col_off] = v2;
+                }
+                if !p3 {
+                    self.data[3][col_off] = v3;
+                }
+            }
+        }
+        self.primed = [true; 4];
         self.all_primed = true;
     }
 
@@ -488,6 +586,8 @@ pub struct FeatureRegion<'a, 'b, 'c> {
     decorated_before: Option<u16>,
     /// Reused 4×4×4 Voronoi zoom memo for `get_biome` (avoids rebuilding per biome query).
     zoom_memo: std::cell::Cell<crate::biome_manager::ZoomFiddleMemo>,
+    /// True only when the opt-in Experimental `Turbo` worldgen profile is active.
+    turbo_mode: bool,
 }
 
 impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
@@ -571,6 +671,7 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
             shape_updater: None,
             decorated_before: None,
             zoom_memo: std::cell::Cell::new(crate::biome_manager::ZoomFiddleMemo::default()),
+            turbo_mode: false,
         }
     }
 
@@ -589,6 +690,17 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
     /// (every column answers lit).
     pub fn set_decorated_before(&mut self, decorated_before: Option<u16>) {
         self.decorated_before = decorated_before;
+    }
+
+    /// Enable or disable experimental `Turbo` feature fast paths for this pass.
+    pub fn set_turbo_mode(&mut self, turbo: bool) {
+        self.turbo_mode = turbo;
+    }
+
+    /// True when experimental `Turbo` feature fast paths are enabled for this pass.
+    #[inline]
+    pub fn is_turbo_mode(&self) -> bool {
+        self.turbo_mode
     }
 
     /// Recovers the backing store (the center chunk's writes are already in it).
@@ -725,6 +837,90 @@ impl<'a, 'b, 'c> FeatureRegion<'a, 'b, 'c> {
         self.chunk_at_mut(chunk_x, chunk_z).sections.section_mut(sec_idx)
     }
 
+    /// Exact check for whether ANY biome quart in `[qx_lo..=qx_hi, qz_lo..=qz_hi]`
+    /// (all lying inside the 3×3 chunks) has a biome containing `feature_index`.
+    pub(crate) fn any_quart_in_xz_matches_feature(
+        &self,
+        qx_lo: i32,
+        qx_hi: i32,
+        qz_lo: i32,
+        qz_hi: i32,
+        registry: &crate::feature::registry::FeatureRegistry,
+        feature_index: u32,
+    ) -> bool {
+        let cx_lo = qx_lo >> 2;
+        let cx_hi = qx_hi >> 2;
+        let cz_lo = qz_lo >> 2;
+        let cz_hi = qz_hi >> 2;
+        for cz in cz_lo..=cz_hi {
+            let lqz0 = if cz == cz_lo { qz_lo & 3 } else { 0 } as usize;
+            let lqz1 = if cz == cz_hi { qz_hi & 3 } else { 3 } as usize;
+            for cx in cx_lo..=cx_hi {
+                if !self.in_region(cx, cz) {
+                    return true;
+                }
+                let secs = &self.chunk_at(cx, cz).sections;
+                // Quick whole-chunk reject via `present_biomes_mask`.
+                let (mask, overflow) = secs.present_biomes_mask();
+                let mut chunk_has = false;
+                for (wi, &word) in mask.iter().enumerate() {
+                    let mut m = word;
+                    while m != 0 {
+                        let bit = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if registry.biome_has_feature(((wi << 6) | bit) as u16, feature_index) {
+                            chunk_has = true;
+                            break;
+                        }
+                    }
+                    if chunk_has {
+                        break;
+                    }
+                }
+                if !chunk_has {
+                    for &b in overflow {
+                        if registry.biome_has_feature(b, feature_index) {
+                            chunk_has = true;
+                            break;
+                        }
+                    }
+                }
+                if !chunk_has {
+                    continue;
+                }
+                let lqx0 = if cx == cx_lo { qx_lo & 3 } else { 0 } as usize;
+                let lqx1 = if cx == cx_hi { qx_hi & 3 } else { 3 } as usize;
+                // If this entire chunk is covered by the quart box, `chunk_has` is already exact.
+                if lqx0 == 0 && lqx1 == 3 && lqz0 == 0 && lqz1 == 3 {
+                    return true;
+                }
+                let nsec = secs.section_count();
+                for si in 0..nsec {
+                    let ub = secs.uniform_section_biome(si);
+                    if ub != u16::MAX {
+                        if registry.biome_has_feature(ub, feature_index) {
+                            return true;
+                        }
+                    } else {
+                        for qy in 0..4 {
+                            for qz in lqz0..=lqz1 {
+                                for qx in lqx0..=lqx1 {
+                                    if registry.biome_has_feature(
+                                        secs.biome_at(si, qx, qy, qz),
+                                        feature_index,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn is_adjacent_to_air_direct(&self, pos: BlockPos) -> bool {
         let min_wy = self.level_min_y;
@@ -810,6 +1006,11 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
     }
     fn sea_level(&self) -> i32 {
         self.worldgen.sea_level
+    }
+
+    #[inline(always)]
+    fn has_live_tree_shape(&self) -> bool {
+        false
     }
 
     fn light_initialised_at(&self, pos: BlockPos) -> bool {
@@ -1051,13 +1252,9 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
     /// `ProtoChunk.setBlockState` (`ProtoChunk`).
     #[track_caller]
     fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: i32) -> bool {
-        if !self.ensure_can_write(pos) {
-            return false;
-        }
         let chunk_x = pos.x >> 4;
         let chunk_z = pos.z >> 4;
         if !self.in_region(chunk_x, chunk_z) {
-            self.record_out_of_region(chunk_x, chunk_z);
             return false;
         }
         crate::feature::trace::write_state(pos, state);
@@ -1164,6 +1361,33 @@ impl FeatureLevel for FeatureRegion<'_, '_, '_> {
     /// and the generator's raw source answers outside it
     /// (`getUncachedNoiseBiome`, `ServerLevel`).
     fn get_biome(&self, pos: BlockPos) -> u16 {
+        // Exact fast path: `BiomeManager.getBiome` selects one of the 8 surrounding
+        // quart corners `(qx0..=qx0+1, qy0..=qy0+1, qz0..=qz0+1)` where
+        // `q0 = (coord - 2) >> 2`. When all 8 corners lie in uniform biome section(s)
+        // of one resident chunk, every corner carries the identical biome ID so the
+        // Voronoi zoom is guaranteed to return it without running 8 corner hashes.
+        let qx0 = pos.x.wrapping_sub(2) >> 2;
+        let qz0 = pos.z.wrapping_sub(2) >> 2;
+        if (qx0 & 3) != 3 && (qz0 & 3) != 3 {
+            let cx = qx0 >> 2;
+            let cz = qz0 >> 2;
+            if self.in_region(cx, cz) {
+                let secs = &self.chunk_at(cx, cz).sections;
+                let min_q = secs.min_y >> 2;
+                let max_q = min_q + (secs.height >> 2) - 1;
+                let raw_qy0 = pos.y.wrapping_sub(2) >> 2;
+                let qy0 = raw_qy0.clamp(min_q, max_q);
+                let qy1 = raw_qy0.wrapping_add(1).clamp(min_q, max_q);
+                let s0 = ((qy0 - min_q) >> 2) as usize;
+                let b0 = secs.uniform_section_biome(s0);
+                if b0 != u16::MAX {
+                    let s1 = ((qy1 - min_q) >> 2) as usize;
+                    if s0 == s1 || secs.uniform_section_biome(s1) == b0 {
+                        return b0;
+                    }
+                }
+            }
+        }
         let mut memo = self.zoom_memo.get();
         let (qx, qy, qz) = crate::biome_manager::zoom_quart_memo(
             &mut memo,

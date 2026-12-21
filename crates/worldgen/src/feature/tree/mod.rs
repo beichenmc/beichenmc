@@ -19,7 +19,7 @@ use mc_data::block::BlockState;
 use mc_data::math::BlockPos;
 use serde_json::Value;
 
-use crate::feature::blocks::{is_block, is_in_tag};
+use crate::feature::blocks::is_block;
 use crate::feature::vegetation::is_acceptable_neighbour;
 use crate::feature::states::BlockStateProvider;
 use crate::feature::{Direction, FeatureLevel, FeaturePlaceContext, PosExt, Rng};
@@ -73,20 +73,23 @@ impl TreeConfiguration {
 }
 
 /// `TreeFeature.isVine`.
+#[inline]
 pub fn is_vine(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
-    is_block(level.get_block_state(pos), "minecraft:vine")
+    tree_block_entry(level.get_block_state(pos)).is_vine()
 }
 
 /// `TreeFeature.isAirOrLeaves`.
+#[inline]
 pub fn is_air_or_leaves(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
     let state = level.get_block_state(pos);
-    state.is_air() || is_in_tag(state, "minecraft:leaves")
+    state.is_air() || tree_block_entry(state).is_leaves()
 }
 
 /// `TreeFeature.validTreePos`.
+#[inline]
 pub fn valid_tree_pos(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
     let state = level.get_block_state(pos);
-    state.is_air() || is_in_tag(state, "minecraft:replaceable_by_trees")
+    state.is_air() || tree_block_entry(state).is_replaceable_by_trees()
 }
 
 /// `TreeFeature.setBlockKnownShape`.
@@ -177,14 +180,38 @@ pub fn place_tree(ctx: &mut FeaturePlaceContext, config: &TreeConfiguration) -> 
     }
     if !config.decorators.is_empty() {
         // `new TreeDecorator.Context(...)` copies the sets and stable-sorts by
-        // Y.
-        let fol_rng = placement.random.draw_count().unwrap_or(0);
+        // Y. Compute `leaves` lazily when only decorators that ignore `leaves`
+        // (e.g. `PlaceOnGroundDecorator`, or `BeehiveDecorator` on the 99.8%
+        // non-triggering path) are present and tracing is off.
+        let trace_on = crate::feature::trace::enabled();
+        let eager_leaves = trace_on
+            || config.decorators.iter().any(|d| {
+                matches!(
+                    d,
+                    TreeDecorator::LeaveVine { .. }
+                        | TreeDecorator::AttachedToLeaves { .. }
+                        | TreeDecorator::PaleMoss { .. }
+                )
+            });
+        let fol_rng = if trace_on {
+            placement.random.draw_count().unwrap_or(0)
+        } else {
+            0
+        };
         let mut context = TreeDecoratorContext {
             level: placement.level,
             random: placement.random,
             logs: sorted_by_y(&placement.trunks),
-            leaves: sorted_by_y(&placement.foliage),
-            roots: sorted_by_y(&placement.roots),
+            leaves: if eager_leaves {
+                sorted_by_y(&placement.foliage)
+            } else {
+                Vec::new()
+            },
+            roots: if placement.roots.is_empty() {
+                Vec::new()
+            } else {
+                sorted_by_y(&placement.roots)
+            },
             decorations: Vec::new(),
             flags: TREE_FLAGS,
             worldgen: ctx.worldgen,
@@ -193,30 +220,43 @@ pub fn place_tree(ctx: &mut FeaturePlaceContext, config: &TreeConfiguration) -> 
         // `FeatureTrace.foliage(origin, rngCount(random), foliage, trunks)`
         // (`patch-sources.py:367`): the sets the decorators walk, dumped for
         // the oracle diff.
-        crate::feature::trace::foliage(
-            origin,
-            fol_rng,
-            &context.leaves,
-            &context.logs,
-        );
+        if trace_on {
+            crate::feature::trace::foliage(
+                origin,
+                fol_rng,
+                &context.leaves,
+                &context.logs,
+            );
+        }
         for decorator in &config.decorators {
-            decorator.place(&mut context);
+            if let TreeDecorator::Beehive { probability } = decorator {
+                decorators::place_beehive_lazy(&mut context, *probability, &placement.foliage);
+            } else {
+                decorator.place(&mut context);
+            }
         }
         placement.decorations = context.decorations;
     }
     // `BoundingBox.encapsulatingPositions(Iterables.concat(roots, trunks,
-    // foliage, decorations))`.
-    let mut all = Vec::with_capacity(
-        placement.roots.len()
-            + placement.trunks.len()
-            + placement.foliage.len()
-            + placement.decorations.len(),
-    );
-    all.extend_from_slice(&placement.roots);
-    all.extend_from_slice(&placement.trunks);
-    all.extend_from_slice(&placement.foliage);
-    all.extend_from_slice(&placement.decorations);
-    let Some(bounds) = BoundingBox::encapsulating(&all) else {
+    // foliage, decorations))` computed directly across the 4 slices with zero heap alloc.
+    let mut bounds: Option<BoundingBox> = None;
+    for slice in [
+        placement.roots.as_slice(),
+        placement.trunks.as_slice(),
+        placement.foliage.as_slice(),
+        placement.decorations.as_slice(),
+    ] {
+        for &pos in slice {
+            match &mut bounds {
+                None => bounds = Some(BoundingBox { min: pos, max: pos }),
+                Some(b) => {
+                    b.min = BlockPos::new(b.min.x.min(pos.x), b.min.y.min(pos.y), b.min.z.min(pos.z));
+                    b.max = BlockPos::new(b.max.x.max(pos.x), b.max.y.max(pos.y), b.max.z.max(pos.z));
+                }
+            }
+        }
+    }
+    let Some(bounds) = bounds else {
         return false;
     };
     // `updateLeaves`'s `logs` argument is the `trunks` **Set**, so the
@@ -231,6 +271,7 @@ pub fn place_tree(ctx: &mut FeaturePlaceContext, config: &TreeConfiguration) -> 
     );
     // `StructureTemplate.updateShapeAtEdge(level, 3, shape, minX, minY, minZ)`.
     update_shape_at_edge(placement.level, &shape, bounds.min.x, bounds.min.y, bounds.min.z);
+    recycle_discrete_shape(shape);
     true
 }
 
@@ -363,82 +404,70 @@ impl DiscreteShape {
 
     /// `DiscreteVoxelShape.forAllFaces`.
     /// Calls `consumer(direction, x, y, z)` for every full cell's exposed face
-    /// in the vanilla axis-cycle order.
+    /// in the vanilla axis-cycle order (`NONE`: X,Y,Z -> North/South;
+    /// `FORWARD`: Z,X,Y -> Down/Up; `BACKWARD`: Y,Z,X -> West/East).
     pub fn for_all_faces(&self, mut consumer: impl FnMut(Direction, i32, i32, i32)) {
-        for cycle in 0..3 {
-            // `AxisCycle.NONE`, `FORWARD`, `BACKWARD`.
-            let (a_axis, b_axis, c_axis) = match cycle {
-                0 => (0, 1, 2), // X, Y, Z
-                1 => (2, 0, 1), // FORWARD: Z, X, Y
-                _ => (1, 2, 0), // BACKWARD: Y, Z, X
-            };
-            let sizes = [self.x_size, self.y_size, self.z_size];
-            let a_size = sizes[a_axis];
-            let b_size = sizes[b_axis];
-            let c_size = sizes[c_axis];
-            let negative = axis_direction(c_axis, false);
-            let positive = axis_direction(c_axis, true);
-            for a in 0..a_size {
-                for b in 0..b_size {
-                    let mut last_full = false;
-                    for c in 0..=c_size {
-                        let full = c != c_size && self.is_full_cycle(cycle, a, b, c);
-                        if full && !last_full {
-                            let (x, y, z) = axis_coords(a_axis, b_axis, c_axis, a, b, c);
-                            consumer(negative, x, y, z);
-                        }
-                        if !full && last_full {
-                            let (x, y, z) = axis_coords(a_axis, b_axis, c_axis, a, b, c - 1);
-                            consumer(positive, x, y, z);
-                        }
-                        last_full = full;
+        let (xs, ys, zs) = (self.x_size, self.y_size, self.z_size);
+        let yz = ys * zs;
+        let bits = &self.bits;
+        // Cycle 0 (`AxisCycle.NONE`): a=X, b=Y, c=Z -> negative=North, positive=South.
+        for x in 0..xs {
+            let x_off = x * yz;
+            for y in 0..ys {
+                let row = &bits[x_off + y * zs..x_off + y * zs + zs];
+                let mut last_full = false;
+                for (z, &full) in row.iter().enumerate() {
+                    if full && !last_full {
+                        consumer(Direction::North, x as i32, y as i32, z as i32);
+                    } else if !full && last_full {
+                        consumer(Direction::South, x as i32, y as i32, (z - 1) as i32);
                     }
+                    last_full = full;
+                }
+                if last_full {
+                    consumer(Direction::South, x as i32, y as i32, (zs - 1) as i32);
                 }
             }
         }
-    }
-
-    /// `isFull` through the axis cycle (`DiscreteVoxelShape.isFull(AxisCycle, a, b, c)`).
-    fn is_full_cycle(&self, cycle: usize, a: usize, b: usize, c: usize) -> bool {
-        match cycle {
-            0 => {
-                if c >= self.z_size {
-                    return false;
+        // Cycle 1 (`AxisCycle.FORWARD`): a=Z, b=X, c=Y -> negative=Down, positive=Up.
+        for z in 0..zs {
+            for x in 0..xs {
+                let base = x * yz + z;
+                let mut last_full = false;
+                for y in 0..ys {
+                    let full = bits[base + y * zs];
+                    if full && !last_full {
+                        consumer(Direction::Down, x as i32, y as i32, z as i32);
+                    } else if !full && last_full {
+                        consumer(Direction::Up, x as i32, (y - 1) as i32, z as i32);
+                    }
+                    last_full = full;
                 }
-                self.is_full(a, b, c)
-            }
-            1 => {
-                if c >= self.y_size {
-                    return false;
+                if last_full {
+                    consumer(Direction::Up, x as i32, (ys - 1) as i32, z as i32);
                 }
-                self.is_full(b, c, a)
-            }
-            _ => {
-                if c >= self.x_size {
-                    return false;
-                }
-                self.is_full(c, a, b)
             }
         }
-    }
-}
-
-fn axis_coords(a_axis: usize, b_axis: usize, c_axis: usize, a: usize, b: usize, c: usize) -> (i32, i32, i32) {
-    let mut out = [0i32; 3];
-    out[a_axis] = a as i32;
-    out[b_axis] = b as i32;
-    out[c_axis] = c as i32;
-    (out[0], out[1], out[2])
-}
-
-fn axis_direction(axis: usize, positive: bool) -> Direction {
-    match (axis, positive) {
-        (0, false) => Direction::West,
-        (0, true) => Direction::East,
-        (1, false) => Direction::Down,
-        (1, true) => Direction::Up,
-        (_, false) => Direction::North,
-        (_, true) => Direction::South,
+        // Cycle 2 (`AxisCycle.BACKWARD`): a=Y, b=Z, c=X -> negative=West, positive=East.
+        for y in 0..ys {
+            let y_off = y * zs;
+            for z in 0..zs {
+                let base = y_off + z;
+                let mut last_full = false;
+                for x in 0..xs {
+                    let full = bits[x * yz + base];
+                    if full && !last_full {
+                        consumer(Direction::West, x as i32, y as i32, z as i32);
+                    } else if !full && last_full {
+                        consumer(Direction::East, (x - 1) as i32, y as i32, z as i32);
+                    }
+                    last_full = full;
+                }
+                if last_full {
+                    consumer(Direction::East, (xs - 1) as i32, y as i32, z as i32);
+                }
+            }
+        }
     }
 }
 
@@ -453,6 +482,7 @@ struct TreeBlockEntry {
 impl TreeBlockEntry {
     const FLAG_LEAVES: u8 = 1;
     const FLAG_VINE: u8 = 2;
+    const FLAG_REPLACEABLE_BY_TREES: u8 = 4;
 
     #[inline(always)]
     fn is_leaves(self) -> bool {
@@ -462,6 +492,11 @@ impl TreeBlockEntry {
     #[inline(always)]
     fn is_vine(self) -> bool {
         (self.flags & Self::FLAG_VINE) != 0
+    }
+
+    #[inline(always)]
+    fn is_replaceable_by_trees(self) -> bool {
+        (self.flags & Self::FLAG_REPLACEABLE_BY_TREES) != 0
     }
 }
 
@@ -473,6 +508,7 @@ struct TreeBlockTable {
 static TREE_BLOCK_TABLE: std::sync::LazyLock<TreeBlockTable> = std::sync::LazyLock::new(|| {
     let leaves_bits = mc_data::tags::block_bitset("minecraft:leaves");
     let prevent_bits = mc_data::tags::block_bitset("minecraft:prevents_nearby_leaf_decay");
+    let replaceable_bits = mc_data::tags::block_bitset("minecraft:replaceable_by_trees");
     let count = BlockState::count();
     let mut entries = Vec::with_capacity(count);
     let mut leaf_variants: Vec<[BlockState; 7]> = Vec::new();
@@ -482,6 +518,8 @@ static TREE_BLOCK_TABLE: std::sync::LazyLock<TreeBlockTable> = std::sync::LazyLo
         let blk = state.block();
         let is_leaves = leaves_bits.is_some_and(|b| mc_data::tags::bitset_contains(b, blk.0));
         let is_vine = blk.name() == "minecraft:vine";
+        let is_replaceable =
+            replaceable_bits.is_some_and(|b| mc_data::tags::bitset_contains(b, blk.0));
         let prevents = prevent_bits.is_some_and(|b| mc_data::tags::bitset_contains(b, blk.0));
         // Scaffolding's unrelated stability property also spells "distance".
         let own_dist = if is_leaves {
@@ -510,6 +548,9 @@ static TREE_BLOCK_TABLE: std::sync::LazyLock<TreeBlockTable> = std::sync::LazyLo
         if is_vine {
             flags |= TreeBlockEntry::FLAG_VINE;
         }
+        if is_replaceable {
+            flags |= TreeBlockEntry::FLAG_REPLACEABLE_BY_TREES;
+        }
         entries.push(TreeBlockEntry {
             opt_dist,
             own_dist,
@@ -531,6 +572,32 @@ fn tree_block_entry(state: BlockState) -> TreeBlockEntry {
 thread_local! {
     static TREE_LEAF_QUEUES: std::cell::RefCell<[JavaPosSet; 7]> = std::cell::RefCell::new(Default::default());
     static TREE_SCHEDULED: std::cell::RefCell<Vec<BlockPos>> = const { std::cell::RefCell::new(Vec::new()) };
+    static TREE_SHAPE_BITS: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_discrete_shape(x_size: usize, y_size: usize, z_size: usize) -> DiscreteShape {
+    let total = x_size * y_size * z_size;
+    let mut bits = TREE_SHAPE_BITS
+        .with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+        .unwrap_or_default();
+    bits.clear();
+    bits.resize(total, false);
+    DiscreteShape {
+        x_size,
+        y_size,
+        z_size,
+        bits,
+    }
+}
+
+fn recycle_discrete_shape(shape: DiscreteShape) {
+    let _ = TREE_SHAPE_BITS.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if shape.bits.capacity() <= 65536 {
+                *guard = shape.bits;
+            }
+        }
+    });
 }
 
 /// `TreeFeature.updateLeaves`: propagate the leaf
@@ -562,7 +629,7 @@ fn update_leaves_with(
     let x_span = (bounds.max.x - bounds.min.x + 1) as usize;
     let y_span = (bounds.max.y - bounds.min.y + 1) as usize;
     let z_span = (bounds.max.z - bounds.min.z + 1) as usize;
-    let mut shape = DiscreteShape::new(x_span, y_span, z_span);
+    let mut shape = take_discrete_shape(x_span, y_span, z_span);
     for set in to_check.iter_mut() {
         set.reset_for_reuse();
     }
@@ -677,9 +744,9 @@ fn update_shape_at_edge_with(
     scheduled: &mut Vec<BlockPos>,
 ) {
     scheduled.clear();
-    let mut random = crate::feature::FeatureRng::new(mc_random::WorldgenRandom::new(
-        mc_random::RandomSource::create(0),
-    ));
+    let shape_updater = level.shape_updater();
+    let updater_ref = shape_updater.as_deref();
+    let has_live_shape = level.has_live_tree_shape();
     // Vanilla calls `level.setBlock` inside the face loop,
     // so every later face reads the blocks already changed by earlier faces.
     shape.for_all_faces(|direction, x, y, z| {
@@ -692,12 +759,13 @@ fn update_shape_at_edge_with(
         } else {
             let s = update_shape(
                 level,
+                updater_ref,
+                has_live_shape,
                 pos,
                 state,
                 direction,
                 neighbor_pos,
                 neighbor_state,
-                &mut random,
                 scheduled,
             );
             if s != state {
@@ -708,12 +776,13 @@ fn update_shape_at_edge_with(
         if !neighbor_state.is_air() {
             let new_neighbor_state = update_shape(
                 level,
+                updater_ref,
+                has_live_shape,
                 neighbor_pos,
                 neighbor_state,
                 direction.opposite(),
                 pos,
                 new_state,
-                &mut random,
                 scheduled,
             );
             if new_neighbor_state != neighbor_state {
@@ -734,18 +803,21 @@ fn update_shape_at_edge_with(
 /// schedules a tick). `minecraft:vine`'s
 /// `VineBlock.updateShape` is ported below.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn update_shape(
     level: &mut dyn FeatureLevel,
+    updater: Option<&dyn crate::structure::world::ShapeUpdater>,
+    has_live_shape: bool,
     pos: BlockPos,
     state: BlockState,
     direction: Direction,
     neighbor_pos: BlockPos,
     neighbor_state: BlockState,
-    random: &mut dyn Rng,
     scheduled: &mut Vec<BlockPos>,
 ) -> BlockState {
-    let _ = random;
-    if let Some(updated) = level.live_tree_shape(pos, state, direction, neighbor_pos, neighbor_state) {
+    if has_live_shape
+        && let Some(updated) = level.live_tree_shape(pos, state, direction, neighbor_pos, neighbor_state)
+    {
         return updated;
     }
     let entry = tree_block_entry(state);
@@ -763,7 +835,10 @@ fn update_shape(
         }
         return state;
     }
-    if let Some(updater) = level.shape_updater() {
+    if let Some(updater) = updater {
+        if updater.is_shape_noop_dir(state, direction) {
+            return state;
+        }
         let mut adapter = crate::feature::fossil::StructureFeatureLevel::new(&mut *level, 0);
         return updater.update_shape(&mut adapter, pos, state, direction, neighbor_pos, neighbor_state);
     }
@@ -845,8 +920,13 @@ fn bucket_of(pos: BlockPos, capacity: usize) -> usize {
 pub struct JavaPosSet {
     capacity: usize,
     threshold: usize,
-    buckets: Vec<Vec<BlockPos>>,
+    heads: Vec<u32>,
+    tails: Vec<u32>,
+    alt_heads: Vec<u32>,
+    alt_tails: Vec<u32>,
+    entries: Vec<(BlockPos, u32)>,
     len: usize,
+    min_nonempty: usize,
 }
 
 impl Default for JavaPosSet {
@@ -860,11 +940,17 @@ impl JavaPosSet {
         Self {
             capacity: 16,
             threshold: 12,
-            buckets: (0..16).map(|_| Vec::new()).collect(),
+            heads: vec![u32::MAX; 16],
+            tails: vec![u32::MAX; 16],
+            alt_heads: Vec::new(),
+            alt_tails: Vec::new(),
+            entries: Vec::new(),
             len: 0,
+            min_nonempty: 16,
         }
     }
 
+    #[inline(always)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -873,17 +959,37 @@ impl JavaPosSet {
         self.capacity = 16;
         self.threshold = 12;
         self.len = 0;
-        for b in &mut self.buckets {
-            b.clear();
-        }
+        self.min_nonempty = 16;
+        self.heads.truncate(16);
+        self.heads.fill(u32::MAX);
+        self.tails.truncate(16);
+        self.tails.fill(u32::MAX);
+        self.entries.clear();
     }
 
     pub fn add(&mut self, pos: BlockPos) -> bool {
         let bucket = bucket_of(pos, self.capacity);
-        if self.buckets[bucket].contains(&pos) {
-            return false;
+        let mut cur = self.heads[bucket];
+        while cur != u32::MAX {
+            let (p, next) = self.entries[cur as usize];
+            if p == pos {
+                return false;
+            }
+            cur = next;
         }
-        self.buckets[bucket].push(pos);
+        let idx = self.entries.len() as u32;
+        self.entries.push((pos, u32::MAX));
+        if self.heads[bucket] == u32::MAX {
+            self.heads[bucket] = idx;
+            self.tails[bucket] = idx;
+        } else {
+            let tail = self.tails[bucket] as usize;
+            self.entries[tail].1 = idx;
+            self.tails[bucket] = idx;
+        }
+        if bucket < self.min_nonempty {
+            self.min_nonempty = bucket;
+        }
         self.len += 1;
         if self.len > self.threshold {
             self.resize();
@@ -894,27 +1000,64 @@ impl JavaPosSet {
     /// `iterator().next()` + `iterator().remove()`: the first element in table
     /// order (lowest non-empty bucket, its first chain entry).
     pub fn remove_first(&mut self) -> Option<BlockPos> {
-        for bucket in 0..self.capacity {
-            if !self.buckets[bucket].is_empty() {
+        if self.len == 0 {
+            return None;
+        }
+        for bucket in self.min_nonempty..self.capacity {
+            let h = self.heads[bucket];
+            if h != u32::MAX {
+                let (item, next) = self.entries[h as usize];
+                self.heads[bucket] = next;
+                if next == u32::MAX {
+                    self.tails[bucket] = u32::MAX;
+                }
                 self.len -= 1;
-                return Some(self.buckets[bucket].remove(0));
+                self.min_nonempty = if self.len == 0 {
+                    self.capacity
+                } else if next == u32::MAX {
+                    bucket + 1
+                } else {
+                    bucket
+                };
+                return Some(item);
             }
         }
         None
     }
 
     fn resize(&mut self) {
-        let new_capacity = self.capacity * 2;
-        let mut buckets: Vec<Vec<BlockPos>> = (0..new_capacity).map(|_| Vec::new()).collect();
-        for chain in std::mem::take(&mut self.buckets) {
-            for pos in chain {
-                let bucket = bucket_of(pos, new_capacity);
-                buckets[bucket].push(pos);
+        let old_capacity = self.capacity;
+        let new_capacity = old_capacity * 2;
+        self.alt_heads.clear();
+        self.alt_heads.resize(new_capacity, u32::MAX);
+        self.alt_tails.clear();
+        self.alt_tails.resize(new_capacity, u32::MAX);
+        let mut min_ne = new_capacity;
+        for b in self.min_nonempty..old_capacity {
+            let mut cur = self.heads[b];
+            while cur != u32::MAX {
+                let (pos, next) = self.entries[cur as usize];
+                self.entries[cur as usize].1 = u32::MAX;
+                let nb = bucket_of(pos, new_capacity);
+                if nb < min_ne {
+                    min_ne = nb;
+                }
+                if self.alt_heads[nb] == u32::MAX {
+                    self.alt_heads[nb] = cur;
+                    self.alt_tails[nb] = cur;
+                } else {
+                    let tail = self.alt_tails[nb] as usize;
+                    self.entries[tail].1 = cur;
+                    self.alt_tails[nb] = cur;
+                }
+                cur = next;
             }
         }
+        std::mem::swap(&mut self.heads, &mut self.alt_heads);
+        std::mem::swap(&mut self.tails, &mut self.alt_tails);
         self.capacity = new_capacity;
         self.threshold = new_capacity - new_capacity / 4;
-        self.buckets = buckets;
+        self.min_nonempty = min_ne;
     }
 }
 

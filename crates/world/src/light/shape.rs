@@ -89,6 +89,18 @@ impl Dir {
     pub fn ordinal(self) -> u8 {
         self as u8
     }
+
+    #[inline(always)]
+    pub(crate) fn from_ordinal(ord: u8) -> Self {
+        match ord {
+            0 => Dir::Down,
+            1 => Dir::Up,
+            2 => Dir::North,
+            3 => Dir::South,
+            4 => Dir::West,
+            _ => Dir::East,
+        }
+    }
 }
 
 #[inline]
@@ -197,7 +209,7 @@ const FACE_PARTIAL_BASE: u16 = 2;
 /// Vanilla 26.4 has well under 100 distinct partial face coverages.
 const MAX_PAIR_TABLE_PARTIALS: usize = 512;
 
-struct LightShapeTable {
+pub(crate) struct LightShapeTable {
     props: Box<[LightProps]>,
     /// Index into `shaped_faces` for states that are neither empty-shape nor
     /// full-cube (`u16::MAX` otherwise).
@@ -329,8 +341,50 @@ impl LightShapeTable {
     }
 
     #[inline(always)]
-    fn props(&self, state: BlockState) -> LightProps {
+    pub(crate) fn props(&self, state: BlockState) -> LightProps {
         self.props.get(state.0 as usize).copied().unwrap_or(LightProps::AIR_DEFAULT)
+    }
+
+    #[inline(always)]
+    pub(crate) fn shape_occludes_from_empty_fast(
+        &self,
+        to: BlockState,
+        tp: LightProps,
+        dir: Dir,
+    ) -> bool {
+        if tp.is_empty_shape() {
+            return false;
+        }
+        if tp.is_full_cube() {
+            return true;
+        }
+        self.face_id(to, tp, dir.opposite()) == FACE_FULL
+    }
+
+    #[inline(always)]
+    pub(crate) fn shape_occludes_with_props_fast(
+        &self,
+        from: BlockState,
+        fp: LightProps,
+        to: BlockState,
+        tp: LightProps,
+        dir: Dir,
+    ) -> bool {
+        if fp.is_empty_shape() && tp.is_empty_shape() {
+            return false;
+        }
+        if fp.is_full_cube() || tp.is_full_cube() {
+            return true;
+        }
+        let fa = self.face_id(from, fp, dir);
+        let fb = self.face_id(to, tp, dir.opposite());
+        if fa == FACE_FULL || fb == FACE_FULL {
+            return true;
+        }
+        if fa == FACE_EMPTY || fb == FACE_EMPTY {
+            return false;
+        }
+        self.partials_occlude(fa, fb)
     }
 
     #[inline(always)]
@@ -368,7 +422,7 @@ impl LightShapeTable {
 }
 
 #[inline(always)]
-fn light_table() -> &'static LightShapeTable {
+pub(crate) fn light_table() -> &'static LightShapeTable {
     static TABLE: OnceLock<LightShapeTable> = OnceLock::new();
     TABLE.get_or_init(LightShapeTable::build)
 }

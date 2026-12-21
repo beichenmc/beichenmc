@@ -254,7 +254,8 @@ pub fn frozen_skips(phase: u8) -> bool {
     use crate::tick_phase::phase;
     matches!(
         phase,
-        phase::WORLD_BORDER
+        phase::FUNCTIONS
+            | phase::WORLD_BORDER
             | phase::SCHEDULED_TICKS
             | phase::RANDOM_TICKS
             | phase::BLOCK_EVENTS

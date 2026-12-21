@@ -1,4 +1,4 @@
-//! `mc-data` — Minecraft 26.4 (protocol 778) wire constants and runtime-loaded
+//! `mc-data` — Minecraft 26.4.1 (protocol 779) wire constants and runtime-loaded
 //! vanilla data tables (`OnceLock<DataStore>`).
 //!
 //! Protocol-specification integer constants (`PROTOCOL_VERSION`, `packets`,
@@ -41,20 +41,20 @@ pub use runtime::{
 };
 
 /// Network protocol version this build targets.
-pub const PROTOCOL_VERSION: i32 = 778;
-/// Vanilla game version id, e.g. "26.4".
-pub const GAME_VERSION: &str = "26.4";
+pub const PROTOCOL_VERSION: i32 = 779;
+/// Vanilla game version id, e.g. "26.4.1".
+pub const GAME_VERSION: &str = "26.4.1";
 /// Vanilla world/save data version.
-pub const DATA_VERSION: i32 = 5136;
+pub const DATA_VERSION: i32 = 5141;
 /// `Version` tag of `level.dat` (`PrimaryLevelData.writeVersionTag`): release name, series and stability.
-pub const WORLD_VERSION_NAME: &str = "26.4";
+pub const WORLD_VERSION_NAME: &str = "26.4.1";
 pub const WORLD_VERSION_SERIES: &str = "main";
 pub const WORLD_VERSION_STABLE: bool = true;
 /// Release build timestamp as vanilla prints it (`WorldVersion.buildTime()`, `Date.toString()`).
-pub const WORLD_VERSION_BUILD_TIME: &str = "Tue Dec 08 09:53:28 UTC 2026";
+pub const WORLD_VERSION_BUILD_TIME: &str = "Thu Dec 17 14:34:37 UTC 2026";
 /// Resource pack format ("major.minor").
 pub const PACK_VERSION_RESOURCE: &str = "104.0";
 /// Data pack format ("major.minor").
 pub const PACK_VERSION_DATA: &str = "129.0";
 /// Known packs the server offers in ClientboundSelectKnownPacks (vanilla core pack).
-pub const KNOWN_PACKS: &[(&str, &str, &str)] = &[("minecraft", "core", "26.4")];
+pub const KNOWN_PACKS: &[(&str, &str, &str)] = &[("minecraft", "core", "26.4.1")];

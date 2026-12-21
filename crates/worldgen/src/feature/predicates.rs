@@ -73,6 +73,65 @@ pub enum BlockPredicate {
 }
 
 impl BlockPredicate {
+    /// Evaluates a predicate directly on `state` at `origin` when the predicate
+    /// depends ONLY on the single block state at zero offset `(0, 0, 0)` (no neighbor
+    /// reads, no heightmap/biome reads). Returns `None` if a full `test(level, origin)`
+    /// is required. Lets `EnvironmentScan` read `get_block_state(pos)` once per step
+    /// instead of 2–3× across `AnyOf`/`AllOf` + `target_condition`.
+    #[inline]
+    pub fn test_at_state(&self, state: BlockState) -> Option<bool> {
+        match self {
+            BlockPredicate::AlwaysTrue => Some(true),
+            BlockPredicate::Not(inner) => inner.test_at_state(state).map(|v| !v),
+            BlockPredicate::AllOf(list) => {
+                for p in list {
+                    match p.test_at_state(state) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => return None,
+                    }
+                }
+                Some(true)
+            }
+            BlockPredicate::AnyOf(list) => {
+                for p in list {
+                    match p.test_at_state(state) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => return None,
+                    }
+                }
+                Some(false)
+            }
+            BlockPredicate::MatchingBlocks { offset, blocks } if *offset == BlockPos::ZERO => {
+                Some(blocks.matches_state(state))
+            }
+            BlockPredicate::MatchingBlockTag { offset, tag } if *offset == BlockPos::ZERO => {
+                Some(state.is_in_tag(tag))
+            }
+            BlockPredicate::MatchingBlockTagBits { offset, bits } if *offset == BlockPos::ZERO => {
+                Some(mc_data::tags::bitset_contains(bits, state.block().0))
+            }
+            BlockPredicate::MatchingFluids {
+                offset,
+                fluids,
+                state: fluid_props,
+            } if *offset == BlockPos::ZERO => {
+                let fs = fluid_state_of(state);
+                Some(fluids.matches(fs) && fluid_props.as_ref().is_none_or(|m| m.matches(state)))
+            }
+            BlockPredicate::Solid { offset } if *offset == BlockPos::ZERO => Some(is_solid(state)),
+            BlockPredicate::Replaceable { offset } if *offset == BlockPos::ZERO => {
+                Some(is_replaceable(state))
+            }
+            BlockPredicate::HasSturdyFace { offset, direction } if *offset == BlockPos::ZERO => {
+                Some(is_face_sturdy(state, *direction))
+            }
+            BlockPredicate::Unobstructed { .. } => Some(true),
+            _ => None,
+        }
+    }
+
     /// `BlockPredicate.test(WorldGenLevel, BlockPos)` (`BlockPredicate`).
     pub fn test(&self, level: &dyn FeatureLevel, origin: BlockPos) -> bool {
         match self {
@@ -298,23 +357,41 @@ impl FluidStateMatcher {
         Some(m)
     }
 
+    #[inline]
     fn matches(&self, block_state: BlockState) -> bool {
-        let phys = block_state.physics();
-        if !phys.has_fluid {
+        // Packed per-BlockState byte: bit 0 = has_fluid, bit 1 = is_source,
+        // bit 2 = is_falling, bits 4..8 = fluid_amount (0..=8).
+        static FLUID_MATCH_LUT: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+            let count = BlockState::count();
+            let mut lut = vec![0u8; count];
+            for id in 0..count {
+                let st = BlockState(id as u16);
+                let phys = st.physics();
+                if !phys.has_fluid {
+                    continue;
+                }
+                let amount = phys.fluid_amount.min(15);
+                let blk_level = st.property("level").and_then(|s| s.parse::<u8>().ok());
+                let is_source = match blk_level {
+                    None => amount >= 8,
+                    Some(0) => true,
+                    Some(_) => false,
+                };
+                let is_falling = blk_level.is_some_and(|l| l >= 8);
+                lut[id] = 1
+                    | (u8::from(is_source) << 1)
+                    | (u8::from(is_falling) << 2)
+                    | (amount << 4);
+            }
+            lut.into_boxed_slice()
+        });
+        let bits = FLUID_MATCH_LUT[block_state.0 as usize];
+        if (bits & 1) == 0 {
             return false;
         }
-        let amount = phys.fluid_amount;
-        let blk_level = block_state
-            .property("level")
-            .and_then(|s| s.parse::<u8>().ok());
-        // Waterlogged blocks have no `level` property and are always fluid sources (amount 8).
-        // Liquid blocks (`water`/`lava`) have `level=0` for source, `1..=7` for flowing, `8..=15` for falling.
-        let is_source = match blk_level {
-            None => amount >= 8,
-            Some(0) => true,
-            Some(_) => false,
-        };
-        let is_falling = blk_level.is_some_and(|l| l >= 8);
+        let is_source = (bits & 2) != 0;
+        let is_falling = (bits & 4) != 0;
+        let amount = bits >> 4;
         if let Some(want_src) = self.source
             && is_source != want_src
         {

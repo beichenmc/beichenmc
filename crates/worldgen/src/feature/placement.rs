@@ -38,6 +38,19 @@ pub struct PlacementContext<'a> {
     /// `topFeature` (`PlacementContext`) — `Some(placed index)` when
     /// the chain is placed through `PlacedFeature.placeWithBiomeCheck`.
     pub top_feature: Option<u32>,
+    /// True when every biome present in the 3×3 decoration chunks around
+    /// `center_chunk` includes `top_feature`, letting `PlacementModifier::Biome`
+    /// skip `get_biome` for positions whose 8 Voronoi corners lie inside that 3×3.
+    pub all_3x3_biomes_match: bool,
+    pub center_chunk: (i32, i32),
+    /// Per-section-Y exact bitmasks over the 3×3 chunks when `y_sec_count > 0`
+    /// (`<= 32` sections, no overflow biome IDs >= 256):
+    /// - bit `s` of `y_sec_possible` is 1 iff ANY biome in the 3×3 at section `s` has `top_feature`.
+    /// - bit `s` of `y_sec_all_match` is 1 iff ALL biomes in the 3×3 at section `s` have `top_feature`.
+    pub y_sec_possible: u32,
+    pub y_sec_all_match: u32,
+    pub y_sec_min_y: i32,
+    pub y_sec_count: u8,
 }
 
 impl PlacementContext<'_> {
@@ -236,6 +249,31 @@ impl PlacementModifier {
                 let placed = ctx.top_feature.expect(
                     "Tried to biome check an unregistered feature, or a feature that should not restrict the biome",
                 );
+                let in_3x3_interior = origin.x >= (ctx.center_chunk.0 << 4) - 13
+                    && origin.x <= (ctx.center_chunk.0 << 4) + 28
+                    && origin.z >= (ctx.center_chunk.1 << 4) - 13
+                    && origin.z <= (ctx.center_chunk.1 << 4) + 28;
+                if in_3x3_interior {
+                    if ctx.all_3x3_biomes_match {
+                        out.push(origin);
+                        return;
+                    }
+                    if ctx.y_sec_count > 0 {
+                        let min_q = ctx.y_sec_min_y >> 2;
+                        let max_q = min_q + ((ctx.y_sec_count as i32) << 2) - 1;
+                        let raw_qy0 = origin.y.wrapping_sub(2) >> 2;
+                        let qy0 = raw_qy0.clamp(min_q, max_q);
+                        let qy1 = raw_qy0.wrapping_add(1).clamp(min_q, max_q);
+                        let smask = (1u32 << ((qy0 - min_q) >> 2)) | (1u32 << ((qy1 - min_q) >> 2));
+                        if (ctx.y_sec_possible & smask) == 0 {
+                            return;
+                        }
+                        if (ctx.y_sec_all_match & smask) == smask {
+                            out.push(origin);
+                            return;
+                        }
+                    }
+                }
                 let biome = ctx.level.get_biome(origin);
                 if ctx.registry.biome_has_feature(biome, placed) {
                     out.push(origin);
@@ -635,6 +673,29 @@ impl PlacementModifier {
                 let placed = ctx.top_feature.expect(
                     "Tried to biome check an unregistered feature, or a feature that should not restrict the biome",
                 );
+                let in_3x3_interior = origin.x >= (ctx.center_chunk.0 << 4) - 13
+                    && origin.x <= (ctx.center_chunk.0 << 4) + 28
+                    && origin.z >= (ctx.center_chunk.1 << 4) - 13
+                    && origin.z <= (ctx.center_chunk.1 << 4) + 28;
+                if in_3x3_interior {
+                    if ctx.all_3x3_biomes_match {
+                        return Some(origin);
+                    }
+                    if ctx.y_sec_count > 0 {
+                        let min_q = ctx.y_sec_min_y >> 2;
+                        let max_q = min_q + ((ctx.y_sec_count as i32) << 2) - 1;
+                        let raw_qy0 = origin.y.wrapping_sub(2) >> 2;
+                        let qy0 = raw_qy0.clamp(min_q, max_q);
+                        let qy1 = raw_qy0.wrapping_add(1).clamp(min_q, max_q);
+                        let smask = (1u32 << ((qy0 - min_q) >> 2)) | (1u32 << ((qy1 - min_q) >> 2));
+                        if (ctx.y_sec_possible & smask) == 0 {
+                            return None;
+                        }
+                        if (ctx.y_sec_all_match & smask) == smask {
+                            return Some(origin);
+                        }
+                    }
+                }
                 let biome = ctx.level.get_biome(origin);
                 if ctx.registry.biome_has_feature(biome, placed) {
                     Some(origin)
@@ -691,22 +752,37 @@ impl PlacementModifier {
                 max_steps,
             } => {
                 let mut pos = origin;
-                if !allowed_search_condition.test(ctx.level, pos) {
+                let state = ctx.level.get_block_state(pos);
+                let allowed0 = allowed_search_condition
+                    .test_at_state(state)
+                    .unwrap_or_else(|| allowed_search_condition.test(ctx.level, pos));
+                if !allowed0 {
                     return None;
                 }
+                let mut cur_state = state;
                 for _ in 0..*max_steps {
-                    if target_condition.test(ctx.level, pos) {
+                    let target_hit = target_condition
+                        .test_at_state(cur_state)
+                        .unwrap_or_else(|| target_condition.test(ctx.level, pos));
+                    if target_hit {
                         return Some(pos);
                     }
                     pos = pos.relative(*direction);
                     if ctx.level.is_outside_build_height(pos.y) {
                         return None;
                     }
-                    if !allowed_search_condition.test(ctx.level, pos) {
+                    cur_state = ctx.level.get_block_state(pos);
+                    let allowed = allowed_search_condition
+                        .test_at_state(cur_state)
+                        .unwrap_or_else(|| allowed_search_condition.test(ctx.level, pos));
+                    if !allowed {
                         break;
                     }
                 }
-                if target_condition.test(ctx.level, pos) {
+                let target_hit = target_condition
+                    .test_at_state(cur_state)
+                    .unwrap_or_else(|| target_condition.test(ctx.level, pos));
+                if target_hit {
                     Some(pos)
                 } else {
                     None
@@ -769,6 +845,12 @@ impl PlacedFeature {
                 worldgen,
                 registry,
                 top_feature: None,
+                all_3x3_biomes_match: false,
+                center_chunk: (0, 0),
+                y_sec_possible: u32::MAX,
+                y_sec_all_match: 0,
+                y_sec_min_y: 0,
+                y_sec_count: 0,
             },
             random,
             origin,
@@ -784,16 +866,117 @@ impl PlacedFeature {
         random: &mut dyn Rng,
         origin: BlockPos,
     ) -> bool {
+        self.place_with_biome_check_hint(
+            level,
+            worldgen,
+            registry,
+            random,
+            origin,
+            false,
+            (origin.x >> 4, origin.z >> 4),
+        )
+    }
+
+    /// [`Self::place_with_biome_check`] with an exact 3×3 biome-match hint from
+    /// [`crate::feature::decoration::apply_biome_decoration_staged`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with_biome_check_hint(
+        &self,
+        level: &mut dyn FeatureLevel,
+        worldgen: &WorldgenContext,
+        registry: &FeatureRegistry,
+        random: &mut dyn Rng,
+        origin: BlockPos,
+        all_3x3_biomes_match: bool,
+        center_chunk: (i32, i32),
+    ) -> bool {
+        self.place_with_biome_masks(
+            level,
+            worldgen,
+            registry,
+            random,
+            origin,
+            all_3x3_biomes_match,
+            center_chunk,
+            u32::MAX,
+            0,
+            0,
+            0,
+        )
+    }
+
+    /// [`Self::place_with_biome_check_hint`] with exact per-Y-section 3×3 biome masks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with_biome_masks(
+        &self,
+        level: &mut dyn FeatureLevel,
+        worldgen: &WorldgenContext,
+        registry: &FeatureRegistry,
+        random: &mut dyn Rng,
+        origin: BlockPos,
+        all_3x3_biomes_match: bool,
+        center_chunk: (i32, i32),
+        y_sec_possible: u32,
+        y_sec_all_match: u32,
+        y_sec_min_y: i32,
+        y_sec_count: u8,
+    ) -> bool {
         self.place_with_context(
             &mut PlacementContext {
                 level,
                 worldgen,
                 registry,
                 top_feature: Some(self.index),
+                all_3x3_biomes_match,
+                center_chunk,
+                y_sec_possible,
+                y_sec_all_match,
+                y_sec_min_y,
+                y_sec_count,
             },
             random,
             origin,
         )
+    }
+
+    /// Returns `Some((min_dx, max_dx, min_dz, max_dz))` relative to `origin`
+    /// when this placed feature runs `PlacementModifier::Biome` and every
+    /// modifier preceding it is provably side-effect-free with bounded XZ reach.
+    pub fn biome_gated_xz_bounds(&self) -> Option<(i32, i32, i32, i32)> {
+        let (mut min_dx, mut max_dx, mut min_dz, mut max_dz) = (0i32, 0i32, 0i32, 0i32);
+        for m in &self.placement {
+            match m {
+                PlacementModifier::Biome => return Some((min_dx, max_dx, min_dz, max_dz)),
+                PlacementModifier::InSquare => {
+                    max_dx = max_dx.saturating_add(15);
+                    max_dz = max_dz.saturating_add(15);
+                }
+                PlacementModifier::Offset { x, z, .. } => {
+                    min_dx = min_dx.saturating_add(x.min_inclusive());
+                    max_dx = max_dx.saturating_add(x.max_inclusive());
+                    min_dz = min_dz.saturating_add(z.min_inclusive());
+                    max_dz = max_dz.saturating_add(z.max_inclusive());
+                }
+                PlacementModifier::Count(_)
+                | PlacementModifier::NoiseThresholdCount { .. }
+                | PlacementModifier::NoiseBasedCount { .. }
+                | PlacementModifier::RarityFilter(_)
+                | PlacementModifier::HeightRange(_)
+                | PlacementModifier::Heightmap(_)
+                | PlacementModifier::SurfaceRelativeThresholdFilter { .. }
+                | PlacementModifier::SurfaceWaterDepthFilter(_)
+                | PlacementModifier::RandomChance(_) => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Returns `true` when this placed feature runs `PlacementModifier::Biome`
+    /// and every modifier preceding it is provably side-effect-free and keeps
+    /// `(x, z)` strictly within `[origin.x..origin.x+15, origin.z..origin.z+15]`.
+    pub fn is_center_chunk_biome_gated(&self) -> bool {
+        matches!(self.biome_gated_xz_bounds(), Some((0, 15, 0, 15)) | Some((0, 0, 0, 0)))
     }
 
     /// `PlacedFeature.placeWithContext` (`PlacedFeature`).
@@ -828,14 +1011,17 @@ impl PlacedFeature {
         let mut placed_any = false;
         stack.clear();
         let mut cur = Some((0usize, origin));
+        let trace_on = crate::feature::trace::enabled();
         while let Some((index, pos)) = cur {
             // Trace: vanilla's lazy `Stream.flatMap` chain delivers each
             // position to stage `index` exactly here (see `trace.rs`).
-            crate::feature::trace::position(
-                index as i32,
-                pos,
-                random.draw_count().unwrap_or(-1),
-            );
+            if trace_on {
+                crate::feature::trace::position(
+                    index as i32,
+                    pos,
+                    random.draw_count().unwrap_or(-1),
+                );
+            }
             match self.placement.get(index) {
                 None => {
                     let mut feature_ctx = crate::feature::FeaturePlaceContext {
@@ -852,6 +1038,46 @@ impl PlacedFeature {
                     cur = stack.pop();
                 }
                 Some(modifier) => {
+                    // Exact dead-Y shortcut for `[Count, Offset(ClampedNormal×3), Biome]`
+                    // (e.g. `pointed_dripstone` `y ∈ [-64..256]` where >65% of heights are above
+                    // all dripstone_caves sections): consume the exact count and 3*n Gaussian RNG
+                    // draws without `libm::log`/`sqrt`, stack pushes, or Voronoi biome lookups.
+                    if !trace_on
+                        && ctx.y_sec_count > 0
+                        && index + 3 == self.placement.len()
+                        && let PlacementModifier::Count(c_prov) = modifier
+                        && let PlacementModifier::Offset {
+                            x: IntProvider::ClampedNormal { min: min_dx, max: max_dx, .. },
+                            y: IntProvider::ClampedNormal { min: min_dy, max: max_dy, .. },
+                            z: IntProvider::ClampedNormal { min: min_dz, max: max_dz, .. },
+                        } = &self.placement[index + 1]
+                        && matches!(self.placement[index + 2], PlacementModifier::Biome)
+                        && pos.x + *min_dx >= (ctx.center_chunk.0 << 4) - 13
+                        && pos.x + *max_dx <= (ctx.center_chunk.0 << 4) + 28
+                        && pos.z + *min_dz >= (ctx.center_chunk.1 << 4) - 13
+                        && pos.z + *max_dz <= (ctx.center_chunk.1 << 4) + 28
+                    {
+                        let min_q = ctx.y_sec_min_y >> 2;
+                        let max_q = min_q + ((ctx.y_sec_count as i32) << 2) - 1;
+                        let qy_lo = ((pos.y + *min_dy).wrapping_sub(2) >> 2).clamp(min_q, max_q);
+                        let qy_hi = ((pos.y + *max_dy).wrapping_sub(2) >> 2).wrapping_add(1).clamp(min_q, max_q);
+                        let s0 = ((qy_lo - min_q) >> 2) as u32;
+                        let s1 = ((qy_hi - min_q) >> 2) as u32;
+                        let span = s1 - s0 + 1;
+                        let smask = if span >= 32 {
+                            u32::MAX
+                        } else {
+                            ((1u32 << span) - 1) << s0
+                        };
+                        if (ctx.y_sec_possible & smask) == 0 {
+                            let n = c_prov.sample(random);
+                            if n > 0 {
+                                random.skip_gaussians((n as usize) * 3);
+                            }
+                            cur = stack.pop();
+                            continue;
+                        }
+                    }
                     cur = modifier
                         .expand_fast(ctx, random, pos, index + 1, stack, out)
                         .map(|p| (index + 1, p))

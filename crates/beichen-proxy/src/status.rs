@@ -73,7 +73,7 @@ pub async fn resolve_backend_protocol(
         (
             cfg.configured_backend_protocol(server_name),
             ProtocolVersion::from_protocol(cfg.via.default_backend_protocol)
-                .unwrap_or(ProtocolVersion::MAX),
+                .unwrap_or(ProtocolVersion::V26_4),
             Duration::from_millis(cfg.advanced.connection_timeout.clamp(300, 2000)),
         )
     };
@@ -250,8 +250,9 @@ async fn build_status_json(
         )
     };
 
-    // Report client's own protocol if multi-version tables are loaded and client is in 1.20..26.4;
-    // when running in native MC 26.4 fallback mode (no `via/mappings.bin.zlib`), advertise 26.4 (778).
+    // Report client's own protocol if multi-version tables are loaded and client is in 1.20..26.4.1;
+    // when running in native MC 26.4/26.4.1 fallback mode (no `via/mappings.bin.zlib`), echo 778/779
+    // for 26.4+ clients and advertise 26.4.1 (779) otherwise.
     let multi_ver = beichen_via::ViaMappings::has_multi_version();
     let advertised_protocol = if multi_ver
         && via_enabled
@@ -261,7 +262,13 @@ async fn build_status_json(
     {
         client_protocol
     } else if !multi_ver {
-        ProtocolVersion::V26_4.protocol()
+        if ProtocolVersion::from_protocol(client_protocol)
+            .is_some_and(|v| v >= ProtocolVersion::V26_4)
+        {
+            client_protocol
+        } else {
+            ProtocolVersion::V26_4_1.protocol()
+        }
     } else {
         max_p
     };
@@ -1012,10 +1019,15 @@ mod tests {
         assert_eq!(val_26_4["players"]["max"].as_i64(), Some(250));
         assert!(val_26_4["version"]["name"].as_str().unwrap().contains("26.4"));
 
-        // Unknown future protocol falls back cleanly to max configured protocol (778)
+        let raw_26_4_1 = build_status_json(&state, ProtocolVersion::V26_4_1.protocol(), "play.test").await;
+        let val_26_4_1: serde_json::Value = serde_json::from_str(&raw_26_4_1).unwrap();
+        assert_eq!(val_26_4_1["version"]["protocol"].as_i64(), Some(779));
+        assert!(val_26_4_1["version"]["name"].as_str().unwrap().contains("26.4.1"));
+
+        // Unknown future protocol falls back cleanly to max configured protocol (779)
         let raw_future = build_status_json(&state, 999, "play.test").await;
         let val_future: serde_json::Value = serde_json::from_str(&raw_future).unwrap();
-        assert_eq!(val_future["version"]["protocol"].as_i64(), Some(778));
+        assert_eq!(val_future["version"]["protocol"].as_i64(), Some(779));
     }
 
     async fn spawn_mock_status_server(online: i32, max: i32, motd: &'static str) -> String {
@@ -1122,6 +1134,14 @@ mod tests {
             "1.20.1 (763) - 26.4 (778)"
         );
         assert_eq!(
+            format_version_name(true, true, 769, 779),
+            "BeichenMC 1.21.4-26.4.1"
+        );
+        assert_eq!(
+            format_via_range(true, true, 769, 779),
+            "1.21.4 (769) - 26.4.1 (779)"
+        );
+        assert_eq!(
             format_version_name(true, true, 769, 778),
             "BeichenMC 1.21.4-26.4"
         );
@@ -1135,15 +1155,15 @@ mod tests {
         );
         assert_eq!(format_via_range(true, true, 778, 778), "26.4 (778)");
         assert_eq!(
-            format_version_name(false, true, 769, 778),
-            "BeichenMC 26.4"
+            format_version_name(false, true, 769, 779),
+            "BeichenMC 26.4.1"
         );
         assert_eq!(
-            format_version_name(true, false, 769, 778),
-            "BeichenMC 26.4"
+            format_version_name(true, false, 769, 779),
+            "BeichenMC 26.4.1"
         );
-        assert_eq!(format_via_range(false, true, 769, 778), "26.4 (778)");
-        assert_eq!(format_via_range(true, false, 769, 778), "26.4 (778)");
+        assert_eq!(format_via_range(false, true, 769, 779), "26.4.1 (779)");
+        assert_eq!(format_via_range(true, false, 769, 779), "26.4.1 (779)");
         // Clamping when a bound lies between known protocol versions
         assert_eq!(
             format_version_name(true, true, 770, 777),

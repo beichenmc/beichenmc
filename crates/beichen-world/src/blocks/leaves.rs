@@ -59,6 +59,16 @@ fn distance_at(state: BlockState) -> u32 {
     u32::from(facts(state).distance_at)
 }
 
+#[inline(always)]
+pub(crate) fn leaf_own_distance(state: BlockState) -> u32 {
+    u32::from(facts(state).distance)
+}
+
+#[inline(always)]
+pub(crate) fn leaf_neighbor_distance(state: BlockState) -> u32 {
+    u32::from(facts(state).distance_at)
+}
+
 /// `LeavesBlock.updateDistance`: min over 6 neighbors + 1, cap 7.
 pub fn leaf_distance(server: &impl LevelAccess, state: BlockState, pos: BlockPos) -> BlockState {
     let mut d = 7u32;
@@ -72,6 +82,25 @@ pub fn leaf_distance(server: &impl LevelAccess, state: BlockState, pos: BlockPos
             Some(c) if p.x >> 4 == cp.x && p.z >> 4 == cp.z => c.get_block(p),
             _ => at(server, p),
         };
+        d = d.min(distance_at(n).saturating_add(1).min(7));
+        if d == 1 {
+            break;
+        }
+    }
+    set(state, "distance", DISTANCE_NAMES[d as usize])
+}
+
+/// Read-only `CachedWorld4x4` variant of [`leaf_distance`] for parallel offline verification.
+#[inline]
+pub(crate) fn leaf_distance_cached(
+    cached: &crate::state::CachedWorld4x4<'_>,
+    state: BlockState,
+    pos: BlockPos,
+) -> BlockState {
+    let mut d = 7u32;
+    for dirn in dir::ALL {
+        let p = offset(pos, dirn);
+        let n = cached.block_state(p);
         d = d.min(distance_at(n).saturating_add(1).min(7));
         if d == 1 {
             break;

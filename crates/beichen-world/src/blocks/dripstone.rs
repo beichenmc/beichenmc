@@ -177,7 +177,10 @@ pub fn get_fluid_above_stalactite(server: &impl LevelAccess, pos: BlockPos, stat
     let root = find_root_block(server, pos, state)?;
     let above = step(root, true);
     let source_state = at(server, above);
-    if source_state.block().name() == "minecraft:mud" && !server.dimension_spec().water_evaporates {
+    let evaporates = server
+        .fluid_rules_at(above)
+        .map_or_else(|| server.dimension_spec().water_evaporates, |r| r.evaporate_water);
+    if source_state.block().name() == "minecraft:mud" && !evaporates {
         return Some(FluidInfo { pos: above, is_water: true, source_state });
     }
     let phys = source_state.physics();

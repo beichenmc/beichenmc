@@ -288,21 +288,7 @@ pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
         crate::inventory::broadcast_full(server, eid);
         filled_bucket_taken(server, eid, item);
         return InteractionResult::Success; // BucketItem.
-    } else if server.level(blk_level).world.block_state(hit.pos).block().name() == "minecraft:powder_snow" {
-        // `BucketItem.use`'s `content == Fluids.EMPTY` fallback over
-        // `BucketPickup.pickupBlock` (`BucketItem`) →
-        // `PowderSnowBlock.pickupBlock` (`PowderSnowBlock`):
-        // `setBlock(air, 11)`, `levelEvent(2001, pos, Block.getId(state))`
-        // and the `POWDER_SNOW_BUCKET` stack; `getPickupSound`
-        //  is `BUCKET_FILL_POWDER_SNOW`.
-        let was = server.level(blk_level).world.block_state(hit.pos);
-        server.set_block(
-            blk_level,
-            hit.pos,
-            mc_data::block::BlockState::AIR,
-            beichen_world::update::flags::UPDATE_ALL | beichen_world::update::flags::UPDATE_IMMEDIATE,
-        );
-        server.broadcast_level_event_at(blk_level, 2001, hit.pos, was.0 as i32);
+    } else if let Some(was) = pickup_powder_snow(server, blk_level, hit.pos) {
         actions::block(server, eid, hit.pos, was.0, Bucket { hand, sound: "minecraft:item.bucket.fill_powder_snow" });
         // `PowderSnowBlock.getPickupSound` is
         // `BUCKET_FILL_POWDER_SNOW`, played through the same
@@ -337,6 +323,22 @@ pub fn use_bucket(server: &mut beichen_state::ServerState, eid: i32, hand: u8, s
         return InteractionResult::Success; // BucketItem.
     }
     InteractionResult::Fail // BucketPickup yields no content: FAIL (BucketItem).
+}
+
+/// Solid bucket pickup for players and dispensers. Only the player plays a fill sound.
+pub(super) fn pickup_powder_snow(
+    server: &mut beichen_state::ServerState,
+    level: LevelId,
+    pos: BlockPos,
+) -> Option<mc_data::block::BlockState> {
+    use beichen_world::update::flags;
+    let state = server.level(level).world.block_state(pos);
+    if state.block().name() != "minecraft:powder_snow" {
+        return None;
+    }
+    server.set_block(level, pos, mc_data::block::BlockState::AIR, flags::UPDATE_ALL | flags::UPDATE_IMMEDIATE);
+    server.broadcast_level_event_at(level, 2001, pos, state.0 as i32);
+    Some(state)
 }
 
 /// `BucketItem.emptyContents` cell choice (BucketItem). `clicked`
@@ -434,7 +436,13 @@ pub fn empty_fluid_world(
     target: BlockPos,
     sound: EmptySound,
 ) -> bool {
-    if fluid.is_water() && server.level(level).spec.water_evaporates {
+    let water_evaporates = {
+        let lvl = server.level(level);
+        lvl.fluid_regions
+            .rules_at(target)
+            .map_or(lvl.spec.water_evaporates, |r| r.evaporate_water)
+    };
+    if fluid.is_water() && water_evaporates {
         // `SoundEvents.FIRE_EXTINGUISH` 0.5 volume, pitch
         // `2.6 + (r - r) * 0.8` (`BucketItem`), then the eight
         // `LARGE_SMOKE` particles 26.3 sends from the server

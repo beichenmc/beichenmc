@@ -294,67 +294,7 @@ impl TreeDecorator {
             }
             // `BeehiveDecorator.place` (`BeehiveDecorator`).
             TreeDecorator::Beehive { probability } => {
-                let leaves = context.leaves.clone();
-                let logs = context.logs.clone();
-                if logs.is_empty() {
-                    return;
-                }
-                if context.random.next_float() >= *probability {
-                    return;
-                }
-                let hive_y = if !leaves.is_empty() {
-                    (leaves[0].y - 1).max(logs[0].y + 1)
-                } else {
-                    (logs[0].y + 1 + context.random.next_int_bound(3)).min(logs[logs.len() - 1].y)
-                };
-                // `BeehiveDecorator.SPAWN_DIRECTIONS` = `Plane.HORIZONTAL` minus
-                // `WORLDGEN_FACING.getOpposite()` (SOUTH -> NORTH excluded);
-                // `WORLDGEN_FACING` = SOUTH (`BeehiveDecorator`).
-                let spawn_directions: Vec<Direction> = Direction::PLANE_HORIZONTAL
-                    .into_iter()
-                    .filter(|dir| *dir != Direction::North)
-                    .collect();
-                let mut hive_placements: Vec<BlockPos> = Vec::new();
-                for pos in &logs {
-                    if pos.y == hive_y {
-                        for direction in &spawn_directions {
-                            hive_placements.push(pos.relative(*direction));
-                        }
-                    }
-                }
-                if hive_placements.is_empty() {
-                    return;
-                }
-                shuffle(&mut hive_placements, context.random);
-                let hive_pos = hive_placements.into_iter().find(|pos| {
-                    context.is_air(*pos) && context.is_air(pos.relative(Direction::South))
-                });
-                if let Some(hive_pos) = hive_pos {
-                    let mut state = crate::feature::blocks::block("minecraft:bee_nest");
-                    state = set_prop(state, "facing", Direction::South.name());
-                    context.set_block(hive_pos, state);
-                    // `level.getBlockEntity(hivePos, BEEHIVE).ifPresent(...)`
-                    // (`BeehiveDecorator`): the nest's block entity exists
-                    // once the block was written, and only then are the draws made.
-                    // `numBees = 2 + nextInt(2)` occupants, each
-                    // `Occupant.create(nextInt(599))` (`BeehiveBlockEntity`):
-                    // a bare bee, `minTicksInHive` 600, stored by `storeBee` and saved
-                    // under `bees` (`BeehiveBlockEntity`, codec).
-                    if let Some(nest) = context.level.block_entity_nbt_mut(hive_pos) {
-                        let num_bees = 2 + context.random.next_int_bound(2);
-                        let mut bees = Vec::with_capacity(num_bees as usize);
-                        for _ in 0..num_bees {
-                            let mut entity_data = mc_nbt::Compound::new();
-                            entity_data.put_str("id", "minecraft:bee");
-                            let mut occupant = mc_nbt::Compound::new();
-                            occupant.put_compound("entity_data", entity_data);
-                            occupant.put_int("ticks_in_hive", context.random.next_int_bound(599));
-                            occupant.put_int("min_ticks_in_hive", 600);
-                            bees.push(mc_nbt::Tag::Compound(occupant));
-                        }
-                        nest.put_list("bees", mc_nbt::List::from_vec(bees));
-                    }
-                }
+                place_beehive_lazy(context, *probability, &[]);
             }
             // `CreakingHeartDecorator.place` (`CreakingHeartDecorator`).
             TreeDecorator::CreakingHeart { probability } => {
@@ -440,7 +380,13 @@ impl TreeDecorator {
                 let (bb_min_z, bb_max_z) = (min_z - radius, max_z + radius);
                 static LITTER_OUT: std::sync::LazyLock<Option<String>> =
                     std::sync::LazyLock::new(|| std::env::var("BEICHEN_LITTER_OUT").ok());
-                if let Some(path) = LITTER_OUT.as_deref() {
+                static VINE_BLOCK: std::sync::LazyLock<mc_data::block::Block> =
+                    std::sync::LazyLock::new(|| {
+                        mc_data::block::Block::from_name("minecraft:vine").unwrap()
+                    });
+                let litter_path = LITTER_OUT.as_deref();
+                let vine_block = *VINE_BLOCK;
+                if let Some(path) = litter_path {
                     use std::io::Write;
                     if let Ok(mut f) = std::fs::OpenOptions::new()
                         .create(true)
@@ -464,22 +410,17 @@ impl TreeDecorator {
                     // (`PlaceOnGroundDecorator`).
                     let above_pos = pos.above(1);
                     let above_state = context.level.get_block_state(above_pos);
-                    let above_ok = above_state.is_air()
-                        || crate::feature::blocks::is_block(above_state, "minecraft:vine");
-                    let solid_render = pos_state_solid_render(context, pos);
-                    let height_ok = context
-                        .level
-                        .get_height(
-                            crate::feature::blocks::HeightmapType::MotionBlockingNoLeaves,
-                            pos.x,
-                            pos.z,
-                        )
-                        <= above_pos.y;
-                    // Debug hook (BEICHEN_LITTER_OUT): the same `TRY` line the
-                    // patched oracle writes to `<trace-dir>/litter-debug.txt`
-                    // (patch-sources.py), so the two placement loops can be
-                    // diffed attempt by attempt.
-                    if let Some(path) = LITTER_OUT.as_deref() {
+                    let above_ok = above_state.is_air() || above_state.block() == vine_block;
+                    if let Some(path) = litter_path {
+                        let solid_render = pos_state_solid_render(context, pos);
+                        let height_ok = context
+                            .level
+                            .get_height(
+                                crate::feature::blocks::HeightmapType::MotionBlockingNoLeaves,
+                                pos.x,
+                                pos.z,
+                            )
+                            <= above_pos.y;
                         use std::io::Write;
                         if let Ok(mut f) = std::fs::OpenOptions::new()
                             .create(true)
@@ -492,8 +433,22 @@ impl TreeDecorator {
                                 pos.x, pos.y, pos.z, above_ok, solid_render, height_ok, crate::feature::blocks::block_name(above_state)
                             );
                         }
-                    }
-                    if above_ok && solid_render && height_ok {
+                        if above_ok && solid_render && height_ok {
+                            let state = block_state_provider.get_state(
+                                context.level,
+                                context.random,
+                                above_pos,
+                            );
+                            context.set_block(above_pos, state);
+                        }
+                    } else if above_ok
+                        && pos_state_solid_render(context, pos)
+                        && context.level.get_height(
+                            crate::feature::blocks::HeightmapType::MotionBlockingNoLeaves,
+                            pos.x,
+                            pos.z,
+                        ) <= above_pos.y
+                    {
                         let state = block_state_provider.get_state(
                             context.level,
                             context.random,
@@ -805,6 +760,62 @@ mod between_closed_tests {
             cells,
             vec![(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)]
         );
+    }
+}
+
+/// `BeehiveDecorator.place` with lazy `leaves` sorting: on the 99.8% of trees
+/// where the probability roll fails, `raw_foliage` is never Java-hashed or sorted.
+pub(crate) fn place_beehive_lazy(
+    context: &mut TreeDecoratorContext,
+    probability: f32,
+    raw_foliage: &[BlockPos],
+) {
+    if context.logs.is_empty() || context.random.next_float() >= probability {
+        return;
+    }
+    if context.leaves.is_empty() && !raw_foliage.is_empty() {
+        context.leaves = crate::feature::tree::sorted_by_y(raw_foliage);
+    }
+    let logs = context.logs.clone();
+    let hive_y = if !context.leaves.is_empty() {
+        (context.leaves[0].y - 1).max(logs[0].y + 1)
+    } else {
+        (logs[0].y + 1 + context.random.next_int_bound(3)).min(logs[logs.len() - 1].y)
+    };
+    const SPAWN_DIRECTIONS: [Direction; 3] = [Direction::East, Direction::South, Direction::West];
+    let mut hive_placements: Vec<BlockPos> = Vec::new();
+    for pos in &logs {
+        if pos.y == hive_y {
+            for direction in SPAWN_DIRECTIONS {
+                hive_placements.push(pos.relative(direction));
+            }
+        }
+    }
+    if hive_placements.is_empty() {
+        return;
+    }
+    shuffle(&mut hive_placements, context.random);
+    let hive_pos = hive_placements.into_iter().find(|pos| {
+        context.is_air(*pos) && context.is_air(pos.relative(Direction::South))
+    });
+    if let Some(hive_pos) = hive_pos {
+        let mut state = crate::feature::blocks::block("minecraft:bee_nest");
+        state = set_prop(state, "facing", Direction::South.name());
+        context.set_block(hive_pos, state);
+        if let Some(nest) = context.level.block_entity_nbt_mut(hive_pos) {
+            let num_bees = 2 + context.random.next_int_bound(2);
+            let mut bees = Vec::with_capacity(num_bees as usize);
+            for _ in 0..num_bees {
+                let mut entity_data = mc_nbt::Compound::new();
+                entity_data.put_str("id", "minecraft:bee");
+                let mut occupant = mc_nbt::Compound::new();
+                occupant.put_compound("entity_data", entity_data);
+                occupant.put_int("ticks_in_hive", context.random.next_int_bound(599));
+                occupant.put_int("min_ticks_in_hive", 600);
+                bees.push(mc_nbt::Tag::Compound(occupant));
+            }
+            nest.put_list("bees", mc_nbt::List::from_vec(bees));
+        }
     }
 }
 

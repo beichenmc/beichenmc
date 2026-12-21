@@ -636,3 +636,39 @@ fn ridden_boat_tracks_fall_distance_and_resets_on_land_and_water() {
         "fall_distance resets when water is below"
     );
 }
+
+#[test]
+fn summon_minecart_on_rail_and_above_stone_keeps_spawn_height() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    let _c = FakeClient::connect(&mut srv, "CartSummon");
+    srv.tick_n(2);
+    // Solid stone platform at y=200; rails at y=201 for z=-2, 0, 4; clear stone top for z=2.
+    srv.cmd("fill 0 200 -4 4 200 6 minecraft:stone");
+    srv.cmd("fill 0 201 -4 4 205 6 minecraft:air");
+    srv.cmd("setblock 2 201 -2 minecraft:rail");
+    srv.cmd("setblock 2 201 0 minecraft:rail");
+    srv.cmd("setblock 2 201 2 minecraft:stone");
+    srv.cmd("setblock 2 201 4 minecraft:rail");
+
+    assert!(srv.cmd("summon minecraft:furnace_minecart 2 201 -2").contains("Summoned"));
+    let furnace = find_new(&srv, &[], "minecraft:furnace_minecart");
+    assert!(srv.cmd("summon minecraft:minecart 2 201 0").contains("Summoned"));
+    let rail_cart = find_new(&srv, &[furnace], "minecraft:minecart");
+    assert!(srv.cmd("summon minecraft:minecart 2 202 2").contains("Summoned"));
+    let stone_cart = find_new(&srv, &[furnace, rail_cart], "minecraft:minecart");
+    assert!(srv.cmd("summon minecraft:tnt_minecart 2 201 4").contains("Summoned"));
+    let tnt_cart = find_new(&srv, &[furnace, rail_cart, stone_cart], "minecraft:tnt_minecart");
+
+    srv.tick_n(8);
+
+    let furnace_y = srv.server.entity_of(furnace).expect("furnace").feet_pos().y;
+    let rail_y = srv.server.entity_of(rail_cart).expect("rail cart").feet_pos().y;
+    let stone_y = srv.server.entity_of(stone_cart).expect("stone cart").feet_pos().y;
+    let tnt_y = srv.server.entity_of(tnt_cart).expect("tnt cart").feet_pos().y;
+
+    assert!((furnace_y - 201.0625).abs() < 0.01, "control furnace_minecart y={furnace_y}");
+    assert!((rail_y - 201.0625).abs() < 0.01, "summoned minecart on rail sank to y={rail_y}");
+    assert!((stone_y - 202.0).abs() < 0.01, "summoned minecart above stone sank to y={stone_y}");
+    assert!((tnt_y - 201.0625).abs() < 0.01, "summoned tnt_minecart on rail sank to y={tnt_y}");
+}

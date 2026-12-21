@@ -102,6 +102,7 @@ fn keep_inventory_does_not_change_the_byte() {
 #[test]
 fn the_end_credits_respawn_keeps_player_data() {
     let (mut srv, mut c) = boot();
+    srv.cmd(&format!("attribute {N} minecraft:safe_fall_distance modifier add testtag:perm 4 add_value"));
     srv.give(N, "stone", 8);
     srv.cmd(&format!("effect give {N} minecraft:speed 60 0"));
     c.sync(&mut srv, 2);
@@ -125,6 +126,7 @@ fn the_end_credits_respawn_keeps_player_data() {
     );
     let p = srv.player(N);
     assert!(!p.won_game, "wonGame clears on the respawn");
+    assert_eq!(p.attributes.value_now("safe_fall_distance"), 7.0, "credits preserve permanent modifiers");
     assert_eq!(p.portal_cooldown, 0, "a fresh ServerPlayer has portalCooldown 0");
     assert_eq!(p.health, 7.0, "keepAllPlayerData keeps the health");
     assert_eq!(

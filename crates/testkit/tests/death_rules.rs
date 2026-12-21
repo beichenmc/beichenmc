@@ -848,6 +848,30 @@ fn a_respawn_with_the_bed_chunk_unloaded_loads_it_and_uses_the_bed() {
     assert!(p.pos.y > 199.0 && p.pos.y < 205.0, "on the bed's floor: {:?}", p.pos);
 }
 
+#[test]
+fn a_respawn_loads_the_cold_border_clamped_column_before_selecting_height() {
+    let (mut srv, mut c) = boot();
+    let target = BlockPos::new(520, 220, 520);
+    srv.ensure_chunks(target, 0);
+    srv.cmd("setworldspawn 0 201 0");
+    srv.cmd("setblock 520 220 520 minecraft:stone");
+    force_unload_chunk(&mut srv, target);
+    srv.cmd("kill DeathT");
+    c.sync(&mut srv, 2);
+    assert!(srv.player(N).dead);
+    srv.cmd("worldborder center 525 525");
+    srv.cmd("worldborder set 10 0");
+    c.respawn(&mut srv);
+    c.barrier(&mut srv);
+    srv.tick_until("the clamped column loads", 400, |s| s.players.players.values().any(|p| !p.dead));
+    let pos = srv.player(N).pos;
+    assert_eq!((pos.x, pos.z), (520.5, 520.5));
+    // The shared-spawn transition starts one block above first available
+    // (221 here), not at the raw level spawn's Y=201 or the unloaded ceiling.
+    assert_eq!(pos.y, 222.0);
+    assert_eq!(srv.block_name(target), "minecraft:stone");
+}
+
 /// BUG #19 (second half): the shared spawn's column is cold too, so `top_solid` read the build ceiling and the player
 /// respawned at Y=321 in mid-air, a fatal fall. The respawn waits for the spawn chunk and lands on its surface.
 #[test]

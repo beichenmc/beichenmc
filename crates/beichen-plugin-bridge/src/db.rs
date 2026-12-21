@@ -200,6 +200,12 @@ where
 {
     match attempt(false).await {
         Ok(val) => Ok(val),
+        Err(QueryAttemptError::Connect(err)) if is_stale_connection_error(&err) => {
+            tracing::debug!(
+                "db: stale pooled socket on get_conn ({err}); retrying once on fresh connection"
+            );
+            attempt(true).await
+        }
         Err(QueryAttemptError::Exec(err)) if is_stale_connection_error(&err) => {
             tracing::debug!(
                 "db: stale pooled socket on exec_iter ({err}); retrying once on fresh connection"
@@ -827,6 +833,82 @@ mod tests {
             .map_err(QueryAttemptError::into_guest_error)
         });
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res, Err("statement failed".to_string()));
+    }
+
+    #[test]
+    fn stale_connect_retries_once_without_retrying_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // 1. Stale EOF during Connect retries once and succeeds.
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|is_retry| {
+                let n = attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        assert!(!is_retry);
+                        Err(QueryAttemptError::Connect(mysql_async::Error::Io(
+                            mysql_async::IoError::Io(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "connection closed",
+                            )),
+                        )))
+                    } else {
+                        assert!(is_retry);
+                        Ok(vec![vec![DbValue::Int(7)]])
+                    }
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res, Ok(vec![vec![DbValue::Int(7)]]));
+
+        // 2. Two consecutive stale Connect errors stop after one retry.
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(QueryAttemptError::Connect(mysql_async::Error::Io(
+                        mysql_async::IoError::Io(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "connection closed",
+                        )),
+                    )))
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(res, Err("database unavailable".to_string()));
+
+        // 3. Stream errors do NOT retry (statement may already have mutated state).
+        let attempts = AtomicUsize::new(0);
+        let res: Result<Vec<Row>, String> = rt.block_on(async {
+            run_with_stale_retry(|_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Err(QueryAttemptError::Stream(mysql_async::Error::Io(
+                        mysql_async::IoError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "bytes remaining on stream",
+                        )),
+                    )))
+                }
+            })
+            .await
+            .map_err(QueryAttemptError::into_guest_error)
+        });
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert_eq!(res, Err("statement failed".to_string()));
     }
 

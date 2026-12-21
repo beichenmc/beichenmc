@@ -265,6 +265,8 @@ pub struct GenerateSpec {
     pub spill_dir: Option<std::path::PathBuf>,
     /// `Some` for `level-type=minecraft:flat` superflat generation instead of noise terrain.
     pub flat: Option<FlatGeneratorConfig>,
+    /// Worldgen profile (`Vanilla` default vs `Turbo` experimental) + decoupled private `seed_salt`.
+    pub worldgen_config: mc_worldgen::WorldgenConfig,
 }
 
 impl GenerateSpec {
@@ -293,12 +295,19 @@ impl GenerateSpec {
             cache_budget_bytes,
             spill_dir,
             flat: None,
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
         }
     }
 
     /// Attach an optional superflat preset (`level-type=minecraft:flat`).
     pub fn with_flat(mut self, flat: Option<FlatGeneratorConfig>) -> Self {
         self.flat = flat;
+        self
+    }
+
+    /// Override the worldgen profile (`Vanilla` vs `Turbo`) and/or decoupled private `seed_salt`.
+    pub fn with_worldgen_config(mut self, worldgen_config: mc_worldgen::WorldgenConfig) -> Self {
+        self.worldgen_config = worldgen_config;
         self
     }
 
@@ -548,7 +557,32 @@ impl LocatorHandle {
         level_min_y: i32,
         level_height: i32,
     ) -> Self {
-        let cache = Arc::new(GenCache::new_with(seed, false, mc_worldgen::chunkgen::DecoOrder::ClaimOrWait));
+        Self::standalone_with_config(
+            seed,
+            preset,
+            data,
+            level_min_y,
+            level_height,
+            mc_worldgen::WorldgenConfig::vanilla(),
+        )
+    }
+
+    /// [`Self::standalone`] honoring an explicit [`mc_worldgen::WorldgenConfig`]
+    /// (profile + decoupled private salt).
+    pub fn standalone_with_config(
+        seed: i64,
+        preset: &'static str,
+        data: Option<Arc<mc_worldgen::worldgen_data::WorldgenData>>,
+        level_min_y: i32,
+        level_height: i32,
+        worldgen_config: mc_worldgen::WorldgenConfig,
+    ) -> Self {
+        let cache = Arc::new(GenCache::new_with_config(
+            seed,
+            false,
+            mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+            worldgen_config,
+        ));
         LocatorHandle {
             slot: Arc::new(std::sync::Mutex::new(None)),
             cache,
@@ -593,7 +627,7 @@ impl LocatorHandle {
         if self.flat_biome.is_some() {
             return None;
         }
-        self.with(|_| ());
+        self.with(|driver| driver.ensure_all_structure_rings());
         self.cache.cached_structure_state()
     }
 
@@ -649,7 +683,12 @@ impl LocatorHandle {
                 .data
                 .clone()
                 .unwrap_or_else(|| Arc::new(mc_worldgen::worldgen_data::WorldgenData::vanilla()));
-            mc_worldgen::chunkgen::driver::BiomeProbe::new(&data, self.preset, self.cache.seed)
+            mc_worldgen::chunkgen::driver::BiomeProbe::new_with_config(
+                &data,
+                self.preset,
+                self.cache.public_seed,
+                self.cache.config,
+            )
         });
         f(probe)
     }
@@ -659,6 +698,12 @@ impl ChunkGenerator {
     /// Settings used to verify a recorded terrain baseline off the tick thread.
     pub fn replay_spec(&self) -> &GenerateSpec {
         &self.spec
+    }
+
+    /// Active worldgen profile and decoupled salt for this generator pool.
+    #[inline]
+    pub fn worldgen_config(&self) -> mc_worldgen::WorldgenConfig {
+        self.spec.worldgen_config
     }
 
     /// Whether this generator pool produces superflat (`minecraft:flat`) chunks.
@@ -709,7 +754,12 @@ impl ChunkGenerator {
             .flat
             .as_ref()
             .map(|cfg| Arc::new(cfg.resolve(spec.level_min_y, spec.level_height)));
-        let cache = Arc::new(GenCache::new_with(spec.seed, false, spec.deco_order));
+        let cache = Arc::new(GenCache::new_with_config(
+            spec.seed,
+            false,
+            spec.deco_order,
+            spec.worldgen_config,
+        ));
         let idle_after = match std::env::var("BEICHEN_GEN_CACHE_IDLE_SECS").ok().as_deref() {
             Some("0" | "off" | "none" | "false") => None,
             Some(s) => s
@@ -867,7 +917,7 @@ impl ChunkGenerator {
             return None;
         }
         let mut slot = self.locator.lock().unwrap_or_else(|e| e.into_inner());
-        slot.get_or_insert_with(|| {
+        let driver = slot.get_or_insert_with(|| {
             GenDriver::new(
                 self.cache.clone(),
                 self.preset,
@@ -876,6 +926,7 @@ impl ChunkGenerator {
                 self.level_height,
             )
         });
+        driver.ensure_all_structure_rings();
         self.cache.cached_structure_state()
     }
 
@@ -979,6 +1030,19 @@ impl ChunkGenerator {
         // so `pending` is incremented only for a newly counted job.
         if self.pregen.push_urgent(GenReq::Generate(pos)) {
             self.pending.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Queue a batch of urgent chunk generations under one dispatch lock.
+    pub fn request_batch(&self, positions: &[ChunkPos]) {
+        if positions.is_empty() {
+            return;
+        }
+        self.ensure_workers_started();
+        self.cache.note_activity();
+        let added = self.pregen.push_urgent_generate_batch(positions);
+        if added > 0 {
+            self.pending.fetch_add(added as u64, Ordering::Relaxed);
         }
     }
 
@@ -1142,6 +1206,61 @@ impl ChunkGenerator {
         self.pregen
             .push_urgent_batch(roots.into_iter().map(|u| GenReq::DecorateDagNode(u, dag.clone())));
         latch
+    }
+
+    /// Direct parallel pregen delivery: converts chunks whose `Carvers` + 3×3
+    /// decoration passes already finished directly from `self.cache` on `finalize_pool`,
+    /// bypassing `PregenDispatch`, `crossbeam_channel`, redundant 25-neighbor `ensure`,
+    /// and unused `spawn_biome` climate noise. Returns `(ready_results, fallback_positions)`.
+    pub fn deliver_pregen_ready(
+        &self,
+        positions: &[ChunkPos],
+        finalize_pool: Option<&rayon::ThreadPool>,
+    ) -> (Vec<Result<(Chunk, Vec<mc_nbt::Compound>), (ChunkPos, String)>>, Vec<ChunkPos>) {
+        if self.flat.is_some() || positions.is_empty() {
+            return (Vec::new(), positions.to_vec());
+        }
+        let convert_one = |pos: ChunkPos| -> Option<Result<(Chunk, Vec<mc_nbt::Compound>), (ChunkPos, String)>> {
+            self.cache
+                .convert_pregen_ready(pos, |proto, _, references| {
+                    (
+                        proto_to_chunk_with_references_inner(pos, proto, references, false),
+                        generated_entities(proto),
+                    )
+                })
+                .map(|res| res.map_err(|e| (pos, e)))
+        };
+        let mapped: Vec<(ChunkPos, Option<Result<(Chunk, Vec<mc_nbt::Compound>), (ChunkPos, String)>>)> =
+            if let Some(pool) = finalize_pool.filter(|_| positions.len() >= 16) {
+                use rayon::prelude::*;
+                pool.install(|| positions.par_iter().map(|&p| (p, convert_one(p))).collect())
+            } else {
+                positions.iter().map(|&p| (p, convert_one(p))).collect()
+            };
+        let mut ready = Vec::with_capacity(positions.len());
+        let mut fallback = Vec::new();
+        let mut ok_count = 0u64;
+        let mut fail_count = 0u64;
+        for (pos, opt) in mapped {
+            match opt {
+                Some(Ok(pair)) => {
+                    ok_count += 1;
+                    ready.push(Ok(pair));
+                }
+                Some(Err(err)) => {
+                    fail_count += 1;
+                    ready.push(Err(err));
+                }
+                None => fallback.push(pos),
+            }
+        }
+        if ok_count > 0 {
+            self.generated.fetch_add(ok_count, Ordering::Relaxed);
+        }
+        if fail_count > 0 {
+            self.failed.fetch_add(fail_count, Ordering::Relaxed);
+        }
+        (ready, fallback)
     }
 
     /// Actual pool width, including explicit `gen_threads = 0` resolution.
@@ -1423,6 +1542,28 @@ impl PregenDispatch {
                 false
             }
         }
+    }
+
+    fn push_urgent_generate_batch(&self, positions: &[ChunkPos]) -> usize {
+        let mut st = self.lock();
+        if st.stopped {
+            return 0;
+        }
+        let mut counted = 0usize;
+        let before = st.urgent.len();
+        for &pos in positions {
+            if Self::push_urgent_locked(&mut st, GenReq::Generate(pos)) {
+                counted += 1;
+            }
+        }
+        let added = st.urgent.len() - before;
+        drop(st);
+        if added == 1 {
+            self.cond.notify_one();
+        } else if added > 1 {
+            self.cond.notify_all();
+        }
+        counted
     }
 
     fn push_urgent_batch(&self, reqs: impl IntoIterator<Item = GenReq>) {
@@ -2112,6 +2253,82 @@ impl LightWorld for WindowLightWorld<'_> {
     }
 }
 
+struct GridLightWorld {
+    x0: i32,
+    z0: i32,
+    w: usize,
+    h: usize,
+    slots: Vec<Option<Chunk>>,
+}
+
+#[allow(dead_code)]
+impl GridLightWorld {
+    #[inline]
+    fn new(x0: i32, z0: i32, w: usize, h: usize) -> Self {
+        let mut slots = Vec::with_capacity(w * h);
+        slots.resize_with(w * h, || None);
+        Self { x0, z0, w, h, slots }
+    }
+
+    #[inline(always)]
+    fn idx(&self, pos: ChunkPos) -> Option<usize> {
+        let dx = pos.x.wrapping_sub(self.x0) as u32;
+        let dz = pos.z.wrapping_sub(self.z0) as u32;
+        if (dx as usize) < self.w && (dz as usize) < self.h {
+            Some(dz as usize * self.w + dx as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, pos: ChunkPos, chunk: Chunk) {
+        if let Some(i) = self.idx(pos) {
+            self.slots[i] = Some(chunk);
+        }
+    }
+
+    #[inline]
+    fn take(&mut self, pos: ChunkPos) -> Option<Chunk> {
+        self.idx(pos).and_then(|i| self.slots[i].take())
+    }
+}
+
+impl LightWorld for GridLightWorld {
+    #[inline(always)]
+    fn chunk(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.idx(pos).and_then(|i| self.slots[i].as_ref())
+    }
+
+    #[inline(always)]
+    fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
+        self.idx(pos).and_then(|i| self.slots[i].as_mut())
+    }
+}
+
+#[allow(dead_code)]
+fn relight_grid_window(world: &mut GridLightWorld, order: &[ChunkPos], has_sky_light: bool) {
+    for chunk in world.slots.iter_mut().flatten() {
+        chunk.light.fill_with(Default::default);
+        if has_sky_light {
+            chunk.ensure_sky_sources();
+        }
+    }
+    let mut light = LevelLightEngine::new(true, has_sky_light);
+    light.set_track_dirty(false);
+    for &pos in order {
+        if world.chunk(pos).is_some() {
+            light.initialize_chunk(world, pos, false);
+        }
+    }
+    while light.has_light_work() {
+        light.run_updates(world);
+    }
+    for chunk in world.slots.iter_mut().flatten() {
+        chunk.light_correct = true;
+    }
+}
+
 /// Settle sky + block light across a self-contained window of chunks off the tick thread (`EG4`).
 ///
 /// Clears previously settled layers, initializes every present chunk in exact `order` with
@@ -2123,7 +2340,54 @@ pub fn relight_chunk_window(
     order: &[ChunkPos],
     has_sky_light: bool,
 ) {
-    for chunk in chunks.values_mut().filter(|c| c.light_correct) {
+    if chunks.is_empty() {
+        return;
+    }
+    // A reloaded lit chunk defers building its sky sources. A fresh proto
+    // already has them. Make the whole offline window equally ready before
+    // the first border reads its neighbour, not as the flood reaches it.
+    let (mut x0, mut x1, mut z0, mut z1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for (&pos, chunk) in chunks.iter_mut() {
+        x0 = x0.min(pos.x);
+        x1 = x1.max(pos.x);
+        z0 = z0.min(pos.z);
+        z1 = z1.max(pos.z);
+        if has_sky_light {
+            chunk.ensure_sky_sources();
+        }
+    }
+    let w = (x1 - x0 + 1).max(0) as usize;
+    let h = (z1 - z0 + 1).max(0) as usize;
+    let dense_ok = w.saturating_mul(h) <= chunks.len().saturating_mul(4).max(256);
+    if dense_ok {
+        let out = {
+            let chunks_ref = &*chunks;
+            mc_world::light::offline::OfflineLightGrid::new(
+                x0,
+                x1,
+                z0,
+                z1,
+                order,
+                has_sky_light,
+                1,
+                |p| chunks_ref.get(&p),
+            )
+            .map(|grid| {
+                let mut part = grid.run_sequential();
+                grid.collect_save_lights(std::slice::from_mut(&mut part), x0, x1, z0, z1)
+            })
+        };
+        if let Some(lights) = out {
+            for (pos, light) in lights {
+                if let Some(chunk) = chunks.get_mut(&pos) {
+                    chunk.light = light;
+                    chunk.light_correct = true;
+                }
+            }
+            return;
+        }
+    }
+    for chunk in chunks.values_mut() {
         chunk.light.fill_with(Default::default);
     }
     let mut world = WindowLightWorld { chunks };
@@ -2142,6 +2406,155 @@ pub fn relight_chunk_window(
     }
 }
 
+/// Parallel exact variant of [`relight_chunk_window`] over a bounded save rectangle
+/// `[save_x0..=save_x1] × [save_z0..=save_z1]` whose 1-chunk halo (`save ⊕ 1`) is
+/// already present in `chunks`.
+///
+/// Uses [`mc_world::light::offline::OfflineLightGrid`] to partition `save ⊕ 1` into
+/// disjoint sub-rectangles with zero halo duplication, zero `Chunk::light_shell_clone()`,
+/// and zero HashMap bookkeeping, exchanging only cross-seam `BorderRay`s in parallel
+/// rounds to produce 100% bit-exact `SkyLight` and `BlockLight` layers.
+pub fn relight_chunk_window_parallel(
+    chunks: &mut FxHashMap<ChunkPos, Chunk>,
+    save_x0: i32,
+    save_x1: i32,
+    save_z0: i32,
+    save_z1: i32,
+    order: &[ChunkPos],
+    has_sky_light: bool,
+    threads: usize,
+) -> bool {
+    let w = (save_x1 - save_x0 + 1).max(0) as usize;
+    let h = (save_z1 - save_z0 + 1).max(0) as usize;
+    let total_save = w * h;
+    if threads <= 1 || total_save < 32 {
+        relight_chunk_window(chunks, order, has_sky_light);
+        return false;
+    }
+
+    // Ensure every chunk in the window has populated `sky_sources` before sharing
+    // read-only references across relight workers.
+    if has_sky_light {
+        let missing: Vec<ChunkPos> = chunks
+            .iter()
+            .filter_map(|(&p, c)| (!c.sky_sources.is_populated()).then_some(p))
+            .collect();
+        if missing.len() >= 16 {
+            use rayon::prelude::*;
+            let chunks_ref = &*chunks;
+            let computed: Vec<(ChunkPos, SkyLightSources)> = missing
+                .par_iter()
+                .filter_map(|&p| chunks_ref.get(&p).map(|c| (p, SkyLightSources::fill_from_new(c))))
+                .collect();
+            for (p, src) in computed {
+                if let Some(c) = chunks.get_mut(&p) {
+                    c.sky_sources = src;
+                }
+            }
+        } else {
+            for p in missing {
+                if let Some(c) = chunks.get_mut(&p) {
+                    c.ensure_sky_sources();
+                }
+            }
+        }
+    }
+
+    let ctx_x0 = save_x0 - 1;
+    let ctx_x1 = save_x1 + 1;
+    let ctx_z0 = save_z0 - 1;
+    let ctx_z1 = save_z1 + 1;
+    let target_parts = threads.min(((w + 2) * (h + 2) / 16).max(1)).min(16);
+
+    let results: Option<Vec<(ChunkPos, Box<[mc_world::light::SectionLight]>)>> = {
+        use rayon::prelude::*;
+        let chunks_ref = &*chunks;
+        mc_world::light::offline::OfflineLightGrid::new(
+            ctx_x0,
+            ctx_x1,
+            ctx_z0,
+            ctx_z1,
+            order,
+            has_sky_light,
+            target_parts,
+            |p| chunks_ref.get(&p),
+        )
+        .map(|grid| {
+            let nparts = grid.num_parts();
+            let mut parts: Vec<mc_world::light::offline::OfflineLightPart> = (0..nparts)
+                .into_par_iter()
+                .map(|pid| grid.init_part(pid))
+                .collect();
+
+            // Block light parallel rounds (skip immediately when no emitters exist).
+            if parts.iter().any(|p| p.has_block_work()) {
+                loop {
+                    parts.par_iter_mut().for_each(|p| p.drain_block(&grid));
+                    if nparts <= 1 {
+                        break;
+                    }
+                    let mut inbox: Vec<Vec<mc_world::light::offline::BorderRay>> =
+                        vec![Vec::new(); nparts];
+                    let mut any = false;
+                    for p in &mut parts {
+                        for r in p.take_out_rays() {
+                            inbox[r.target_part as usize].push(r);
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                    parts
+                        .par_iter_mut()
+                        .zip(inbox.par_iter())
+                        .for_each(|(p, rays)| p.apply_border_rays::<false>(&grid, rays));
+                }
+            }
+
+            // Sky light parallel rounds.
+            if has_sky_light && parts.iter().any(|p| p.has_sky_work()) {
+                loop {
+                    parts.par_iter_mut().for_each(|p| p.drain_sky(&grid));
+                    if nparts <= 1 {
+                        break;
+                    }
+                    let mut inbox: Vec<Vec<mc_world::light::offline::BorderRay>> =
+                        vec![Vec::new(); nparts];
+                    let mut any = false;
+                    for p in &mut parts {
+                        for r in p.take_out_rays() {
+                            inbox[r.target_part as usize].push(r);
+                            any = true;
+                        }
+                    }
+                    if !any {
+                        break;
+                    }
+                    parts
+                        .par_iter_mut()
+                        .zip(inbox.par_iter())
+                        .for_each(|(p, rays)| p.apply_border_rays::<true>(&grid, rays));
+                }
+            }
+
+            grid.collect_save_lights(&mut parts, save_x0, save_x1, save_z0, save_z1)
+        })
+    };
+
+    let Some(lit) = results else {
+        relight_chunk_window(chunks, order, has_sky_light);
+        return false;
+    };
+    for (pos, light) in lit {
+        if let Some(chunk) = chunks.get_mut(&pos) {
+            chunk.light = light;
+            chunk.light_correct = true;
+        }
+    }
+    true
+}
+
 /// Convert a generated proto chunk into the server's chunk model
 /// (`ChunkStatusTasks.full` + `LevelChunk(Level, ProtoChunk, …)`'s data
 /// transfer): packed sections, the four FINAL heightmaps, block entities,
@@ -2156,6 +2569,15 @@ fn proto_to_chunk_with_references(
     proto: &FeatureChunk,
     references: &FxHashMap<String, Vec<i64>>,
 ) -> Chunk {
+    proto_to_chunk_with_references_inner(pos, proto, references, true)
+}
+
+fn proto_to_chunk_with_references_inner(
+    pos: ChunkPos,
+    proto: &FeatureChunk,
+    references: &FxHashMap<String, Vec<i64>>,
+    populate_sky_sources: bool,
+) -> Chunk {
     // The proto's own section shape is the level's height range
     // (`NoiseChunk`/`ProtoChunkSections` carry the dimension type's
     // min_y/height): the overworld -64..320, nether/end 0..256.
@@ -2169,7 +2591,13 @@ fn proto_to_chunk_with_references(
         let biome_src = proto.sections.biome_section(i);
         let biomes = PalettedContainer::from_quart_biomes(biome_src);
         let sec = match proto.sections.raw_section_opt(i) {
-            Some(states) => Section::from_yzx_slice_fused(states, biomes),
+            Some(states) => {
+                if populate_sky_sources {
+                    Section::from_yzx_slice_fused(states, biomes)
+                } else {
+                    Section::from_yzx_slice_first_seen(states, biomes)
+                }
+            }
             None => {
                 // Lazy unallocated proto section (`FG8`): guaranteed all-air (`0`), skip 4,096-u16 scan.
                 if let Some(biome_id) = biomes.single_value() {
@@ -2204,18 +2632,7 @@ fn proto_to_chunk_with_references(
         let Some(values) = proto.heightmaps.primed_values(map) else {
             continue;
         };
-        let mut bits = mc_world::bits::BitStorage::new(
-            mc_world::Heightmap::height_bits(range.height),
-            256,
-        );
-        for x in 0..16usize {
-            for z in 0..16usize {
-                let v = values[x + (z << 4)] - range.min_y;
-                bits.set(x + (z << 4), v as u32);
-            }
-        }
-        let raw: Vec<i64> = bits.raw().iter().map(|v| *v as i64).collect();
-        chunk.set_heightmap_raw(kind, &raw);
+        chunk.set_heightmap_values(kind, values);
     }
     // Block entities (structure chests/dispensers/spawners). Sorted by
     // position so the chunk packet bytes are deterministic.
@@ -2273,7 +2690,10 @@ fn proto_to_chunk_with_references(
         chunk.extra.insert("structures", mc_nbt::Tag::Compound(structures_nbt(references)));
     }
     // `ChunkSkyLightSources.fillFrom(chunk)` (`ChunkStatusTasks.initializeLight`).
-    chunk.sky_sources = SkyLightSources::fill_from_new(&chunk);
+    // Pregen defers this until after post-process replay so it is computed once in parallel.
+    if populate_sky_sources {
+        chunk.sky_sources = SkyLightSources::fill_from_new(&chunk);
+    }
     // Generated chunks must be saved (vanilla `markUnsaved` on generation).
     chunk.set_dirty(true);
     chunk
@@ -2593,6 +3013,7 @@ mod shutdown_tests {
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
             flat: Some(FlatGeneratorConfig::classic_default()),
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
         });
         // Enqueue directly on the dispatch, as `request_pregen` would, without
         // starting workers — the cancel race against a claim cannot occur.
@@ -2666,6 +3087,7 @@ mod shutdown_tests {
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
             flat: None,
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
         });
         for x in 0..QUEUED {
             generator.request(ChunkPos::new(x, 0));
@@ -2722,6 +3144,7 @@ mod shutdown_tests {
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
             flat: Some(FlatGeneratorConfig::classic_default()),
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
         });
         assert_eq!(generator.threads(), 2);
         assert!(
@@ -2915,6 +3338,7 @@ mod structure_save_tests {
             cache_budget_bytes: DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
             spill_dir: None,
             flat: None,
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
         });
         // A start chunk whose references are non-empty: those are what a reload must keep.
         let mut found = None;
@@ -2971,5 +3395,44 @@ mod structure_save_tests {
         }
         assert_eq!(generator.started_structures(pos), started, "the lookup after reload reports the same starts");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locator_biome_probe_matches_profile_and_salt() {
+        let salt = mc_worldgen::WorldgenConfig::parse_salt("probe-salt-42");
+        let configs = [
+            mc_worldgen::WorldgenConfig::vanilla(),
+            mc_worldgen::WorldgenConfig::new(mc_worldgen::WorldgenProfile::Vanilla, salt),
+            mc_worldgen::WorldgenConfig::new(mc_worldgen::WorldgenProfile::Turbo, 0),
+        ];
+        let data = Arc::new(mc_worldgen::worldgen_data::WorldgenData::vanilla());
+        let mut results = Vec::new();
+        for cfg in configs {
+            let loc = LocatorHandle::standalone_with_config(
+                20260930,
+                "overworld",
+                Some(data.clone()),
+                -64,
+                384,
+                cfg,
+            );
+            let direct = mc_worldgen::chunkgen::driver::BiomeProbe::new_with_config(
+                &data,
+                "overworld",
+                20260930,
+                cfg,
+            );
+            let mut sample = Vec::new();
+            for qx in [-64, 0, 64] {
+                for qz in [-64, 0, 64] {
+                    let b = loc.uncached_noise_biome(qx, 16, qz);
+                    assert_eq!(b, direct.uncached_noise_biome(qx, 16, qz), "{cfg:?} at ({qx},{qz})");
+                    sample.push(b);
+                }
+            }
+            results.push(sample);
+        }
+        assert_ne!(results[0], results[1], "salted vanilla probe must differ from unsalted vanilla");
+        assert_ne!(results[0], results[2], "turbo probe must differ from exact vanilla");
     }
 }

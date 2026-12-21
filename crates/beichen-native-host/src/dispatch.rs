@@ -1994,6 +1994,7 @@ fn dispatch_json(
                     cache_budget_bytes: beichen_world::chunkgen::DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
                     spill_dir: None,
                     flat: None,
+                    worldgen_config: server.overworld().world.worldgen_config,
                 })
             };
             let created = server.add_level_typed(&full_key, &full_dim_type, gen_spec);

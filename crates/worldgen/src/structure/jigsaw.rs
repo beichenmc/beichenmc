@@ -23,19 +23,21 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mc_data::math::{Aabb, BlockPos};
 use serde_json::Value;
 
 use crate::random_state::RandomState;
-use crate::structure::piece::{Rotation, StructurePiece};
+use crate::structure::piece::{rotate_state, Mirror, Rotation, StructurePiece};
 use crate::structure::pool::{
-    jigsaw_can_attach, jigsaw_front, jigsaw_top, shuffle, JigsawJunction, LiquidSettings,
-    Projection, StructurePoolElement,
+    front_and_top, jigsaw_can_attach, jigsaw_front, jigsaw_top, shuffle, JigsawJunction,
+    LiquidSettings, Projection, StructurePoolElement,
 };
 use crate::structure::registry::StructureRegistry;
 use crate::structure::structures::jigsaw::MaxDistance;
 use crate::structure::structures::pool_element_piece::PoolElementStructurePiece;
+use crate::structure::template::{JointType, StructureTemplate};
 use crate::structure::{
     BoundingBox, GenerationContext, GenerationStub, HeightAccessor, HeightmapType,
 };
@@ -690,6 +692,7 @@ pub fn add_pieces<'a>(
             pieces: Vec::new(),
             placing: SequencedPriorityQueue::new(),
             base_height_cache: rustc_hash::FxHashMap::default(),
+            template_cache: rustc_hash::FxHashMap::default(),
             trace,
         };
         let center_rc = Rc::new(RefCell::new(center_piece));
@@ -783,11 +786,23 @@ struct Placer<'a, 'ctx> {
     pieces: Vec<Rc<RefCell<PoolElementStructurePiece>>>,
     placing: SequencedPriorityQueue<PieceState>,
     base_height_cache: rustc_hash::FxHashMap<(i32, i32), i32>,
+    /// Per-structure local template cache eliminating shared `RwLock` contention
+    /// across concurrent Jigsaw builders.
+    template_cache: rustc_hash::FxHashMap<&'a str, Arc<StructureTemplate>>,
     /// `JIGSAW_TRACE` gate for piece placement trace output.
     trace: bool,
 }
 
 impl<'a, 'ctx> Placer<'a, 'ctx> {
+    #[inline]
+    fn get_template_cached(&mut self, location: &'a str) -> Option<Arc<StructureTemplate>> {
+        if let Some(t) = self.template_cache.get(location) {
+            return Some(t.clone());
+        }
+        let t = self.registry.templates.get_or_create(location).ok()?;
+        self.template_cache.insert(location, t.clone());
+        Some(t)
+    }
     #[inline]
     fn world_surface_height(&mut self, x: i32, z: i32, rs: &mut RandomState) -> i32 {
         if let Some(&h) = self.base_height_cache.get(&(x, z)) {
@@ -948,6 +963,10 @@ impl<'a, 'ctx> Placer<'a, 'ctx> {
                 target_pieces.extend(fallback.get_shuffled_templates(&mut *self.random));
             }
             let placement_priority = source_jigsaw.placement_priority;
+            let (source_front, source_top) = front_and_top(source_jigsaw.info.state);
+            let source_rollable = source_jigsaw.joint_type == JointType::Rollable;
+            let source_target_name: &str = &source_jigsaw.target;
+            let mut order_scratch: Vec<usize> = Vec::new();
 
             for target_element in target_pieces {
                 if matches!(target_element, StructurePoolElement::Empty) {
@@ -958,6 +977,214 @@ impl<'a, 'ctx> Placer<'a, 'ctx> {
                 }
                 let mut rotations = Rotation::ALL;
                 shuffle(&mut rotations, &mut *self.random);
+
+                // Fast zero-alloc, lock-free path for `Single` / `LegacySingle` elements
+                // with a single palette (~99.9% of all Jigsaw candidates, including 100% of
+                // `trial_chambers`): resolves the template once outside the 4-rotation loop,
+                // shuffles indices without cloning `Arc<str>`s, and translates `hack_box`
+                // instead of re-querying `get_bounding_box`.
+                let fast_single_template = if !trace {
+                    match target_element {
+                        StructurePoolElement::Single(e) | StructurePoolElement::LegacySingle(e) => {
+                            self.get_template_cached(&e.location)
+                                .filter(|t| t.palettes.len() == 1)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(template) = fast_single_template {
+                    let raw_jigsaws = template.palettes[0].jigsaws();
+                    let target_projection = target_element.get_projection();
+                    let target_rigid = target_projection == Projection::Rigid;
+                    for target_rotation in rotations {
+                        order_scratch.clear();
+                        order_scratch.extend(0..raw_jigsaws.len());
+                        shuffle(&mut order_scratch, &mut *self.random);
+                        order_scratch.sort_by(|&a, &b| {
+                            raw_jigsaws[b]
+                                .selection_priority
+                                .cmp(&raw_jigsaws[a].selection_priority)
+                        });
+                        let hack_box = template.get_bounding_box_rotated(
+                            BlockPos::ZERO,
+                            target_rotation,
+                            BlockPos::ZERO,
+                            Mirror::None,
+                        );
+                        let expand_to = if do_expansion_hack && hack_box.y_span() <= 16 {
+                            order_scratch
+                                .iter()
+                                .map(|&ji| {
+                                    let raw = &raw_jigsaws[ji];
+                                    let rot_pos = StructureTemplate::transform(
+                                        raw.info.pos,
+                                        Mirror::None,
+                                        target_rotation,
+                                        BlockPos::ZERO,
+                                    );
+                                    let rot_state = rotate_state(raw.info.state, target_rotation);
+                                    let front = jigsaw_front(rot_state);
+                                    let (front_x, front_y, front_z) = front.step();
+                                    let front_pos = BlockPos::new(
+                                        rot_pos.x + front_x,
+                                        rot_pos.y + front_y,
+                                        rot_pos.z + front_z,
+                                    );
+                                    if !hack_box.is_inside_pos(front_pos) {
+                                        return 0;
+                                    }
+                                    let child_pool_name = alias_lookup.lookup(&raw.pool);
+                                    let child_pool = self.registry.pool(child_pool_name);
+                                    let child_pool_size = child_pool
+                                        .map(|pool| pool.get_max_size(manager))
+                                        .unwrap_or(0);
+                                    let child_fallback_size = child_pool
+                                        .and_then(|pool| self.registry.pool(&pool.fallback))
+                                        .map(|pool| pool.get_max_size(manager))
+                                        .unwrap_or(0);
+                                    child_pool_size.max(child_fallback_size)
+                                })
+                                .max()
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        };
+
+                        for &ji in &order_scratch {
+                            let raw = &raw_jigsaws[ji];
+                            if let Some(name) = raw.name.as_deref() {
+                                if name != source_target_name {
+                                    continue;
+                                }
+                            }
+                            let rot_state = rotate_state(raw.info.state, target_rotation);
+                            let (target_front, target_top) = front_and_top(rot_state);
+                            if source_front != target_front.opposite()
+                                || (!source_rollable && source_top != target_top)
+                            {
+                                continue;
+                            }
+                            let target_jigsaw_local_pos = StructureTemplate::transform(
+                                raw.info.pos,
+                                Mirror::None,
+                                target_rotation,
+                                BlockPos::ZERO,
+                            );
+                            let raw_target_box_pos = BlockPos::new(
+                                target_jigsaw_pos.x - target_jigsaw_local_pos.x,
+                                target_jigsaw_pos.y - target_jigsaw_local_pos.y,
+                                target_jigsaw_pos.z - target_jigsaw_local_pos.z,
+                            );
+                            let raw_target_bb = hack_box.moved(
+                                raw_target_box_pos.x,
+                                raw_target_box_pos.y,
+                                raw_target_box_pos.z,
+                            );
+                            let raw_target_y = raw_target_bb.min_y;
+                            let target_jigsaw_local_y = target_jigsaw_local_pos.y;
+                            let delta_y = source_jigsaw_local_y - target_jigsaw_local_y + step_y;
+                            let target_box_y = if source_rigid && target_rigid {
+                                source_box_y + delta_y
+                            } else {
+                                if source_jigsaw_base_height == UNSET_HEIGHT {
+                                    source_jigsaw_base_height = self.world_surface_height(
+                                        source_jigsaw_pos.x,
+                                        source_jigsaw_pos.z,
+                                        rs,
+                                    );
+                                }
+                                source_jigsaw_base_height - target_jigsaw_local_y
+                            };
+                            let y_offset = target_box_y - raw_target_y;
+                            let mut target_bb = raw_target_bb.moved(0, y_offset, 0);
+                            let target_box_position = BlockPos::new(
+                                raw_target_box_pos.x,
+                                raw_target_box_pos.y + y_offset,
+                                raw_target_box_pos.z,
+                            );
+                            if expand_to > 0 {
+                                let new_size =
+                                    (expand_to + 1).max(target_bb.max_y - target_bb.min_y);
+                                let point = BlockPos::new(
+                                    target_bb.min_x,
+                                    target_bb.min_y + new_size,
+                                    target_bb.min_z,
+                                );
+                                target_bb.encapsulate_pos(point);
+                            }
+                            if !children_free
+                                .borrow()
+                                .contains(&deflated(&aabb_of(&target_bb), 0.25))
+                            {
+                                continue;
+                            }
+                            children_free.borrow_mut().subtract(&aabb_of(&target_bb));
+
+                            let source_ground_level_delta =
+                                source.borrow().get_ground_level_delta();
+                            let target_ground_level_delta = if target_rigid {
+                                source_ground_level_delta - delta_y
+                            } else {
+                                target_element.get_ground_level_delta()
+                            };
+                            let mut target_piece = PoolElementStructurePiece::new(
+                                StructurePoolElement::clone(target_element),
+                                target_box_position,
+                                target_ground_level_delta,
+                                target_rotation,
+                                target_bb,
+                                liquid_settings,
+                            );
+                            let junction_y = if source_rigid {
+                                source_box_y + source_jigsaw_local_y
+                            } else if target_rigid {
+                                target_box_y + target_jigsaw_local_y
+                            } else {
+                                if source_jigsaw_base_height == UNSET_HEIGHT {
+                                    source_jigsaw_base_height = self.world_surface_height(
+                                        source_jigsaw_pos.x,
+                                        source_jigsaw_pos.z,
+                                        rs,
+                                    );
+                                }
+                                source_jigsaw_base_height + delta_y / 2
+                            };
+                            source.borrow_mut().add_junction(JigsawJunction {
+                                source_x: target_jigsaw_pos.x,
+                                source_ground_y: junction_y - source_jigsaw_local_y
+                                    + source_ground_level_delta,
+                                source_z: target_jigsaw_pos.z,
+                                delta_y,
+                                dest_projection: target_projection,
+                            });
+                            target_piece.add_junction(JigsawJunction {
+                                source_x: source_jigsaw_pos.x,
+                                source_ground_y: junction_y - target_jigsaw_local_y
+                                    + target_ground_level_delta,
+                                source_z: source_jigsaw_pos.z,
+                                delta_y: -delta_y,
+                                dest_projection: source_projection,
+                            });
+                            let target_rc = Rc::new(RefCell::new(target_piece));
+                            self.pieces.push(target_rc.clone());
+                            if depth + 1 <= self.max_depth {
+                                self.placing.add(
+                                    PieceState {
+                                        piece: target_rc,
+                                        free: children_free.clone(),
+                                        depth: depth + 1,
+                                    },
+                                    placement_priority,
+                                );
+                            }
+                            continue 'jigsaw;
+                        }
+                    }
+                    continue;
+                }
                 for target_rotation in rotations {
                     let target_jigsaws = target_element.get_shuffled_jigsaw_blocks(
                         manager,

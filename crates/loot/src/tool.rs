@@ -285,3 +285,38 @@ pub fn tool_damage_per_block(tool: &ItemStack) -> Option<i32> {
     });
     DEFAULT_DAMAGE.get(&tool.item.0).copied()
 }
+
+/// `Tool.canDestroyBlocksInCreative` of `tool`'s `minecraft:tool` component
+/// (codec default `true`). The patch wins over the item's default components;
+/// a patch-removed component defaults to `true`.
+pub fn can_destroy_blocks_in_creative(tool: &ItemStack) -> bool {
+    if let Some(DataComponent::Tool(t)) = tool.patch.get(mc_data::components::TOOL) {
+        return t.can_destroy_blocks_in_creative;
+    }
+    if tool.patch.removed().contains(&mc_data::components::TOOL) {
+        return true;
+    }
+    static DEFAULT_CREATIVE_BREAK: LazyLock<HashMap<u16, bool>> = LazyLock::new(|| {
+        let mut map = HashMap::new();
+        for id in 0..Item::count() as u16 {
+            let Some(text) = Item(id).components_snbt() else { continue };
+            let Ok(tag) = snbt::parse(text) else { continue };
+            let Some(t) = tag
+                .as_compound()
+                .and_then(|r| r.get("minecraft:tool"))
+                .and_then(Tag::as_compound)
+            else {
+                continue;
+            };
+            let allowed = match t.get("can_destroy_blocks_in_creative") {
+                Some(Tag::Byte(b)) => *b != 0,
+                Some(Tag::Int(i)) => *i != 0,
+                Some(Tag::Short(s)) => *s != 0,
+                _ => true,
+            };
+            map.insert(id, allowed);
+        }
+        map
+    });
+    DEFAULT_CREATIVE_BREAK.get(&tool.item.0).copied().unwrap_or(true)
+}

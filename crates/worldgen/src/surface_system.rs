@@ -83,6 +83,7 @@ pub(crate) fn stone_run_bottom(chunk: &ProtoChunkSections, xz: usize, mut y: i32
 pub struct SurfaceSystem {
     default_block: BlockState,
     clear_unmatched_to_air: bool,
+    turbo_mode: bool,
     sea_level: i32,
     /// Per-biome `Biome.ClimateSettings`, indexed by the (overlaid) synced
     /// biome id (W11: the overlay's table when the world has datapacks).
@@ -126,6 +127,7 @@ impl SurfaceSystem {
         Self {
             default_block,
             clear_unmatched_to_air: false,
+            turbo_mode: false,
             sea_level,
             climates: Arc::from(data.climates()),
             eroded_badlands: data.biome_id("minecraft:eroded_badlands"),
@@ -160,6 +162,19 @@ impl SurfaceSystem {
         self
     }
 
+    /// Enable `beichen:vanilla_turbo` surface fast paths: direct quart biome reads
+    /// (skipping 3D Voronoi neighbor chunk lookups) and dropping copper noodle veins
+    /// while keeping giant iron noodle veins and all surface/biome visuals intact.
+    pub fn with_turbo(mut self, turbo: bool) -> Self {
+        self.turbo_mode = turbo;
+        self
+    }
+
+    #[inline(always)]
+    pub fn is_turbo(&self) -> bool {
+        self.turbo_mode
+    }
+
     /// `SurfaceSystem.buildSurface` (`SurfaceSystem`).
     ///
     /// `biome_source` + `sampler` + the world seed stand in for vanilla's
@@ -191,7 +206,7 @@ impl SurfaceSystem {
         let frozen_ocean = self.frozen_ocean;
         let deep_frozen_ocean = self.deep_frozen_ocean;
 
-        let (rule, samples) = compiled.start_pass(chunk);
+        let (rule, samples, uniform_cells_buf) = compiled.start_pass_with_buf(chunk);
         let mut ctx = Context::new(
             self,
             chunk,
@@ -204,58 +219,165 @@ impl SurfaceSystem {
             biome_cache,
             samples,
         );
+        ctx.install_uniform_cells_buf(std::mem::take(uniform_cells_buf));
         let (present_biomes, single_biome) = ctx.enable_uniform_biomes();
         rule.specialize_for_biomes(present_biomes, single_biome);
 
-        // `EG7`: batch-evaluate all 256 (16×16) columns of `surface_noise` via 16-wide
-        // AVX-512 / 8-wide AVX2 `get_xz_batch` instead of 256 scalar `NoiseStack::get` calls.
+        // `EG7`: batch-evaluate all 256 (16×16) columns of `surface_noise` (and
+        // `surface_secondary_noise` when referenced by any live surface rule in this chunk)
+        // via 16-wide AVX-512 / 8-wide AVX2 `get_xz_batch`, indexed by `col = (z << 4) | x`.
         let mut xs_256 = [0.0f64; 256];
         let mut zs_256 = [0.0f64; 256];
         let mut surf_noise_256 = [0.0f32; 256];
-        for x in 0..16usize {
-            let bx = (min_block_x + x as i32) as f64;
-            for z in 0..16usize {
-                let idx = (x << 4) | z;
-                xs_256[idx] = bx;
-                zs_256[idx] = (min_block_z + z as i32) as f64;
+        for z in 0..16usize {
+            let bz = (min_block_z + z as i32) as f64;
+            let row = z << 4;
+            for x in 0..16usize {
+                let idx = row | x;
+                xs_256[idx] = (min_block_x + x as i32) as f64;
+                zs_256[idx] = bz;
             }
         }
         self.surface_noise
             .get_xz_batch(&xs_256, 0.0, &zs_256, &mut surf_noise_256);
 
+        let batch_sec = rule.uses_surface_secondary();
+        let mut surf_sec_256 = [0.0f32; 256];
+        if batch_sec {
+            self.surface_secondary_noise
+                .get_xz_batch(&xs_256, 0.0, &zs_256, &mut surf_sec_256);
+        }
+        let surface_2d_slot = rule.surface_2d_noise_slot();
+
+        let biome_present = |id: u16| -> bool {
+            let Some(mask) = present_biomes else {
+                return true;
+            };
+            let bi = id as usize;
+            bi >= 256 || (mask[bi >> 6] & (1u64 << (bi & 63))) != 0
+        };
+        let chunk_has_eroded_badlands = biome_present(eroded_badlands);
+        let chunk_has_frozen_ocean =
+            biome_present(frozen_ocean) || biome_present(deep_frozen_ocean);
+        let need_surface_biome = chunk_has_eroded_badlands || chunk_has_frozen_ocean;
+
         let default_block = self.default_block;
+        let default_raw = default_block.0;
         let default_is_stone = is_stone(default_block);
         let clear_unmatched = self.clear_unmatched_to_air;
         let ow_fast = rule.has_overworld_underground_fast();
+        let turbo_mode = self.turbo_mode;
+        // Pre-query chunk-wide vein presence once per chunk (100% bit-exact):
+        // in `VanillaTurbo`, copper noodle veins are disabled while iron noodle veins remain intact.
+        let (chunk_has_copper, chunk_has_iron) = if ow_fast && default_is_stone {
+            rule.overworld_chunk_vein_presence(turbo_mode)
+        } else {
+            (true, true)
+        };
+        let deep_stone_extra = if ow_fast && default_is_stone {
+            rule.overworld_deep_stone_skip_extra(clear_unmatched, default_block)
+        } else {
+            None
+        };
+        let deep_stone_y_floor = if deep_stone_extra.is_some() {
+            rule.overworld_deep_stone_y_floor(chunk_has_copper)
+        } else {
+            i32::MAX
+        };
+
+        // Precompute `surface_depth[col]` and (when Overworld fast-path applies) `col_msl[col]`.
+        // On vein-free non-eroded-badlands chunks (~85% of Overworld), bulk-process every section
+        // strictly below `min_msl` in contiguous `&mut [u16]` slice order (AVX2 16×u16/cycle).
+        let mut depth_256 = [0i32; 256];
+        for z in 0..16i32 {
+            let bz = min_block_z + z;
+            let row = (z as usize) << 4;
+            for x in 0..16i32 {
+                let col = row | (x as usize);
+                let bx = min_block_x + x;
+                let depth_noise = surf_noise_256[col] as f64;
+                let mut depth_rng = self.noise_random.at(bx, 0, bz);
+                depth_256[col] = (depth_noise * 2.75 + 3.0 + depth_rng.next_double() * 0.25) as i32;
+            }
+        }
+        let mut col_msl_256 = [i32::MIN; 256];
+        let mut bulk_stop_y = end_y;
+        let mut bulk_covers_all_underground = false;
+        if ow_fast && default_is_stone {
+            let mut min_msl = i32::MAX;
+            for z in 0..16i32 {
+                let bz = min_block_z + z;
+                let row = (z as usize) << 4;
+                for x in 0..16i32 {
+                    let col = row | (x as usize);
+                    let prelim = ctx.noise_chunk.chunk_surface_level(min_block_x + x, bz);
+                    let msl = mth::floor_f32(prelim) + depth_256[col] - 8;
+                    col_msl_256[col] = msl;
+                    if msl < min_msl {
+                        min_msl = msl;
+                    }
+                }
+            }
+            if !chunk_has_copper && !chunk_has_iron && !chunk_has_eroded_badlands {
+                let (done_y, all_done) = rule.apply_overworld_underground_bulk(
+                    ctx.chunk,
+                    min_msl,
+                    end_y,
+                    default_block,
+                    clear_unmatched,
+                );
+                bulk_stop_y = done_y;
+                bulk_covers_all_underground = all_done;
+            }
+        }
 
         for x in 0..16i32 {
+            let block_x = min_block_x + x;
             for z in 0..16i32 {
-                let block_x = min_block_x + x;
                 let block_z = min_block_z + z;
                 let col = (x + z * 16) as usize;
                 // `ChunkAccess.getHeight` = `getFirstAvailable - 1`
                 // (`ChunkAccess`), so `getHeight + 1` equals our
                 // stored `world_surface_wg` exactly — no extra `+1`.
                 let starting_height = ctx.chunk.world_surface_wg[col];
-                let biome_y = if use_legacy_random { 0 } else { starting_height };
-                let surface_biome = ctx.biome_at(block_x, biome_y, block_z);
-                let is_eroded_badlands = surface_biome == eroded_badlands;
-                if is_eroded_badlands {
-                    ctx.system.eroded_badlands_extension(
-                        ctx.chunk,
-                        block_x,
-                        block_z,
-                        starting_height,
-                    );
-                }
+                let (surface_biome, is_eroded_badlands) = if need_surface_biome {
+                    let biome_y = if use_legacy_random { 0 } else { starting_height };
+                    let sb = ctx.biome_at(block_x, biome_y, block_z);
+                    let eb = sb == eroded_badlands;
+                    if eb {
+                        ctx.system.eroded_badlands_extension(
+                            ctx.chunk,
+                            block_x,
+                            block_z,
+                            starting_height,
+                        );
+                    }
+                    (sb, eb)
+                } else {
+                    (u16::MAX, false)
+                };
 
-                let height = ctx.chunk.world_surface_wg[col];
-                let depth_noise = surf_noise_256[((x as usize) << 4) | (z as usize)] as f64;
-                let mut depth_rng = self.noise_random.at(block_x, 0, block_z);
-                let surface_depth =
-                    (depth_noise * 2.75 + 3.0 + depth_rng.next_double() * 0.25) as i32;
-                ctx.update_xz_with_depth(block_x, block_z, surface_depth);
+                let height = if is_eroded_badlands {
+                    ctx.chunk.world_surface_wg[col]
+                } else {
+                    starting_height
+                };
+                let surface_depth = depth_256[col];
+                ctx.update_xz_with_precomputed(
+                    block_x,
+                    block_z,
+                    surface_depth,
+                    surf_noise_256[col] as f64,
+                    surface_2d_slot,
+                    batch_sec.then(|| surf_sec_256[col] as f64),
+                );
                 ctx.reset_ceiling_run(col);
+                let col_msl = col_msl_256[col];
+                let deep_stone_limit = if !is_eroded_badlands {
+                    deep_stone_extra.map(|extra| 1 + surface_depth.max(0) + extra)
+                } else {
+                    None
+                };
                 let mut stone_above_depth = 0;
                 let mut water_height = i32::MIN;
                 // Only the initial out-of-bounds air (if firstAvailable is
@@ -267,19 +389,21 @@ impl SurfaceSystem {
                     while y >= bottom {
                         // Once strictly below `min_surface_level`, `y` decreases monotonically
                         // to `end_y` and `OverworldUndergroundFast` takes over the entire column tail (`EG6`).
-                        if ow_fast
-                            && default_is_stone
-                            && ctx.cached_min_surface_level().is_some_and(|msl| y < msl)
-                        {
-                            rule.apply_overworld_underground_column_tail(
-                                &mut ctx,
-                                col,
-                                y,
-                                end_y,
-                                default_block,
-                                clear_unmatched,
-                                !is_eroded_badlands,
-                            );
+                        if ow_fast && default_is_stone && y < col_msl {
+                            if !bulk_covers_all_underground {
+                                rule.apply_overworld_underground_column_tail(
+                                    &mut ctx,
+                                    col,
+                                    y,
+                                    end_y,
+                                    bulk_stop_y,
+                                    default_block,
+                                    clear_unmatched,
+                                    !is_eroded_badlands,
+                                    chunk_has_copper,
+                                    chunk_has_iron,
+                                );
+                            }
                             break 'col_y;
                         }
                         // Don't hold the section borrow across a rule: it
@@ -287,8 +411,33 @@ impl SurfaceSystem {
                         let old = BlockState(ctx.chunk.section(section_y as usize)[column_index(col, y)]);
                         if default_is_stone && old == default_block {
                             stone_above_depth += 1;
+                            // Sound deep-stone skip above `min_surface_level`: once deeper than every
+                            // reachable `StoneDepth` surface rule in this chunk and strictly above
+                            // deepslate/veins, solid `default_block` is a guaranteed no-op until the
+                            // next air/fluid block (cave) or `y < col_msl` / `deep_stone_y_floor`.
+                            if let Some(limit) = deep_stone_limit {
+                                if stone_above_depth > limit && y >= deep_stone_y_floor {
+                                    let sec = ctx.chunk.section(section_y as usize);
+                                    let stop_y = bottom.max(col_msl).max(deep_stone_y_floor);
+                                    y -= 1;
+                                    while y >= stop_y && sec[column_index(col, y)] == default_raw {
+                                        stone_above_depth += 1;
+                                        y -= 1;
+                                    }
+                                    continue;
+                                }
+                            }
                             ctx.update_y_lazy(stone_above_depth, water_height, y);
-                            if let Some(state) = rule.try_apply(&mut ctx) {
+                            let applied = if ow_fast {
+                                rule.try_apply_overworld_above_msl(
+                                    &mut ctx,
+                                    chunk_has_copper,
+                                    chunk_has_iron,
+                                )
+                            } else {
+                                rule.try_apply(&mut ctx)
+                            };
+                            if let Some(state) = applied {
                                 if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }
@@ -307,7 +456,16 @@ impl SurfaceSystem {
                         } else {
                             stone_above_depth += 1;
                             ctx.update_y_lazy(stone_above_depth, water_height, y);
-                            if let Some(state) = rule.try_apply(&mut ctx) {
+                            let applied = if ow_fast && default_is_stone {
+                                rule.try_apply_overworld_above_msl(
+                                    &mut ctx,
+                                    chunk_has_copper,
+                                    chunk_has_iron,
+                                )
+                            } else {
+                                rule.try_apply(&mut ctx)
+                            };
+                            if let Some(state) = applied {
                                 if state != old {
                                     ctx.chunk.set_column_block(block_x, y, block_z, state);
                                 }
@@ -320,7 +478,9 @@ impl SurfaceSystem {
                     section_y -= 1;
                 }
 
-                if surface_biome == frozen_ocean || surface_biome == deep_frozen_ocean {
+                if chunk_has_frozen_ocean
+                    && (surface_biome == frozen_ocean || surface_biome == deep_frozen_ocean)
+                {
                     let min_surface_level = ctx.get_min_surface_level();
                     ctx.system.frozen_ocean_extension(
                         min_surface_level,
@@ -333,6 +493,7 @@ impl SurfaceSystem {
                 }
             }
         }
+        *uniform_cells_buf = ctx.take_uniform_cells_buf();
     }
 
     /// `SurfaceSystem.getSurfaceDepth` (`SurfaceSystem`).

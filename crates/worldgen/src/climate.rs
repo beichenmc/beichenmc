@@ -5,6 +5,7 @@
 
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -396,6 +397,19 @@ impl TargetPoint {
     }
 }
 
+/// Merged 6-channel CSE-compiled climate graph (`T, H, C, E, depth_yinv, W`) so
+/// `PaletteSampler::new` evaluates `shift_x`, `shift_z`, `continents`, `erosion`,
+/// and `ridges` ONCE across all six climate channels instead of redundantly per field.
+#[derive(Clone, Debug)]
+pub(crate) struct ClimateBatch16 {
+    pub(crate) df: DensityFunction,
+    pub(crate) roots: [u32; 6],
+    /// When `depth` is `Add(Gradient(Y), y_inv)` (standard Overworld), stores the Y gradient
+    /// parameters `(tiling, from_c, to_c, from_v, to_v, grad_is_left)`. `None` when `depth`
+    /// itself is Y-independent (e.g. Nether).
+    pub(crate) depth_grad: Option<(crate::density::TilingMode, i32, i32, f32, f32, bool)>,
+}
+
 /// `Climate.Sampler` (`Climate`).
 #[derive(Clone, Debug)]
 pub struct Sampler {
@@ -405,19 +419,53 @@ pub struct Sampler {
     pub erosion: DensityFunction,
     pub depth: DensityFunction,
     pub weirdness: DensityFunction,
+    pub(crate) batch16: Option<(Arc<ClimateBatch16>, [usize; 6])>,
 }
 
 impl Sampler {
+    #[inline(always)]
+    pub(crate) fn field_ptrs(&self) -> [usize; 6] {
+        [
+            self.temperature.nodes_ptr(),
+            self.humidity.nodes_ptr(),
+            self.continentalness.nodes_ptr(),
+            self.erosion.nodes_ptr(),
+            self.depth.nodes_ptr(),
+            self.weirdness.nodes_ptr(),
+        ]
+    }
+
+    #[inline(always)]
+    pub(crate) fn valid_batch16(&self) -> Option<&ClimateBatch16> {
+        let (batch, ptrs) = self.batch16.as_ref()?;
+        (*ptrs == self.field_ptrs()).then_some(batch.as_ref())
+    }
+
     /// `RandomState` constructor (`RandomState`): humidity =
     /// vegetation, weirdness = ridges.
     pub fn from_router(router: &NoiseRouter) -> Self {
+        let temperature = router.fields["temperature"].clone();
+        let humidity = router.fields["vegetation"].clone();
+        let continentalness = router.fields["continents"].clone();
+        let erosion = router.fields["erosion"].clone();
+        let depth = router.fields["depth"].clone();
+        let weirdness = router.fields["ridges"].clone();
+        let ptrs = [
+            temperature.nodes_ptr(),
+            humidity.nodes_ptr(),
+            continentalness.nodes_ptr(),
+            erosion.nodes_ptr(),
+            depth.nodes_ptr(),
+            weirdness.nodes_ptr(),
+        ];
         Self {
-            temperature: router.fields["temperature"].clone(),
-            humidity: router.fields["vegetation"].clone(),
-            continentalness: router.fields["continents"].clone(),
-            erosion: router.fields["erosion"].clone(),
-            depth: router.fields["depth"].clone(),
-            weirdness: router.fields["ridges"].clone(),
+            temperature,
+            humidity,
+            continentalness,
+            erosion,
+            depth,
+            weirdness,
+            batch16: router.climate_batch16.clone().map(|b| (b, ptrs)),
         }
     }
 
@@ -446,7 +494,7 @@ impl Sampler {
     /// arithmetic the scalar path uses, with no cached/alternative
     /// evaluator state. Callers route short segments through the scalar
     /// path instead of padding lanes.
-    pub(crate) fn sample_segment(
+    pub fn sample_segment(
         &self,
         quart_y: i32,
         probes: &[(i32, i32)],
@@ -465,6 +513,42 @@ impl Sampler {
         for (lane, &(quart_x, quart_z)) in probes.iter().enumerate() {
             xs[lane] = quart_x << 2;
             zs[lane] = quart_z << 2;
+        }
+        // Merged 6-channel CSE fast path: evaluates shared `shift_x`, `shift_z`,
+        // `continents`, `erosion`, and `ridges` ONCE across all six climate channels
+        // (7 16-wide noises instead of 20). Bit-identical to per-field evaluation.
+        if let Some(batch) = self.valid_batch16() {
+            let mut out6 = [[0.0f32; 16]; 6];
+            if batch.df.try_eval_nodes_batch16(&batch.roots, &xs, block_y, &zs, &mut out6) {
+                let depth_grad = batch.depth_grad.map(|(tiling, from_c, to_c, from_v, to_v, grad_is_left)| {
+                    let g = crate::density::gradient_at(
+                        crate::density::Axis::Y,
+                        tiling,
+                        from_c,
+                        to_c,
+                        from_v,
+                        to_v,
+                        FunctionContext::new(0, block_y, 0),
+                    );
+                    (g, grad_is_left)
+                });
+                for (lane, target) in out.iter_mut().enumerate() {
+                    let depth = match depth_grad {
+                        None => out6[4][lane],
+                        Some((g, true)) => g + out6[4][lane],
+                        Some((g, false)) => out6[4][lane] + g,
+                    };
+                    *target = TargetPoint::target(
+                        out6[0][lane],
+                        out6[1][lane],
+                        out6[2][lane],
+                        out6[3][lane],
+                        depth,
+                        out6[5][lane],
+                    );
+                }
+                return;
+            }
         }
         let fields = [
             &self.temperature,
@@ -504,6 +588,12 @@ impl Sampler {
 enum ClimateFieldBuf {
     /// Y-independent 2D field: 16 `(z, x)` quart columns, zero heap allocation.
     Flat2d([f32; 16]),
+    /// Zero-allocation Y-gradient + 2D offset (`depth = grad(y) + offset(col)`).
+    GradPlusFlat2d {
+        offset: [f32; 16],
+        grads: [f32; 96],
+        grad_is_left: bool,
+    },
     /// Full 3D field: `16 * height` in `((z * 4 + x) * height + y)` order.
     Volume3d(Vec<f32>),
 }
@@ -513,6 +603,13 @@ impl ClimateFieldBuf {
     fn get(&self, col: usize, y_off: usize, height: usize) -> f32 {
         match self {
             ClimateFieldBuf::Flat2d(arr) => arr[col],
+            ClimateFieldBuf::GradPlusFlat2d { offset, grads, grad_is_left } => {
+                if *grad_is_left {
+                    grads[y_off] + offset[col]
+                } else {
+                    offset[col] + grads[y_off]
+                }
+            }
             ClimateFieldBuf::Volume3d(vec) => vec[col * height + y_off],
         }
     }
@@ -541,6 +638,77 @@ impl PaletteSampler {
             }
         }
         let y0 = min.1 << 2;
+        // Merged 6-channel CSE fast path: evaluates shared `shift_x`, `shift_z`, `continents`,
+        // `erosion`, and `ridges` ONCE across all six climate channels (7 16-wide noises vs 20)
+        // with zero heap allocation for standard `height <= 96` Overworld/Nether chunks.
+        if let Some(batch) = sampler.valid_batch16() {
+            let mut out6 = [[0.0f32; 16]; 6];
+            if batch.df.try_eval_nodes_batch16(&batch.roots, &xs, y0, &zs, &mut out6) {
+                let depth_buf = match batch.depth_grad {
+                    None => ClimateFieldBuf::Flat2d(out6[4]),
+                    Some((tiling, from_c, to_c, from_v, to_v, grad_is_left)) if height <= 96 => {
+                        let mut grads = [0.0f32; 96];
+                        for y in 0..height {
+                            grads[y] = crate::density::gradient_at(
+                                crate::density::Axis::Y,
+                                tiling,
+                                from_c,
+                                to_c,
+                                from_v,
+                                to_v,
+                                FunctionContext::new(0, (min.1 + y as i32) << 2, 0),
+                            );
+                        }
+                        ClimateFieldBuf::GradPlusFlat2d {
+                            offset: out6[4],
+                            grads,
+                            grad_is_left,
+                        }
+                    }
+                    Some((tiling, from_c, to_c, from_v, to_v, grad_is_left)) => {
+                        let mut grads = Vec::with_capacity(height);
+                        for y in 0..height {
+                            grads.push(crate::density::gradient_at(
+                                crate::density::Axis::Y,
+                                tiling,
+                                from_c,
+                                to_c,
+                                from_v,
+                                to_v,
+                                FunctionContext::new(0, (min.1 + y as i32) << 2, 0),
+                            ));
+                        }
+                        let mut values = Vec::with_capacity(16 * height);
+                        if grad_is_left {
+                            for &off in &out6[4] {
+                                for &g in &grads {
+                                    values.push(g + off);
+                                }
+                            }
+                        } else {
+                            for &off in &out6[4] {
+                                for &g in &grads {
+                                    values.push(off + g);
+                                }
+                            }
+                        }
+                        ClimateFieldBuf::Volume3d(values)
+                    }
+                };
+                return Self {
+                    fields: [
+                        ClimateFieldBuf::Flat2d(out6[0]),
+                        ClimateFieldBuf::Flat2d(out6[1]),
+                        ClimateFieldBuf::Flat2d(out6[2]),
+                        ClimateFieldBuf::Flat2d(out6[3]),
+                        depth_buf,
+                        ClimateFieldBuf::Flat2d(out6[5]),
+                    ],
+                    min,
+                    height,
+                };
+            }
+        }
         let fields = [
             &sampler.temperature,
             &sampler.humidity,
@@ -1060,15 +1228,25 @@ fn build_root<T: Copy>(values: &[(ParameterPoint, T)], children_per_node: usize)
     build(PARAMETER_COUNT, leaves, children_per_node)
 }
 
-/// `Climate.RTree` (`Climate`). The tree is held flat (`FlatNode`); `last_result` is the index of the
-/// previous result leaf, the same leaf the warm start named before the tree was flattened.
+/// Immutable `Climate.RTree` topology and vectorized bounds. Only the
+/// caller's `last_result` changes during a search.
 struct RTree<T: Copy> {
     nodes: Box<[FlatNode<T>]>,
     soa_chunks: Box<[ChildChunk8]>,
     fits_i32: bool,
-    /// `RTree.lastResult` ThreadLocal (`Climate`). Single-thread Cell
-    /// matches sequential worldgen / probe iteration.
-    last_result: Cell<Option<u32>>,
+    /// Minimum squared distance on dim 6 (`offset`) from `target[6] = 0` across all leaves.
+    /// Under 26.4 half-open `[min, max)` bounds, `offset = [0, 0]` has distance `1`, so every
+    /// leaf in Overworld/Nether has `distance >= 1` (`dist == 0` is unreachable).
+    min_leaf_offset_sq: i64,
+    /// Distinct leaf `depth` spans (dim 4) when there are `<= 8` unique spans (Overworld has 3,
+    /// Nether has 1), enabling an exact per-query depth lower bound.
+    unique_depth_spans: [Parameter; 8],
+    unique_depth_len: u8,
+    /// Root bounding box with dim 6 (and dim 4 when `unique_depth_len > 0`) widened to
+    /// `[-SIMD_COORD_LIMIT - 1, SIMD_COORD_LIMIT + 1]` so those dims contribute 0 to the SIMD
+    /// root distance and are replaced by the exact leaf lower bounds above.
+    floor_mins32: [i32; 8],
+    floor_maxs32: [i32; 8],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1151,25 +1329,90 @@ unsafe fn node_distance_avx2(mins: &[i32; 8], maxs: &[i32; 8], tgt: std::arch::x
 }
 
 impl<T: Copy> RTree<T> {
-    fn create(values: &[(ParameterPoint, T)], children_per_node: usize) -> Self {
-        let root = build_root(values, children_per_node);
-        let (nodes, soa_chunks) = flatten(&root);
+    fn from_flat(nodes: Box<[FlatNode<T>]>, soa_chunks: Box<[ChildChunk8]>) -> Self {
         let fits_i32 = nodes.iter().all(|n| {
             n.parameter_space.iter().all(|p| {
                 (-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&p.min)
                     && (-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&p.max)
             })
         });
+        let mut min_leaf_offset_sq = i64::MAX;
+        let mut unique_depth_spans = [Parameter { min: 0, max: 0 }; 8];
+        let mut unique_depth_len = 0usize;
+        let mut depth_overflow = false;
+        if fits_i32 {
+            for n in nodes.iter() {
+                if n.value.is_some() {
+                    let d_off = n.parameter_space[6].distance_to(0);
+                    let sq = d_off * d_off;
+                    if sq < min_leaf_offset_sq {
+                        min_leaf_offset_sq = sq;
+                    }
+                    if !depth_overflow {
+                        let dp = n.parameter_space[4];
+                        if !unique_depth_spans[..unique_depth_len].contains(&dp) {
+                            if unique_depth_len < 8 {
+                                unique_depth_spans[unique_depth_len] = dp;
+                                unique_depth_len += 1;
+                            } else {
+                                depth_overflow = true;
+                                unique_depth_len = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if min_leaf_offset_sq == i64::MAX {
+            min_leaf_offset_sq = 0;
+        }
+        let mut floor_mins32 = nodes[0].mins32;
+        let mut floor_maxs32 = nodes[0].maxs32;
+        const WIDE: i32 = (SIMD_COORD_LIMIT as i32) + 1;
+        floor_mins32[6] = -WIDE;
+        floor_maxs32[6] = WIDE;
+        if unique_depth_len > 0 {
+            floor_mins32[4] = -WIDE;
+            floor_maxs32[4] = WIDE;
+        }
         Self {
             nodes,
             soa_chunks,
             fits_i32,
-            last_result: Cell::new(None),
+            min_leaf_offset_sq,
+            unique_depth_spans,
+            unique_depth_len: unique_depth_len as u8,
+            floor_mins32,
+            floor_maxs32,
         }
     }
 
+    #[inline(always)]
+    fn floor_depth_plus_offset_sq(&self, depth: i64) -> i64 {
+        let mut base = self.min_leaf_offset_sq;
+        let n = self.unique_depth_len as usize;
+        if n > 0 {
+            let mut best = i64::MAX;
+            for i in 0..n {
+                let d = self.unique_depth_spans[i].distance_to(depth);
+                let sq = d * d;
+                if sq < best {
+                    best = sq;
+                }
+            }
+            base += best;
+        }
+        base
+    }
+
+    fn create(values: &[(ParameterPoint, T)], children_per_node: usize) -> Self {
+        let root = build_root(values, children_per_node);
+        let (nodes, soa_chunks) = flatten(&root);
+        Self::from_flat(nodes, soa_chunks)
+    }
+
     /// `RTree.search` (`Climate`).
-    fn search(&self, target: TargetPoint) -> T {
+    fn search(&self, target: TargetPoint, last_result: &Cell<Option<u32>>) -> T {
         let arr = target.to_parameter_array();
         #[cfg(target_arch = "x86_64")]
         if self.fits_i32
@@ -1178,15 +1421,15 @@ impl<T: Copy> RTree<T> {
                 .all(|&v| (-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&v))
         {
             if crate::has_fast_avx512() {
-                return unsafe { self.search_avx512(&arr) };
+                return unsafe { self.search_avx512(&arr, last_result) };
             }
             #[cfg(target_feature = "avx2")]
             {
-                return unsafe { self.search_avx2(&arr) };
+                return unsafe { self.search_avx2(&arr, last_result) };
             }
             #[cfg(not(target_feature = "avx2"))]
             if std::arch::is_x86_feature_detected!("avx2") {
-                return unsafe { self.search_avx2(&arr) };
+                return unsafe { self.search_avx2(&arr, last_result) };
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -1195,10 +1438,10 @@ impl<T: Copy> RTree<T> {
                 .iter()
                 .all(|&v| (-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&v))
         {
-            return self.search_neon(&arr);
+            return self.search_neon(&arr, last_result);
         }
         // The warm start is the previous result, measured once against this target.
-        let candidate = self.last_result.get().map(|leaf| {
+        let candidate = last_result.get().map(|leaf| {
             (
                 leaf,
                 node_distance(&self.nodes[leaf as usize].parameter_space, &arr),
@@ -1209,14 +1452,25 @@ impl<T: Copy> RTree<T> {
                 .iter()
                 .all(|&v| (-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&v));
         if nonneg_safe {
-            if let Some((leaf, 0)) = candidate {
-                return self.nodes[leaf as usize]
-                    .value
-                    .expect("RTree search ends at a leaf");
+            let mut floor_dist = self.floor_depth_plus_offset_sq(arr[4]);
+            let root_space = &self.nodes[0].parameter_space;
+            for d in 0..6 {
+                if d == 4 && self.unique_depth_len > 0 {
+                    continue;
+                }
+                let dist = root_space[d].distance_to(arr[d]);
+                floor_dist += dist * dist;
+            }
+            if let Some((leaf, dist)) = candidate {
+                if dist <= floor_dist {
+                    return self.nodes[leaf as usize]
+                        .value
+                        .expect("RTree search ends at a leaf");
+                }
             }
         }
         let (leaf, _) = self.search_node(0, &arr, candidate);
-        self.last_result.set(Some(leaf));
+        last_result.set(Some(leaf));
         self.nodes[leaf as usize]
             .value
             .expect("RTree search ends at a leaf")
@@ -1224,7 +1478,7 @@ impl<T: Copy> RTree<T> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512vl,avx512dq,avx2")]
-    unsafe fn search_avx512(&self, arr: &[i64; PARAMETER_COUNT]) -> T {
+    unsafe fn search_avx512(&self, arr: &[i64; PARAMETER_COUNT], last_result: &Cell<Option<u32>>) -> T {
         use std::arch::x86_64::*;
         let tgt_arr = [
             arr[0] as i32,
@@ -1237,14 +1491,18 @@ impl<T: Copy> RTree<T> {
             0i32,
         ];
         let tgt = unsafe { _mm256_loadu_si256(tgt_arr.as_ptr() as *const __m256i) };
-        let candidate = self.last_result.get().map(|leaf| {
+        let floor_dist = unsafe { node_distance_avx512(&self.floor_mins32, &self.floor_maxs32, tgt) }
+            + self.floor_depth_plus_offset_sq(arr[4]);
+        let candidate = last_result.get().map(|leaf| {
             let n = &self.nodes[leaf as usize];
             (leaf, unsafe { node_distance_avx512(&n.mins32, &n.maxs32, tgt) })
         });
-        if let Some((leaf, 0)) = candidate {
-            return self.nodes[leaf as usize]
-                .value
-                .expect("RTree search ends at a leaf");
+        if let Some((leaf, dist)) = candidate {
+            if dist <= floor_dist {
+                return self.nodes[leaf as usize]
+                    .value
+                    .expect("RTree search ends at a leaf");
+            }
         }
         let tgt_dims = [
             _mm256_set1_epi32(tgt_arr[0]),
@@ -1255,8 +1513,8 @@ impl<T: Copy> RTree<T> {
             _mm256_set1_epi32(tgt_arr[5]),
             _mm256_set1_epi32(tgt_arr[6]),
         ];
-        let (leaf, _) = unsafe { self.search_node_avx512(0, tgt, &tgt_dims, candidate) };
-        self.last_result.set(Some(leaf));
+        let (leaf, _) = unsafe { self.search_node_avx512(0, tgt, &tgt_dims, candidate, floor_dist) };
+        last_result.set(Some(leaf));
         self.nodes[leaf as usize]
             .value
             .expect("RTree search ends at a leaf")
@@ -1270,6 +1528,7 @@ impl<T: Copy> RTree<T> {
         tgt: std::arch::x86_64::__m256i,
         tgt_dims: &[std::arch::x86_64::__m256i; PARAMETER_COUNT],
         closest: Option<(u32, i64)>,
+        floor_dist: i64,
     ) -> (u32, i64) {
         use std::arch::x86_64::*;
         let node = &self.nodes[index];
@@ -1322,14 +1581,15 @@ impl<T: Copy> RTree<T> {
                                     tgt,
                                     tgt_dims,
                                     closest.map(|c| (c, min_distance)),
+                                    floor_dist,
                                 )
                             }
                         };
                         if min_distance > leaf_distance {
                             min_distance = leaf_distance;
                             closest = Some(leaf);
-                            if min_distance == 0 {
-                                return (leaf, 0);
+                            if min_distance <= floor_dist {
+                                return (leaf, min_distance);
                             }
                         }
                     }
@@ -1345,7 +1605,7 @@ impl<T: Copy> RTree<T> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn search_neon(&self, arr: &[i64; PARAMETER_COUNT]) -> T {
+    fn search_neon(&self, arr: &[i64; PARAMETER_COUNT], last_result: &Cell<Option<u32>>) -> T {
         use std::arch::aarch64::*;
         let tgt_arr = [
             arr[0] as i32,
@@ -1361,17 +1621,21 @@ impl<T: Copy> RTree<T> {
         let (tgt_lo, tgt_hi) = unsafe {
             (vld1q_s32(tgt_arr.as_ptr()), vld1q_s32(tgt_arr.as_ptr().add(4)))
         };
-        let candidate = self.last_result.get().map(|leaf| {
+        let floor_dist = node_distance_neon(&self.floor_mins32, &self.floor_maxs32, tgt_lo, tgt_hi)
+            + self.floor_depth_plus_offset_sq(arr[4]);
+        let candidate = last_result.get().map(|leaf| {
             let n = &self.nodes[leaf as usize];
             (leaf, node_distance_neon(&n.mins32, &n.maxs32, tgt_lo, tgt_hi))
         });
-        if let Some((leaf, 0)) = candidate {
-            return self.nodes[leaf as usize]
-                .value
-                .expect("RTree search ends at a leaf");
+        if let Some((leaf, dist)) = candidate {
+            if dist <= floor_dist {
+                return self.nodes[leaf as usize]
+                    .value
+                    .expect("RTree search ends at a leaf");
+            }
         }
-        let (leaf, _) = self.search_node_neon(0, tgt_lo, tgt_hi, candidate);
-        self.last_result.set(Some(leaf));
+        let (leaf, _) = self.search_node_neon(0, tgt_lo, tgt_hi, candidate, floor_dist);
+        last_result.set(Some(leaf));
         self.nodes[leaf as usize]
             .value
             .expect("RTree search ends at a leaf")
@@ -1384,6 +1648,7 @@ impl<T: Copy> RTree<T> {
         tgt_lo: std::arch::aarch64::int32x4_t,
         tgt_hi: std::arch::aarch64::int32x4_t,
         closest: Option<(u32, i64)>,
+        floor_dist: i64,
     ) -> (u32, i64) {
         let node = &self.nodes[index];
         if node.value.is_some() {
@@ -1402,13 +1667,13 @@ impl<T: Copy> RTree<T> {
                 let (leaf, leaf_distance) = if child_node.value.is_some() {
                     (child, child_distance)
                 } else {
-                    self.search_node_neon(child as usize, tgt_lo, tgt_hi, closest.map(|c| (c, min_distance)))
+                    self.search_node_neon(child as usize, tgt_lo, tgt_hi, closest.map(|c| (c, min_distance)), floor_dist)
                 };
                 if min_distance > leaf_distance {
                     min_distance = leaf_distance;
                     closest = Some(leaf);
-                    if min_distance == 0 {
-                        return (leaf, 0);
+                    if min_distance <= floor_dist {
+                        return (leaf, min_distance);
                     }
                 }
             }
@@ -1421,7 +1686,7 @@ impl<T: Copy> RTree<T> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn search_avx2(&self, arr: &[i64; PARAMETER_COUNT]) -> T {
+    unsafe fn search_avx2(&self, arr: &[i64; PARAMETER_COUNT], last_result: &Cell<Option<u32>>) -> T {
         use std::arch::x86_64::*;
         let tgt_arr = [
             arr[0] as i32,
@@ -1434,14 +1699,18 @@ impl<T: Copy> RTree<T> {
             0i32,
         ];
         let tgt = unsafe { _mm256_loadu_si256(tgt_arr.as_ptr() as *const __m256i) };
-        let candidate = self.last_result.get().map(|leaf| {
+        let floor_dist = unsafe { node_distance_avx2(&self.floor_mins32, &self.floor_maxs32, tgt) }
+            + self.floor_depth_plus_offset_sq(arr[4]);
+        let candidate = last_result.get().map(|leaf| {
             let n = &self.nodes[leaf as usize];
             (leaf, unsafe { node_distance_avx2(&n.mins32, &n.maxs32, tgt) })
         });
-        if let Some((leaf, 0)) = candidate {
-            return self.nodes[leaf as usize]
-                .value
-                .expect("RTree search ends at a leaf");
+        if let Some((leaf, dist)) = candidate {
+            if dist <= floor_dist {
+                return self.nodes[leaf as usize]
+                    .value
+                    .expect("RTree search ends at a leaf");
+            }
         }
         let tgt_dims = [
             _mm256_set1_epi32(tgt_arr[0]),
@@ -1452,8 +1721,8 @@ impl<T: Copy> RTree<T> {
             _mm256_set1_epi32(tgt_arr[5]),
             _mm256_set1_epi32(tgt_arr[6]),
         ];
-        let (leaf, _) = unsafe { self.search_node_avx2(0, tgt, &tgt_dims, candidate) };
-        self.last_result.set(Some(leaf));
+        let (leaf, _) = unsafe { self.search_node_avx2(0, tgt, &tgt_dims, candidate, floor_dist) };
+        last_result.set(Some(leaf));
         self.nodes[leaf as usize]
             .value
             .expect("RTree search ends at a leaf")
@@ -1467,6 +1736,7 @@ impl<T: Copy> RTree<T> {
         tgt: std::arch::x86_64::__m256i,
         tgt_dims: &[std::arch::x86_64::__m256i; PARAMETER_COUNT],
         closest: Option<(u32, i64)>,
+        floor_dist: i64,
     ) -> (u32, i64) {
         use std::arch::x86_64::*;
         let node = &self.nodes[index];
@@ -1529,14 +1799,15 @@ impl<T: Copy> RTree<T> {
                                     tgt,
                                     tgt_dims,
                                     closest.map(|c| (c, min_distance)),
+                                    floor_dist,
                                 )
                             }
                         };
                         if min_distance > leaf_distance {
                             min_distance = leaf_distance;
                             closest = Some(leaf);
-                            if min_distance == 0 {
-                                return (leaf, 0);
+                            if min_distance <= floor_dist {
+                                return (leaf, min_distance);
                             }
                         }
                     }
@@ -1595,30 +1866,95 @@ impl<T: Copy> RTree<T> {
     }
 }
 
-/// `Climate.ParameterList` (`Climate`).
-pub struct ParameterList<T: Copy> {
+/// Both the input order and the packed bounds are seed-independent.
+pub(crate) struct ParameterIndex<T: Copy> {
     values: Vec<(ParameterPoint, T)>,
-    index: RTree<T>,
+    tree: RTree<T>,
+}
+
+/// `Climate.ParameterList` with a private search cursor per biome source.
+/// Sharing the cursor would make a tie depend on another worker's last query.
+pub struct ParameterList<T: Copy> {
+    data: Arc<ParameterIndex<T>>,
+    last_result: Cell<Option<u32>>,
 }
 
 impl<T: Copy> ParameterList<T> {
     pub fn new(values: Vec<(ParameterPoint, T)>) -> Self {
-        let index = RTree::create(&values, CHILDREN_PER_NODE);
-        Self { values, index }
+        let tree = RTree::create(&values, CHILDREN_PER_NODE);
+        Self {
+            data: Arc::new(ParameterIndex { values, tree }),
+            last_result: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn into_index(self) -> Arc<ParameterIndex<T>> {
+        self.data
+    }
+
+    pub(crate) fn from_index(index: &Arc<ParameterIndex<T>>) -> Self {
+        Self { data: Arc::clone(index), last_result: Cell::new(None) }
+    }
+
+    /// Cheap shallow clone sharing the immutable `Arc<ParameterIndex<T>>` with a fresh
+    /// `None` RTree warm-start cursor (zero data cloning).
+    pub(crate) fn clone_fresh(&self) -> Self {
+        Self { data: Arc::clone(&self.data), last_result: Cell::new(None) }
     }
 
     pub fn values(&self) -> &[(ParameterPoint, T)] {
-        &self.values
+        &self.data.values
     }
 
     /// `ParameterList.findValue` → `findValueIndex` (`Climate`).
     pub fn find_value(&self, target: TargetPoint) -> T {
-        self.index.search(target)
+        self.data.tree.search(target, &self.last_result)
+    }
+
+    /// An independent probe (map pixel, tooltip or seed predicate) must
+    /// neither inherit nor change a generator's tie-breaking cursor.
+    pub fn find_value_cold(&self, target: TargetPoint) -> T {
+        self.data.tree.search(target, &Cell::new(None))
+    }
+
+    /// Install a warm start only if every possible predecessor would leave
+    /// exactly this leaf (not merely the same biome id). A tied minimum means
+    /// the skipped prefix can be observable, so restore the incoming state.
+    pub(crate) fn prime_if_unique(&self, target: TargetPoint) -> bool {
+        let coords = target.to_parameter_array();
+        let tree = &self.data.tree;
+        if !tree.fits_i32 || coords.iter().any(|&v| !(-SIMD_COORD_LIMIT..=SIMD_COORD_LIMIT).contains(&v)) {
+            return false; // Wrapped squared distances do not admit box pruning.
+        }
+        let previous = self.last_result.get();
+        self.find_value(target);
+        let winner = self.last_result.get().expect("search ends on a leaf");
+        let best = node_distance(&tree.nodes[winner as usize].parameter_space, &coords);
+        fn other<T: Copy>(
+            tree: &RTree<T>, idx: u32, winner: u32, target: &[i64; PARAMETER_COUNT], best: i64,
+        ) -> bool {
+            let node = &tree.nodes[idx as usize];
+            if idx == winner || node_distance(&node.parameter_space, target) > best {
+                return false;
+            }
+            node.value.is_some() || (node.children_start..node.children_end)
+                .any(|child| other(tree, child, winner, target, best))
+        }
+        if other(tree, 0, winner, &coords, best) {
+            self.last_result.set(previous);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warm_leaf(&self) -> Option<u32> {
+        self.last_result.get()
     }
 
     /// `ParameterList.findValueBruteForce` (`Climate`).
     pub fn find_value_brute_force(&self, target: TargetPoint) -> T {
-        let mut iter = self.values.iter();
+        let mut iter = self.values().iter();
         let first = iter.next().expect("non-empty");
         let mut best_fitness = first.0.fitness(target);
         let mut best = first.1;
@@ -1750,17 +2086,8 @@ mod tests {
                 (0..n).map(|i| (random_point(&mut rng), i as u32)).collect();
             let root = build_root(&values, CHILDREN_PER_NODE);
             let (nodes, soa_chunks) = flatten(&root);
-            let fits_i32 = nodes.iter().all(|n| {
-                n.parameter_space
-                    .iter()
-                    .all(|p| p.min.abs() <= SIMD_COORD_LIMIT && p.max.abs() <= SIMD_COORD_LIMIT)
-            });
-            let tree = RTree {
-                nodes,
-                soa_chunks,
-                fits_i32,
-                last_result: Cell::new(None),
-            };
+            let tree = RTree::from_flat(nodes, soa_chunks);
+            let last_result = Cell::new(None);
             let mut reference_last: Option<Leaf<u32>> = None;
             let mut tree_last: Option<Leaf<u32>> = None;
             for step in 0..300 {
@@ -1772,7 +2099,7 @@ mod tests {
                     tree_last.map(|leaf| (leaf, node_distance(&leaf.parameter_space, &arr)));
                 let (current, _) = root.search(&arr, candidate);
                 tree_last = Some(current);
-                let got = tree.search(target);
+                let got = tree.search(target, &last_result);
                 assert_eq!(
                     current.value, want.value,
                     "round {round} step {step}: build tree leaf for {target:?}"
@@ -1783,6 +2110,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn shared_preset_cursors_break_ties_independently() {
+        let mut a = ParameterPoint::parameters_f(0., 0., 0., 0., 0., 0., 0.);
+        a.temperature = Parameter { min: -50, max: 0 };
+        let mut b = a;
+        b.temperature = Parameter { min: 1, max: 50 };
+        let data = ParameterList::new(vec![(a, 4), (b, 9)]).into_index();
+        let west = ParameterList::from_index(&data);
+        let east = ParameterList::from_index(&data);
+        let tie = TargetPoint::target(0., 0., 0., 0., 0., 0.);
+        west.find_value(TargetPoint { temperature: -30, ..tie });
+        east.find_value(TargetPoint { temperature: 30, ..tie });
+        assert_eq!(west.find_value_cold(tie), east.find_value_cold(tie));
+        assert_eq!(west.find_value(tie), 4);
+        assert_eq!(east.find_value(tie), 9);
     }
 
     #[test]
@@ -1843,7 +2187,7 @@ mod tests {
         };
         // Previously `i64::MIN.abs()` panicked in debug and wrapped in release,
         // truncating `i64::MIN as i32 == 0` and returning `2` instead of `1`.
-        let got = tree.search(extreme);
+        let got = tree.search(extreme, &Cell::new(None));
         let expected_leaf = reference_search(
             &build_root(&[(low, 1u16), (zero, 2u16)], CHILDREN_PER_NODE),
             &extreme.to_parameter_array(),
@@ -1954,24 +2298,15 @@ mod tests {
                 (0..n).map(|i| (random_point(&mut rng), i as u32)).collect();
             let root = build_root(&values, CHILDREN_PER_NODE);
             let (nodes, soa_chunks) = flatten(&root);
-            let fits_i32 = nodes.iter().all(|n| {
-                n.parameter_space
-                    .iter()
-                    .all(|p| p.min.abs() <= SIMD_COORD_LIMIT && p.max.abs() <= SIMD_COORD_LIMIT)
-            });
-            let tree = RTree {
-                nodes,
-                soa_chunks,
-                fits_i32,
-                last_result: Cell::new(None),
-            };
+            let tree = RTree::from_flat(nodes, soa_chunks);
+            let last_result = Cell::new(None);
             let targets: Vec<TargetPoint> = (0..200_000)
                 .map(|_| random_target(&mut rng, &values))
                 .collect();
             let mut sink = 0u64;
             let t = std::time::Instant::now();
             for target in &targets {
-                sink = sink.wrapping_add(tree.search(*target) as u64);
+                sink = sink.wrapping_add(tree.search(*target, &last_result) as u64);
             }
             let flat_ns = t.elapsed().as_nanos() as f64 / targets.len() as f64;
             let mut last: Option<Leaf<u32>> = None;

@@ -233,6 +233,11 @@ fn uppercase_and_unicode_command_cannot_bypass_permission_into_tab_complete() {
 
     // An authorized viewer (op level 2) still reaches `on-tab-complete`.
     srv.server.players.players.get_mut(&c.eid).unwrap().op_level = 2;
+    // A guest returning an argument even for an empty argument vector must
+    // not turn a bare command name into that argument.
+    let bare = send_tab_complete(&mut srv, &mut c, 100, "/cmd");
+    assert!(!bare.iter().any(|s| s == "secret-sub"));
+    assert!(seen.lock().unwrap().is_empty());
     let got_uni = send_tab_complete(&mut srv, &mut c, 105, "/MECÁNICAS ");
     let got_asc = send_tab_complete(&mut srv, &mut c, 106, "/CMD ");
     assert_eq!(got_uni, vec!["secret-sub"]);
@@ -276,5 +281,101 @@ fn unicode_case_insensitive_prefix_suggests_accented_commands() {
     assert!(
         got_ex.contains(&"éxito".to_string()),
         "wire /Éx must suggest éxito, got {got_ex:?}"
+    );
+}
+
+#[test]
+fn typed_plugin_arguments_request_completions_without_replacing_player_lookup() {
+    use beichen_server::hooks::{HostOps, PluginArgKind, PluginCommandSpec, PluginManifestArg, PluginManifestSub};
+    use up::CommandNodeStub;
+
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    let arg = |name: &str, kind| PluginManifestArg { name: name.into(), kind, executable: false };
+    let tree = vec![
+        arg("target", PluginArgKind::Player),
+        arg("operation", PluginArgKind::Word),
+        arg("amount", PluginArgKind::IntegerRange { min: Some(0), max: Some(1000) }),
+    ];
+    HostOps::register_plugin_command(&mut srv.server, &PluginCommandSpec {
+        name: "adjust".into(),
+        op: 0,
+        replaces_builtin: false,
+        subs: vec![PluginManifestSub { path: vec!["group".into()], executable: false, args: tree.clone() }],
+        tree,
+        literals: Vec::new(),
+    });
+
+    let mut c = FakeClient::connect(&mut srv, "TypedTab");
+    c.sync(&mut srv, 4);
+    let cmds = c.all::<up::Commands>().into_iter().last().expect("join command tree");
+    let child = |parent: i32, key: &str| {
+        cmds.entries[parent as usize].children.iter().copied().find(|&idx| {
+            matches!(&cmds.entries[idx as usize].stub,
+                CommandNodeStub::Literal { name } | CommandNodeStub::Argument { name, .. } if name == key)
+        }).unwrap_or_else(|| panic!("missing {key}"))
+    };
+    let provider = |idx: i32| match &cmds.entries[idx as usize].stub {
+        CommandNodeStub::Argument { suggestion, .. } => suggestion.as_ref().map(ToString::to_string),
+        _ => panic!("expected argument"),
+    };
+    let root = child(cmds.root_index, "adjust");
+    for parent in [root, child(root, "group")] {
+        let target = child(parent, "target");
+        let operation = child(target, "operation");
+        let amount = child(operation, "amount");
+        assert_eq!(provider(target), None, "preserve native entity suggestions");
+        assert_eq!(provider(operation).as_deref(), Some("minecraft:ask_server"), "word choices");
+        assert_eq!(provider(amount).as_deref(), Some("minecraft:ask_server"), "numeric presets");
+    }
+}
+
+#[test]
+fn flat_plugin_command_advertises_ask_server_on_args_node() {
+    use beichen_server::hooks::{HostOps, PluginCommandSpec};
+
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    HostOps::register_plugin_command(
+        &mut srv.server,
+        &PluginCommandSpec {
+            name: "duel".to_string(),
+            op: 0,
+            replaces_builtin: false,
+            tree: Vec::new(),
+            literals: Vec::new(),
+            subs: Vec::new(),
+        },
+    );
+
+    let mut c = FakeClient::connect(&mut srv, "AskServerTab");
+    c.sync(&mut srv, 4);
+
+    let cmds = c
+        .all::<up::Commands>()
+        .into_iter()
+        .last()
+        .expect("Commands packet sent on join");
+    let root = &cmds.entries[cmds.root_index as usize];
+    let duel_idx = root
+        .children
+        .iter()
+        .copied()
+        .find(|&idx| {
+            matches!(&cmds.entries[idx as usize].stub, up::CommandNodeStub::Literal { name } if name == "duel")
+        })
+        .expect("duel literal node");
+    let args_node = cmds.entries[duel_idx as usize]
+        .children
+        .iter()
+        .map(|&idx| &cmds.entries[idx as usize])
+        .find(|n| matches!(&n.stub, up::CommandNodeStub::Argument { name, .. } if name == "args"))
+        .expect("duel args node");
+    let suggestion = match &args_node.stub {
+        up::CommandNodeStub::Argument { suggestion, .. } => suggestion.as_ref().map(|s| s.to_string()),
+        _ => None,
+    };
+    assert_eq!(
+        suggestion.as_deref(),
+        Some("minecraft:ask_server"),
+        "flat plugin command args node must advertise minecraft:ask_server so clients query on-tab-complete"
     );
 }

@@ -40,7 +40,7 @@ use mc_protocol::item::ItemStack;
 use beichen_player::entity::living::{
     MobData, MobVariant, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS,
 };
-use beichen_player::entity::store::{EntData, PhysicsWorld, ThrowableKind};
+use beichen_player::entity::store::{EntData, ThrowableKind};
 use beichen_state::misc_state::SoundSource;
 
 use crate::entities::{self, broadcast_sound};
@@ -357,6 +357,11 @@ fn can_freeze_target(server: &beichen_state::ServerState, target: i32) -> bool {
     if e.remaining_fire_ticks > 0 {
         return false;
     }
+    if let EntData::Mob(m) = &e.data
+        && beichen_state::entity_util::has_freeze_immune_wearable(&m.living.equipment)
+    {
+        return false;
+    }
     beichen_state::entity_util::entity_can_freeze(e.kind.type_name())
 }
 
@@ -378,20 +383,15 @@ pub fn on_melee_hit_freezing(server: &mut beichen_state::ServerState, target: i3
 // ---------------------------------------------------------------------------
 // Powder-snow conversion: zombie/husk submerged in powder snow become
 // frostbites (140 ticks of affliction, then 300 ticks to convert).
-// The tracker shares the plain affliction/conversion counters with the
-// zombie drowning tracker; the two afflictions (eye in water vs. in
-// powder snow) cannot run at once, and `zombie::drowning_tick` skips
-// its reset while the zombie is in powder snow so the counters are
-// not fought over — and this tick likewise skips its reset while the
-// zombie's eye is in water, or it would starve the drowning tracker
-// (whose progress it cannot tell apart from its own on the shared
-// counters) and no submerged zombie/husk would ever convert.
+// The 26.4 tracker is independent of the zombie drowning tracker, so neither
+// tick defers its reset to the other and this tick does not repeat the
+// drowning tracker's eye-in-water scan.
 // ---------------------------------------------------------------------------
 
 /// The conversion tracker tick for a zombie or husk standing in
 /// powder snow. Leather armor prevents the conversion.
 pub fn freezing_conversion_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let (in_powder_snow, eye_in_water, alive, no_ai) = {
+    let (in_powder_snow, alive, no_ai, converting) = {
         let Some(e) = server.entity_of(eid) else {
             return;
         };
@@ -402,64 +402,38 @@ pub fn freezing_conversion_tick(server: &mut beichen_state::ServerState, eid: i3
         ) {
             return;
         }
-        let wearing_leather = [SLOT_FEET, SLOT_LEGS, SLOT_CHEST, SLOT_HEAD]
-            .iter()
-            .any(|&slot| {
-                mob.living.equipment[slot]
-                    .item
-                    .name()
-                    .starts_with("minecraft:leather_")
-            });
-        // `Zombie.drowningTracker`'s affliction test (`isEyeInFluid`
-        // water) — mirrored here so this tracker can defer to it: the
-        // shared counters carry no owner tag.
-        let (w, h) = mob.dims();
-        let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
-        let eye = Vec3::new(feet.x, feet.y + mob.eye_height() as f64, feet.z);
-        let world = &server.level(e.level).world;
-        let aabb = mc_data::math::Aabb::new(
-            feet.x - w as f64 / 2.0,
-            feet.y,
-            feet.z - w as f64 / 2.0,
-            feet.x + w as f64 / 2.0,
-            feet.y + h as f64,
-            feet.z + w as f64 / 2.0,
-        );
-        let eye_in_water = mc_physics::eye_in_fluid(
-            aabb,
-            eye,
-            &PhysicsWorld { world },
-            Some(mc_physics::FluidKind::Water),
-        );
+        if !e.is_in_powder_snow && !mob.frostbite_converting && mob.frostbite_affliction_time < 0 {
+            return;
+        }
+        // Leather armor prevents the conversion. Scan the fixed four armor
+        // slots only when the travel pass actually marked contact with
+        // powder snow.
+        let in_powder_snow = e.is_in_powder_snow
+            && ![SLOT_FEET, SLOT_LEGS, SLOT_CHEST, SLOT_HEAD]
+                .iter()
+                .any(|&slot| {
+                    mob.living.equipment[slot]
+                        .item
+                        .name()
+                        .starts_with("minecraft:leather_")
+                });
         (
-            e.is_in_powder_snow && !wearing_leather,
-            eye_in_water,
+            in_powder_snow,
             !mob.living.is_dead_or_dying(),
             mob.no_ai,
+            mob.frostbite_converting,
         )
     };
     if !alive || no_ai {
         return;
     }
-    if !in_powder_snow && eye_in_water {
-        // Submerged in water: the drowning tracker owns the shared
-        // affliction/conversion counters this tick; resetting them
-        // here would starve the husk/zombie -> zombie/drowned
-        // conversion (the mirror of `zombie::drowning_tick`'s
-        // powder-snow skip).
-        return;
-    }
-    let converting = server
-        .entity_of(eid)
-        .map(|e| matches!(&e.data, EntData::Mob(m) if m.converting))
-        .unwrap_or(false);
     if !in_powder_snow {
         if let Some(e) = server.entity_of_mut(eid)
             && let EntData::Mob(mob) = &mut e.data
         {
-            mob.affliction_time = -1;
-            mob.converting = false;
-            mob.conversion_time = -1;
+            mob.frostbite_affliction_time = -1;
+            mob.frostbite_converting = false;
+            mob.frostbite_conversion_time = -1;
         }
         if converting {
             set_freeze_converting(server, eid, false);
@@ -474,8 +448,8 @@ pub fn freezing_conversion_tick(server: &mut beichen_state::ServerState, eid: i3
             let EntData::Mob(mob) = &mut e.data else {
                 return;
             };
-            mob.conversion_time -= 1;
-            mob.conversion_time
+            mob.frostbite_conversion_time -= 1;
+            mob.frostbite_conversion_time
         };
         if left < 0 {
             finish_freezing_conversion(server, eid);
@@ -489,10 +463,10 @@ pub fn freezing_conversion_tick(server: &mut beichen_state::ServerState, eid: i3
         let EntData::Mob(mob) = &mut e.data else {
             return;
         };
-        mob.affliction_time = mob.affliction_time.saturating_add(1).max(0);
-        if mob.affliction_time >= FREEZING_AFFLICTION_TICKS {
-            mob.converting = true;
-            mob.conversion_time = FREEZING_CONVERSION_TICKS;
+        mob.frostbite_affliction_time = mob.frostbite_affliction_time.saturating_add(1).max(0);
+        if mob.frostbite_affliction_time >= FREEZING_AFFLICTION_TICKS {
+            mob.frostbite_converting = true;
+            mob.frostbite_conversion_time = FREEZING_CONVERSION_TICKS;
             true
         } else {
             false

@@ -8,9 +8,9 @@ use mc_data::{synced, tags, DATA_VERSION, GAME_VERSION, PROTOCOL_VERSION};
 
 #[test]
 fn versions() {
-    assert_eq!(PROTOCOL_VERSION, 778);
-    assert_eq!(GAME_VERSION, "26.4");
-    assert!(DATA_VERSION >= 5136);
+    assert_eq!(PROTOCOL_VERSION, 779);
+    assert_eq!(GAME_VERSION, "26.4.1");
+    assert!(DATA_VERSION >= 5141);
 }
 
 #[test]

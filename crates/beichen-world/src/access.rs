@@ -108,6 +108,15 @@ pub trait LevelAccess {
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec {
         crate::dimension::DimensionSpec::for_dimension(self.dimension_name())
     }
+    /// Active plugin-owned regional fluid override covering `pos`, if any.
+    fn fluid_rules_at(&self, _pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        None
+    }
+    /// Whether lava flowing from `from_pos` to `to_pos` is permitted by active
+    /// `contain_lava` regions.
+    fn lava_flow_allowed(&self, _from_pos: BlockPos, _to_pos: BlockPos) -> bool {
+        true
+    }
     /// Paper `tick-rates.grass-spread` (default `1`; `<= 0` disables).
     fn grass_spread_rate(&self) -> i32 {
         1
@@ -559,6 +568,10 @@ pub trait ShapeContext {
     fn max_y(&self) -> i32;
     /// `Level.dimension()`'s `DimensionType` constants.
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec;
+    /// Active plugin-owned regional fluid override covering `pos`, if any.
+    fn fluid_rules_at(&self, _pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        None
+    }
     /// Host gameplay randomness (`Level.getRandom`-shaped; not the worldgen
     /// stream).
     fn game_rng(&mut self) -> mc_random::GameRng;
@@ -655,6 +668,9 @@ impl<T: LevelAccess + ?Sized> ShapeContext for T {
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec {
         LevelAccess::dimension_spec(self)
     }
+    fn fluid_rules_at(&self, pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        LevelAccess::fluid_rules_at(self, pos)
+    }
     fn game_rng(&mut self) -> mc_random::GameRng {
         LevelAccess::game_rng(self)
     }
@@ -738,6 +754,14 @@ impl LevelAccess for &mut (dyn LevelAccess + '_) {
     fn dimension_name(&self) -> &str { (**self).dimension_name() }
     #[inline(always)]
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec { (**self).dimension_spec() }
+    #[inline(always)]
+    fn fluid_rules_at(&self, pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        (**self).fluid_rules_at(pos)
+    }
+    #[inline(always)]
+    fn lava_flow_allowed(&self, from_pos: BlockPos, to_pos: BlockPos) -> bool {
+        (**self).lava_flow_allowed(from_pos, to_pos)
+    }
     #[inline(always)]
     fn min_y(&self) -> i32 { (**self).min_y() }
     #[inline(always)]
@@ -956,6 +980,10 @@ impl ShapeContext for &mut (dyn ShapeContext + '_) {
     #[inline(always)]
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec { (**self).dimension_spec() }
     #[inline(always)]
+    fn fluid_rules_at(&self, pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        (**self).fluid_rules_at(pos)
+    }
+    #[inline(always)]
     fn game_rng(&mut self) -> mc_random::GameRng { (**self).game_rng() }
     #[inline(always)]
     fn level_random(&mut self) -> Option<&mut mc_random::LegacyRandomSource> { (**self).level_random() }
@@ -1036,6 +1064,10 @@ impl ShapeContext for ReadShape<'_> {
     fn max_y(&self) -> i32 { self.0.max_y() }
     #[inline(always)]
     fn dimension_spec(&self) -> crate::dimension::DimensionSpec { self.0.dimension_spec() }
+    #[inline(always)]
+    fn fluid_rules_at(&self, pos: BlockPos) -> Option<crate::fluid_regions::FluidRegionRules> {
+        self.0.fluid_rules_at(pos)
+    }
     fn game_rng(&mut self) -> mc_random::GameRng {
         unreachable!("ReadShape is read-only")
     }

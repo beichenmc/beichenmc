@@ -23,7 +23,7 @@ use crate::{MOJANG_EULA_URL, Res, is_eula_accepted, optional_repo_root, resolve_
 pub const DEFAULT_BEDROCK_VERSION: &str = "1.26.66.1";
 pub const BCBM_MAGIC: &[u8; 4] = b"BCBM";
 pub const BCBM_FORMAT_VERSION: u32 = 1;
-pub const JAVA_PROTOCOL_VERSION: i32 = 778;
+pub const JAVA_PROTOCOL_VERSION: i32 = 779;
 const BEDROCK_STAMP_FILE: &str = ".bedrock-assets-stamp.json";
 
 const EMBEDDED_BEDROCK_1_26_66_1: &str = include_str!("../../../versions/bedrock/1.26.66.1.toml");
@@ -440,11 +440,11 @@ fn extract_bedrock_to_runtime_dir_with_repo(
         &[0x0A, 0x00, 0x00], // empty Network LE-NBT root compound
     );
 
-    println!("[2/6] Building Java 26.4 BlockState -> Bedrock FNV-1a 32-bit runtime ID table...");
+    println!("[2/6] Building Java 26.4.1 BlockState -> Bedrock FNV-1a 32-bit runtime ID table...");
     let (block_states, default_block_hashes, block_coverage) =
         build_block_state_table(&data_dir, &item_registry)?;
 
-    println!("[3/6] Building Java 26.4 Item -> Bedrock ItemRegistry table...");
+    println!("[3/6] Building Java 26.4.1 Item -> Bedrock ItemRegistry table...");
     let (java_items, final_item_registry, item_matched) = build_item_table(
         &data_dir,
         &item_registry,
@@ -452,10 +452,10 @@ fn extract_bedrock_to_runtime_dir_with_repo(
         &creative_content_blob,
     )?;
 
-    println!("[4/6] Building Java 26.4 EntityType -> Bedrock actor identifier table...");
+    println!("[4/6] Building Java 26.4.1 EntityType -> Bedrock actor identifier table...");
     let entities = build_entity_table(&data_dir)?;
 
-    println!("[5/6] Building Java 26.4 Biome, Sound, Particle, MobEffect, and BlockEntity tables...");
+    println!("[5/6] Building Java 26.4.1 Biome, Sound, Particle, MobEffect, and BlockEntity tables...");
     let biomes = build_biome_table(out_dir)?;
     let (sounds, particles, mob_effects, block_entities) = build_registry_tables(&data_dir)?;
 

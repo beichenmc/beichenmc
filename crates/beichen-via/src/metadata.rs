@@ -355,7 +355,7 @@ fn serializer_table(ver: ProtocolVersion) -> &'static [Serializer] {
         ProtocolVersion::V1_21_9 => SER_773,
         ProtocolVersion::V1_21_11 => SER_774,
         ProtocolVersion::V26_1 | ProtocolVersion::V26_2 => SER_775_776,
-        ProtocolVersion::V26_3 | ProtocolVersion::V26_4 => SER_777,
+        ProtocolVersion::V26_3 | ProtocolVersion::V26_4 | ProtocolVersion::V26_4_1 => SER_777,
     }
 }
 

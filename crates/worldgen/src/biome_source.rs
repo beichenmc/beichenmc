@@ -177,12 +177,15 @@ fn normalize_preset(preset: &str) -> Result<&'static str, String> {
 /// `MultiNoiseBiomeSource`.
 pub struct MultiNoiseBiomeSource {
     parameters: ParameterList<u16>,
+    /// Verified only for the immutable vanilla registry. Overlays can give
+    /// identically named biomes different lists and must never consult this.
+    pub(crate) embedded_carver_row: std::cell::OnceCell<Option<u16>>,
 }
 
 impl MultiNoiseBiomeSource {
     /// `createFromList`.
     pub fn create_from_list(parameters: ParameterList<u16>) -> Self {
-        Self { parameters }
+        Self { parameters, embedded_carver_row: std::cell::OnceCell::new() }
     }
 
     /// `createFromPreset` via
@@ -206,16 +209,12 @@ impl MultiNoiseBiomeSource {
             .ok_or_else(|| {
                 format!("worldgen/multi_noise_biome_source_parameter_list {key}: preset: expected a non-empty string")
             })?;
-        Ok(Self {
-            parameters: parameter_list_for_preset(inner)?,
-        })
+        Ok(Self::create_from_list(parameter_list_for_preset(inner)?))
     }
 
     /// Direct `biomes` list form (`DIRECT_CODEC`).
     pub fn create_from_biomes_json(biomes: &Value) -> Result<Self, String> {
-        Ok(Self {
-            parameters: parse_biome_values(biomes, checked_biome_id)?,
-        })
+        Ok(Self::create_from_list(parse_biome_values(biomes, checked_biome_id)?))
     }
 
     /// `createFromList` with the overlay's biome ids (W11).
@@ -223,12 +222,10 @@ impl MultiNoiseBiomeSource {
         data: &WorldgenData,
         biomes: &Value,
     ) -> Result<Self, String> {
-        Ok(Self {
-            parameters: parse_biome_values(biomes, |name| {
-                data.biome_id_checked(name)
-                    .ok_or_else(|| format!("unknown biome {name} in minecraft:worldgen/biome"))
-            })?,
-        })
+        Ok(Self::create_from_list(parse_biome_values(biomes, |name| {
+            data.biome_id_checked(name)
+                .ok_or_else(|| format!("unknown biome {name} in minecraft:worldgen/biome"))
+        })?))
     }
 
     /// `createFromPreset` under the overlay (W11): the
@@ -264,7 +261,7 @@ impl MultiNoiseBiomeSource {
                         .ok_or_else(|| format!("unknown biome {name} in minecraft:worldgen/biome"))
                 })
                 .map_err(|why| format!("{doc}: {why}"))?;
-                return Ok(Self { parameters });
+                return Ok(Self::create_from_list(parameters));
             }
             let next = qualify(
                 v.get("preset")
@@ -283,9 +280,7 @@ impl MultiNoiseBiomeSource {
         // Vanilla list: build with the static ids, remap to the overlay.
         let list =
             parameter_list_for_preset(&inner).map_err(|why| format!("preset {inner}: {why}"))?;
-        Ok(Self {
-            parameters: remap_parameter_list(data, list)?,
-        })
+        Ok(Self::create_from_list(remap_parameter_list(data, list)?))
     }
 
     pub fn parameters(&self) -> &ParameterList<u16> {
@@ -354,9 +349,17 @@ fn remap_parameter_list(
 }
 
 fn parameter_list_for_preset(preset: &str) -> Result<ParameterList<u16>, String> {
+    use crate::climate::ParameterIndex;
+    use std::sync::{Arc, LazyLock};
+
+    // Never share inline lists or remapped datapack IDs across worlds.
+    static OVERWORLD: LazyLock<Arc<ParameterIndex<u16>>> =
+        LazyLock::new(|| overworld_parameter_list().into_index());
+    static NETHER: LazyLock<Arc<ParameterIndex<u16>>> =
+        LazyLock::new(|| nether_parameter_list().into_index());
     match normalize_preset(preset)? {
-        "overworld" => Ok(overworld_parameter_list()),
-        "nether" => Ok(nether_parameter_list()),
+        "overworld" => Ok(ParameterList::from_index(&OVERWORLD)),
+        "nether" => Ok(ParameterList::from_index(&NETHER)),
         other => Err(format!("multi-noise preset {other} is not a ParameterList")),
     }
 }
@@ -442,6 +445,23 @@ impl BiomeSource {
                 MultiNoiseBiomeSource::create_from_preset(preset)
                     .expect("valid embedded parameter list"),
             ),
+        }
+    }
+
+    /// Shallow clone sharing immutable RTree parameter data with a fresh `None` tie-break cursor.
+    pub(crate) fn clone_fresh_cursor(&self) -> Self {
+        match self {
+            BiomeSource::MultiNoise(m) => BiomeSource::MultiNoise(MultiNoiseBiomeSource {
+                parameters: m.parameters.clone_fresh(),
+                embedded_carver_row: std::cell::OnceCell::new(),
+            }),
+            BiomeSource::TheEnd(e) => BiomeSource::TheEnd(TheEndBiomeSource {
+                end: e.end,
+                highlands: e.highlands,
+                midlands: e.midlands,
+                islands: e.islands,
+                barrens: e.barrens,
+            }),
         }
     }
 
@@ -548,9 +568,9 @@ impl BiomeSource {
                     })?;
                 let list = parameter_list_for_preset(preset)
                     .map_err(|why| format!("preset: inline parameter list: {why}"))?;
-                Ok(BiomeSource::MultiNoise(MultiNoiseBiomeSource {
-                    parameters: remap_parameter_list(data, list)?,
-                }))
+                Ok(BiomeSource::MultiNoise(MultiNoiseBiomeSource::create_from_list(
+                    remap_parameter_list(data, list)?,
+                )))
             }
             Some(_) => Err("preset: expected a string or inline parameter list".to_string()),
             None => Err(biomes_error

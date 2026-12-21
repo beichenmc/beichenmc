@@ -185,7 +185,7 @@ fn relative(pos: BlockPos, face: u8, n: i32) -> BlockPos {
 /// is the horizontal-only variant): a horizontal face sets
 /// `yRot = get2DDataValue * 90`, a vertical one
 /// `xRot = -90 * axisDirection.step`.
-fn rotation_of(face: u8) -> (f32, f32) {
+pub fn rotation_of(face: u8) -> (f32, f32) {
     match beichen_world::blocks::dir::is_horizontal(face) {
         true => {
             let y = match face {

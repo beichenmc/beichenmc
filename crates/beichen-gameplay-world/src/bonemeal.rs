@@ -16,7 +16,7 @@
 //! already ported; the remaining growables are listed at [`grow_crop`] and
 //! left to their own batches: `GlowLichenBlock` (MultifaceSpreader — its
 //! own coverage note already records the missing spread) and every
-//! unported plant class (stems, vines, flower beds, hanging moss, pitcher
+//! unported plant class (stems, vines, hanging moss, pitcher
 //! and torchflower crops). `SweetBerryBushBlock` is
 //! dispatched (26.2 `SweetBerryBushBlock`, L08).
 //! The live-growth classes (saplings, azalea, grass, moss/pale moss,
@@ -129,6 +129,8 @@ fn is_valid_target(server: &mut beichen_state::ServerState, level: LevelId, pos:
             beichen_world::behavior::can_survive(&server.level_ctx(level), grown, pos)
                 && server.level(level).world.block_state(above).is_air()
         }
+        // `FlowerBedBlock` accepts bone meal even at capacity.
+        "minecraft:pink_petals" | "minecraft:wildflowers" => true,
         // `ShortDryGrassBlock`/`TallFlowerBlock`/`SmallDripleafBlock`: always
         // valid (`ShortDryGrassBlock`, `TallFlowerBlock`,
         // `SmallDripleafBlock`).
@@ -420,10 +422,20 @@ fn perform(
                 set_block(server, level, at, short, 3);
             }
         }
-        // `TallFlowerBlock.performBonemeal` (`TallFlowerBlock`) → `Block.popResource(level, pos, stack)`
-        // (`Block`): the scatter around the block centre is drawn from `Level.random` first, and the
-        // item spawns only while the `block_drops` rule is on. With the rule off the scatter still draws.
-        "minecraft:sunflower" | "minecraft:lilac" | "minecraft:rose_bush" | "minecraft:peony" => {
+        // Flower beds gain one flower without rotating. A full bed drops a copy like a tall flower.
+        "minecraft:pink_petals" | "minecraft:wildflowers"
+        | "minecraft:sunflower" | "minecraft:lilac" | "minecraft:rose_bush" | "minecraft:peony" => {
+            let next = match state.property("flower_amount") {
+                Some("1") => Some("2"),
+                Some("2") => Some("3"),
+                Some("3") => Some("4"),
+                _ => None,
+            };
+            if let Some(amount) = next {
+                set_block(server, level, pos, beichen_world::blocks::set(state, "flower_amount", amount), 2);
+                return;
+            }
+            // `Block.popResource` draws scatter even when block drops are disabled.
             use beichen_world::LevelAccess as _;
             let drops = beichen_world::gamerules::get_bool(&server.core().gamerules, beichen_world::gamerules::rules::BLOCK_DROPS);
             if let Some(item) = state.block().record().item.and_then(mc_data::item::Item::from_name) {

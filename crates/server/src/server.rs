@@ -463,6 +463,23 @@ impl Server {
                 &config.generator_settings,
             )
         });
+        let is_flat_world = flat_gen.is_some();
+        let worldgen_profile = if config.is_turbo_world() {
+            mc_worldgen::WorldgenProfile::Turbo
+        } else {
+            mc_worldgen::WorldgenProfile::Vanilla
+        };
+        let worldgen_salt = mc_worldgen::WorldgenConfig::resolve_server_salt(
+            (!config.worldgen_salt.is_empty()).then_some(config.worldgen_salt.as_str()),
+        );
+        let worldgen_config = mc_worldgen::WorldgenConfig::new(worldgen_profile, worldgen_salt);
+        if worldgen_config.profile.is_turbo() || worldgen_config.is_salted() {
+            tracing::info!(
+                profile = worldgen_config.profile.as_str(),
+                salted = worldgen_config.is_salted(),
+                "worldgen config active"
+            );
+        }
         let want_generator =
             profile.world.source == "generate" || profile.world.generate_missing || flat_gen.is_some();
         let generate = if want_generator {
@@ -489,7 +506,8 @@ impl Server {
                     profile.world.gen_cache_budget_mb * 1024 * 1024,
                     Some(config.world_dir.clone()),
                 )
-                .with_flat(flat_gen),
+                .with_flat(flat_gen)
+                .with_worldgen_config(worldgen_config),
             )
         } else {
             None
@@ -505,6 +523,16 @@ impl Server {
         );
         let io_threads = profile.world.io_threads;
         let overworld_spec = beichen_world::dimension::DimensionSpec::for_dimension("minecraft:overworld");
+        if !is_flat_world {
+            let authoritative_seed = beichen_world::state::read_recorded_seed(&config.world_dir)
+                .or_else(|| generate.as_ref().map(|spec| spec.seed));
+            beichen_world::state::validate_or_record_worldgen_identity_with_seed(
+                &config.world_dir,
+                worldgen_config,
+                authoritative_seed,
+                beichen_world::state::allow_worldgen_mismatch_from_env(),
+            )?;
+        }
         let mut world = World::open_at(
             config.world_dir.clone(),
             true,
@@ -514,6 +542,7 @@ impl Server {
             // `new ThreadedLevelLightEngine(…, hasSkyLight, …)` (ChunkMap).
             overworld_spec.has_skylight,
         )?;
+        world.worldgen_config = worldgen_config;
         // Play threshold for prebuilt chunk frames — same value the login
         // packets hand every conn (`Config.compression_threshold`).
         world.set_frame_threshold(if config.compression_threshold >= 0 {
@@ -606,7 +635,8 @@ impl Server {
             let generate = if want_generator {
                 Some(beichen_world::chunkgen::GenerateSpec {
                     old_chunks: beichen_world::old_chunks::open_for_generation(&dir, spec.height_range()),
-                    seed: profile.world.seed,
+                    // Share the overworld's authoritative recorded seed, not the raw config seed.
+                    seed,
                     threads: profile.world.gen_threads,
                     preset: preset_for(&dim),
                     // The level's `LevelHeightAccessor`, not the noise
@@ -619,11 +649,13 @@ impl Server {
                     cache_budget_bytes: profile.world.gen_cache_budget_mb * 1024 * 1024,
                     spill_dir: Some(dir.clone()),
                     flat: None,
+                    worldgen_config,
                 })
             } else {
                 None
             };
             let mut sub = World::open_at(dir, false, generate, io_threads, spec.height_range(), spec.has_skylight)?;
+            sub.worldgen_config = worldgen_config;
             sub.level_dat.seed = seed;
             sub.level_dat.seed_hash = seed_hash;
             sub.level_dat.hardcore = hardcore;
@@ -4517,10 +4549,6 @@ impl Server {
         // datapack functions, or scheduled callbacks.
         self.0.core.tickrate.tick();
         let runs_normally = self.0.core.tickrate.runs_normally();
-        if runs_normally {
-            self.functions_tick();
-            self.scheduled_events_tick();
-        }
         // Watchdog context: the world shape this tick runs over (four relaxed
         // stores; printed if the tick wedges).
         crate::tick::publish_counts(
@@ -4548,6 +4576,21 @@ impl Server {
         // group's end read is the next group's start (one `Instant::now()`
         // per phase group instead of a pair — ~160 systems -> ~20 reads/tick).
         let mut boundary = tick_t0;
+        if runs_normally {
+            crate::tick::set_phase(crate::tick::phase::FUNCTIONS);
+            let (dt, fn_end) = crate::profile::time_from(
+                self,
+                crate::tick::phase::FUNCTIONS,
+                boundary,
+                |srv| {
+                    srv.functions_tick();
+                    srv.scheduled_events_tick();
+                },
+            );
+            boundary = fn_end;
+            telem_phases[beichen_telemetry::TickPhase::World as usize] =
+                telem_phases[beichen_telemetry::TickPhase::World as usize].saturating_add(dt);
+        }
         let n_sys = self.0.core.systems.len();
         let mut i = 0;
         while i < n_sys {

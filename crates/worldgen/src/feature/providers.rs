@@ -460,10 +460,7 @@ impl HeightProvider {
                         list.push((HeightProvider::parse(data)?, weight));
                         total_weight += weight;
                     }
-                    HeightProvider::WeightedList(WeightedList {
-                        entries: list,
-                        total_weight,
-                    })
+                    HeightProvider::WeightedList(WeightedList::new(list, total_weight))
                 }
                 other => return Err(format!("unimplemented height_provider {other}")),
             })
@@ -483,12 +480,27 @@ impl HeightProvider {
 pub struct WeightedList<T> {
     pub entries: Vec<(T, i32)>,
     pub total_weight: i32,
+    all_unit_weights: bool,
 }
 
 impl<T> WeightedList<T> {
+    pub fn new(entries: Vec<(T, i32)>, total_weight: i32) -> Self {
+        let all_unit_weights =
+            total_weight == entries.len() as i32 && entries.iter().all(|(_, w)| *w == 1);
+        Self {
+            entries,
+            total_weight,
+            all_unit_weights,
+        }
+    }
+
     /// `WeightedList.getRandomOrThrow`.
+    #[inline]
     pub fn get_random(&self, random: &mut dyn Rng) -> &T {
         let mut choice = random.next_int_bound(self.total_weight);
+        if self.all_unit_weights {
+            return &self.entries[choice as usize].0;
+        }
         for (value, weight) in &self.entries {
             choice -= weight;
             if choice < 0 {
@@ -548,10 +560,7 @@ pub fn parse_weighted_list<T>(v: &Value, parse: fn(&Value) -> T) -> WeightedList
         total_weight += weight;
         entries.push((data, weight));
     }
-    WeightedList {
-        entries,
-        total_weight,
-    }
+    WeightedList::new(entries, total_weight)
 }
 
 #[cfg(test)]

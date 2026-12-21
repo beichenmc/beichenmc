@@ -401,6 +401,15 @@ pub trait Rng {
     /// `RandomSource.nextGaussian` (`RandomSource`).
     #[track_caller]
     fn next_gaussian(&mut self) -> f64;
+    /// Advance the RNG state by `n` `next_gaussian()` draws whose values are discarded.
+    /// Bit-exact with calling `next_gaussian()` `n` times, but skips `libm::log`/`sqrt`
+    /// on discarded polar pairs.
+    #[inline]
+    fn skip_gaussians(&mut self, n: usize) {
+        for _ in 0..n {
+            let _ = self.next_gaussian();
+        }
+    }
     #[track_caller]
     fn consume_count(&mut self, rounds: i32);
 
@@ -568,6 +577,10 @@ impl Rng for FeatureRng {
         self.gaussian.next(|| self.inner.next_double())
     }
     #[inline]
+    fn skip_gaussians(&mut self, n: usize) {
+        self.gaussian.skip(n, || self.inner.next_double());
+    }
+    #[inline]
     #[track_caller]
     fn consume_count(&mut self, rounds: i32) {
         crate::feature::trace::note_site(Location::caller());
@@ -621,11 +634,40 @@ impl Gaussian {
             }
         };
         // `Math.sqrt(-2.0 * Math.log(radiusSquared) / radiusSquared)`
-        // (`MarsagliaPolarGaussian`) — `libm` for StrictMath parity.
-        let multiplier = libm::sqrt(-2.0 * libm::log(radius_squared) / radius_squared);
+        // (`MarsagliaPolarGaussian`) — hardware IEEE-754 `f64::sqrt` matches `StrictMath.sqrt`
+        // to the bit for all positive finite inputs; `libm::log` keeps `StrictMath.log` parity.
+        let multiplier = (-2.0 * libm::log(radius_squared) / radius_squared).sqrt();
         self.next_next_gaussian = y * multiplier;
         self.have_next_next_gaussian = true;
         x * multiplier
+    }
+
+    /// Consume `n` Gaussian draws whose outputs are ignored, preserving the exact
+    /// underlying RNG stream and cached `next_next_gaussian` state while skipping
+    /// `libm::log` and `sqrt` for every complete discarded pair.
+    #[inline]
+    pub fn skip(&mut self, mut n: usize, mut next_double: impl FnMut() -> f64) {
+        if n == 0 {
+            return;
+        }
+        if self.have_next_next_gaussian {
+            self.have_next_next_gaussian = false;
+            n -= 1;
+        }
+        while n >= 2 {
+            loop {
+                let x = 2.0 * next_double() - 1.0;
+                let y = 2.0 * next_double() - 1.0;
+                let radius_squared = x * x + y * y;
+                if radius_squared < 1.0 && radius_squared != 0.0 {
+                    break;
+                }
+            }
+            n -= 2;
+        }
+        if n == 1 {
+            let _ = self.next(next_double);
+        }
     }
 }
 
@@ -779,6 +821,13 @@ pub trait FeatureLevel {
     /// tick after generation. `FeatureRegion` records these so the reference's
     /// post-tick state can be reproduced; other levels have no tick queue.
     fn schedule_leaf_tick(&mut self, _pos: BlockPos) {}
+
+    /// Whether [`Self::live_tree_shape`] can ever return `Some(_)`.
+    /// Worldgen `FeatureRegion` returns `false` so tree face updates skip the vtable check.
+    #[inline(always)]
+    fn has_live_tree_shape(&self) -> bool {
+        true
+    }
 
     /// A growing tree in an already ticking level needs the host's shape
     /// rules and tick queues. Proto chunks use the generation rules instead.

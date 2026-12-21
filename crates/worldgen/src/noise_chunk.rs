@@ -486,7 +486,7 @@ fn build_bulk_plan(df: &DensityFunction, wraps: &[WrapKind]) -> BulkPlan {
     BulkPlan { const_y, y_mono, point_safe }
 }
 use crate::mth;
-use crate::random_state::{PrelimCache, RandomState};
+use crate::random_state::{PrelimCache, PrelimLocalPages, RandomState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WrapKind {
@@ -548,6 +548,7 @@ fn fill_interpolated_cell_4x8(ip: &mut NoiseInterpolator) {
             }
         }
     }
+    #[allow(unreachable_code)]
     let dst = &mut ip.cell_values[..128];
     const AZ: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
     let mut v00 = [0.0f32; 4];
@@ -803,9 +804,10 @@ struct NoiseInterp {
     cell_noise_min_y: i32,
     first_cell_x: i32,
     first_cell_z: i32,
-    /// Chunk-local front of `prelim_cache`: a coordinate-tagged
-    /// direct-mapped compact spatial window (hits here take no lock).
-    prelim_window: PrelimWindow,
+    /// Chunk-local 4×4 front of spatial [`PrelimCache`] pages: pinned pages
+    /// read their lazy `OnceLock`/atomic cells with no shard lock or `Arc`
+    /// clone.
+    prelim_window: PrelimLocalPages,
     /// Bulk-column plans registered by [`wrap_df`], keyed by
     /// [`bulk_plan_key`]; fills look them up through `bulk_plan_memo`.
     /// Plans are `Arc`s shared with the `RandomState`-owned
@@ -825,6 +827,22 @@ struct NoiseInterp {
     col_blended: Vec<(u32, crate::synth263::BlendedNoiseColumn)>,
 }
 
+#[cfg(feature = "vanilla-aot")]
+struct AotOverworldChunkSlices {
+    ny: usize,
+    s0: Vec<f32>,
+    s1: Vec<f32>,
+    s2: Vec<f32>,
+    s3: Vec<f32>,
+    s4: Vec<f32>,
+}
+
+#[cfg(feature = "vanilla-aot")]
+thread_local! {
+    static AOT_CHUNK_SLICES_TLS: std::cell::RefCell<Option<Box<AotOverworldChunkSlices>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// `NoiseChunk` (`NoiseChunk`).
 pub struct NoiseChunk {
     interp: NoiseInterp,
@@ -836,9 +854,18 @@ pub struct NoiseChunk {
     /// Optional vanilla 26.3 Overworld AOT noise table (active when unblended 4x8).
     #[cfg(feature = "vanilla-aot")]
     aot_overworld: Option<std::sync::Arc<crate::random_state::OverworldAotNoises>>,
+    /// Precomputed chunk-wide pruned AOT slices (`5 × 5 × ny`), dropped on `stop_interpolation`.
+    #[cfg(feature = "vanilla-aot")]
+    aot_chunk_slices: Option<Box<AotOverworldChunkSlices>>,
     /// Optional vanilla 26.3 Nether AOT noise table (active when unblended 4x8).
     #[cfg(feature = "vanilla-aot")]
     aot_nether: Option<std::sync::Arc<crate::random_state::NetherAotNoises>>,
+    /// When `Some(u)`, the currently selected cell has uniform `final_density == u`
+    /// across all blocks, allowing `fill_selected_cell_fast` to skip scanning `vals`.
+    aot_cell_uniform: Option<f32>,
+    /// Block Y strictly above which all-air sky cells may skip exact cave noise evaluation
+    /// during `fill_into` (`i32::MAX` for exact float-observing callers/tests).
+    sky_prune_above_y: i32,
     aquifer: Aquifer,
     full_cache: usize,
     /// `NoiseGeneratorSettings.defaultBlock` (`iterateNoiseColumn`'s fallback
@@ -867,44 +894,6 @@ pub struct NoiseChunk {
 fn column_as_long(x: i32, z: i32) -> i64 {
     // ColumnPos.asLong (`ColumnPos`)
     (x as u32 as i64) | ((z as u32 as i64) << 32)
-}
-
-/// One direct-mapped slot of [`PrelimWindow`]; `key` is the full
-/// `column_as_long(qx, qz)` tag, so a hash collision can never alias a
-/// different column (negative coordinates tag identically).
-#[derive(Clone, Copy)]
-struct PrelimSlot {
-    key: i64,
-    value: i32,
-    valid: bool,
-}
-
-const PRELIM_EMPTY_SLOT: PrelimSlot = PrelimSlot { key: 0, value: 0, valid: false };
-
-/// Chunk-local front cache for `prelim_cache` (H1 locality experiment):
-/// 64 coordinate-tagged direct-mapped slots sized for the quart columns a
-/// chunk (plus aquifer neighbours) actually revisits. A collision simply
-/// evicts and falls through to the shared cache, which is re-consulted on
-/// every miss, so values are identical to the former hash-map front.
-struct PrelimWindow {
-    slots: [PrelimSlot; 64],
-}
-
-fn prelim_slot_index(key: i64) -> usize {
-    let mut h = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    h ^= h >> 29;
-    (h & 63) as usize
-}
-
-impl PrelimWindow {
-    fn get(&self, key: i64) -> Option<i32> {
-        let slot = &self.slots[prelim_slot_index(key)];
-        (slot.valid && slot.key == key).then_some(slot.value)
-    }
-
-    fn insert(&mut self, key: i64, value: i32) {
-        self.slots[prelim_slot_index(key)] = PrelimSlot { key, value, valid: true };
-    }
 }
 
 impl NoiseInterp {
@@ -3288,7 +3277,7 @@ fn detect_range_guard(
         min_inc,
         max_exc,
         guarded_mask,
-        toggle_grid: vec![0.0f32; nx * nz * ny],
+        toggle_grid: Vec::new(),
         nx,
         nz,
         ny,
@@ -3779,7 +3768,7 @@ impl NoiseChunk {
             cell_noise_min_y,
             first_cell_x,
             first_cell_z,
-            prelim_window: PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] },
+            prelim_window: PrelimLocalPages::new(),
             bulk_plans: Vec::new(),
             bulk_plan_memo: None,
             bulk_plan_cache: rs.bulk_plan_cache.clone(),
@@ -3943,7 +3932,11 @@ impl NoiseChunk {
             #[cfg(feature = "vanilla-aot")]
             aot_overworld,
             #[cfg(feature = "vanilla-aot")]
+            aot_chunk_slices: None,
+            #[cfg(feature = "vanilla-aot")]
             aot_nether,
+            aot_cell_uniform: None,
+            sky_prune_above_y: i32::MAX,
             final_field: final_d,
             direct_aquifer_noises,
             default_block,
@@ -3961,19 +3954,23 @@ impl NoiseChunk {
             let grid = volume.aquifer_grid();
             let [min_x, min_z, max_x, max_z] = grid.surface_scan_bounds();
             let max_prelim = this.max_preliminary_surface_level(min_x, min_z, max_x, max_z);
-            this.aquifer = Aquifer::Noise(NoiseBasedAquifer::new(
-                volume,
-                rs.aquifer_random,
-                picker,
-                barrier.unwrap(),
-                floodedness.unwrap(),
-                spread.unwrap(),
-                lava.unwrap(),
-                exclusion.unwrap(),
-                max_prelim,
-                barrier_max_abs,
-                channels_pure,
-            ));
+            let shared_aquifer = if has_blend { None } else { rs.aquifer_cache.clone() };
+            this.aquifer = Aquifer::Noise(
+                NoiseBasedAquifer::new(
+                    volume,
+                    rs.aquifer_random,
+                    picker,
+                    barrier.unwrap(),
+                    floodedness.unwrap(),
+                    spread.unwrap(),
+                    lava.unwrap(),
+                    exclusion.unwrap(),
+                    max_prelim,
+                    barrier_max_abs,
+                    channels_pure,
+                )
+                .with_shared_cache(shared_aquifer),
+            );
         }
 
         this
@@ -4209,17 +4206,96 @@ impl NoiseChunk {
         eval_fn_parts(&mut self.interp, &self.fns, fn_i, idx, ctx)
     }
 
+    #[inline]
+    fn air_cutoff_y(&self) -> i32 {
+        match &self.aquifer {
+            Aquifer::Noise(a) => a.skip_sampling_above_y().max(a.global.sea_level - 1),
+            Aquifer::Disabled(fp) => fp.sea_level - 1,
+        }
+    }
+
     /// `NoiseChunk.initializeForFirstCellX` (`NoiseChunk`).
     pub fn initialize_for_first_cell_x(&mut self) {
+        self.initialize_for_first_cell_x_inner(i32::MAX);
+    }
+
+    /// Like [`Self::initialize_for_first_cell_x`] for `fill_blocks_into`: enables
+    /// exact all-air sky pruning above `air_cutoff_y` when no beardifier is present.
+    pub(crate) fn initialize_for_first_cell_x_for_fill(&mut self) {
+        let cutoff = self.air_cutoff_y();
+        self.initialize_for_first_cell_x_inner(cutoff);
+    }
+
+    fn initialize_for_first_cell_x_inner(&mut self, sky_prune_above_y: i32) {
         if self.interp.interpolating {
             panic!("Starting interpolation twice");
         }
         self.interp.interpolating = true;
         self.interp.interpolation_counter = 0;
+        self.aot_cell_uniform = None;
+        self.sky_prune_above_y = sky_prune_above_y;
         #[cfg(feature = "vanilla-aot")]
         let aot_active = self.aot_overworld.is_some() || self.aot_nether.is_some();
         #[cfg(not(feature = "vanilla-aot"))]
         let aot_active = false;
+        #[cfg(feature = "vanilla-aot")]
+        if sky_prune_above_y < i32::MAX
+            && let Some(aot) = self.aot_overworld.as_deref()
+        {
+            let ny = (self.interp.cell_count_y + 1) as usize;
+            if self.interp.cell_count_xz == 4 && self.interp.cell_width == 4 && ny <= 64 {
+                let bx0 = self.interp.first_cell_x * self.interp.cell_width;
+                let bz0 = self.interp.first_cell_z * self.interp.cell_width;
+                let y_start = self.interp.cell_noise_min_y * self.interp.cell_height;
+                let y_step = self.interp.cell_height;
+                let total = 25 * ny;
+                let fn_i = self.final_field.0;
+                let has_beardifier = self.fns[fn_i].df.beardifier().is_some_and(|b| {
+                    b.overlaps_box(
+                        bx0,
+                        y_start,
+                        bz0,
+                        bx0 + 15,
+                        y_start + self.interp.cell_count_y * y_step - 1,
+                        bz0 + 15,
+                    )
+                });
+                let mut slices = AOT_CHUNK_SLICES_TLS.with(|slot| slot.borrow_mut().take()).unwrap_or_else(|| {
+                    Box::new(AotOverworldChunkSlices {
+                        ny,
+                        s0: vec![0.0f32; total],
+                        s1: vec![0.0f32; total],
+                        s2: vec![0.0f32; total],
+                        s3: vec![0.0f32; total],
+                        s4: vec![0.0f32; total],
+                    })
+                });
+                slices.ny = ny;
+                if slices.s0.len() < total {
+                    slices.s0.resize(total, 0.0f32);
+                    slices.s1.resize(total, 0.0f32);
+                    slices.s2.resize(total, 0.0f32);
+                    slices.s3.resize(total, 0.0f32);
+                    slices.s4.resize(total, 0.0f32);
+                }
+                fill_overworld_chunk_slices_dispatch(
+                    aot,
+                    bx0,
+                    bz0,
+                    y_start,
+                    y_step,
+                    ny,
+                    sky_prune_above_y,
+                    has_beardifier,
+                    &mut slices.s0[..total],
+                    &mut slices.s1[..total],
+                    &mut slices.s2[..total],
+                    &mut slices.s3[..total],
+                    &mut slices.s4[..total],
+                );
+                self.aot_chunk_slices = Some(slices);
+            }
+        }
         // `FG5`: batch-evaluate all 25 `(cx, cz)` chunk corners of every batchable 2D
         // `UniformY` node in `final_fn` via 16-wide AVX-512 `get_xz_batch` + `FlatSpline`.
         // Skipped when AOT is active because `fill_slice` dispatches directly to the
@@ -4237,6 +4313,10 @@ impl NoiseChunk {
             && let Some(mut rg) = self.range_guard.take()
         {
             if !rg.populated {
+                let needed = rg.nx * rg.nz * rg.ny;
+                if rg.toggle_grid.len() < needed {
+                    rg.toggle_grid.resize(needed, 0.0f32);
+                }
                 let ip = &self.interp.interpolators[rg.toggle_ip];
                 let (fn_i, inner) = (ip.fn_i, ip.inner);
                 let stride = rg.ny;
@@ -4278,6 +4358,27 @@ impl NoiseChunk {
         self.interp.cell_start_block_x = cell_x * self.interp.cell_width;
         self.interp.in_cell_x = 0;
         let stride = (self.interp.cell_count_y + 1) as usize;
+        #[cfg(feature = "vanilla-aot")]
+        if let Some(slices) = self.aot_chunk_slices.as_deref() {
+            let gx = (cell_x - self.interp.first_cell_x) as usize;
+            let slice_len = 5 * slices.ny;
+            let off = gx * slice_len;
+            let [ip0, ip1, ip2, ip3, ip4] = self.interp.interpolators.as_mut_slice() else {
+                unreachable!("vanilla overworld always has 5 interpolators")
+            };
+            let (d0, d1, d2, d3, d4) = if slice0 {
+                (&mut ip0.slice0, &mut ip1.slice0, &mut ip2.slice0, &mut ip3.slice0, &mut ip4.slice0)
+            } else {
+                (&mut ip0.slice1, &mut ip1.slice1, &mut ip2.slice1, &mut ip3.slice1, &mut ip4.slice1)
+            };
+            d0[..slice_len].copy_from_slice(&slices.s0[off..off + slice_len]);
+            d1[..slice_len].copy_from_slice(&slices.s1[off..off + slice_len]);
+            d2[..slice_len].copy_from_slice(&slices.s2[off..off + slice_len]);
+            d3[..slice_len].copy_from_slice(&slices.s3[off..off + slice_len]);
+            d4[..slice_len].copy_from_slice(&slices.s4[off..off + slice_len]);
+            self.interp.array_interpolation_counter += (self.interp.cell_count_xz as i64) + 2;
+            return;
+        }
         #[cfg(feature = "vanilla-aot")]
         if let Some(aot) = self.aot_overworld.as_deref() {
             let block_x = self.interp.cell_start_block_x;
@@ -4455,9 +4556,144 @@ impl NoiseChunk {
 
     /// `NoiseChunk.selectCellYZ` (`NoiseChunk`).
     pub fn select_cell_yz(&mut self, cell_y_index: i32, cell_z_index: i32) {
+        self.aot_cell_uniform = None;
         let stride = (self.interp.cell_count_y + 1) as usize;
         let z0 = cell_z_index as usize * stride + cell_y_index as usize;
         let z1 = z0 + stride;
+        #[cfg(feature = "vanilla-aot")]
+        if self.aot_overworld.is_some() && self.interp.cell_caches.len() == 1 {
+            let w = self.interp.cell_width;
+            let h = self.interp.cell_height;
+            let bx0 = self.interp.cell_start_block_x;
+            let by0 = (cell_y_index + self.interp.cell_noise_min_y) * h;
+            let bz0 = (self.interp.first_cell_z + cell_z_index) * w;
+            self.interp.cell_start_block_y = by0;
+            self.interp.cell_start_block_z = bz0;
+            let fn_i = self.interp.cell_caches[0].fn_i;
+            let beard = self.fns[fn_i]
+                .df
+                .beardifier()
+                .filter(|b| b.overlaps_box(bx0, by0, bz0, bx0 + w - 1, by0 + h - 1, bz0 + w - 1));
+            let [ip0, ip1, ip2, ip3, ip4] = self.interp.interpolators.as_mut_slice() else {
+                unreachable!("vanilla overworld always has 5 interpolators")
+            };
+            let c0 = [
+                ip0.slice0[z0], ip0.slice0[z1], ip0.slice1[z0], ip0.slice1[z1],
+                ip0.slice0[z0 + 1], ip0.slice0[z1 + 1], ip0.slice1[z0 + 1], ip0.slice1[z1 + 1],
+            ];
+            let min0 = c0[0].min(c0[1]).min(c0[2].min(c0[3])).min(c0[4].min(c0[5]).min(c0[6].min(c0[7])));
+            let max0 = c0[0].max(c0[1]).max(c0[2].max(c0[3])).max(c0[4].max(c0[5]).max(c0[6].max(c0[7])));
+            let n1_safe = |v: f32| v >= -999_999.0f32 && v <= -1e-4f32;
+            let n1_corners_neg = n1_safe(ip1.slice0[z0])
+                && n1_safe(ip1.slice0[z1])
+                && n1_safe(ip1.slice1[z0])
+                && n1_safe(ip1.slice1[z1])
+                && n1_safe(ip1.slice0[z0 + 1])
+                && n1_safe(ip1.slice0[z1 + 1])
+                && n1_safe(ip1.slice1[z0 + 1])
+                && n1_safe(ip1.slice1[z1 + 1]);
+            let n1_all_neg = max0 <= -0.320f32 || n1_corners_neg;
+
+            let dst_last_idx = self.interp.cell_caches[0].values.len() as i32 - 1;
+            macro_rules! finish_aot_meta {
+                () => {{
+                    self.interp.in_cell_x = w - 1;
+                    self.interp.in_cell_y = 0;
+                    self.interp.in_cell_z = w - 1;
+                    self.interp.array_index = dst_last_idx;
+                    self.interp.array_interpolation_counter += 2;
+                    self.interp.filling_cell = false;
+                }};
+            }
+            if beard.is_none() {
+                // Fast Path A/B: uniform all-air (`max0 <= -1.0` or sky cell above `sky_prune_above_y`).
+                if max0 <= -1.0f32 || (max0 <= 0.0f32 && by0 > self.sky_prune_above_y) {
+                    const SQUEEZE_NEG1: f32 = -11.0f32 / 24.0f32;
+                    if by0 <= self.sky_prune_above_y {
+                        self.interp.cell_caches[0].values.fill(SQUEEZE_NEG1);
+                    }
+                    self.aot_cell_uniform = Some(SQUEEZE_NEG1);
+                    finish_aot_meta!();
+                    return;
+                }
+                // Fast Path C: uniform all-solid non-noodle cell (`min0 >= 1.0 && n1_all_neg`).
+                if min0 >= 1.0f32 && n1_all_neg {
+                    const SQUEEZE_POS1: f32 = 11.0f32 / 24.0f32;
+                    if self.sky_prune_above_y == i32::MAX {
+                        self.interp.cell_caches[0].values.fill(SQUEEZE_POS1);
+                    }
+                    self.aot_cell_uniform = Some(SQUEEZE_POS1);
+                    finish_aot_meta!();
+                    return;
+                }
+                // Fast Path D: non-noodle cell (~97% of remaining cells): interpolate ONLY `ip0`.
+                if n1_all_neg {
+                    ip0.noise000 = c0[0]; ip0.noise001 = c0[1]; ip0.noise100 = c0[2]; ip0.noise101 = c0[3];
+                    ip0.noise010 = c0[4]; ip0.noise011 = c0[5]; ip0.noise110 = c0[6]; ip0.noise111 = c0[7];
+                    fill_interpolated_cell(ip0, w, h);
+                    fill_overworld_final_cell_squeeze_only_dispatch(
+                        &self.interp.interpolators[0].cell_values,
+                        &mut self.interp.cell_caches[0].values,
+                    );
+                    finish_aot_meta!();
+                    return;
+                }
+                // Fast Path E: active noodle cell (~3% of cells): full 5-interpolator combine.
+                for ip in [ip0, ip1, ip2, ip3, ip4] {
+                    ip.noise000 = ip.slice0[z0]; ip.noise001 = ip.slice0[z1];
+                    ip.noise100 = ip.slice1[z0]; ip.noise101 = ip.slice1[z1];
+                    ip.noise010 = ip.slice0[z0 + 1]; ip.noise011 = ip.slice0[z1 + 1];
+                    ip.noise110 = ip.slice1[z0 + 1]; ip.noise111 = ip.slice1[z1 + 1];
+                    fill_interpolated_cell(ip, w, h);
+                }
+                let [ip0, ip1, ip2, ip3, ip4] = self.interp.interpolators.as_slice() else {
+                    unreachable!()
+                };
+                fill_overworld_final_cell_no_beardifier_dispatch(
+                    &ip0.cell_values,
+                    &ip1.cell_values,
+                    &ip2.cell_values,
+                    &ip3.cell_values,
+                    &ip4.cell_values,
+                    &mut self.interp.cell_caches[0].values,
+                );
+                finish_aot_meta!();
+                return;
+            }
+            // Beardifier present: always interpolate `ip0` and `ip1`, skip `ip2..4` when `n1_corners_neg`.
+            let b = beard.unwrap();
+            let skip_mask: u64 = if n1_corners_neg { 0b11100 } else { 0 };
+            for (i, ip) in [ip0, ip1, ip2, ip3, ip4].into_iter().enumerate() {
+                if ((skip_mask >> i) & 1) != 0 {
+                    continue;
+                }
+                ip.noise000 = ip.slice0[z0]; ip.noise001 = ip.slice0[z1];
+                ip.noise100 = ip.slice1[z0]; ip.noise101 = ip.slice1[z1];
+                ip.noise010 = ip.slice0[z0 + 1]; ip.noise011 = ip.slice0[z1 + 1];
+                ip.noise110 = ip.slice1[z0 + 1]; ip.noise111 = ip.slice1[z1 + 1];
+                fill_interpolated_cell(ip, w, h);
+            }
+            let [ip0, ip1, ip2, ip3, ip4] = self.interp.interpolators.as_slice() else {
+                unreachable!()
+            };
+            worldgen_vanilla_aot::fill_overworld_final_cell_with_beardifier(
+                &ip0.cell_values,
+                &ip1.cell_values,
+                &ip2.cell_values,
+                &ip3.cell_values,
+                &ip4.cell_values,
+                bx0,
+                by0,
+                bz0,
+                w,
+                h,
+                |bx, by, bz| b.compute(bx, by, bz) as f32,
+                &mut self.interp.cell_caches[0].values,
+            );
+            finish_aot_meta!();
+            return;
+        }
+
         let skip_mask = if let Some(rg) = self.range_guard.as_ref() {
             let ip = &self.interp.interpolators[rg.toggle_ip];
             let safe_min = rg.min_inc + 1e-4f32;
@@ -4664,6 +4900,13 @@ impl NoiseChunk {
             panic!("Starting interpolation twice");
         }
         self.interp.interpolating = false;
+        self.aot_cell_uniform = None;
+        #[cfg(feature = "vanilla-aot")]
+        if let Some(slices) = self.aot_chunk_slices.take() {
+            AOT_CHUNK_SLICES_TLS.with(|slot| {
+                *slot.borrow_mut() = Some(slices);
+            });
+        }
     }
 
     /// `NoiseChunk.swapSlices` (`NoiseChunk`).
@@ -4804,17 +5047,23 @@ impl NoiseChunk {
             Aquifer::Disabled(fp) => fp.sea_level - 1,
         };
 
-        // Scan cell density signs once (128 floats = 512 B, hot in L1).
-        let mut any_pos = false;
-        let mut all_pos = true;
-        for &d in vals {
-            let pos = d > 0.0;
-            any_pos |= pos;
-            all_pos &= pos;
-        }
+        // Scan cell density signs once (128 floats = 512 B, hot in L1), or skip
+        // scanning completely when AOT proved the cell has uniform density.
+        let (any_pos, all_pos, last_d) = if let Some(u) = self.aot_cell_uniform {
+            let pos = u > 0.0;
+            (pos, pos, u)
+        } else {
+            let mut any_pos = false;
+            let mut all_pos = true;
+            for &d in vals {
+                let pos = d > 0.0;
+                any_pos |= pos;
+                all_pos &= pos;
+            }
+            (any_pos, all_pos, vals[vals_len - 1])
+        };
 
         let base_counter = self.interp.interpolation_counter;
-        let last_d = vals[vals_len - 1];
 
         // Fast path 1: all-air sky cell above aquifer and sea level.
         if !any_pos && cell_base_y > air_cutoff_y {
@@ -5005,63 +5254,111 @@ impl NoiseChunk {
             } else {
                 // Mixed cell with certified Y-only fluid (`should_schedule == false`):
                 // zero `compute_substance` calls.
+                let cell_above_top = cell_base_y + h;
+                let mut need_hm = false;
+                for lz in lz0..lz0 + w_u {
+                    let cb = lz << 4;
+                    for lx in lx0..lx0 + w_u {
+                        let col = cb + lx;
+                        if out.world_surface_wg[col] < cell_above_top
+                            || out.ocean_floor_wg[col] < cell_above_top
+                        {
+                            need_hm = true;
+                        }
+                    }
+                }
                 let vals = &self.interp.cell_caches[self.full_cache].values[..vals_len];
                 let mut idx = 0usize;
-                for y_in_cell in (0..h).rev() {
-                    let pos_y = cell_base_y + y_in_cell;
-                    let y_off = ((pos_y as usize) & 15) << 8;
-                    let fluid_state = uf.state_at(pos_y, air);
-                    let fluid_non_air = fluid_state != air;
-                    let (fluid_not_air, fluid_blocks_motion) = if fluid_non_air {
-                        if fluid_state == default_block {
-                            (default_not_air, default_blocks_motion)
-                        } else {
-                            let ph = fluid_state.physics();
-                            (!fluid_state.is_air(), ph.blocks_motion)
-                        }
-                    } else {
-                        (false, false)
-                    };
-                    for x_in_cell in 0..w {
-                        let lx = ((cell_start_x + x_in_cell) & 15) as usize;
-                        for z_in_cell in 0..w {
-                            let d = vals[idx];
-                            idx += 1;
-                            if d > 0.0 {
-                                if default_block != air {
+                if !need_hm && default_block != air {
+                    let sec = out.section_mut(sec_idx);
+                    let default_raw = default_block.0;
+                    for y_in_cell in (0..h).rev() {
+                        let pos_y = cell_base_y + y_in_cell;
+                        let y_off = ((pos_y as usize) & 15) << 8;
+                        let fluid_state = uf.state_at(pos_y, air);
+                        if fluid_state != air {
+                            let fluid_raw = fluid_state.0;
+                            for x_in_cell in 0..w {
+                                let lx = ((cell_start_x + x_in_cell) & 15) as usize;
+                                for z_in_cell in 0..w {
+                                    let d = vals[idx];
+                                    idx += 1;
                                     let lz = ((cell_start_z + z_in_cell) & 15) as usize;
-                                    out.section_mut(sec_idx)[y_off | (lz << 4) | lx] =
-                                        default_block.0;
+                                    sec[y_off | (lz << 4) | lx] =
+                                        if d > 0.0 { default_raw } else { fluid_raw };
+                                }
+                            }
+                        } else {
+                            for x_in_cell in 0..w {
+                                let lx = ((cell_start_x + x_in_cell) & 15) as usize;
+                                for z_in_cell in 0..w {
+                                    let d = vals[idx];
+                                    idx += 1;
+                                    if d > 0.0 {
+                                        let lz = ((cell_start_z + z_in_cell) & 15) as usize;
+                                        sec[y_off | (lz << 4) | lx] = default_raw;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for y_in_cell in (0..h).rev() {
+                        let pos_y = cell_base_y + y_in_cell;
+                        let y_off = ((pos_y as usize) & 15) << 8;
+                        let fluid_state = uf.state_at(pos_y, air);
+                        let fluid_non_air = fluid_state != air;
+                        let (fluid_not_air, fluid_blocks_motion) = if fluid_non_air {
+                            if fluid_state == default_block {
+                                (default_not_air, default_blocks_motion)
+                            } else {
+                                let ph = fluid_state.physics();
+                                (!fluid_state.is_air(), ph.blocks_motion)
+                            }
+                        } else {
+                            (false, false)
+                        };
+                        for x_in_cell in 0..w {
+                            let lx = ((cell_start_x + x_in_cell) & 15) as usize;
+                            for z_in_cell in 0..w {
+                                let d = vals[idx];
+                                idx += 1;
+                                if d > 0.0 {
+                                    if default_block != air {
+                                        let lz = ((cell_start_z + z_in_cell) & 15) as usize;
+                                        out.section_mut(sec_idx)[y_off | (lz << 4) | lx] =
+                                            default_block.0;
+                                        let col = lx + (lz << 4);
+                                        crate::chunk::heightmap_update(
+                                            &mut out.world_surface_wg[col],
+                                            min_y,
+                                            pos_y,
+                                            default_not_air,
+                                        );
+                                        crate::chunk::heightmap_update(
+                                            &mut out.ocean_floor_wg[col],
+                                            min_y,
+                                            pos_y,
+                                            default_blocks_motion,
+                                        );
+                                    }
+                                } else if fluid_non_air {
+                                    let lz = ((cell_start_z + z_in_cell) & 15) as usize;
+                                    out.section_mut(sec_idx)[y_off | (lz << 4) | lx] = fluid_state.0;
                                     let col = lx + (lz << 4);
                                     crate::chunk::heightmap_update(
                                         &mut out.world_surface_wg[col],
                                         min_y,
                                         pos_y,
-                                        default_not_air,
+                                        fluid_not_air,
                                     );
                                     crate::chunk::heightmap_update(
                                         &mut out.ocean_floor_wg[col],
                                         min_y,
                                         pos_y,
-                                        default_blocks_motion,
+                                        fluid_blocks_motion,
                                     );
                                 }
-                            } else if fluid_non_air {
-                                let lz = ((cell_start_z + z_in_cell) & 15) as usize;
-                                out.section_mut(sec_idx)[y_off | (lz << 4) | lx] = fluid_state.0;
-                                let col = lx + (lz << 4);
-                                crate::chunk::heightmap_update(
-                                    &mut out.world_surface_wg[col],
-                                    min_y,
-                                    pos_y,
-                                    fluid_not_air,
-                                );
-                                crate::chunk::heightmap_update(
-                                    &mut out.ocean_floor_wg[col],
-                                    min_y,
-                                    pos_y,
-                                    fluid_blocks_motion,
-                                );
                             }
                         }
                     }
@@ -5114,6 +5411,19 @@ impl NoiseChunk {
             }
         };
 
+        let cell_above_top = cell_base_y + h;
+        let mut need_hm = false;
+        for lz in lz0..lz0 + w_u {
+            let cb = lz << 4;
+            for lx in lx0..lx0 + w_u {
+                let col = cb + lx;
+                if out.world_surface_wg[col] < cell_above_top
+                    || out.ocean_floor_wg[col] < cell_above_top
+                {
+                    need_hm = true;
+                }
+            }
+        }
         let mut idx = 0usize;
         for y_in_cell in (0..h).rev() {
             let pos_y = cell_base_y + y_in_cell;
@@ -5128,19 +5438,21 @@ impl NoiseChunk {
                         if default_block != air {
                             let lz = ((cell_start_z + z_in_cell) & 15) as usize;
                             out.section_mut(sec_idx)[y_off | (lz << 4) | lx] = default_block.0;
-                            let col = lx + (lz << 4);
-                            crate::chunk::heightmap_update(
-                                &mut out.world_surface_wg[col],
-                                min_y,
-                                pos_y,
-                                default_not_air,
-                            );
-                            crate::chunk::heightmap_update(
-                                &mut out.ocean_floor_wg[col],
-                                min_y,
-                                pos_y,
-                                default_blocks_motion,
-                            );
+                            if need_hm {
+                                let col = lx + (lz << 4);
+                                crate::chunk::heightmap_update(
+                                    &mut out.world_surface_wg[col],
+                                    min_y,
+                                    pos_y,
+                                    default_not_air,
+                                );
+                                crate::chunk::heightmap_update(
+                                    &mut out.ocean_floor_wg[col],
+                                    min_y,
+                                    pos_y,
+                                    default_blocks_motion,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -5169,27 +5481,38 @@ impl NoiseChunk {
                     if state != air {
                         let lz = (pos_z & 15) as usize;
                         out.section_mut(sec_idx)[y_off | (lz << 4) | lx] = state.0;
-                        let col = lx + (lz << 4);
-                        let (not_air, blocks_motion, has_fluid) = if state == default_block {
-                            (default_not_air, default_blocks_motion, default_has_fluid)
-                        } else {
-                            let ph = state.physics();
-                            (!state.is_air(), ph.blocks_motion, ph.has_fluid)
-                        };
-                        crate::chunk::heightmap_update(
-                            &mut out.world_surface_wg[col],
-                            min_y,
-                            pos_y,
-                            not_air,
-                        );
-                        crate::chunk::heightmap_update(
-                            &mut out.ocean_floor_wg[col],
-                            min_y,
-                            pos_y,
-                            blocks_motion,
-                        );
-                        if schedule && has_fluid {
-                            out.post_processing.push((pos_x, pos_y, pos_z));
+                        if need_hm {
+                            let col = lx + (lz << 4);
+                            let (not_air, blocks_motion, has_fluid) = if state == default_block {
+                                (default_not_air, default_blocks_motion, default_has_fluid)
+                            } else {
+                                let ph = state.physics();
+                                (!state.is_air(), ph.blocks_motion, ph.has_fluid)
+                            };
+                            crate::chunk::heightmap_update(
+                                &mut out.world_surface_wg[col],
+                                min_y,
+                                pos_y,
+                                not_air,
+                            );
+                            crate::chunk::heightmap_update(
+                                &mut out.ocean_floor_wg[col],
+                                min_y,
+                                pos_y,
+                                blocks_motion,
+                            );
+                            if schedule && has_fluid {
+                                out.post_processing.push((pos_x, pos_y, pos_z));
+                            }
+                        } else if schedule {
+                            let has_fluid = if state == default_block {
+                                default_has_fluid
+                            } else {
+                                state.physics().has_fluid
+                            };
+                            if has_fluid {
+                                out.post_processing.push((pos_x, pos_y, pos_z));
+                            }
                         }
                     }
                 }
@@ -5220,7 +5543,7 @@ fn eval_fn_parts(
 }
 
 fn prelim_eval(
-    interp: &mut NoiseInterp,
+    blend_state: Option<&BlendState>,
     prelim_df: &DensityFunction,
     #[cfg(feature = "vanilla-aot")]
     aot_overworld: Option<&crate::random_state::OverworldAotNoises>,
@@ -5228,7 +5551,7 @@ fn prelim_eval(
     qz: i32,
 ) -> i32 {
     #[cfg(feature = "vanilla-aot")]
-    if interp.blend.is_none() {
+    if blend_state.is_none() {
         if let Some(aot) = aot_overworld {
             return mth::floor_f32(worldgen_vanilla_aot::eval_overworld_preliminary_surface_level(
                 aot, qx, qz,
@@ -5240,7 +5563,7 @@ fn prelim_eval(
     // `compute_volume` strips the `interpolated` node (`eval_volume`), so this is the
     // raw point sample that `Mth.floor(sampleValue(...))` takes there. The chunk's blend
     // applies (the preliminary surface is a sampler of the same context, NoiseChunk).
-    let view = interp.blend.as_deref().map(BlendView);
+    let view = blend_state.map(BlendView);
     let blend = view.as_ref().map(|v| v as &dyn BlendSamples);
     mth::floor_f32(prelim_df.compute_volume_with(FunctionContext::new(qx, 0, qz), blend))
 }
@@ -5262,9 +5585,10 @@ impl BlendSamples for BlendView<'_> {
     }
 }
 
-/// `NoiseChunk.preliminarySurfaceLevel` (`NoiseChunk`) through
-/// the two-level cache (chunk-local direct-mapped window + 64-shard
-/// `PrelimCache`, `EG1` + `FG3` + H1).
+/// `NoiseChunk.preliminarySurfaceLevel` (`NoiseChunk`) through the bounded
+/// shared 2D lazy pages and the chunk-local 4×4 page front (`EG1` + `FG3` +
+/// `H1`). Only a local page miss takes a shard lock; an unpopulated column on
+/// a pinned page computes once through its cell's `OnceLock`.
 fn prelim_cached(
     interp: &mut NoiseInterp,
     shared: &PrelimCache,
@@ -5275,26 +5599,18 @@ fn prelim_cached(
     qz: i32,
 ) -> i32 {
     let key = column_as_long(qx, qz);
-    if let Some(v) = interp.prelim_window.get(key) {
-        return v;
-    }
-    let v = match shared.get(qx, qz, key) {
-        Some(v) => v,
-        None => {
-            let v = prelim_eval(
-                interp,
-                prelim_df,
-                #[cfg(feature = "vanilla-aot")]
-                aot_overworld,
-                qx,
-                qz,
-            );
-            shared.insert(qx, qz, key, v);
-            v
-        }
-    };
-    interp.prelim_window.insert(key, v);
-    v
+    let NoiseInterp { blend, prelim_window, .. } = interp;
+    let blend_state = blend.as_deref();
+    prelim_window.get_or_init(shared, key, || {
+        prelim_eval(
+            blend_state,
+            prelim_df,
+            #[cfg(feature = "vanilla-aot")]
+            aot_overworld,
+            qx,
+            qz,
+        )
+    })
 }
 
 struct AquiferHost<'a> {
@@ -5628,6 +5944,71 @@ mod tests {
 
     #[cfg(feature = "vanilla-aot")]
     #[test]
+    fn overworld_aot_for_fill_matches_dynamic_interpreter_bit_for_bit() {
+        use crate::chunk::ProtoChunkSections;
+        use crate::structure::beardifier::{Beardifier, Rigid};
+        use crate::structure::bounding_box::BoundingBox;
+        use crate::structure::TerrainAdjustment;
+
+        for seed in [332303982i64, 20260930, -123456789] {
+            let rs = RandomState::create("minecraft:overworld", seed);
+            let settings = crate::chunk::NoiseGeneratorSettings::from_json(rs.settings_json());
+            let stone = settings.default_block;
+            let water = settings.default_fluid;
+            for (cx, cz, with_beard) in [(0, 0, false), (-7, 13, false), (21, -9, true), (-14, -14, true)] {
+                let beard = with_beard.then(|| {
+                    let b = BoundingBox::new(cx * 16 + 2, 48, cz * 16 + 2, cx * 16 + 13, 88, cz * 16 + 13);
+                    std::sync::Arc::new(Beardifier::from_parts(
+                        vec![Rigid {
+                            box_: b,
+                            terrain_adjustment: TerrainAdjustment::BeardThin,
+                            ground_level_delta: 0,
+                        }],
+                        Vec::new(),
+                        Some(b.inflated_by(12)),
+                    ))
+                });
+                let mut aot_nc = NoiseChunk::new(
+                    &rs, cx, cz, -64, 384, 4, 8, true,
+                    FluidPicker::new(63, water), stone, beard.clone(),
+                );
+                let mut dyn_nc = NoiseChunk::new(
+                    &rs, cx, cz, -64, 384, 4, 8, true,
+                    FluidPicker::new(63, water), stone, beard,
+                );
+                assert!(aot_nc.aot_overworld.is_some());
+                dyn_nc.aot_overworld = None;
+
+                let mut aot_chunk = ProtoChunkSections::new(-64, 384, cx, cz);
+                let mut dyn_chunk = ProtoChunkSections::new(-64, 384, cx, cz);
+                crate::chunk::fill_into(&mut aot_nc, &settings, &mut aot_chunk);
+                crate::chunk::fill_into(&mut dyn_nc, &settings, &mut dyn_chunk);
+
+                assert_eq!(
+                    aot_chunk.world_surface_wg, dyn_chunk.world_surface_wg,
+                    "world_surface_wg mismatch seed={seed} chunk=({cx},{cz}) beard={with_beard}"
+                );
+                assert_eq!(
+                    aot_chunk.ocean_floor_wg, dyn_chunk.ocean_floor_wg,
+                    "ocean_floor_wg mismatch seed={seed} chunk=({cx},{cz}) beard={with_beard}"
+                );
+                assert_eq!(
+                    aot_chunk.post_processing, dyn_chunk.post_processing,
+                    "post_processing mismatch seed={seed} chunk=({cx},{cz}) beard={with_beard}"
+                );
+                for s in 0..aot_chunk.section_count() {
+                    assert_eq!(
+                        aot_chunk.section(s),
+                        dyn_chunk.section(s),
+                        "section {s} mismatch seed={seed} chunk=({cx},{cz}) beard={with_beard}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[test]
     fn nether_aot_matches_dynamic_interpreter_bit_for_bit() {
         use crate::structure::beardifier::{Beardifier, Rigid};
         use crate::structure::bounding_box::BoundingBox;
@@ -5769,33 +6150,6 @@ mod tests {
     }
 
     #[test]
-    fn prelim_window_never_aliases_and_handles_negative_columns() {
-        let mut w = PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] };
-        for (qx, qz, v) in [(-4, -8, 11), (-16, 0, -3), (0, 0, 7), (12, -20, 99), (-100, 44, 5)] {
-            let key = column_as_long(qx, qz);
-            w.insert(key, v);
-            assert_eq!(w.get(key), Some(v), "roundtrip ({qx},{qz})");
-        }
-        // A colliding key must evict, never return the other column's value.
-        let k1 = column_as_long(0, 0);
-        let mut k2 = None;
-        let mut cx = -1000;
-        while k2.is_none() && cx < 1000 {
-            let cand = column_as_long(cx, 0);
-            if cand != k1 && prelim_slot_index(cand) == prelim_slot_index(k1) {
-                k2 = Some(cand);
-            }
-            cx += 1;
-        }
-        let k2 = k2.expect("a colliding column exists in range");
-        w.insert(k1, 7);
-        assert_eq!(w.get(k1), Some(7));
-        w.insert(k2, 9);
-        assert_eq!(w.get(k2), Some(9));
-        assert_eq!(w.get(k1), None, "evicted slot must miss, not alias");
-    }
-
-    #[test]
     fn prelim_window_matches_fresh_evals_across_negatives_repeats_and_evictions() {
         let rs = RandomState::create("minecraft:overworld", 332303982);
         let mut noise = NoiseChunk::new(
@@ -5806,11 +6160,11 @@ mod tests {
             .step_by(4)
             .flat_map(|qx| (-40..40).step_by(4).map(move |qz| (qx, qz)))
             .collect();
-        assert!(quarts.len() > 64, "more quart columns than window slots");
+        assert!(quarts.len() > 16, "more quart columns than local page pins");
         let mut expected: Vec<(i64, i32)> = Vec::new();
         for &(qx, qz) in &quarts {
             noise.prelim_cache = std::sync::Arc::new(PrelimCache::new());
-            noise.interp.prelim_window = PrelimWindow { slots: [PRELIM_EMPTY_SLOT; 64] };
+            noise.interp.prelim_window = PrelimLocalPages::new();
             let v = noise.preliminary_surface_level(qx, qz);
             expected.push((column_as_long(qx, qz), v));
         }
@@ -6476,6 +6830,235 @@ mod tests {
         }
     }
 
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_overworld_chunk_slices_avx512(
+    aot: &crate::random_state::OverworldAotNoises,
+    bx0: i32,
+    bz0: i32,
+    y_start: i32,
+    y_step: i32,
+    ny: usize,
+    sky_prune_above_y: i32,
+    has_beardifier: bool,
+    out0: &mut [f32],
+    out1: &mut [f32],
+    out2: &mut [f32],
+    out3: &mut [f32],
+    out4: &mut [f32],
+) {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx512(aot);
+    worldgen_vanilla_aot::fill_overworld_chunk_slices(
+        &wrapped,
+        bx0,
+        bz0,
+        y_start,
+        y_step,
+        ny,
+        sky_prune_above_y,
+        has_beardifier,
+        out0,
+        out1,
+        out2,
+        out3,
+        out4,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_overworld_chunk_slices_avx2(
+    aot: &crate::random_state::OverworldAotNoises,
+    bx0: i32,
+    bz0: i32,
+    y_start: i32,
+    y_step: i32,
+    ny: usize,
+    sky_prune_above_y: i32,
+    has_beardifier: bool,
+    out0: &mut [f32],
+    out1: &mut [f32],
+    out2: &mut [f32],
+    out3: &mut [f32],
+    out4: &mut [f32],
+) {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx2(aot);
+    worldgen_vanilla_aot::fill_overworld_chunk_slices(
+        &wrapped,
+        bx0,
+        bz0,
+        y_start,
+        y_step,
+        ny,
+        sky_prune_above_y,
+        has_beardifier,
+        out0,
+        out1,
+        out2,
+        out3,
+        out4,
+    );
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_overworld_chunk_slices_dispatch(
+    aot: &crate::random_state::OverworldAotNoises,
+    bx0: i32,
+    bz0: i32,
+    y_start: i32,
+    y_step: i32,
+    ny: usize,
+    sky_prune_above_y: i32,
+    has_beardifier: bool,
+    out0: &mut [f32],
+    out1: &mut [f32],
+    out2: &mut [f32],
+    out3: &mut [f32],
+    out4: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            unsafe {
+                fill_overworld_chunk_slices_avx512(
+                    aot,
+                    bx0,
+                    bz0,
+                    y_start,
+                    y_step,
+                    ny,
+                    sky_prune_above_y,
+                    has_beardifier,
+                    out0,
+                    out1,
+                    out2,
+                    out3,
+                    out4,
+                );
+            }
+            return;
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe {
+                fill_overworld_chunk_slices_avx2(
+                    aot,
+                    bx0,
+                    bz0,
+                    y_start,
+                    y_step,
+                    ny,
+                    sky_prune_above_y,
+                    has_beardifier,
+                    out0,
+                    out1,
+                    out2,
+                    out3,
+                    out4,
+                );
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe {
+                fill_overworld_chunk_slices_avx2(
+                    aot,
+                    bx0,
+                    bz0,
+                    y_start,
+                    y_step,
+                    ny,
+                    sky_prune_above_y,
+                    has_beardifier,
+                    out0,
+                    out1,
+                    out2,
+                    out3,
+                    out4,
+                );
+            }
+            return;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let wrapped = crate::random_state::OverworldAotNoisesNeon(aot);
+        worldgen_vanilla_aot::fill_overworld_chunk_slices(
+            &wrapped,
+            bx0,
+            bz0,
+            y_start,
+            y_step,
+            ny,
+            sky_prune_above_y,
+            has_beardifier,
+            out0,
+            out1,
+            out2,
+            out3,
+            out4,
+        );
+        return;
+    }
+    #[allow(unreachable_code)]
+    worldgen_vanilla_aot::fill_overworld_chunk_slices(
+        aot,
+        bx0,
+        bz0,
+        y_start,
+        y_step,
+        ny,
+        sky_prune_above_y,
+        has_beardifier,
+        out0,
+        out1,
+        out2,
+        out3,
+        out4,
+    );
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+unsafe fn fill_overworld_final_cell_squeeze_only_avx512(i0: &[f32], out: &mut [f32]) {
+    worldgen_vanilla_aot::fill_overworld_final_cell_squeeze_only(i0, out);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_overworld_final_cell_squeeze_only_avx2(i0: &[f32], out: &mut [f32]) {
+    worldgen_vanilla_aot::fill_overworld_final_cell_squeeze_only(i0, out);
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[inline]
+fn fill_overworld_final_cell_squeeze_only_dispatch(i0: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            unsafe { fill_overworld_final_cell_squeeze_only_avx512(i0, out) };
+            return;
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            unsafe { fill_overworld_final_cell_squeeze_only_avx2(i0, out) };
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            unsafe { fill_overworld_final_cell_squeeze_only_avx2(i0, out) };
+            return;
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    worldgen_vanilla_aot::fill_overworld_final_cell_squeeze_only(i0, out);
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]

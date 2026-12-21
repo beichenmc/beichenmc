@@ -189,6 +189,43 @@ fn slope_find_distance(spec: crate::dimension::DimensionSpec, kind: FluidKind) -
     }
 }
 
+#[inline]
+fn water_evaporates_at(server: &impl LevelAccess, pos: BlockPos) -> bool {
+    server
+        .fluid_rules_at(pos)
+        .map_or_else(|| server.dimension_spec().water_evaporates, |r| r.evaporate_water)
+}
+
+#[inline]
+fn tick_delay_at(server: &impl crate::access::ShapeContext, pos: BlockPos, kind: FluidKind) -> i32 {
+    if kind.is_lava()
+        && let Some(rules) = server.fluid_rules_at(pos)
+    {
+        return i32::from(rules.lava_delay);
+    }
+    tick_delay(server.dimension_spec(), kind)
+}
+
+#[inline]
+fn drop_off_at(server: &impl LevelAccess, pos: BlockPos, kind: FluidKind) -> i32 {
+    if kind.is_lava()
+        && let Some(rules) = server.fluid_rules_at(pos)
+    {
+        return i32::from(rules.lava_drop);
+    }
+    drop_off(server.dimension_spec(), kind)
+}
+
+#[inline]
+fn slope_find_distance_at(server: &impl LevelAccess, pos: BlockPos, kind: FluidKind) -> i32 {
+    if kind.is_lava()
+        && let Some(rules) = server.fluid_rules_at(pos)
+    {
+        return i32::from(rules.lava_slope);
+    }
+    slope_find_distance(server.dimension_spec(), kind)
+}
+
 /// `FlowingFluid.canConvertToSource` — gamerule-gated infinite sources.
 fn can_convert_to_source(server: &impl LevelAccess, kind: FluidKind) -> bool {
     if kind.is_water() {
@@ -789,7 +826,7 @@ fn get_new_liquid(server: &impl LevelAccess, kind: FluidKind, pos: BlockPos) -> 
         return Some((8, true, false));
     }
 
-    let amount = highest - drop_off(server.dimension_spec(), kind);
+    let amount = highest - drop_off_at(server, pos, kind);
     if amount <= 0 {
         None
     } else {
@@ -907,7 +944,7 @@ fn slope_distance(
             if ctx.is_hole(tp) {
                 return pass;
             }
-            if pass < slope_find_distance(ctx.server.dimension_spec(), kind) {
+            if pass < slope_find_distance_at(ctx.server, ctx.origin, kind) {
                 let opp = match face {
                     2 => 3,
                     3 => 2,
@@ -1014,6 +1051,13 @@ fn spread_to(
     } else {
         "minecraft:water"
     };
+    if kind.is_lava() && !server.lava_flow_allowed(from_pos, pos) {
+        return;
+    }
+    if kind.is_water() && water_evaporates_at(server, pos) {
+        server.broadcast_level_event_at(1501, pos, 0);
+        return;
+    }
     if !server.block_from_to_allowed(from_pos, pos, fluid_name) {
         return;
     }
@@ -1053,7 +1097,7 @@ fn spread_to(
                     server.broadcast_level_event_at(1009, pos, 0);
                 }
                 server.set_block(pos, ns, flags::UPDATE_ALL);
-                server.schedule_fluid_tick(pos, FluidKind::WATER, tick_delay(server.dimension_spec(), kind));
+                server.schedule_fluid_tick(pos, FluidKind::WATER, tick_delay_at(server, pos, kind));
             }
         }
         return;
@@ -1126,7 +1170,7 @@ fn spread(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: 
 }
 
 fn spread_to_sides(server: &mut impl LevelAccess, kind: FluidKind, pos: BlockPos, state: BlockState, cell: &Cell) {
-    let mut level = cell.amount - drop_off(server.dimension_spec(), kind);
+    let mut level = cell.amount - drop_off_at(server, pos, kind);
     if cell.falling {
         level = 7;
     }
@@ -1151,6 +1195,11 @@ pub fn tick(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState, kin
         return;
     };
     if !cell.kind.is_same(kind) {
+        return;
+    }
+    if kind.is_water() && water_evaporates_at(server, pos) {
+        dry_up(server, pos, state);
+        server.broadcast_level_event_at(1501, pos, 0);
         return;
     }
     // Sources spread without rewriting themselves.
@@ -1212,7 +1261,7 @@ fn spread_delay(
     new_amount: i32,
     new_falling: bool,
 ) -> i32 {
-    let mut result = tick_delay(server.dimension_spec(), kind);
+    let mut result = tick_delay_at(server, pos, kind);
     if kind.is_lava() && !old.source {
         // `FlowingFluid.getHeight` of the new state (`hasSameAbove`, FlowingFluid `getHeight`): 1.0 under lava.
         let new_height = match cell_at(server, step(pos, UP)) {
@@ -1387,7 +1436,7 @@ pub fn on_place(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState)
     }
     if should_spread_liquid(server, pos, state) {
         if let Some(kind) = liquid_kind_of(state) {
-            server.schedule_fluid_tick(pos, kind, tick_delay(server.dimension_spec(), kind));
+            server.schedule_fluid_tick(pos, kind, tick_delay_at(server, pos, kind));
         }
     }
     if is_source_state(state) && bubble_can_occupy(server, pos) {
@@ -1417,7 +1466,7 @@ pub fn update_shape(
     let neigh_source = neighbour_is_source(neighbor_state);
     if cur_source || neigh_source {
         if let Some(kind) = liquid_kind_of(state) {
-            server.schedule_fluid_tick(pos, kind, tick_delay(server.dimension_spec(), kind));
+            server.schedule_fluid_tick(pos, kind, tick_delay_at(server, pos, kind));
         }
     }
     if dir_to_neighbor == DOWN && is_source_state(state) && bubble_can_occupy(server, pos) {
@@ -1757,7 +1806,7 @@ pub fn fill_source(server: &mut impl LevelAccess, pos: BlockPos, fluid: FluidKin
         return false;
     }
     if should_spread_liquid(server, pos, legacy) {
-        server.schedule_fluid_tick(pos, fluid, tick_delay(server.dimension_spec(), fluid));
+        server.schedule_fluid_tick(pos, fluid, tick_delay_at(server, pos, fluid));
     }
     true
 }

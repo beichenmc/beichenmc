@@ -88,13 +88,26 @@ pub fn block_floor_height(server: &beichen_state::ServerState, level: LevelId, p
     if below >= 1.0 { below - 1.0 } else { f64::NEG_INFINITY }
 }
 
-/// `DismountHelper.canDismountTo`: no block collision in `box` and the box
-/// does not overlap the world border's collision shape (`CollisionGetter.borderCollision`).
+/// `DismountHelper.canDismountTo`: no block collision in `box`, the box does
+/// not overlap the world border's collision shape, and its center stays inside
+/// the exact border bounds (avoiding fractional-wall dismounts outside the
+/// border edge).
 pub fn can_dismount_to(server: &beichen_state::ServerState, level: LevelId, box_: Aabb) -> bool {
     let world = &server.level(level).world;
     let getter = beichen_player::entity::store::PhysicsWorld { world };
-    !mc_physics::box_collides(box_, &getter, &[], None)
-        && !mc_physics::collide::box_hits_border(box_, &getter)
+    if mc_physics::box_collides(box_, &getter, &[], None)
+        || mc_physics::collide::box_hits_border(box_, &getter)
+    {
+        return false;
+    }
+    if let Some(border) = world.collision_border {
+        let cx = (box_.min_x + box_.max_x) * 0.5;
+        let cz = (box_.min_z + box_.max_z) * 0.5;
+        if !border.is_within_xz(cx, cz) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Dimensions `(width, height)` of a non-player passenger (or fallback `0.6 × 1.8`).

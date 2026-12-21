@@ -778,6 +778,11 @@ impl DensityFunction {
         self.root
     }
 
+    #[inline(always)]
+    pub(crate) fn nodes_ptr(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.nodes) as *const Node as usize
+    }
+
     /// If `idx` is a plain unshifted `Node::Noise` (`shift_x == None && shift_z == None`)
     /// with finite scales, returns `(noise_idx, xz_scale, y_scale)`.
     pub(crate) fn pure_unshifted_noise(&self, idx: u32) -> Option<(u32, f64, f64)> {
@@ -811,13 +816,21 @@ impl DensityFunction {
     pub(crate) fn match_y_gradient_plus_yinv(
         &self,
     ) -> Option<(TilingMode, i32, i32, f32, f32, u32, bool)> {
+        self.match_y_gradient_plus_yinv_at(self.root)
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn match_y_gradient_plus_yinv_at(
+        &self,
+        root: u32,
+    ) -> Option<(TilingMode, i32, i32, f32, f32, u32, bool)> {
         let peel = |mut idx: u32| -> u32 {
             while let Node::Cache(inner) = self.nodes[idx as usize] {
                 idx = inner;
             }
             idx
         };
-        let Node::Binary(BinaryKind::Add, a, b) = self.nodes[peel(self.root) as usize] else {
+        let Node::Binary(BinaryKind::Add, a, b) = self.nodes[peel(root) as usize] else {
             return None;
         };
         let a_p = peel(a);
@@ -851,32 +864,37 @@ impl DensityFunction {
         None
     }
 
-    /// Batch-evaluate subgraph `root` at 16 `(xs[k], y0, zs[k])` points in one bottom-up
-    /// topological pass, using 16-wide AVX-512 / 8-wide AVX2 `NoiseStack::get_xz_batch` (`EG7`).
-    /// Returns `true` if all reachable nodes are supported; otherwise leaves `out` untouched
-    /// and returns `false` so callers fall back cleanly to scalar evaluation.
-    pub(crate) fn try_eval_node_batch16(
+    /// Batch-evaluate multiple subgraphs `roots` at 16 `(xs[k], y0, zs[k])` points in one
+    /// shared bottom-up topological pass, evaluating shared subexpressions (`shift_x`, `shift_z`,
+    /// `continents`, `erosion`, `ridges`) only ONCE across all roots.
+    pub(crate) fn try_eval_nodes_batch16(
         &self,
-        root: u32,
+        roots: &[u32],
         xs: &[i32; 16],
         y0: i32,
         zs: &[i32; 16],
-        out: &mut [f32; 16],
+        outs: &mut [[f32; 16]],
     ) -> bool {
-        let len = (root as usize) + 1;
+        debug_assert_eq!(roots.len(), outs.len());
+        let Some(&max_root) = roots.iter().max() else {
+            return true;
+        };
+        let len = (max_root as usize) + 1;
         if len > self.nodes.len() {
             return false;
         }
-        // Mark reachable nodes from `root` (top-down over topological order `child < parent`).
-        let mut live_stack = [false; 128];
+        // Mark reachable nodes from all `roots` (top-down over topological order `child < parent`).
+        let mut live_stack = [false; 256];
         let mut live_vec = Vec::new();
-        let live: &mut [bool] = if len <= 128 {
+        let live: &mut [bool] = if len <= 256 {
             &mut live_stack[..len]
         } else {
             live_vec.resize(len, false);
             &mut live_vec[..]
         };
-        live[root as usize] = true;
+        for &r in roots {
+            live[r as usize] = true;
+        }
         for idx in (0..len).rev() {
             if !live[idx] {
                 continue;
@@ -1155,8 +1173,44 @@ impl DensityFunction {
                                 }
                             }
                             ShiftKind::ShiftB => {
-                                for k in 0..16 {
-                                    r[k] = 4.0 * n.get(zs[k] as f64 * 0.25, xs[k] as f64 * 0.25, 0.0);
+                                // `ShiftB` queries `n.get(z*0.25, x*0.25, 0.0)`: for 4×4 chunk
+                                // grids (`zs` constant per 4-element row), hoist `(z*0.25, 0.0)`
+                                // with SIMD `get_column` over the 4 `x` values per row.
+                                let grouped_rows = zs[0] == zs[1]
+                                    && zs[0] == zs[2]
+                                    && zs[0] == zs[3]
+                                    && zs[4] == zs[5]
+                                    && zs[4] == zs[6]
+                                    && zs[4] == zs[7]
+                                    && zs[8] == zs[9]
+                                    && zs[8] == zs[10]
+                                    && zs[8] == zs[11]
+                                    && zs[12] == zs[13]
+                                    && zs[12] == zs[14]
+                                    && zs[12] == zs[15];
+                                if grouped_rows {
+                                    for row in 0..4usize {
+                                        let base = row * 4;
+                                        let z_s = zs[base] as f64 * 0.25;
+                                        n.get_column(
+                                            z_s,
+                                            0.0,
+                                            |i| xs[base + i] as f64 * 0.25,
+                                            &mut r[base..base + 4],
+                                        );
+                                    }
+                                    for v in &mut r {
+                                        *v *= 4.0;
+                                    }
+                                } else {
+                                    for k in 0..16 {
+                                        r[k] = 4.0
+                                            * n.get(
+                                                zs[k] as f64 * 0.25,
+                                                xs[k] as f64 * 0.25,
+                                                0.0,
+                                            );
+                                    }
                                 }
                             }
                         }
@@ -1173,9 +1227,25 @@ impl DensityFunction {
                 };
                 vals[idx] = row;
             }
-            *out = vals[root as usize];
+            for (dst, &r) in outs.iter_mut().zip(roots.iter()) {
+                *dst = vals[r as usize];
+            }
         });
         true
+    }
+
+    /// Batch-evaluate subgraph `root` at 16 `(xs[k], y0, zs[k])` points in one bottom-up
+    /// topological pass, using 16-wide AVX-512 / 8-wide AVX2 `NoiseStack::get_xz_batch` (`EG7`).
+    #[inline]
+    pub(crate) fn try_eval_node_batch16(
+        &self,
+        root: u32,
+        xs: &[i32; 16],
+        y0: i32,
+        zs: &[i32; 16],
+        out: &mut [f32; 16],
+    ) -> bool {
+        self.try_eval_nodes_batch16(&[root], xs, y0, zs, std::slice::from_mut(out))
     }
 
     /// Convenience wrapper over [`Self::try_eval_node_batch16`] at `self.root`.
@@ -2511,6 +2581,7 @@ pub struct Compiler<'a> {
     pub noise_params: &'a FxHashMap<String, NoiseParameters>,
     pub seed: i64,
     pub use_legacy: bool,
+    pub turbo_noise: bool,
     pub positional: mc_random::PositionalRandomFactory,
     nodes: Vec<Node>,
     /// Per-node conservative bounds / may-be-NaN / axis-dependency analysis, parallel to
@@ -2537,11 +2608,23 @@ impl<'a> Compiler<'a> {
         use_legacy: bool,
         positional: mc_random::PositionalRandomFactory,
     ) -> Self {
+        Self::new_with_turbo(density_json, noise_params, seed, use_legacy, false, positional)
+    }
+
+    pub fn new_with_turbo(
+        density_json: &'a FxHashMap<String, Value>,
+        noise_params: &'a FxHashMap<String, NoiseParameters>,
+        seed: i64,
+        use_legacy: bool,
+        turbo_noise: bool,
+        positional: mc_random::PositionalRandomFactory,
+    ) -> Self {
         Self {
             density_json,
             noise_params,
             seed,
             use_legacy,
+            turbo_noise,
             positional,
             nodes: Vec::new(),
             min_v: Vec::new(),
@@ -3303,7 +3386,11 @@ impl<'a> Compiler<'a> {
                 } else {
                     self.positional.from_hash_of_id("minecraft:terrain")
                 };
-                let fbm = blended.create_fbm_set(&mut terrain);
+                let fbm = if self.turbo_noise {
+                    blended.create_fbm_set_turbo(&mut terrain)
+                } else {
+                    blended.create_fbm_set(&mut terrain)
+                };
                 let i = self.blended.len() as u32;
                 self.blended.push((blended, fbm));
                 self.push(Node::OldBlendedNoise(i))
@@ -3517,6 +3604,8 @@ impl<'a> Compiler<'a> {
             normal.create_for_legacy_nether_biome(&mut RandomSource::create(
                 self.seed.wrapping_add(1),
             ))
+        } else if self.turbo_noise {
+            normal.create_turbo(&mut self.positional.from_hash_of_id(&id))
         } else {
             normal.create(&mut self.positional.from_hash_of_id(&id))
         };

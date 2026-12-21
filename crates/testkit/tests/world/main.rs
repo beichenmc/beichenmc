@@ -38,6 +38,8 @@ mod fire_parity;
 mod fluid_conversions;
 #[path = "../fluid_push.rs"]
 mod fluid_push;
+#[path = "../fluid_regions.rs"]
+mod fluid_regions;
 #[path = "../fluids.rs"]
 mod fluids;
 #[path = "../forceload_26_3.rs"]

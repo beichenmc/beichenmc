@@ -74,6 +74,8 @@ mod fox_prey;
 mod fox_sleep_perch;
 #[path = "../fox_trust.rs"]
 mod fox_trust;
+#[path = "../cat_avoid_player.rs"]
+mod cat_avoid_player;
 #[path = "../fox_variant.rs"]
 mod fox_variant;
 #[path = "../glow_squid_ink.rs"]
@@ -170,6 +172,8 @@ mod mobs_ai;
 mod mobs_alert_26_3;
 #[path = "../mobs_allay.rs"]
 mod mobs_allay;
+#[path = "../flying_mobs_takeoff.rs"]
+mod flying_mobs_takeoff;
 #[path = "../mobs_armadillo.rs"]
 mod mobs_armadillo;
 #[path = "../mobs_axolotl.rs"]

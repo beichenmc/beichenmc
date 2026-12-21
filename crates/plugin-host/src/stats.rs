@@ -180,6 +180,14 @@ thread_local! {
     /// window; nothing is recorded on the unprofiled hot path beyond the
     /// stall detector that already existed.
     static TICK_HOST_SUM: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// Host wall time credited by CPU-bound synchronous host imports via
+    /// [`run_host_budget_exempt`] while `!profiling()` (so `store.call_hook` is
+    /// not attached). Drained into `StoreData::host_wall` inside
+    /// `epoch_deadline_callback` and `record_entry`.
+    static PENDING_HOST_WALL: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// Nesting guard for [`run_host_budget_exempt`] so nested exempt calls do
+    /// not double-count elapsed time.
+    static HOST_EXEMPT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Name the host import that is running, for the slow-tick attribution: a host call site calls this first thing. One thread-local
@@ -199,6 +207,59 @@ pub(crate) fn has_host_name() -> bool {
 #[inline]
 pub(crate) fn clear_host_name() {
     HOST_NAME.with(|n| n.set(""));
+}
+
+/// Clear any unconsumed exempt host-import time before starting a fresh guest call.
+#[inline]
+pub(crate) fn clear_pending_host_wall() {
+    PENDING_HOST_WALL.with(|p| p.set(Duration::ZERO));
+    HOST_EXEMPT_DEPTH.with(|d| d.set(0));
+}
+
+/// Drain host-import wall time accumulated since the last check (outside `call_hook`).
+#[inline]
+pub(crate) fn take_pending_host_wall() -> Duration {
+    PENDING_HOST_WALL.with(|p| p.replace(Duration::ZERO))
+}
+
+/// Run a synchronous, CPU-bound host import (such as `world.replace-blocks`)
+/// outside the guest's CPU/wall call budget even when `/profiler` is off and
+/// Wasmtime's `call_hook` is not attached.
+///
+/// When `/profiler` is active, `call_hook` already measures the outermost host
+/// window, so this only sets the import name for attribution (no double count).
+/// Nested calls share the outermost frame.
+pub fn run_host_budget_exempt<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+    name_host_call(name);
+    if profiling() {
+        return f();
+    }
+    let depth = HOST_EXEMPT_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur.saturating_add(1));
+        cur
+    });
+    struct Guard {
+        started: Option<Instant>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOST_EXEMPT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            if let Some(t0) = self.started {
+                let elapsed = t0.elapsed();
+                if !profiling() {
+                    PENDING_HOST_WALL.with(|p| p.set(p.get().saturating_add(elapsed)));
+                }
+                if elapsed >= Duration::from_millis(20) {
+                    record_host_window(elapsed);
+                }
+            }
+        }
+    }
+    let _guard = Guard {
+        started: (depth == 0).then(Instant::now),
+    };
+    f()
 }
 
 /// Fold a finished host window into the tick's longest one and its
@@ -282,5 +343,33 @@ mod longest_host_tests {
         assert!(ns >= 50_000_000, "40ms + 10ms summed, got {ns}");
         reset_longest_host();
         assert_eq!(tick_host_agg(), (0, 0), "a reset forgets the aggregate too");
+    }
+
+    #[test]
+    fn host_budget_exempt_credits_outermost_only_and_clears() {
+        clear_pending_host_wall();
+        set_profiling(false);
+        let out = run_host_budget_exempt("world.replace-blocks", || {
+            run_host_budget_exempt("world.fill", || {
+                std::thread::sleep(Duration::from_millis(5));
+                42
+            })
+        });
+        assert_eq!(out, 42);
+        let credited = take_pending_host_wall();
+        assert!(credited >= Duration::from_millis(4), "credited={credited:?}");
+        assert!(credited < Duration::from_millis(500), "no double-count: {credited:?}");
+        assert_eq!(take_pending_host_wall(), Duration::ZERO, "drain zeroes pending wall");
+
+        set_profiling(true);
+        let _ = run_host_budget_exempt("world.replace-blocks", || {
+            std::thread::sleep(Duration::from_millis(2));
+        });
+        set_profiling(false);
+        assert_eq!(take_pending_host_wall(), Duration::ZERO, "profiling mode uses call_hook instead");
+
+        run_host_budget_exempt("world.replace-blocks", || {});
+        clear_pending_host_wall();
+        assert_eq!(take_pending_host_wall(), Duration::ZERO, "arm clears pending wall");
     }
 }

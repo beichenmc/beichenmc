@@ -64,6 +64,20 @@ impl HostShapeUpdater {
 }
 
 impl mc_worldgen::structure::world::ShapeUpdater for HostShapeUpdater {
+    #[inline(always)]
+    fn is_shape_noop(&self, state: BlockState) -> bool {
+        self.behaviors.is_shape_noop(state)
+    }
+
+    #[inline(always)]
+    fn is_shape_noop_dir(
+        &self,
+        state: BlockState,
+        direction: mc_worldgen::feature::Direction,
+    ) -> bool {
+        self.behaviors.is_shape_noop_dir(state, direction.data3d())
+    }
+
     fn update_shape(
         &self,
         level: &mut dyn mc_worldgen::structure::world::StructureLevel,
@@ -73,6 +87,9 @@ impl mc_worldgen::structure::world::ShapeUpdater for HostShapeUpdater {
         neighbour_pos: BlockPos,
         neighbour_state: BlockState,
     ) -> BlockState {
+        if self.behaviors.is_shape_noop_dir(state, direction.data3d()) {
+            return state;
+        }
         let mut scheduled = Vec::new();
         let new_state = {
             let mut host = RegionShapeHost {

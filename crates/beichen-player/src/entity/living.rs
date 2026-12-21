@@ -325,9 +325,9 @@ pub enum MobVariant {
     /// `DATA_SPECIAL_TYPE_ID` (0 = normal), `DATA_DROWNED_CONVERSION_ID` (the
     /// synched `drowningTracker.isConverting()`); `CanBreakDoors` is the
     /// `Zombie.canBreakDoors` save flag (`Zombie`). The two plain
-    /// fields are the tracked counters (`MobData::conversion_time` /
+    /// fields are the drowning tracker's counters (`MobData::conversion_time` /
     /// `MobData::affliction_time`, `ConversionTracker`): `conversion`
-    /// is the synched `conversionTime` (`-1` = not converting).
+    /// mirrors that drowning `conversionTime` (`-1` = not converting).
     Zombie { baby: bool, conversion: i32, can_break_doors: bool },
     /// `Husk` — no synched data beyond `Zombie`'s (baby flag at 16).
     Husk { baby: bool },
@@ -1656,20 +1656,27 @@ pub struct MobData {
     /// `Mob.noActionTime` (`Mob`) — despawn grace counter.
     pub no_action_time: i32,
     /// The 26.3 `ConversionTracker`'s two plain counters
-    /// (`ConversionTracker`):
-    /// `affliction_time` is `afflictionTime` (`InWaterTime`/`FreezingTime`,
-    /// `-1` outside the afflicting block) and `conversion_time` is
-    /// `conversionTime` (`DrownedConversionTime`/`StrayConversionTime`, `-1`
-    /// when not converting). `ConversionTracker` is a generic helper shared by
-    /// `Zombie` (`Zombie`) and `Skeleton` (`Skeleton`);
-    /// the port keeps one pair per mob because a mob owns at most one tracker.
+    /// (`ConversionTracker`) for the zombie family's drowning tracker and the
+    /// skeleton's powder-snow tracker: `affliction_time` is `afflictionTime`
+    /// (`InWaterTime` on a zombie, `FreezingTime` on a skeleton; `-1` outside
+    /// the afflicting block) and `conversion_time` is `conversionTime`
+    /// (`DrownedConversionTime`/`StrayConversionTime`, `-1` when not
+    /// converting).
     pub affliction_time: i32,
     pub conversion_time: i32,
-    /// The tracker's synched flag (`ConversionTracker.isConverting`,
-    /// `ConversionTracker`): mirrors `DATA_DROWNED_CONVERSION_ID`
-    /// on a zombie and `DATA_STRAY_CONVERSION_ID` on a skeleton, and is what
-    /// `setConverting` writes both to.
+    /// The drowning/skeleton tracker's synched flag
+    /// (`ConversionTracker.isConverting`): mirrors
+    /// `DATA_DROWNED_CONVERSION_ID` on a zombie and
+    /// `DATA_STRAY_CONVERSION_ID` on a skeleton.
     pub converting: bool,
+    /// The 26.4 zombie-family powder-snow conversion tracker, independent of
+    /// the drowning tracker above: `FreezingTime` / `FrostbiteConversionTime`
+    /// and `DATA_FROSTBITE_CONVERSION_ID` (metadata 19). Only zombies and
+    /// husks advance it, but every zombie subclass inherits the saved/synched
+    /// state.
+    pub frostbite_affliction_time: i32,
+    pub frostbite_conversion_time: i32,
+    pub frostbite_converting: bool,
     /// `LivingEntity.noJumpDelay` (`LivingEntity`; decremented in
     /// `aiStep`, set to 10 by `jumpFromGround`) —
     /// gates repeat jumps.
@@ -3663,6 +3670,9 @@ impl MobData {
             affliction_time: 0,
             conversion_time: -1,
             converting: false,
+            frostbite_affliction_time: 0,
+            frostbite_conversion_time: -1,
+            frostbite_converting: false,
             no_jump_delay: 0,
             activated_tick: i32::MIN as i64,
             activated_immunity_tick: i32::MIN as i64,
@@ -3900,14 +3910,16 @@ impl MobData {
         // `AgeableMob.isBaby()` = `getAge() < 0` (`AgeableMob`).
         let is_baby = self.age < 0;
         let age_locked = self.age_locked;
+        let drowning_converting = self.converting;
+        let frostbite_converting = self.frostbite_converting;
         match self.variant {
             // 26.4 Zombie ids 16-19: DATA_BABY_ID (16), DATA_SPECIAL_TYPE_ID (17),
             // DATA_DROWNED_CONVERSION_ID (18), DATA_FROSTBITE_CONVERSION_ID (19).
-            MobVariant::Zombie { baby, conversion, .. } => {
+            MobVariant::Zombie { baby, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
-                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(conversion >= 0)));
-                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(drowning_converting)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(frostbite_converting)));
             }
             // Husk/Drowned/Frostbite share Zombie's synched data (16-19).
             MobVariant::Husk { baby }
@@ -3915,8 +3927,8 @@ impl MobData {
             | MobVariant::Frostbite { baby } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
-                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
-                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(drowning_converting)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(frostbite_converting)));
             }
             // 26.4 ZombieVillager: Zombie's 16-19 then DATA_CONVERTING_ID (20),
             // DATA_VILLAGER_DATA (21) and DATA_VILLAGER_DATA_FINALIZED (22).
@@ -3931,8 +3943,8 @@ impl MobData {
             } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
-                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
-                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(drowning_converting)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(frostbite_converting)));
                 out.push(EntityDataItem::new(
                     20,
                     EntityDataValue::Boolean(conversion_time != -1),
@@ -3951,8 +3963,8 @@ impl MobData {
             MobVariant::ZombifiedPiglin { baby, .. } => {
                 out.push(EntityDataItem::new(16, EntityDataValue::Boolean(baby)));
                 out.push(EntityDataItem::new(17, EntityDataValue::Int(0)));
-                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(false)));
-                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(false)));
+                out.push(EntityDataItem::new(18, EntityDataValue::Boolean(drowning_converting)));
+                out.push(EntityDataItem::new(19, EntityDataValue::Boolean(frostbite_converting)));
             }
             // Skeleton — DATA_STRAY_CONVERSION_ID (16). `ConversionTracker.setConverting`
             // keeps it equal to `converting` (`ConversionTracker`).
@@ -4942,6 +4954,36 @@ fn record_attribute_order(order: &mut Option<Box<Vec<String>>>, id: &str) {
     }
 }
 
+/// Read one `ConversionTracker`'s save keys: the affliction key defaults to
+/// 0 and the conversion key to -1 (`!= -1` means converting).
+fn read_conversion_tracker(
+    tag: &mc_nbt::Compound,
+    affliction_key: &str,
+    conversion_key: &str,
+) -> (i32, bool, i32) {
+    let affliction_time = num(tag, affliction_key).unwrap_or(0.0) as i32;
+    let conversion_time = num(tag, conversion_key).unwrap_or(-1.0) as i32;
+    (affliction_time, conversion_time != -1, conversion_time)
+}
+
+/// Read the zombie family's independent drowning and powder-snow conversion
+/// trackers (`Zombie.readAdditionalSaveData`, 26.4).
+fn read_zombie_family_trackers(tag: &mc_nbt::Compound, mob: &mut MobData) {
+    let (affliction_time, converting, conversion_time) =
+        read_conversion_tracker(tag, "InWaterTime", "DrownedConversionTime");
+    mob.affliction_time = affliction_time;
+    mob.converting = converting;
+    mob.conversion_time = conversion_time;
+    if let MobVariant::Zombie { conversion, .. } = &mut mob.variant {
+        *conversion = conversion_time;
+    }
+    let (affliction_time, converting, conversion_time) =
+        read_conversion_tracker(tag, "FreezingTime", "FrostbiteConversionTime");
+    mob.frostbite_affliction_time = affliction_time;
+    mob.frostbite_converting = converting;
+    mob.frostbite_conversion_time = conversion_time;
+}
+
 /// `EntityType.create(...)` + `load(...)` for the ported mob types: the
 /// `LivingEntity`/`Mob`/type half of the NBT, on top of `MobData::new`'s
 /// `createAttributes` defaults. `None` = an id this build has no model for.
@@ -4959,13 +5001,12 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
         let keep = match key {
             "Inventory" => matches!(mob.variant, MobVariant::Pillager { .. })
                 && tag.get_list(key).is_some_and(|items| !items.is_empty()),
-            // Zombie-family conversion trackers + door breaking: Zombie's
-            // own arm rewrites the keys it models (extras land first, the
-            // arm wins); the sibling variants modelled here only carry
-            // `IsBaby`, so their copies ride along verbatim instead of
-            // vanishing on save.
-            "FreezingTime" | "FrostbiteConversionTime" | "InWaterTime"
-            | "DrownedConversionTime" | "CanBreakDoors" => matches!(mob.variant,
+            // `CanBreakDoors` is still modelled only by the Zombie arm; on
+            // the other zombie-family types it rides along verbatim. The two
+            // conversion tracker key pairs are modelled below, so they stay
+            // out of the extras and cannot resurrect stale values after a
+            // dry-land or powder-snow reset.
+            "CanBreakDoors" => matches!(mob.variant,
                 MobVariant::Zombie { .. } | MobVariant::Husk { .. } | MobVariant::Drowned { .. }
                 | MobVariant::Frostbite { .. } | MobVariant::ZombieVillager { .. }
                 | MobVariant::ZombifiedPiglin { .. }),
@@ -5125,16 +5166,9 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
     // --- type-specific
     match &mut mob.variant {
         // Zombie.
-        MobVariant::Zombie { baby, conversion, can_break_doors } => {
+        MobVariant::Zombie { baby, can_break_doors, .. } => {
             *baby = bool_of(tag, "IsBaby").unwrap_or(false);
             *can_break_doors = bool_of(tag, "CanBreakDoors").unwrap_or(false);
-            // `drowningTracker.readAdditionalSaveData`
-            // (`ConversionTracker`, 26.3): `InWaterTime` defaults
-            // to 0 and `DrownedConversionTime` to -1 (`!= -1` → converting).
-            mob.affliction_time = num(tag, "InWaterTime").unwrap_or(0.0) as i32;
-            let time = num(tag, "DrownedConversionTime").unwrap_or(-1.0) as i32;
-            *conversion = if time != -1 { time } else { -1 };
-            mob.conversion_time = *conversion;
         }
         // Creeper.
         MobVariant::Creeper { powered, ignited, max_swell, explosion_radius, .. } => {
@@ -5180,9 +5214,9 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             }
         }
         // Zombie's other subclasses share its save format
-        // (`Zombie.addAdditionalSaveData`, Zombie); only the
-        // modelled `IsBaby` is read — `CanBreakDoors` and the conversion
-        // timers live on the `Zombie` arm only.
+        // (`Zombie.addAdditionalSaveData`, Zombie): `IsBaby` plus the
+        // conversion tracker keys read after the variant match;
+        // `CanBreakDoors` stays in `saved_extras`.
         MobVariant::Husk { baby }
         | MobVariant::Drowned { baby }
         | MobVariant::Frostbite { baby } => {
@@ -6014,6 +6048,17 @@ pub fn mob_from_nbt(name: &str, tag: &mc_nbt::Compound) -> Option<MobData> {
             *attack_target_cooldown = nautilus_attack_cooldown;
         }
     }
+    if matches!(
+        mob.variant,
+        MobVariant::Zombie { .. }
+            | MobVariant::Husk { .. }
+            | MobVariant::Drowned { .. }
+            | MobVariant::Frostbite { .. }
+            | MobVariant::ZombieVillager { .. }
+            | MobVariant::ZombifiedPiglin { .. }
+    ) {
+        read_zombie_family_trackers(tag, &mut mob);
+    }
     // `SkeletonHorse.readAdditionalSaveData`: `SkeletonTrap` (default false) and `SkeletonTrapTime` (default 0).
     if let MobVariant::SkeletonHorse { trap, trap_time, .. } = &mut mob.variant {
         *trap = bool_of(tag, "SkeletonTrap").unwrap_or(false);
@@ -6043,6 +6088,37 @@ fn panda_gene(name: &str) -> Option<u8> {
         "aggressive" => 6,
         _ => return None,
     })
+}
+
+/// Write the zombie-family drowning `ConversionTracker` save keys.
+fn put_drowning_tracker(tag: &mut mc_nbt::Compound, mob: &MobData) {
+    tag.put_int(
+        "InWaterTime",
+        if mob.affliction_time >= 0 { mob.affliction_time } else { -1 },
+    );
+    tag.put_int(
+        "DrownedConversionTime",
+        if mob.converting { mob.conversion_time } else { -1 },
+    );
+}
+
+/// Write the zombie-family powder-snow `ConversionTracker` save keys,
+/// independent of the drowning tracker.
+fn put_frostbite_tracker(tag: &mut mc_nbt::Compound, mob: &MobData) {
+    tag.put_int(
+        "FreezingTime",
+        if mob.frostbite_affliction_time >= 0 { mob.frostbite_affliction_time } else { -1 },
+    );
+    tag.put_int(
+        "FrostbiteConversionTime",
+        if mob.frostbite_converting { mob.frostbite_conversion_time } else { -1 },
+    );
+}
+
+/// Write both inherited zombie-family conversion trackers.
+fn put_zombie_family_trackers(tag: &mut mc_nbt::Compound, mob: &MobData) {
+    put_drowning_tracker(tag, mob);
+    put_frostbite_tracker(tag, mob);
 }
 
 /// `Entity.saveWithoutId`'s `LivingEntity`/`Mob`/type-specific half.
@@ -6239,18 +6315,10 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
     }
     // --- type-specific
     match &mob.variant {
-        MobVariant::Zombie { baby, conversion, can_break_doors } => {
+        MobVariant::Zombie { baby, can_break_doors, .. } => {
             tag.put_bool("IsBaby", *baby);
             tag.put_bool("CanBreakDoors", *can_break_doors);
-            // `drowningTracker.addAdditionalSaveData`
-            // (`ConversionTracker`, 26.3): the conversion timer
-            // only while converting, and the affliction timer only while the
-            // zombie is actually afflicted (the eye is in water).
-            tag.put_int(
-                "InWaterTime",
-                if mob.affliction_time >= 0 { mob.affliction_time } else { -1 },
-            );
-            tag.put_int("DrownedConversionTime", if *conversion != -1 { *conversion } else { -1 });
+            put_zombie_family_trackers(tag, mob);
         }
         MobVariant::Creeper { powered, max_swell, explosion_radius, ignited, .. } => {
             tag.put_bool("powered", *powered);
@@ -6292,17 +6360,19 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
                 tag.put_str(SOUND_VARIANT_TAG, "minecraft:classic");
             }
         }
-        // Zombie — the other zombie-family types share
-        // Zombie's save keys; only `IsBaby` is modelled (`CanBreakDoors`
-        // persists only on the `Zombie` arm).
+        // Zombie — the other zombie-family types share its `IsBaby` and
+        // conversion-tracker save keys (`CanBreakDoors` still persists only
+        // on the `Zombie` arm).
         MobVariant::Husk { baby }
         | MobVariant::Drowned { baby }
         | MobVariant::Frostbite { baby } => {
             tag.put_bool("IsBaby", *baby);
+            put_zombie_family_trackers(tag, mob);
         }
         MobVariant::ZombifiedPiglin { baby, anger_end_time, .. } => {
             tag.put_bool("IsBaby", *baby);
             tag.put_long("anger_end_time", *anger_end_time);
+            put_zombie_family_trackers(tag, mob);
         }
         // `ZombieVillager.addAdditionalSaveData`
         // (`ZombieVillager`).
@@ -6343,6 +6413,7 @@ pub fn mob_to_nbt(mob: &MobData, tag: &mut mc_nbt::Compound) {
                 tag.insert("ConversionPlayer", crate::entity::nbt::uuid_tag(*u));
             }
             tag.put_int("Xp", *xp);
+            put_zombie_family_trackers(tag, mob);
         }
         // `Skeleton.addAdditionalSaveData` → `freezingTracker` (`ConversionTracker`,
         // 26.3). `FreezingTime` is `isAfflicted ? afflictionTime : -1`; `freezing_tick` clears
@@ -8234,15 +8305,90 @@ mod nether_tests {
     }
 
     #[test]
-    fn zombie_villager_retains_door_and_conversion_data_without_inventing_timers() {
+    fn zombie_villager_retains_door_and_conversion_tracker_data() {
         let mut input = mc_nbt::Compound::new();
         input.put_bool("CanBreakDoors", true);
         input.put_int("InWaterTime", 72);
+        input.put_int("FreezingTime", 31);
+        input.put_int("FrostbiteConversionTime", 41);
         let mut saved = mc_nbt::Compound::new();
         mob_to_nbt(&mob_from_nbt("minecraft:zombie_villager", &input).unwrap(), &mut saved);
         assert_eq!(saved.get("CanBreakDoors"), input.get("CanBreakDoors"));
         assert_eq!(saved.get_int("InWaterTime"), Some(72));
-        assert!(saved.get("DrownedConversionTime").is_none());
+        assert_eq!(saved.get_int("DrownedConversionTime"), Some(-1));
+        assert_eq!(saved.get_int("FreezingTime"), Some(31));
+        assert_eq!(saved.get_int("FrostbiteConversionTime"), Some(41));
+    }
+
+    #[test]
+    fn zombie_family_conversion_trackers_round_trip_independently() {
+        let mut husk = MobData::new("minecraft:husk").unwrap();
+        husk.affliction_time = 517;
+        husk.converting = true;
+        husk.conversion_time = 123;
+        husk.frostbite_affliction_time = 91;
+        husk.frostbite_converting = true;
+        husk.frostbite_conversion_time = 45;
+
+        let mut tag = mc_nbt::Compound::new();
+        mob_to_nbt(&husk, &mut tag);
+        assert_eq!(tag.get_int("InWaterTime"), Some(517));
+        assert_eq!(tag.get_int("DrownedConversionTime"), Some(123));
+        assert_eq!(tag.get_int("FreezingTime"), Some(91));
+        assert_eq!(tag.get_int("FrostbiteConversionTime"), Some(45));
+
+        let back = mob_from_nbt("minecraft:husk", &tag).expect("husk decodes");
+        assert_eq!(
+            (back.affliction_time, back.converting, back.conversion_time),
+            (517, true, 123),
+            "drowning tracker state"
+        );
+        assert_eq!(
+            (
+                back.frostbite_affliction_time,
+                back.frostbite_converting,
+                back.frostbite_conversion_time,
+            ),
+            (91, true, 45),
+            "powder-snow tracker state"
+        );
+        let items = meta(&back);
+        assert!(items.contains(&EntityDataItem::new(18, V::Boolean(true))));
+        assert!(items.contains(&EntityDataItem::new(19, V::Boolean(true))));
+    }
+
+    #[test]
+    fn zombie_family_metadata_bits_follow_independent_tracker_state() {
+        for name in [
+            "minecraft:zombie",
+            "minecraft:husk",
+            "minecraft:drowned",
+            "minecraft:frostbite",
+            "minecraft:zombie_villager",
+            "minecraft:zombified_piglin",
+        ] {
+            let mut mob = MobData::new(name).unwrap_or_else(|| panic!("{name}"));
+            mob.converting = true;
+            mob.frostbite_converting = true;
+            if let MobVariant::ZombieVillager { conversion_time, .. } = &mut mob.variant {
+                *conversion_time = 321;
+            }
+            let items = meta(&mob);
+            assert!(
+                items.contains(&EntityDataItem::new(18, V::Boolean(true))),
+                "{name} metadata 18 follows the drowning tracker"
+            );
+            assert!(
+                items.contains(&EntityDataItem::new(19, V::Boolean(true))),
+                "{name} metadata 19 follows the frostbite tracker"
+            );
+            if matches!(mob.variant, MobVariant::ZombieVillager { .. }) {
+                assert!(
+                    items.contains(&EntityDataItem::new(20, V::Boolean(true))),
+                    "zombie villager curing stays at metadata 20"
+                );
+            }
+        }
     }
 
     #[test]

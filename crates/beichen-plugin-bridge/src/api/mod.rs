@@ -22,6 +22,7 @@ pub mod egress;
 pub mod entity;
 pub mod extras;
 pub mod fast_batch;
+pub mod fluid_regions;
 pub mod gui;
 pub mod inventory;
 pub mod log;

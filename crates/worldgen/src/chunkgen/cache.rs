@@ -53,7 +53,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 #[cfg(test)]
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, ChunkPos};
@@ -752,6 +751,11 @@ pub struct MemoryReport {
 /// Process-wide timing counters. `AtomicU64` is const-constructible, so the
 /// registry is a plain static with no lazy-lock tax on the hot path.
 struct GenTimingCounters {
+    indexed_carver_targets: AtomicU64,
+    carver_source_positions: AtomicU64,
+    carver_biome_queries: AtomicU64,
+    reference_windows: AtomicU64,
+    start_entry_lookups: AtomicU64,
     carver_stage_calls: AtomicU64,
     carver_stage_ns: AtomicU64,
     carver_local_hits: AtomicU64,
@@ -759,6 +763,7 @@ struct GenTimingCounters {
     carver_shared_hits: AtomicU64,
     carver_shared_builds: AtomicU64,
     carver_shared_lock_ns: AtomicU64,
+    prelim_page_lookups: AtomicU64,
     prelim_hits: AtomicU64,
     prelim_misses: AtomicU64,
     prelim_lock_ns: AtomicU64,
@@ -767,6 +772,11 @@ struct GenTimingCounters {
 }
 
 static GEN_TIMING: GenTimingCounters = GenTimingCounters {
+    indexed_carver_targets: AtomicU64::new(0),
+    carver_source_positions: AtomicU64::new(0),
+    carver_biome_queries: AtomicU64::new(0),
+    reference_windows: AtomicU64::new(0),
+    start_entry_lookups: AtomicU64::new(0),
     carver_stage_calls: AtomicU64::new(0),
     carver_stage_ns: AtomicU64::new(0),
     carver_local_hits: AtomicU64::new(0),
@@ -774,6 +784,7 @@ static GEN_TIMING: GenTimingCounters = GenTimingCounters {
     carver_shared_hits: AtomicU64::new(0),
     carver_shared_builds: AtomicU64::new(0),
     carver_shared_lock_ns: AtomicU64::new(0),
+    prelim_page_lookups: AtomicU64::new(0),
     prelim_hits: AtomicU64::new(0),
     prelim_misses: AtomicU64::new(0),
     prelim_lock_ns: AtomicU64::new(0),
@@ -810,6 +821,11 @@ pub fn set_timing_enabled(on: bool) {
 /// Zero every counter. Call at benchmark start so a snapshot diff covers
 /// exactly the measured run (a diff also works without resetting).
 pub fn reset_timing_counters() {
+    GEN_TIMING.indexed_carver_targets.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_source_positions.store(0, Ordering::Relaxed);
+    GEN_TIMING.carver_biome_queries.store(0, Ordering::Relaxed);
+    GEN_TIMING.reference_windows.store(0, Ordering::Relaxed);
+    GEN_TIMING.start_entry_lookups.store(0, Ordering::Relaxed);
     GEN_TIMING.carver_stage_calls.store(0, Ordering::Relaxed);
     GEN_TIMING.carver_stage_ns.store(0, Ordering::Relaxed);
     GEN_TIMING.carver_local_hits.store(0, Ordering::Relaxed);
@@ -817,11 +833,26 @@ pub fn reset_timing_counters() {
     GEN_TIMING.carver_shared_hits.store(0, Ordering::Relaxed);
     GEN_TIMING.carver_shared_builds.store(0, Ordering::Relaxed);
     GEN_TIMING.carver_shared_lock_ns.store(0, Ordering::Relaxed);
+    GEN_TIMING.prelim_page_lookups.store(0, Ordering::Relaxed);
     GEN_TIMING.prelim_hits.store(0, Ordering::Relaxed);
     GEN_TIMING.prelim_misses.store(0, Ordering::Relaxed);
     GEN_TIMING.prelim_lock_ns.store(0, Ordering::Relaxed);
     GEN_TIMING.maintain_calls.store(0, Ordering::Relaxed);
     GEN_TIMING.maintain_ns.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn record_indexed_carvers(queries: usize) {
+    GEN_TIMING.indexed_carver_targets.fetch_add(1, Ordering::Relaxed);
+    GEN_TIMING.carver_biome_queries.fetch_add(queries as u64, Ordering::Relaxed);
+}
+
+pub(crate) fn record_source_page(sources: i32) {
+    GEN_TIMING.carver_source_positions.fetch_add(sources as u64, Ordering::Relaxed);
+}
+
+pub(super) fn record_reference_window(lookups: u64) {
+    GEN_TIMING.reference_windows.fetch_add(1, Ordering::Relaxed);
+    GEN_TIMING.start_entry_lookups.fetch_add(lookups, Ordering::Relaxed);
 }
 
 pub(crate) fn record_carver_stage(elapsed_ns: u64) {
@@ -846,6 +877,11 @@ pub(crate) fn record_carver_shared(hit: bool, lock_ns: u64) {
     GEN_TIMING.carver_shared_lock_ns.fetch_add(lock_ns, Ordering::Relaxed);
 }
 
+pub(crate) fn record_prelim_page(lock_ns: u64) {
+    GEN_TIMING.prelim_page_lookups.fetch_add(1, Ordering::Relaxed);
+    GEN_TIMING.prelim_lock_ns.fetch_add(lock_ns, Ordering::Relaxed);
+}
+
 pub(crate) fn record_prelim(hit: bool, lock_ns: u64) {
     if hit {
         GEN_TIMING.prelim_hits.fetch_add(1, Ordering::Relaxed);
@@ -863,6 +899,15 @@ pub(crate) fn record_maintain(elapsed_ns: u64) {
 /// A point-in-time copy of the timing counters (see [`GenTimingSnapshot::diff`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GenTimingSnapshot {
+    /// Compare positions (including page overfetch) and biome lookups
+    /// independently to 289 × indexed targets. Traced scans are excluded.
+    pub indexed_carver_targets: u64,
+    pub carver_source_positions: u64,
+    pub carver_biome_queries: u64,
+    /// Compare cold cache-entry resolutions to 289 × reference windows,
+    /// not to the number of live bounds checks, which are still required.
+    pub reference_windows: u64,
+    pub start_entry_lookups: u64,
     pub carver_stage_calls: u64,
     pub carver_stage_ns: u64,
     pub carver_local_hits: u64,
@@ -870,6 +915,8 @@ pub struct GenTimingSnapshot {
     pub carver_shared_hits: u64,
     pub carver_shared_builds: u64,
     pub carver_shared_lock_ns: u64,
+    /// Global preliminary-surface page resolutions, not individual samples.
+    pub prelim_page_lookups: u64,
     pub prelim_hits: u64,
     pub prelim_misses: u64,
     pub prelim_lock_ns: u64,
@@ -883,6 +930,11 @@ impl GenTimingSnapshot {
     pub fn diff(&self, before: &GenTimingSnapshot) -> GenTimingSnapshot {
         let d = |a: u64, b: u64| a.saturating_sub(b);
         GenTimingSnapshot {
+            indexed_carver_targets: d(self.indexed_carver_targets, before.indexed_carver_targets),
+            carver_source_positions: d(self.carver_source_positions, before.carver_source_positions),
+            carver_biome_queries: d(self.carver_biome_queries, before.carver_biome_queries),
+            reference_windows: d(self.reference_windows, before.reference_windows),
+            start_entry_lookups: d(self.start_entry_lookups, before.start_entry_lookups),
             carver_stage_calls: d(self.carver_stage_calls, before.carver_stage_calls),
             carver_stage_ns: d(self.carver_stage_ns, before.carver_stage_ns),
             carver_local_hits: d(self.carver_local_hits, before.carver_local_hits),
@@ -893,6 +945,7 @@ impl GenTimingSnapshot {
                 self.carver_shared_lock_ns,
                 before.carver_shared_lock_ns,
             ),
+            prelim_page_lookups: d(self.prelim_page_lookups, before.prelim_page_lookups),
             prelim_hits: d(self.prelim_hits, before.prelim_hits),
             prelim_misses: d(self.prelim_misses, before.prelim_misses),
             prelim_lock_ns: d(self.prelim_lock_ns, before.prelim_lock_ns),
@@ -915,6 +968,11 @@ impl GenTimingSnapshot {
 /// The timing counters now.
 pub fn timing_snapshot() -> GenTimingSnapshot {
     GenTimingSnapshot {
+        indexed_carver_targets: GEN_TIMING.indexed_carver_targets.load(Ordering::Relaxed),
+        carver_source_positions: GEN_TIMING.carver_source_positions.load(Ordering::Relaxed),
+        carver_biome_queries: GEN_TIMING.carver_biome_queries.load(Ordering::Relaxed),
+        reference_windows: GEN_TIMING.reference_windows.load(Ordering::Relaxed),
+        start_entry_lookups: GEN_TIMING.start_entry_lookups.load(Ordering::Relaxed),
         carver_stage_calls: GEN_TIMING.carver_stage_calls.load(Ordering::Relaxed),
         carver_stage_ns: GEN_TIMING.carver_stage_ns.load(Ordering::Relaxed),
         carver_local_hits: GEN_TIMING.carver_local_hits.load(Ordering::Relaxed),
@@ -922,6 +980,7 @@ pub fn timing_snapshot() -> GenTimingSnapshot {
         carver_shared_hits: GEN_TIMING.carver_shared_hits.load(Ordering::Relaxed),
         carver_shared_builds: GEN_TIMING.carver_shared_builds.load(Ordering::Relaxed),
         carver_shared_lock_ns: GEN_TIMING.carver_shared_lock_ns.load(Ordering::Relaxed),
+        prelim_page_lookups: GEN_TIMING.prelim_page_lookups.load(Ordering::Relaxed),
         prelim_hits: GEN_TIMING.prelim_hits.load(Ordering::Relaxed),
         prelim_misses: GEN_TIMING.prelim_misses.load(Ordering::Relaxed),
         prelim_lock_ns: GEN_TIMING.prelim_lock_ns.load(Ordering::Relaxed),
@@ -1038,9 +1097,41 @@ fn key_shard(key: i64) -> usize {
     pos_shard(unpack(key))
 }
 
+/// Process-wide canonical `Arc<WorldgenData::Vanilla>` so workers passing `None`
+/// share a single allocation and hit the same [`SharedDriverInit`] slot.
+static CANONICAL_VANILLA_DATA: OnceLock<Arc<crate::worldgen_data::WorldgenData>> = OnceLock::new();
+
+pub(crate) fn canonical_vanilla_data() -> Arc<crate::worldgen_data::WorldgenData> {
+    Arc::clone(CANONICAL_VANILLA_DATA.get_or_init(|| Arc::new(crate::worldgen_data::WorldgenData::vanilla())))
+}
+
+/// Immutable per-`(GenCache, preset, data)` initialization bundle built once by
+/// the first worker and `Arc`-shared across all sibling workers. Eliminates N×
+/// redundant router/AOT/surface compilation at pool boot and shrinks read-only
+/// noise/rule L3 cache footprint by N×.
+pub(crate) struct SharedDriverInit {
+    pub(crate) settings: crate::chunk::NoiseGeneratorSettings,
+    pub(crate) router: Arc<crate::random_state::NoiseRouter>,
+    #[cfg(feature = "vanilla-aot")]
+    pub(crate) aot_overworld: Option<Arc<crate::random_state::OverworldAotNoises>>,
+    #[cfg(feature = "vanilla-aot")]
+    pub(crate) aot_nether: Option<Arc<crate::random_state::NetherAotNoises>>,
+    pub(crate) rule_source: Arc<crate::surface_rules::RuleSource>,
+    pub(crate) surface_system: Arc<crate::surface_system::SurfaceSystem>,
+    pub(crate) worldgen: crate::feature::WorldgenContext,
+    pub(crate) noise263_seed_cache: FxHashMap<String, crate::synth263::NoiseStack>,
+    pub(crate) positional_randoms_seed: FxHashMap<String, mc_random::PositionalRandomFactory>,
+}
+
 /// The shared cache, one per generator pool (per `World`).
 pub struct GenCache {
+    /// Effective worldgen seed (`config.effective_seed(public_seed)`).
     pub seed: i64,
+    /// Public world seed before optional private `config.seed_salt` mixing.
+    pub public_seed: i64,
+    /// Explicit generation profile (`Vanilla` exact default vs `Turbo` experimental)
+    /// and orthogonal optional private `seed_salt`.
+    pub config: crate::WorldgenConfig,
     pub use_legacy_random: bool,
     entries: Box<[EntryShard; CACHE_SHARDS]>,
     deco: Box<[DecoShard; CACHE_SHARDS]>,
@@ -1064,6 +1155,8 @@ pub struct GenCache {
     pregen_mode: AtomicBool,
     /// Current resident entries across all 64 shards (O(1) `entry_count()`).
     live_entries: AtomicU64,
+    /// Sparse structure dependency pages shared by all workers of this world.
+    pub(super) start_index: super::start_index::StartIndex,
     /// The last memory report written to the log, and when.
     last_log: Mutex<Option<(Instant, MemoryReport)>>,
     /// POI sections resident across the levels, published by the maintenance thread (see [`Self::publish_poi_sections`]).
@@ -1074,6 +1167,14 @@ pub struct GenCache {
     pub prelim_cache: Arc<crate::random_state::PrelimCache>,
     /// Shared 64-shard carver plan cache across all worker `RandomState`s (`EG8`).
     pub carver_cache: Arc<crate::carver::CarverCache>,
+    /// Shared 64-shard Overworld AOT border-column density cache across worker `RandomState`s.
+    pub border_density_cache: Arc<crate::random_state::BorderDensityCache>,
+    /// Shared 64-shard lock-free paged aquifer `FluidStatus` cache across worker `RandomState`s.
+    pub aquifer_cache: Arc<crate::aquifer::SharedAquiferCache>,
+    /// Immutable per-`(preset, data_key)` driver initialization shared across workers.
+    driver_inits: Mutex<Vec<(String, usize, Arc<OnceLock<Arc<SharedDriverInit>>>)>>,
+    /// Counter of actual `SharedDriverInit` constructions (for unit-test verification).
+    driver_init_builds: AtomicU64,
     /// Monotonic origin for [`Self::last_activity_ms`].
     created: Instant,
     /// Milliseconds since [`Self::created`] of the last generation activity.
@@ -1416,80 +1517,38 @@ fn gauge_adjust(counter: &AtomicU64, before: usize, after: usize) {
 }
 
 thread_local! {
-    /// Reused per-thread raw deflate/inflate states + scratch buffer for cold
-    /// proto-chunk packing (avoids ~310 KiB zlib state allocation per chunk).
-    static CORE_DEFLATE_TLS: RefCell<(Compress, Decompress, Vec<u8>)> = RefCell::new((
-        Compress::new(Compression::fast(), false),
-        Decompress::new(false),
-        Vec::with_capacity(32 * 1024),
-    ));
+    /// Reused per-thread raw serialization buffer for cold proto-chunk packing
+    /// (avoids ~150 KiB allocation per packed chunk).
+    static CORE_ENCODE_RAW_TLS: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(160 * 1024));
+    /// Reused per-thread LZ4 output buffer (avoids ~165 KiB alloc + shrink_to_fit copy).
+    static CORE_LZ4_OUT_TLS: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(170 * 1024));
 }
 
-/// Deflate level for packed images: the arrays are highly repetitive, so the fast level already gives most of the gain.
-/// The returned `Vec<u8>` is sliced to exact length (`scratch[..out_pos].to_vec()`) so the packed-byte accounting and
-/// spill budget never hide spare encoder capacity.
-fn deflate(raw: &[u8]) -> Vec<u8> {
-    CORE_DEFLATE_TLS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let (comp, _, scratch) = &mut *guard;
-        comp.reset();
-        scratch.clear();
-        scratch.resize((raw.len() / 2).max(4096), 0);
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
-        loop {
-            if out_pos == scratch.len() {
-                scratch.resize(scratch.len() * 2, 0);
-            }
-            let before_in = comp.total_in() as usize;
-            let before_out = comp.total_out() as usize;
-            let status = comp
-                .compress(&raw[in_pos..], &mut scratch[out_pos..], FlushCompress::Finish)
-                .expect("deflate into memory");
-            in_pos += (comp.total_in() as usize) - before_in;
-            out_pos += (comp.total_out() as usize) - before_out;
-            if status == Status::StreamEnd {
-                break;
-            }
+/// Fast lossless LZ4 compression for in-memory / spill-file packed proto chunks.
+/// Packed images are transient cache state (never written to `.mca` region files),
+/// so LZ4 replaces slow deflate with ~30x faster pack/unpack while keeping high
+/// compression ratios on repetitive 16-bit block-state sections.
+fn compress_core_bytes(raw: &[u8]) -> Vec<u8> {
+    let max_len = lz4_flex::block::get_maximum_output_size(raw.len());
+    CORE_LZ4_OUT_TLS.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < 4 + max_len {
+            scratch.resize(4 + max_len, 0);
         }
-        let image = scratch[..out_pos].to_vec();
-        if scratch.capacity() > 512 * 1024 {
-            *scratch = Vec::with_capacity(32 * 1024);
-        }
-        image
-    })
-}
-
-fn inflate(image: &[u8]) -> Vec<u8> {
-    CORE_DEFLATE_TLS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let (_, dec, scratch) = &mut *guard;
-        dec.reset(false);
-        scratch.clear();
-        scratch.resize((image.len().saturating_mul(8)).max(64 * 1024), 0);
-        let mut in_pos = 0usize;
-        let mut out_pos = 0usize;
-        loop {
-            if out_pos == scratch.len() {
-                scratch.resize(scratch.len() * 2, 0);
-            }
-            let before_in = dec.total_in() as usize;
-            let before_out = dec.total_out() as usize;
-            let status = dec
-                .decompress(&image[in_pos..], &mut scratch[out_pos..], FlushDecompress::Finish)
-                .expect("inflate a packed proto chunk");
-            in_pos += (dec.total_in() as usize) - before_in;
-            out_pos += (dec.total_out() as usize) - before_out;
-            if status == Status::StreamEnd {
-                break;
-            }
-        }
-        let out = scratch[..out_pos].to_vec();
+        scratch[..4].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+        let written = lz4_flex::block::compress_into(raw, &mut scratch[4..4 + max_len])
+            .expect("lz4_flex get_maximum_output_size is always sufficient");
+        let out = scratch[..4 + written].to_vec();
         if scratch.capacity() > 1024 * 1024 {
-            *scratch = Vec::with_capacity(32 * 1024);
+            *scratch = Vec::with_capacity(170 * 1024);
         }
         out
     })
+}
+
+fn decompress_core_bytes(image: &[u8]) -> Vec<u8> {
+    lz4_flex::block::decompress_size_prepended(image)
+        .expect("decompress a packed proto chunk")
 }
 
 /// Reads little-endian values back out of an uncompressed packed image.
@@ -1574,73 +1633,94 @@ fn encode_core(chunk: FeatureChunk) -> (Vec<u8>, CoreResidue) {
     let n = sections.section_count();
     let alloc_n = sections.allocated_section_count();
     let mask_bytes = carving_mask.as_ref().map_or(0, |m| m.words().len() * 8);
-    let mut raw = Vec::with_capacity(6 * 4 + n + alloc_n * 8192 + n * 128 + 6 * 256 * 4 + mask_bytes);
-    for v in [
-        sections.min_y,
-        sections.height,
-        sections.gen_min_y,
-        sections.gen_depth,
-        sections.chunk_x,
-        sections.chunk_z,
-    ] {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    for i in 0..n {
-        if let Some(sec) = sections.raw_section_opt(i) {
-            raw.push(1);
-            for &id in sec.iter() {
-                raw.extend_from_slice(&id.to_le_bytes());
-            }
-        } else {
-            raw.push(0);
+    let image = CORE_ENCODE_RAW_TLS.with(|cell| {
+        let mut raw = cell.borrow_mut();
+        raw.clear();
+        let need = 6 * 4 + n + alloc_n * 8192 + n * 128 + 6 * 256 * 4 + mask_bytes;
+        if raw.capacity() < need {
+            raw.reserve(need);
         }
-    }
-    for i in 0..n {
-        for y in 0..4usize {
-            for z in 0..4usize {
-                for x in 0..4usize {
-                    raw.extend_from_slice(&sections.biome_at(i, x, y, z).to_le_bytes());
-                }
-            }
-        }
-    }
-    for v in sections.world_surface_wg.iter().chain(sections.ocean_floor_wg.iter()) {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    let (live_min_y, live_primed, live_data) = heightmaps.raw_parts();
-    raw.extend_from_slice(&live_min_y.to_le_bytes());
-    for primed in live_primed {
-        raw.push(primed as u8);
-    }
-    for map in live_data {
-        for v in map.iter() {
+        for v in [
+            sections.min_y,
+            sections.height,
+            sections.gen_min_y,
+            sections.gen_depth,
+            sections.chunk_x,
+            sections.chunk_z,
+        ] {
             raw.extend_from_slice(&v.to_le_bytes());
         }
-    }
-    put_triples(&mut raw, post_processing.iter().copied());
-    put_triples(&mut raw, pending_leaf_ticks.iter().map(|p| (p.x, p.y, p.z)));
-    put_triples(&mut raw, pending_fluid_ticks.iter().map(|p| (p.x, p.y, p.z)));
-    match &carving_mask {
-        None => raw.push(0),
-        Some(mask) => {
-            raw.push(1);
-            raw.extend_from_slice(&mask.min_y().to_le_bytes());
-            raw.extend_from_slice(&mask.max_y().to_le_bytes());
-            let words = mask.words();
-            raw.extend_from_slice(&(words.len() as u32).to_le_bytes());
-            for w in words {
-                raw.extend_from_slice(&w.to_le_bytes());
+        for i in 0..n {
+            if let Some(sec) = sections.raw_section_opt(i) {
+                raw.push(1);
+                #[cfg(target_endian = "little")]
+                {
+                    // SAFETY: `sec` is `&[u16; 4096]` on a little-endian target; viewing it as
+                    // `&[u8]` is identical to writing each `u16::to_le_bytes()` in order.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(sec.as_ptr().cast::<u8>(), std::mem::size_of_val(sec))
+                    };
+                    raw.extend_from_slice(bytes);
+                }
+                #[cfg(not(target_endian = "little"))]
+                for &id in sec.iter() {
+                    raw.extend_from_slice(&id.to_le_bytes());
+                }
+            } else {
+                raw.push(0);
             }
-            match &mask.log {
-                None => raw.push(0),
-                Some(log) => {
-                    raw.push(1);
-                    put_i32s(&mut raw, log);
+        }
+        for i in 0..n {
+            for y in 0..4usize {
+                for z in 0..4usize {
+                    for x in 0..4usize {
+                        raw.extend_from_slice(&sections.biome_at(i, x, y, z).to_le_bytes());
+                    }
                 }
             }
         }
-    }
-    let image = deflate(&raw);
+        for v in sections.world_surface_wg.iter().chain(sections.ocean_floor_wg.iter()) {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let (live_min_y, live_primed, live_data) = heightmaps.raw_parts();
+        raw.extend_from_slice(&live_min_y.to_le_bytes());
+        for primed in live_primed {
+            raw.push(primed as u8);
+        }
+        for map in live_data {
+            for v in map.iter() {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        put_triples(&mut raw, post_processing.iter().copied());
+        put_triples(&mut raw, pending_leaf_ticks.iter().map(|p| (p.x, p.y, p.z)));
+        put_triples(&mut raw, pending_fluid_ticks.iter().map(|p| (p.x, p.y, p.z)));
+        match &carving_mask {
+            None => raw.push(0),
+            Some(mask) => {
+                raw.push(1);
+                raw.extend_from_slice(&mask.min_y().to_le_bytes());
+                raw.extend_from_slice(&mask.max_y().to_le_bytes());
+                let words = mask.words();
+                raw.extend_from_slice(&(words.len() as u32).to_le_bytes());
+                for w in words {
+                    raw.extend_from_slice(&w.to_le_bytes());
+                }
+                match &mask.log {
+                    None => raw.push(0),
+                    Some(log) => {
+                        raw.push(1);
+                        put_i32s(&mut raw, log);
+                    }
+                }
+            }
+        }
+        let img = compress_core_bytes(&raw);
+        if raw.capacity() > 1024 * 1024 {
+            *raw = Vec::with_capacity(160 * 1024);
+        }
+        img
+    });
     let mut residue = CoreResidue { block_entities, entities, structure, bytes: 0 };
     residue.bytes = residue.owned_bytes();
     (image, residue)
@@ -1648,7 +1728,7 @@ fn encode_core(chunk: FeatureChunk) -> (Vec<u8>, CoreResidue) {
 
 /// The inverse of [`encode_core`]: rebuilds the proto chunk exactly.
 fn decode_core(image: &[u8], residue: CoreResidue) -> FeatureChunk {
-    let raw = inflate(image);
+    let raw = decompress_core_bytes(image);
     let mut r = Reader { bytes: &raw, at: 0 };
     let min_y = r.i32();
     let height = r.i32();
@@ -1662,6 +1742,18 @@ fn decode_core(image: &[u8], residue: CoreResidue) -> FeatureChunk {
     for i in 0..n {
         if r.u8() != 0 {
             let sec = sections.section_mut(i);
+            #[cfg(target_endian = "little")]
+            {
+                let byte_len = std::mem::size_of_val(sec);
+                let src = &r.bytes[r.at..r.at + byte_len];
+                r.at += byte_len;
+                // SAFETY: `sec` is `&mut [u16; 4096]` on a little-endian target; copying
+                // `byte_len` bytes directly is equivalent to reading `u16::from_le_bytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), sec.as_mut_ptr().cast::<u8>(), byte_len);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
             for slot in sec.iter_mut() {
                 *slot = r.u16();
             }
@@ -1676,6 +1768,7 @@ fn decode_core(image: &[u8], residue: CoreResidue) -> FeatureChunk {
             }
         }
     }
+    sections.rebuild_present_biomes();
     for v in sections.world_surface_wg.iter_mut() {
         *v = r.i32();
     }
@@ -1729,12 +1822,51 @@ impl GenCache {
         Self::new_with(seed, use_legacy_random, DecoOrder::ClaimOrWait)
     }
 
+    /// A fresh, independently evictable region of a level whose structure
+    /// placements have already been computed. Use the same dimension and
+    /// registry as `state`. No chunk bodies or decoration claims are shared.
+    pub fn from_structure_state(
+        state: Arc<crate::structure::set::StructureState>,
+        use_legacy_random: bool,
+    ) -> Self {
+        Self::from_structure_state_with_config(state, use_legacy_random, crate::WorldgenConfig::vanilla())
+    }
+
+    pub fn from_structure_state_with_config(
+        state: Arc<crate::structure::set::StructureState>,
+        use_legacy_random: bool,
+        config: crate::WorldgenConfig,
+    ) -> Self {
+        let effective_seed = state.level_seed;
+        Self {
+            seed: effective_seed,
+            public_seed: effective_seed,
+            config,
+            structure_state: state.into(),
+            ..Self::new_with_config(effective_seed, use_legacy_random, DecoOrder::ClaimOrWait, config)
+        }
+    }
+
     /// [`Self::new`] with an explicit pass [`DecoOrder`].
     pub fn new_with(seed: i64, use_legacy_random: bool, deco_order: DecoOrder) -> Self {
+        Self::new_with_config(seed, use_legacy_random, deco_order, crate::WorldgenConfig::vanilla())
+    }
+
+    /// [`Self::new_with`] with an explicit [`crate::WorldgenConfig`] (profile + decoupled
+    /// optional `seed_salt`).
+    pub fn new_with_config(
+        public_seed: i64,
+        use_legacy_random: bool,
+        deco_order: DecoOrder,
+        config: crate::WorldgenConfig,
+    ) -> Self {
         let default_policy = MemoryPolicy::default();
         let retire_enabled = default_policy.retire;
+        let effective_seed = config.effective_seed(public_seed);
         Self {
-            seed,
+            seed: effective_seed,
+            public_seed,
+            config,
             use_legacy_random,
             entries: Box::new(std::array::from_fn(|_| EntryShard::default())),
             deco: Box::new(std::array::from_fn(|_| DecoShard::default())),
@@ -1746,11 +1878,16 @@ impl GenCache {
             retire_enabled: AtomicBool::new(retire_enabled),
             pregen_mode: AtomicBool::new(false),
             live_entries: AtomicU64::new(0),
+            start_index: super::start_index::StartIndex::default(),
             last_log: Mutex::new(None),
             poi_sections: AtomicU64::new(0),
             biome_palettes: Arc::default(),
             prelim_cache: Arc::new(crate::random_state::PrelimCache::new()),
             carver_cache: Arc::new(crate::carver::CarverCache::new()),
+            border_density_cache: Arc::new(crate::random_state::BorderDensityCache::new()),
+            aquifer_cache: Arc::new(crate::aquifer::SharedAquiferCache::new()),
+            driver_inits: Mutex::new(Vec::new()),
+            driver_init_builds: AtomicU64::new(0),
             created: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             has_nonempty_refs: AtomicBool::new(false),
@@ -1796,6 +1933,46 @@ impl GenCache {
         self.acct.spill.lock().close();
     }
 
+    /// Return the immutable [`SharedDriverInit`] for `(preset, data)`, building it
+    /// exactly once on the first worker thread while sibling workers wait on the
+    /// per-key `OnceLock` and then share `Arc` handles with zero redundant work.
+    ///
+    /// Stock [`WorldgenData::Vanilla`] maps to canonical key `0` regardless of
+    /// `Arc` allocation address, so all Vanilla workers always share one bundle.
+    pub(crate) fn shared_driver_init(
+        &self,
+        preset: &str,
+        data: &Arc<crate::worldgen_data::WorldgenData>,
+        build: impl FnOnce() -> SharedDriverInit,
+    ) -> Arc<SharedDriverInit> {
+        let data_key = match data.as_ref() {
+            crate::worldgen_data::WorldgenData::Vanilla => 0,
+            crate::worldgen_data::WorldgenData::Overlaid(_) => Arc::as_ptr(data) as usize,
+        };
+        let cell = {
+            let mut list = self.driver_inits.lock();
+            if let Some((_, _, existing)) = list
+                .iter()
+                .find(|(p, dk, _)| *dk == data_key && p == preset)
+            {
+                Arc::clone(existing)
+            } else {
+                let fresh = Arc::new(OnceLock::new());
+                list.push((preset.to_string(), data_key, Arc::clone(&fresh)));
+                fresh
+            }
+        };
+        Arc::clone(cell.get_or_init(|| {
+            self.driver_init_builds.fetch_add(1, Ordering::Relaxed);
+            Arc::new(build())
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn driver_init_builds(&self) -> u64 {
+        self.driver_init_builds.load(Ordering::Relaxed)
+    }
+
     /// The pool's shared `StructureState` (`ChunkGeneratorStructureState`), built once per level.
     /// Vanilla runs `ensureStructuresGenerated` when the level is constructed (`ServerLevel`);
     /// `ChunkGeneratorStructureState.getRingPositionsFor` (`ChunkGeneratorStructureState`)
@@ -1808,7 +1985,7 @@ impl GenCache {
         &self,
         data: &crate::worldgen_data::WorldgenData,
         biome_source: &crate::biome_source::BiomeSource,
-        sampler: &crate::climate::Sampler,
+        _sampler: &crate::climate::Sampler,
     ) -> Arc<crate::structure::set::StructureState> {
         self.structure_state
             .get_or_init(|| {
@@ -1820,7 +1997,7 @@ impl GenCache {
                     biome_source,
                     self.seed,
                 );
-                state.ensure_structures_generated(biome_source, sampler);
+                state.prepare_lazy_rings(biome_source);
                 Arc::new(state)
             })
             .clone()
@@ -1940,36 +2117,190 @@ impl GenCache {
         keep_deco: impl Fn(ChunkPos) -> bool,
         keep_hot: impl Fn(ChunkPos, bool) -> bool,
     ) -> (usize, usize) {
+        self.evict_and_pack_outside_budgeted(keep_entry, keep_deco, keep_hot, 0, 4)
+    }
+
+    /// Like [`Self::evict_and_pack_outside`], skipping cold-core LZ4 packing
+    /// whenever post-eviction hot cores are already at or below `max_hot_cores`,
+    /// and using up to `pack_threads` workers when packing or dropping large batches.
+    pub fn evict_and_pack_outside_budgeted(
+        &self,
+        keep_entry: impl Fn(ChunkPos) -> bool,
+        keep_deco: impl Fn(ChunkPos) -> bool,
+        keep_hot: impl Fn(ChunkPos, bool) -> bool,
+        max_hot_cores: u64,
+        pack_threads: usize,
+    ) -> (usize, usize) {
         let mut removed: Vec<Arc<GenEntry>> = Vec::new();
-        let mut to_pack: Vec<Arc<GenEntry>> = Vec::new();
         for shard in self.entries.iter() {
             let mut map = shard.map.write();
             removed.extend(map.extract_if(|k, _| !keep_entry(unpack(*k))).map(|(_, entry)| entry));
-            for entry in map.values() {
-                let delivered = entry.delivered.load(Ordering::Acquire);
-                if !keep_hot(entry.pos, delivered) {
-                    to_pack.push(Arc::clone(entry));
-                }
-            }
         }
         let evicted = removed.len();
         self.live_entries.fetch_sub(evicted as u64, Ordering::Relaxed);
-        for entry in removed {
-            let mut st = entry.lock.lock();
-            st.replace_core(&self.acct, entry.pos, CoreSlot::None);
-        }
-        let mut packed = 0usize;
-        for entry in to_pack {
-            let mut st = entry.lock.lock();
-            if matches!(st.core, CoreSlot::Hot { .. }) {
-                st.core.compress(&self.acct);
-                packed += 1;
+        self.start_index.invalidate(&removed);
+        let workers_max = pack_threads.max(1).min(16);
+        if removed.len() >= 128 && workers_max > 1 {
+            let workers = workers_max.min(removed.len() / 64).max(1);
+            let chunk_sz = removed.len().div_ceil(workers);
+            std::thread::scope(|s| {
+                for slice in removed.chunks(chunk_sz) {
+                    let acct = &self.acct;
+                    s.spawn(move || {
+                        for entry in slice {
+                            let mut st = entry.lock.lock();
+                            st.replace_core(acct, entry.pos, CoreSlot::None);
+                        }
+                    });
+                }
+            });
+            drop(removed);
+        } else {
+            for entry in removed {
+                let mut st = entry.lock.lock();
+                st.replace_core(&self.acct, entry.pos, CoreSlot::None);
             }
         }
+        let cur_hot = self.acct.hot.load(Ordering::Relaxed);
+        let packed = if max_hot_cores > 0 && cur_hot <= max_hot_cores {
+            0
+        } else {
+            let pack_limit = if max_hot_cores > 0 {
+                cur_hot.saturating_sub(max_hot_cores) as usize
+            } else {
+                usize::MAX
+            };
+            let mut delivered_hot: Vec<Arc<GenEntry>> = Vec::new();
+            let mut undelivered_hot: Vec<Arc<GenEntry>> = Vec::new();
+            'scan: for shard in self.entries.iter() {
+                let map = shard.map.read();
+                for entry in map.values() {
+                    let delivered = entry.delivered.load(Ordering::Acquire);
+                    if !keep_hot(entry.pos, delivered) {
+                        let is_hot = {
+                            let st = entry.lock.lock();
+                            matches!(st.core, CoreSlot::Hot { .. })
+                        };
+                        if is_hot {
+                            if delivered {
+                                delivered_hot.push(Arc::clone(entry));
+                                if delivered_hot.len() >= pack_limit {
+                                    break 'scan;
+                                }
+                            } else if delivered_hot.len() + undelivered_hot.len() < pack_limit {
+                                undelivered_hot.push(Arc::clone(entry));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut to_pack = delivered_hot;
+            if to_pack.len() < pack_limit && !undelivered_hot.is_empty() {
+                let need = pack_limit - to_pack.len();
+                to_pack.extend(undelivered_hot.into_iter().take(need));
+            }
+            if to_pack.len() >= 64 && workers_max > 1 {
+                let workers = workers_max.min(to_pack.len() / 16).max(1);
+                let chunk_sz = to_pack.len().div_ceil(workers);
+                let packed_total = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|s| {
+                    for slice in to_pack.chunks(chunk_sz) {
+                        let acct = &self.acct;
+                        let packed_total = &packed_total;
+                        s.spawn(move || {
+                            let mut local = 0usize;
+                            for entry in slice {
+                                let mut st = entry.lock.lock();
+                                if matches!(st.core, CoreSlot::Hot { .. }) {
+                                    st.core.compress(acct);
+                                    local += 1;
+                                }
+                            }
+                            packed_total.fetch_add(local, Ordering::Relaxed);
+                        });
+                    }
+                });
+                packed_total.load(Ordering::Relaxed)
+            } else {
+                let mut count = 0usize;
+                for entry in to_pack {
+                    let mut st = entry.lock.lock();
+                    if matches!(st.core, CoreSlot::Hot { .. }) {
+                        st.core.compress(&self.acct);
+                        count += 1;
+                    }
+                }
+                count
+            }
+        };
         for shard in self.deco.iter() {
             shard.map.lock().retain(|p, _| keep_deco(*p));
         }
         (evicted, packed)
+    }
+
+    /// Fast-path pregen delivery: when `pos` already reached `Carvers` and all 9
+    /// decoration passes in its 3×3 neighborhood completed (guaranteed right after
+    /// `dispatch_carvers` + `dispatch_decorate_dag`), promote `pos` to `Done(Features)`,
+    /// run `convert(proto, shell, refs)` directly under `entry.lock` without worker
+    /// queue round-trips or `spawn_biome` climate noise, and record delivery.
+    /// Returns `None` if any precondition is not met so the caller can fall back to
+    /// the general worker pipeline.
+    pub fn convert_pregen_ready<T>(
+        &self,
+        pos: ChunkPos,
+        convert: impl FnOnce(&FeatureChunk, &GenShell, &FxHashMap<String, Vec<i64>>) -> T,
+    ) -> Option<Result<T, String>> {
+        let entry = {
+            let map = self.entries[pos_shard(pos)].map.read();
+            Arc::clone(map.get(&pack(pos))?)
+        };
+        if !entry.completed_at_least(ChunkStatus::Carvers) {
+            return None;
+        }
+        // Verify all 9 3×3 decoration passes finished.
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let nb = ChunkPos::new(pos.x + dx, pos.z + dz);
+                if !matches!(self.deco[pos_shard(nb)].map.lock().get(&nb), Some(DecoState::Done)) {
+                    return None;
+                }
+            }
+        }
+        let shell = entry.shell.get()?;
+        let empty_refs = FxHashMap::default();
+        let refs = entry
+            .refs
+            .get()
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or(&empty_refs);
+        let output = {
+            let mut st = entry.lock.lock();
+            if st.core.is_retired() {
+                return Some(Err(format!(
+                    "chunk {pos:?} was retired from the generator cache"
+                )));
+            }
+            if !entry.completed_at_least(ChunkStatus::Features) {
+                match &st.status {
+                    EntryStatus::Failed(e) => return Some(Err(e.clone())),
+                    EntryStatus::Running(_) => return None,
+                    _ => {
+                        st.status = EntryStatus::Done(ChunkStatus::Features);
+                        entry.complete(ChunkStatus::Features);
+                        entry.cond.notify_all();
+                        self.stats.status_bodies.fetch_add(1, Ordering::Relaxed);
+                        self.stats.status_bodies_by_status[ChunkStatus::Features.index() as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let proto = st.core.hot_mut(&self.acct)?;
+            convert(proto, shell, refs)
+        };
+        self.note_delivered(pos);
+        self.stats.delivered.fetch_add(1, Ordering::Relaxed);
+        Some(Ok(output))
     }
 
     /// `StructureManager`'s cross-chunk start lookup: the published starts of
@@ -2276,6 +2607,8 @@ impl GenCache {
         // Skip the epoch bumps when both memos are already empty: maintain
         // may call this every round while over budget, and bumping an empty
         // cache's epoch would only evict workers' local front entries.
+        self.border_density_cache.clear_and_shrink();
+        self.aquifer_cache.clear_and_shrink();
         if self.carver_cache.len() == 0 && self.prelim_cache.len() == 0 {
             return (0, 0);
         }
@@ -2735,6 +3068,11 @@ mod memory_tests {
     #[test]
     fn timing_snapshot_diff_and_mean() {
         let before = GenTimingSnapshot {
+            indexed_carver_targets: 1,
+            carver_source_positions: 32,
+            carver_biome_queries: 7,
+            reference_windows: 2,
+            start_entry_lookups: 34,
             carver_stage_calls: 10,
             carver_stage_ns: 1_000,
             carver_local_hits: 5,
@@ -2745,10 +3083,16 @@ mod memory_tests {
             prelim_hits: 8,
             prelim_misses: 2,
             prelim_lock_ns: 90,
+            prelim_page_lookups: 1,
             maintain_calls: 4,
             maintain_ns: 400,
         };
         let after = GenTimingSnapshot {
+            indexed_carver_targets: 6,
+            carver_source_positions: 48,
+            carver_biome_queries: 12,
+            reference_windows: 4,
+            start_entry_lookups: 80,
             carver_stage_calls: 25,
             carver_stage_ns: 4_000,
             carver_local_hits: 20,
@@ -2759,16 +3103,23 @@ mod memory_tests {
             prelim_hits: 8,
             prelim_misses: 12,
             prelim_lock_ns: 190,
+            prelim_page_lookups: 4,
             maintain_calls: 4,
             maintain_ns: 400,
         };
         let d = after.diff(&before);
+        assert_eq!(d.indexed_carver_targets, 5);
+        assert_eq!(d.carver_source_positions, 16);
+        assert_eq!(d.carver_biome_queries, 5);
+        assert_eq!(d.reference_windows, 2);
+        assert_eq!(d.start_entry_lookups, 46);
         assert_eq!(d.carver_stage_calls, 15);
         assert_eq!(d.carver_stage_ns, 3_000);
         assert_eq!(d.carver_local_hits, 15);
         assert_eq!(d.carver_local_misses, 0);
         assert_eq!(d.carver_shared_builds, 7);
         assert_eq!(d.prelim_misses, 10);
+        assert_eq!(d.prelim_page_lookups, 3);
         assert_eq!(d.maintain_ns, 0);
         assert_eq!(d.carver_stage_mean_ns(), 200);
         assert_eq!(GenTimingSnapshot::default().carver_stage_mean_ns(), 0);
@@ -2788,12 +3139,13 @@ mod memory_tests {
         record_carver_local(true);
         record_carver_shared(false, 55);
         record_prelim(true, 66);
+        record_prelim_page(23);
         record_maintain(99);
         let d = timing_snapshot().diff(&before);
         assert!(d.carver_stage_calls >= 2 && d.carver_stage_ns >= 200, "{d:?}");
         assert!(d.carver_local_hits >= 1);
         assert!(d.carver_shared_builds >= 1 && d.carver_shared_lock_ns >= 55);
-        assert!(d.prelim_hits >= 1 && d.prelim_lock_ns >= 66);
+        assert!(d.prelim_hits >= 1 && d.prelim_page_lookups >= 1 && d.prelim_lock_ns >= 89);
         assert!(d.maintain_calls >= 1 && d.maintain_ns >= 99);
     }
 

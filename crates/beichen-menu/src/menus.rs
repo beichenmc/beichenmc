@@ -1729,9 +1729,21 @@ fn quick_move_crafting(ctx: &mut MenuCtx, menu: &mut Menu, index: usize) -> Item
     }
     let clicked = stack.clone();
     if index == 0 {
+        // Scaling allocates a fresh map id: it cannot merge into an occupied
+        // slot. Don't allocate the map for a failed shift-click.
+        if stack.patch.get(mc_data::components::MAP_POST_PROCESSING).is_some() {
+            if ctx.inv.free_slot().is_none() {
+                return empty_stack();
+            }
+            if let Some(maps) = ctx.maps.as_deref_mut() {
+                maps.crafted_post_process(&mut stack);
+            }
+        }
         if !move_item_stack_to(ctx, menu, &mut stack, 10, 46, true) {
             return empty_stack();
         }
+        // The grid consumes one whole recipe, including any dropped remainder.
+        ctx.crafted_items.push((clicked.item.name().to_string(), clicked.count));
     } else if (10..46).contains(&index) {
         if !move_item_stack_to(ctx, menu, &mut stack, 1, 10, false) {
             if index < 37 {

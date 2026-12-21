@@ -565,7 +565,16 @@ impl PalettedContainer {
     /// collapse a non-single container whose entries are all identical back
     /// into a zero-storage `Single` palette (e.g. a schematic section filled
     /// block-by-block with solid stone/netherrack).
+    /// True when the container was built in exact compact first-seen order at storage bit-width.
+    #[inline(always)]
+    pub(crate) fn is_compact_first_seen(&self) -> bool {
+        self.compact_first_seen
+    }
+
     pub fn compact(&mut self) {
+        if self.compact_first_seen {
+            return;
+        }
         if self.storage.bits() > 0 {
             let first_id = self.storage.get(0);
             let mut all_same = true;

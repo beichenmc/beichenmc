@@ -53,7 +53,7 @@ fn layer1_mappings_all_15_versions_225_pairs_and_wasm_init_from_bytes() {
     let raw_bytes = std::fs::read(&path).expect("read resolved via/mappings.bin.zlib");
     ViaMappings::init_from_bytes(&raw_bytes).expect("init_from_bytes must succeed");
     let maps = require_via_mappings!();
-    assert_eq!(ProtocolVersion::ALL.len(), 16);
+    assert_eq!(ProtocolVersion::ALL.len(), 17);
 
     // Feature flags across every single version boundary
     for &v in &ProtocolVersion::ALL {

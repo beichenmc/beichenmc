@@ -286,7 +286,7 @@ impl Default for ViaConfig {
             min_protocol: ProtocolVersion::MIN.protocol(),
             max_protocol: ProtocolVersion::MAX.protocol(),
             backend_protocols: BTreeMap::new(),
-            default_backend_protocol: ProtocolVersion::MAX.protocol(),
+            default_backend_protocol: ProtocolVersion::V26_4_1.protocol(),
             probe_cache_ttl_secs: 60,
         }
     }
@@ -865,6 +865,7 @@ impl ProxyConfig {
 
     /// Normalize a Minecraft Handshake `server_address` / forced-host key:
     /// strips FML/BungeeCord NUL suffixes (`\0...`), proxy-header suffixes (`///...`),
+    /// Strip legacy Bungee/FML NUL suffixes, TCPShield `///` metadata, 26.4+ `?query` parameters,
     /// surrounding whitespace, optional `:port` (preserving IPv6 brackets), trailing DNS dots,
     /// and lowercases ASCII.
     pub fn normalize_handshake_host(host: &str) -> String {
@@ -873,6 +874,9 @@ impl ProxyConfig {
             .next()
             .unwrap_or(host)
             .split("///")
+            .next()
+            .unwrap_or(host)
+            .split('?')
             .next()
             .unwrap_or(host)
             .trim();
@@ -1116,6 +1120,10 @@ mod security_tests {
             "24h.example.test:25565",
             "24h.example.test\0FML3\0",
             "24h.example.test///1.2.3.4///12345",
+            "24h.example.test.?_o=24h.example.test%3A25565",
+            "24h.example.test?_id=abc123",
+            "24h.example.test?a=b\0FML\0",
+            "24h.example.test:25565?a=b",
             "  24h.example.test.:25565  ",
         ] {
             assert_eq!(

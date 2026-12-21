@@ -1,4 +1,4 @@
-//! Protocol ids of the `minecraft:data_component_type` registry (Minecraft 26.4, protocol 778).
+//! Protocol ids of the `minecraft:data_component_type` registry (Minecraft 26.4.1, protocol 779).
 //!
 //! Constants are named after the resource path in upper snake case (`minecraft:damage` ->
 //! `components::DAMAGE`, `minecraft:cat/variant` -> `components::CAT_VARIANT`). Hot paths use them with

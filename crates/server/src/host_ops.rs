@@ -1140,18 +1140,27 @@ fn register_typed_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8, tree
     register_typed_chain(cmds, root, name, op, tree);
 }
 
+fn plugin_argument(cmds: &mut Dispatcher, parent: usize, op: u8, name: String, arg: ArgumentKind) -> usize {
+    // Strings and numbers have no client-side choices. Ask the plugin for those, but
+    // preserve native completion (e.g. selectors) and any node merged with a builtin.
+    let ask = matches!(
+        arg,
+        ArgumentKind::Word | ArgumentKind::Phrase | ArgumentKind::Greedy
+        | ArgumentKind::Integer | ArgumentKind::IntegerRange { .. } | ArgumentKind::FloatBounded { .. }
+    );
+    let next = cmds.nodes().len();
+    let node = cmds.child(parent, NodeKind::Argument { name, arg }, op);
+    if ask && node == next {
+        cmds.ask_server(node);
+    }
+    node
+}
+
 fn register_typed_chain(cmds: &mut Dispatcher, root: usize, name: &str, op: u8, tree: &[TypedArg]) {
     let mut parent = root;
     let last = tree.len().saturating_sub(1);
     for (i, a) in tree.iter().enumerate() {
-        let node = cmds.child(
-            parent,
-            NodeKind::Argument {
-                name: a.name.clone(),
-                arg: a.kind.clone(),
-            },
-            op,
-        );
+        let node = plugin_argument(cmds, parent, op, a.name.clone(), a.kind.clone());
         if a.executable || i == last {
             cmds.mark_executable(node);
             let label = name.to_string();
@@ -1227,6 +1236,7 @@ fn register_merged_plugin_command(
                 op,
             );
             cmds.mark_executable(sub_args);
+            cmds.ask_server(sub_args);
             let label = name.to_string();
             let word_with_args = word.clone();
             cmds.on(sub_args, op, move |ctx| {
@@ -1255,6 +1265,7 @@ fn register_merged_plugin_command(
         op,
     );
     cmds.mark_executable(args);
+    cmds.ask_server(args);
     let label = name.to_string();
     cmds.on(args, op, move |ctx| {
         let args: Vec<String> = ctx
@@ -1308,14 +1319,7 @@ fn register_sub_tree(cmds: &mut Dispatcher, root: usize, name: &str, op: u8, sub
         }
         for (index, arg) in sub.args.iter().enumerate() {
             let typed = convert_arg(arg);
-            node = cmds.child(
-                node,
-                NodeKind::Argument {
-                    name: typed.name,
-                    arg: typed.kind,
-                },
-                op,
-            );
+            node = plugin_argument(cmds, node, op, typed.name, typed.kind);
             if typed.executable || index + 1 == sub.args.len() {
                 wire(cmds, node, name, op, &sub.path);
             }
@@ -1335,6 +1339,7 @@ fn register_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8) {
         op,
     );
     cmds.mark_executable(args);
+    cmds.ask_server(args);
     let bare = name.to_string();
     cmds.on(root, op, move |ctx| {
         let sender = effective_command_player(ctx);
@@ -1365,4 +1370,49 @@ fn register_plugin_command(cmds: &mut Dispatcher, name: &str, op: u8) {
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod plugin_command_suggestion_tests {
+    use super::*;
+    use mc_protocol::packets::play_clientbound_ui::CommandNodeStub;
+
+    fn arg_suggestion(
+        nodes: &[mc_protocol::packets::play_clientbound_ui::CommandNode],
+        cmd: &str,
+        arg: &str,
+    ) -> Option<String> {
+        let cmd_node = nodes
+            .iter()
+            .find(|n| matches!(&n.stub, CommandNodeStub::Literal { name } if name == cmd))
+            .expect("command literal node");
+        let arg_node = cmd_node
+            .children
+            .iter()
+            .map(|&idx| &nodes[idx as usize])
+            .find(|n| matches!(&n.stub, CommandNodeStub::Argument { name, .. } if name == arg))
+            .expect("command argument node");
+        match &arg_node.stub {
+            CommandNodeStub::Argument { suggestion, .. } => suggestion.as_ref().map(|s| s.to_string()),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn plugin_command_greedy_args_advertises_ask_server() {
+        let mut d = Dispatcher::new();
+        register_plugin_command(&mut d, "duel", 0);
+        register_merged_plugin_command(&mut d, "team", 0, None, Some(&["create".to_string()]));
+        let (nodes, _) = d.wire_nodes(0, None);
+        assert_eq!(
+            arg_suggestion(&nodes, "duel", "args").as_deref(),
+            Some("minecraft:ask_server"),
+            "register_plugin_command greedy args must set minecraft:ask_server"
+        );
+        assert_eq!(
+            arg_suggestion(&nodes, "team", "args").as_deref(),
+            Some("minecraft:ask_server"),
+            "register_merged_plugin_command greedy args must set minecraft:ask_server"
+        );
+    }
 }

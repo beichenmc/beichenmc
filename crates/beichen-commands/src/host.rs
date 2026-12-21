@@ -373,6 +373,13 @@ pub trait CommandHost: HostOps {
         amount: f32,
         attacker: Option<i32>,
     ) -> bool;
+    fn hurt_vehicle(
+        &mut self,
+        eid: i32,
+        source: &DamageSource<'_>,
+        amount: f32,
+        attacker: Option<i32>,
+    ) -> bool;
     fn hurt_armor_stand(
         &mut self,
         eid: i32,
@@ -400,6 +407,9 @@ pub trait CommandHost: HostOps {
     fn merchant_stop_trading(&mut self, trader: i32);
     fn merchant_reprice_for_trading_player(&mut self, entity_id: i32);
     fn passengers_mount(&mut self, passenger: i32, vehicle: i32) -> bool;
+    fn passengers_mount_forced(&mut self, passenger: i32, vehicle: i32) -> bool {
+        self.passengers_mount(passenger, vehicle)
+    }
     fn passengers_dismount(&mut self, passenger: i32);
     fn passengers_detach(&mut self, passenger: i32);
     fn passengers_vehicle_of(&self, passenger: i32) -> Option<i32>;

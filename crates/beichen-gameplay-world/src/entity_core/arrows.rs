@@ -543,8 +543,8 @@ pub(super) fn arrow_entity_hits(
                 )
             }
             // `BlockAttachedEntity.isPickable` is true (`BlockAttachedEntity`): a
-            // painting is hit on its wall box.
-            EntData::Painting { .. } if !excluded(e.eid) => {
+            // painting or item frame is hit on its wall box.
+            EntData::Painting { .. } | EntData::ItemFrame { .. } if !excluded(e.eid) => {
                 let bb = beichen_player::entity::hanging::box_of(&e.data);
                 (bb, beichen_player::entity::hanging::center_of(&bb))
             }
@@ -1503,6 +1503,24 @@ pub fn hurt_projectile_victim(
         // non-invulnerable projectile breaks the painting and drops its item.
         let level = server.entity_level(victim);
         crate::hanging::painting_hurt(server, level, victim, owner)
+    } else if matches!(kind, Some(EntityKind::ItemFrame | EntityKind::GlowItemFrame)) {
+        // `ItemFrame.hurtServer`: drops a framed item (keeping the frame) or
+        // breaks an empty frame. `frame_hurt` returns whether the frame survived.
+        let level = server.entity_level(victim);
+        let before = server.entity_of(victim).and_then(|e| match &e.data {
+            EntData::ItemFrame { fixed, item, .. } => Some((*fixed, e.removed, item.is_some())),
+            _ => None,
+        });
+        let survived = crate::hanging::frame_hurt(server, level, victim, owner, false);
+        match before {
+            Some((false, false, had_item)) => {
+                let after_has_item = server.entity_of(victim).is_some_and(|e| {
+                    matches!(&e.data, EntData::ItemFrame { item: Some(_), .. })
+                });
+                !survived || (had_item && !after_has_item)
+            }
+            _ => false,
+        }
     } else {
         // `hurtOrSimulate` on a player is the hurt's `success` (`LivingEntity.hurtServer`
         // return, `LivingEntity`). `hurt_player_full` returns `None` for the

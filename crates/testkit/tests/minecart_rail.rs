@@ -673,3 +673,38 @@ fn a_rolling_cart_exchanges_an_impulse_with_a_player() {
         assert!((e.vel.x - speed).abs() < EPS, "tick {tick}: expected {speed}, got {}", e.vel.x);
     }
 }
+
+#[test]
+fn summon_plain_minecart_stays_on_rail_and_above_stone() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(2, 200, 0), 1);
+    srv.cmd("fill 0 200 -2 6 200 4 minecraft:stone");
+    srv.cmd("setblock 2 201 0 minecraft:rail");
+    srv.cmd("setblock 2 201 2 minecraft:stone");
+    srv.cmd("setblock 4 201 0 minecraft:rail");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 12.5, 201.0, 12.5);
+    c.sync(&mut srv, 2);
+
+    let on_rail = srv.summon_eid("minecraft:minecart", 2.5, 201.0, 0.5, "");
+    let on_stone = srv.summon_eid("minecraft:minecart", 2.5, 202.0, 2.5, "");
+    let tnt_on_rail = srv.summon_eid("minecraft:tnt_minecart", 4.5, 201.0, 0.5, "");
+    srv.tick_n(6);
+
+    let rail_y = feet(&srv, on_rail).y;
+    let stone_y = feet(&srv, on_stone).y;
+    let tnt_y = feet(&srv, tnt_on_rail).y;
+    assert!(
+        (rail_y - 201.0625).abs() < 1e-3,
+        "plain summoned minecart on rail must sit at 201.0625, got {rail_y}"
+    );
+    assert!(
+        (stone_y - 202.0).abs() < 1e-3,
+        "plain summoned minecart above solid stone must sit at 202.0, got {stone_y}"
+    );
+    assert!(
+        (tnt_y - 201.0625).abs() < 1e-3,
+        "plain summoned tnt_minecart on rail must sit at 201.0625, got {tnt_y}"
+    );
+}

@@ -117,7 +117,7 @@ pub fn cached_limbo_update_tags(client_ver: ProtocolVersion) -> Option<(i32, Vec
                 } else {
                     maps.play_s2c(ver, PlayClientbound::UpdateTags)?
                 };
-                if ver == ProtocolVersion::V26_4 {
+                if ver >= ProtocolVersion::V26_4 {
                     Some((pkt_id, body_263.clone()))
                 } else {
                     let cfg_state =
@@ -323,7 +323,7 @@ pub fn cached_restart_platform_chunks(client_ver: ProtocolVersion) -> Vec<(i32, 
         ProtocolVersion::ALL
             .iter()
             .map(|&ver| {
-                if ver == ProtocolVersion::V26_4 {
+                if ver >= ProtocolVersion::V26_4 {
                     return raw_264.clone();
                 }
                 let mut via = ViaSession::new(ver, ProtocolVersion::V26_4);
@@ -421,7 +421,7 @@ pub fn cached_auth_void_chunks(client_ver: ProtocolVersion) -> Vec<(i32, Vec<u8>
         ProtocolVersion::ALL
             .iter()
             .map(|&ver| {
-                if ver == ProtocolVersion::V26_4 {
+                if ver >= ProtocolVersion::V26_4 {
                     return raw_264.clone();
                 }
                 let mut via = ViaSession::new(ver, ProtocolVersion::V26_4);

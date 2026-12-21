@@ -90,6 +90,17 @@ pub mod bindings {
         pub use beichenmc::biome_blocks::biome_blocks::{BlockPos, set_biome_blocks};
     }
 
+    /// Optional host import (`beichenmc:fluid-regions@0.1.0`) for capability-gated
+    /// temporary regional fluid physics overrides.
+    pub mod fluid_regions {
+        wit_bindgen::generate!({
+            world: "extension",
+            path: "../plugin-host/wit-fluid-regions",
+        });
+
+        pub use beichenmc::fluid_regions::fluid_regions::{Point, Rules, put, remove};
+    }
+
     /// Optional guest export (`beichenmc:tick-batch@0.1.0`) for batched high-frequency
     /// `PlayerMove` + `ClientTickEnd` crossings (one WASM call per tick per opting-in
     /// guest). Guests opt in by implementing [`tick_batch::TickBatchGuest`] and invoking

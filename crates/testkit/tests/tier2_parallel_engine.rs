@@ -40,6 +40,31 @@ fn build_stone_floor(srv: &mut TestServer, half: i32, y: i32) {
 }
 
 #[test]
+fn tier2_parallel_husk_tracks_snow_and_clears_progress_on_exit() {
+    let mut srv = boot_empty();
+    srv.server.services.tier2 = Tier2Pool::with_threads(4);
+    build_stone_floor(&mut srv, 16, 200);
+    let _viewer = FakeClient::connect(&mut srv, "T2Snow");
+    srv.cmd("gamemode creative T2Snow");
+    srv.tp("T2Snow", 0.5, 201.0, 0.5);
+    srv.cmd("time set 18000");
+    for i in 0..72 {
+        srv.summon("minecraft:cow", (i % 9) as f64 - 12.5, 201.0, (i / 9) as f64 - 12.5, "{NoAI:1b}");
+    }
+    srv.cmd("fill 6 201 6 10 203 10 minecraft:powder_snow");
+    let eid = srv.summon("minecraft:husk", 8.5, 201.0, 8.5, "{InWaterTime:42}");
+    srv.tick_n(4);
+    assert!(last_tier2_entity_stats_of(&srv.server).total >= 65);
+    let EntData::Mob(mob) = &srv.server.entity_of(eid).unwrap().data else { panic!("husk") };
+    assert!(mob.frostbite_affliction_time > 0);
+    assert_eq!(mob.affliction_time, -1);
+    srv.cmd("fill 6 201 6 10 203 10 minecraft:air");
+    srv.tick_n(2);
+    let EntData::Mob(mob) = &srv.server.entity_of(eid).unwrap().data else { panic!("husk") };
+    assert_eq!(mob.frostbite_affliction_time, -1);
+}
+
+#[test]
 fn tier2_parallel_mobs_fall_ai_fallback_and_sync() {
     let mut srv = boot_empty();
     srv.server.services.tier2 = Tier2Pool::with_threads(4);

@@ -1448,16 +1448,17 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
     if in_lava {
         // `LavaFluid.entityInside` → `LAVA_IGNITE` + `lavaHurt` (both every
         // tick; `hurt` self-throttles on `damage_cooldown_time` = 20) and halves
-        // `fallDistance` every tick in lava (including any landing snapshot
-        // `move_player` banked on this tick) so sinking/bobbing in lava never
-        // accumulates lethal fall damage upon touching a solid block.
+        // `fallDistance` every tick in lava so sinking/bobbing in lava never
+        // accumulates lethal fall damage upon touching a solid block. Only the
+        // live accumulation is halved: `last_fall_distance` is the landing
+        // snapshot `move_player` banked for `tick_fall`, and vanilla
+        // `Entity.move`'s `checkFallDamage` consumes `fallDistance` before the
+        // landing tick's `Entity.baseTick` lava reduction, so halving the
+        // snapshot here would apply the lava discount twice.
         {
             let p = server.players_mut().players.get_mut(&eid).unwrap();
             if p.fall_distance != 0.0 {
                 p.fall_distance *= 0.5;
-            }
-            if p.last_fall_distance != 0.0 {
-                p.last_fall_distance *= 0.5;
             }
             if p.fire_ticks < 300 {
                 p.fire_ticks = 300;

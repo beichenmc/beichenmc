@@ -263,7 +263,23 @@ fn entity_interact(server: &mut beichen_state::ServerState, player_id: i32, enti
         return InteractionResult::Success;
     }
     let Some(name) = mob_name(server, entity_id) else { return InteractionResult::Pass };
-    match name {
+    let holding_shears =
+        !player_sneaking(server, player_id) && held_stack(server, player_id, hand).item.name() == "minecraft:shears";
+    let mob_has_body_shear = matches!(
+        name,
+        "minecraft:mooshroom"
+            | "minecraft:sheep"
+            | "minecraft:snow_golem"
+            | "minecraft:bogged"
+            | "minecraft:sulfur_cube"
+    );
+    if holding_shears
+        && !mob_has_body_shear
+        && beichen_gameplay_world::leash::try_shear_leash(server, player_id, entity_id, hand)
+    {
+        return InteractionResult::Success;
+    }
+    let result = match name {
         // `IronGolem.mobInteract`'s iron-ingot heal (`IronGolem`).
         "minecraft:iron_golem" => {
             let stack = crate::mobs::player_hand_stack(server, player_id, hand as i32);
@@ -452,7 +468,15 @@ fn entity_interact(server: &mut beichen_state::ServerState, player_id: i32, enti
             crate::mobs::sulfur_cube::mob_interact(server, player_id, entity_id, hand)
         }
         _ => InteractionResult::Pass,
+    };
+    if result == InteractionResult::Pass
+        && holding_shears
+        && mob_has_body_shear
+        && beichen_gameplay_world::leash::try_shear_leash(server, player_id, entity_id, hand)
+    {
+        return InteractionResult::Success;
     }
+    result
 }
 
 /// `Mob.canShearEquipment` (`Mob`): a mob that is not a vehicle. `Wolf` overrides it

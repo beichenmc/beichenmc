@@ -2838,6 +2838,26 @@ impl beichen_plugin_host::world_nbt::beichenmc::world_nbt::world_nbt::Host for F
     }
 }
 
+impl beichen_plugin_host::fluid_regions::beichenmc::fluid_regions::fluid_regions::Host
+    for FakeCtx
+{
+    fn put(
+        &mut self,
+        _dimension: String,
+        _key: String,
+        _min: beichen_plugin_host::fluid_regions::beichenmc::fluid_regions::fluid_regions::Point,
+        _max: beichen_plugin_host::fluid_regions::beichenmc::fluid_regions::fluid_regions::Point,
+        _physics: beichen_plugin_host::fluid_regions::beichenmc::fluid_regions::fluid_regions::Rules,
+        _ticks: u32,
+    ) -> R<Result<(), String>> {
+        Ok(Ok(()))
+    }
+
+    fn remove(&mut self, _dimension: String, _key: String) -> R<bool> {
+        Ok(false)
+    }
+}
+
 impl beichen_plugin_host::team_nametag::beichenmc::team_nametag::team_nametag::Host for FakeCtx {
     fn set_nametag_visibility(
         &mut self,

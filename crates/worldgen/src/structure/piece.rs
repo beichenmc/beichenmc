@@ -258,6 +258,41 @@ const NO_ROTATE_OR_MIRROR_OVERRIDE: &[&str] = &[
 ///   `shape` (`RailBlock.rotate`), `bell_attachment` (`BellBlock`),
 ///   `slot_*_occupied` (`ChiseledBookShelfBlock`), `tilt`.
 pub fn rotate_state(state: BlockState, rotation: Rotation) -> BlockState {
+    let slot = match rotation {
+        Rotation::None => return state,
+        Rotation::Clockwise90 => 0,
+        Rotation::Clockwise180 => 1,
+        Rotation::CounterClockwise90 => 2,
+    };
+    static CACHE: std::sync::LazyLock<Box<[[std::sync::atomic::AtomicU16; 3]]>> =
+        std::sync::LazyLock::new(|| {
+            let n = BlockState::count();
+            (0..n)
+                .map(|_| {
+                    [
+                        std::sync::atomic::AtomicU16::new(u16::MAX),
+                        std::sync::atomic::AtomicU16::new(u16::MAX),
+                        std::sync::atomic::AtomicU16::new(u16::MAX),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+    let idx = state.0 as usize;
+    if let Some(row) = CACHE.get(idx) {
+        let cached = row[slot].load(std::sync::atomic::Ordering::Relaxed);
+        if cached != u16::MAX {
+            return BlockState(cached);
+        }
+        let computed = rotate_state_slow(state, rotation);
+        row[slot].store(computed.0, std::sync::atomic::Ordering::Relaxed);
+        return computed;
+    }
+    rotate_state_slow(state, rotation)
+}
+
+#[cold]
+fn rotate_state_slow(state: BlockState, rotation: Rotation) -> BlockState {
     if rotation == Rotation::None || NO_ROTATE_OR_MIRROR_OVERRIDE.contains(&state.block().name()) {
         return state;
     }
@@ -319,6 +354,39 @@ pub fn rotate_state(state: BlockState, rotation: Rotation) -> BlockState {
 
 /// `Mirror.mirror(BlockState)`.
 pub fn mirror_state(state: BlockState, mirror: Mirror) -> BlockState {
+    let slot = match mirror {
+        Mirror::None => return state,
+        Mirror::LeftRight => 0,
+        Mirror::FrontBack => 1,
+    };
+    static CACHE: std::sync::LazyLock<Box<[[std::sync::atomic::AtomicU16; 2]]>> =
+        std::sync::LazyLock::new(|| {
+            let n = BlockState::count();
+            (0..n)
+                .map(|_| {
+                    [
+                        std::sync::atomic::AtomicU16::new(u16::MAX),
+                        std::sync::atomic::AtomicU16::new(u16::MAX),
+                    ]
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+    let idx = state.0 as usize;
+    if let Some(row) = CACHE.get(idx) {
+        let cached = row[slot].load(std::sync::atomic::Ordering::Relaxed);
+        if cached != u16::MAX {
+            return BlockState(cached);
+        }
+        let computed = mirror_state_slow(state, mirror);
+        row[slot].store(computed.0, std::sync::atomic::Ordering::Relaxed);
+        return computed;
+    }
+    mirror_state_slow(state, mirror)
+}
+
+#[cold]
+fn mirror_state_slow(state: BlockState, mirror: Mirror) -> BlockState {
     if mirror == Mirror::None || NO_ROTATE_OR_MIRROR_OVERRIDE.contains(&state.block().name()) {
         return state;
     }

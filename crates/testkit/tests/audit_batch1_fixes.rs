@@ -759,3 +759,159 @@ fn cancelled_sign_break_resends_block_entity_data() {
         "cancelled break of a block entity (sign) must re-send BlockEntityData after BlockUpdate"
     );
 }
+
+mod hotpath_regressions {
+    use beichen_player::entity::living::mob_to_nbt;
+    use beichen_player::entity::store::EntData;
+    use beichen_testkit::{FakeClient, TestServer};
+    use mc_protocol::packets::play_serverbound as sp;
+
+    fn fall_to(c: &mut FakeClient, srv: &mut TestServer, floor_y: f64) {
+        let mut vy = 0.0f64;
+        let mut y = c.pos.y;
+        let mut guard = 0;
+        while y > floor_y {
+            vy = (vy - 0.08) * 0.98;
+            let next = y + vy;
+            let (y_next, ground) = if next <= floor_y { (floor_y, true) } else { (next, false) };
+            c.send(
+                sp::MovePlayerPos::ID,
+                &sp::MovePlayerPos {
+                    x: c.pos.x,
+                    y: y_next,
+                    z: c.pos.z,
+                    on_ground: ground,
+                    horizontal_collision: false,
+                },
+            );
+            y = y_next;
+            c.send(sp::ClientTickEnd::ID, &sp::ClientTickEnd);
+            srv.tick();
+            c.pump(srv);
+            guard += 1;
+            assert!(guard < 600, "fall from {} never reached {}", c.pos.y, floor_y);
+        }
+        c.pos.y = floor_y;
+        c.on_ground = true;
+        c.sync(srv, 10);
+    }
+
+    #[test]
+    fn lava_landing_does_not_halve_without_prior_lava_tick() {
+        let mut srv = TestServer::new().expect("boot");
+        srv.setup_platform();
+        let mut c = FakeClient::connect(&mut srv, "LavaLanding");
+        assert!(c.joined, "{:?}", c.kicked);
+        srv.tp("LavaLanding", 8.5, 201.0, 8.5);
+        c.sync(&mut srv, 8);
+        srv.cmd("setblock 8 201 8 minecraft:lava");
+        srv.cmd("effect give LavaLanding minecraft:fire_resistance 1000 0 true");
+        srv.tick_n(2);
+        srv.tp("LavaLanding", 8.5, 221.0, 8.5);
+        c.sync(&mut srv, 8);
+
+        fall_to(&mut c, &mut srv, 201.0);
+
+        let hp = srv.health("LavaLanding");
+        assert!(
+            (hp - 3.0).abs() < 0.01,
+            "a 20-block fall onto one-block-deep lava with no prior lava tick must deal full fall damage (health 3, not 13), got {hp}"
+        );
+    }
+
+    fn live_affliction_and_saved_in_water_time(srv: &TestServer, eid: i32) -> (i32, Option<i32>) {
+        let e = srv.server.entity_of(eid).expect("summoned mob");
+        let EntData::Mob(mob) = &e.data else { panic!("not a mob") };
+        let mut tag = mc_nbt::Compound::new();
+        mob_to_nbt(mob, &mut tag);
+        (mob.affliction_time, tag.get_int("InWaterTime"))
+    }
+
+    #[test]
+    fn zombie_villager_and_husk_reset_in_water_time_on_dry_land() {
+        let mut srv = TestServer::new().expect("boot");
+        srv.setup_platform();
+        srv.cmd("gamerule spawn_mobs false");
+        srv.tick_n(2);
+
+        let zombie_villager = srv.summon_eid(
+            "minecraft:zombie_villager",
+            0.5,
+            201.0,
+            0.5,
+            "{InWaterTime:600}",
+        );
+        let baby_zombie = srv.summon_eid(
+            "minecraft:zombie",
+            2.5,
+            201.0,
+            0.5,
+            "{IsBaby:1b,InWaterTime:600}",
+        );
+        let baby_husk = srv.summon_eid(
+            "minecraft:husk",
+            4.5,
+            201.0,
+            0.5,
+            "{IsBaby:1b,InWaterTime:600}",
+        );
+        let adult_husk = srv.summon_eid(
+            "minecraft:husk",
+            6.5,
+            201.0,
+            0.5,
+            "{InWaterTime:1}",
+        );
+
+        srv.tick_n(3);
+
+        for (label, eid) in [
+            ("zombie_villager", zombie_villager),
+            ("baby zombie", baby_zombie),
+            ("baby husk", baby_husk),
+            ("adult husk", adult_husk),
+        ] {
+            let (live, saved) = live_affliction_and_saved_in_water_time(&srv, eid);
+            assert_eq!(live, -1, "{label}: dry-land ticks must reset live affliction_time");
+            assert_eq!(saved, Some(-1), "{label}: mob_to_nbt must persist the reset InWaterTime");
+        }
+    }
+
+    #[test]
+    fn respawn_keeps_permanent_max_health_modifier() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/profiles");
+        let mut srv = TestServer::with_profile_dir("test-purpur-overrides", fixtures).expect("boot Purpur");
+        srv.setup_platform();
+        let mut c = FakeClient::connect(&mut srv, "RespawnHealth");
+        assert!(c.joined, "{:?}", c.kicked);
+        srv.tp("RespawnHealth", 0.5, 201.0, 0.5);
+        c.sync(&mut srv, 4);
+
+        srv.cmd("gamerule keep_inventory false");
+        srv.cmd("attribute RespawnHealth minecraft:max_health base set 30");
+        srv.cmd("attribute RespawnHealth minecraft:max_health modifier add hotpath:health_bonus 6 add_value");
+        srv.tick_n(1);
+        assert!(
+            (srv.player("RespawnHealth").attributes.value_now("max_health") - 36.0).abs() < 1e-6,
+            "max_health base 30 with permanent +6 must be 36 before the death"
+        );
+
+        srv.cmd("kill RespawnHealth");
+        c.sync(&mut srv, 2);
+        c.respawn(&mut srv);
+        srv.tick_n(3);
+
+        let p = srv.player("RespawnHealth");
+        assert!(!p.dead, "the player must respawn");
+        assert!(
+            (p.attributes.value_now("max_health") - 36.0).abs() < 1e-6,
+            "the permanent +6 max_health modifier must survive respawn without keepInventory, got {}",
+            p.attributes.value_now("max_health")
+        );
+        assert!(
+            (p.health - 36.0).abs() < 0.01,
+            "health must restore to the permanent max_health 36, got {}",
+            p.health
+        );
+    }
+}

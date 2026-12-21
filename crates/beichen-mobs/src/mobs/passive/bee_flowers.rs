@@ -6,12 +6,12 @@
 //! (`BeePollinateGoal.stop`, `Bee`). A bee with nectar grows crops below it while its
 //! hive is valid (`BeeGrowCropGoal`), at most ten times per trip (`numCropsGrownSincePollination`).
 //!
-//! Not modelled: the pollination and bee-pollinate sounds (no sound action), cave vines (their
-//! bonemeal step), and `BeeWanderGoal` (priority 8), which belongs to the idle bee.
+//! Not modelled: the pollination and bee-pollinate sounds (no sound action) and cave vines (their
+//! bonemeal step).
 
 use std::collections::HashMap;
 
-use mc_ai::util::ManhattanBox;
+use mc_ai::util::{AirAndWaterRandomPos, HoverRandomPos, ManhattanBox};
 use mc_ai::{AiAction, Flag, Flags, Goal, GoalCtx};
 use mc_data::block::BlockState;
 use mc_data::math::{BlockPos, Vec3};
@@ -296,6 +296,59 @@ impl Goal for BeeGoToKnownFlowerGoal {
 
 /// `BeeGrowCropGoal` (`Bee`): a bee with nectar and a valid hive pollinates the crops
 /// under it, one growth step per successful roll, up to ten per trip.
+/// `Bee.BeeWanderGoal` (priority 8): keeps an idle bee flying in the air
+/// instead of dropping to the ground with `no_gravity = false`. Picks a target
+/// 1..=3 blocks above solid ground via `HoverRandomPos` (falling back to
+/// `AirAndWaterRandomPos`), steered toward the bee's hive when far away.
+pub struct BeeWanderGoal;
+
+impl BeeWanderGoal {
+    const MAX_DISTANCE_FROM_HIVE: i32 = 22;
+    const HALF_PI: f64 = 1.5707963705062866;
+
+    fn find_pos(ctx: &mut GoalCtx<'_>) -> Option<Vec3> {
+        let (dx, dz) = match ctx.mob.species.bee.and_then(|b| b.hive_pos) {
+            Some(hive)
+                if !closer_than(hive, ctx.mob.block_position(), Self::MAX_DISTANCE_FROM_HIVE)
+                    && closer_than(hive, ctx.mob.block_position(), 48) =>
+            {
+                let x = hive.x as f64 + 0.5 - ctx.mob.pos.x;
+                let z = hive.z as f64 + 0.5 - ctx.mob.pos.z;
+                let len = (x * x + z * z).sqrt();
+                if len > 1.0e-6 { (x / len, z / len) } else { (1.0, 0.0) }
+            }
+            _ => {
+                let view = mc_rules::projectile::calculate_view_vector(ctx.mob.x_rot, ctx.mob.y_rot);
+                (view.x, view.z)
+            }
+        };
+        HoverRandomPos::get_pos(ctx.mob, ctx.world, ctx.random, 8, 7, dx, dz, Self::HALF_PI, 3, 1)
+            .or_else(|| {
+                AirAndWaterRandomPos::get_pos(ctx.mob, ctx.world, ctx.random, 8, 4, -2, dx, dz, Self::HALF_PI)
+            })
+    }
+}
+
+impl Goal for BeeWanderGoal {
+    fn can_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
+        ctx.nav.is_done() && ctx.random.next_int(10) == 0
+    }
+
+    fn can_continue_to_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
+        ctx.nav.is_in_progress()
+    }
+
+    fn start(&mut self, ctx: &mut GoalCtx<'_>) {
+        if let Some(pos) = Self::find_pos(ctx) {
+            ctx.nav.move_to_xyz(ctx.world, ctx.mob, pos.x, pos.y, pos.z, 1.0);
+        }
+    }
+
+    fn flags(&self) -> Flags {
+        Flags::new(&[Flag::Move])
+    }
+}
+
 #[derive(Default)]
 pub struct BeeGrowCropGoal;
 

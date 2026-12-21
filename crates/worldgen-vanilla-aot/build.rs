@@ -11,22 +11,22 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UnaryKind {
     Abs, Square, Cube, Sqrt, HalfNegative, QuarterNegative,
     Reciprocal, Negate, Squeeze, Log, Sign,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum BinaryKind { Add, Sub, Mul, Div, Min, Max }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Axis { X, Y, Z }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum TilingMode { ClampToEdge, Repeat, MirroredRepeat }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShiftKind { Shift, ShiftA, ShiftB }
 
 #[derive(Clone, Debug)]
@@ -172,6 +172,64 @@ struct Graph {
     root: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum NodeKey {
+    Constant(u32),
+    Unary(UnaryKind, u32),
+    Binary(BinaryKind, u32, u32),
+    BinaryConst(BinaryKind, u32, u32, bool),
+    Clamp(u32, u32, u32),
+    Lerp(u32, u32, u32),
+    Gradient(Axis, TilingMode, i32, i32, u32, u32),
+    Slice(Axis, i32, u32),
+    Noise(usize, u64, u64, Option<u32>, Option<u32>),
+    Shift(ShiftKind, usize),
+    BlendAlpha,
+    BlendOffset,
+    Beardifier,
+    RangeChoice(u32, u32, u32, u32, u32),
+    IntervalSelect(u32, Vec<u32>, Vec<u32>),
+    Interpolated(u32, i32, i32),
+    FindTopSurface(u32, u32, i32, i32),
+    OldBlendedNoise(u64, u64),
+}
+
+fn node_key(n: &Node) -> Option<NodeKey> {
+    Some(match n {
+        Node::Constant(c) => NodeKey::Constant(c.to_bits()),
+        Node::Unary(k, a) => NodeKey::Unary(*k, *a),
+        Node::Binary(k, a, b) => NodeKey::Binary(*k, *a, *b),
+        Node::BinaryConst(k, o, c, l) => NodeKey::BinaryConst(*k, *o, c.to_bits(), *l),
+        Node::Clamp { input, min, max } => NodeKey::Clamp(*input, min.to_bits(), max.to_bits()),
+        Node::Lerp { alpha, first, second } => NodeKey::Lerp(*alpha, *first, *second),
+        Node::Gradient { axis, tiling, from_coordinate, to_coordinate, from_value, to_value } => {
+            NodeKey::Gradient(*axis, *tiling, *from_coordinate, *to_coordinate, from_value.to_bits(), to_value.to_bits())
+        }
+        Node::Slice { axis, coordinate, input } => NodeKey::Slice(*axis, *coordinate, *input),
+        Node::Noise { noise_id, xz_scale, y_scale, shift_x, shift_z } => {
+            NodeKey::Noise(*noise_id, xz_scale.to_bits(), y_scale.to_bits(), *shift_x, *shift_z)
+        }
+        Node::Shift { kind, noise_id } => NodeKey::Shift(*kind, *noise_id),
+        Node::BlendAlpha => NodeKey::BlendAlpha,
+        Node::BlendOffset => NodeKey::BlendOffset,
+        Node::Beardifier => NodeKey::Beardifier,
+        Node::RangeChoice { input, min_inclusive, max_exclusive, when_in_range, when_out_of_range } => {
+            NodeKey::RangeChoice(*input, min_inclusive.to_bits(), max_exclusive.to_bits(), *when_in_range, *when_out_of_range)
+        }
+        Node::IntervalSelect { input, thresholds, functions } => {
+            NodeKey::IntervalSelect(*input, thresholds.iter().map(|t| t.to_bits()).collect(), functions.clone())
+        }
+        Node::Interpolated { input, cell_size_xz, cell_size_y } => NodeKey::Interpolated(*input, *cell_size_xz, *cell_size_y),
+        Node::FindTopSurface { density, upper_bound, lower_bound, cell_height } => {
+            NodeKey::FindTopSurface(*density, *upper_bound, *lower_bound, *cell_height)
+        }
+        Node::OldBlendedNoise { y_scale, smear_scale_multiplier } => {
+            NodeKey::OldBlendedNoise(y_scale.to_bits(), smear_scale_multiplier.to_bits())
+        }
+        Node::Spline(_) | Node::Cache(_) | Node::BlendDensity(_) => return None,
+    })
+}
+
 struct Compiler<'a> {
     density_json: &'a BTreeMap<String, Value>,
     noise_ranges: &'a BTreeMap<String, f32>,
@@ -179,6 +237,7 @@ struct Compiler<'a> {
     noise_ids: &'a mut HashMap<String, usize>,
     nodes: Vec<Node>,
     named: HashMap<String, u32>,
+    dedup: HashMap<NodeKey, u32>,
 }
 
 fn canon(id: &str) -> String {
@@ -204,11 +263,37 @@ impl<'a> Compiler<'a> {
     ) -> Self {
         Self {
             density_json, noise_ranges, noise_table, noise_ids,
-            nodes: Vec::new(), named: HashMap::new(),
+            nodes: Vec::new(), named: HashMap::new(), dedup: HashMap::new(),
         }
     }
 
     fn push(&mut self, n: Node) -> u32 {
+        // Exact algebraic folding & wrapper elision for unblended AOT graphs.
+        let n = match n {
+            Node::BlendAlpha => Node::Constant(1.0),
+            Node::BlendOffset => Node::Constant(0.0),
+            Node::BlendDensity(inner) | Node::Cache(inner) => return inner,
+            Node::Lerp { alpha, first, second } => match self.nodes[alpha as usize] {
+                Node::Constant(a) if a == 0.0 => return first,
+                Node::Constant(a) if a == 1.0 => return second,
+                _ => Node::Lerp { alpha, first, second },
+            },
+            Node::Unary(kind, a) => match self.nodes[a as usize] {
+                Node::Constant(c) => Node::Constant(unary_apply(kind, c)),
+                _ => Node::Unary(kind, a),
+            },
+            Node::BinaryConst(BinaryKind::Mul, other, c, _) if c == 1.0 => return other,
+            other => other,
+        };
+        if let Some(key) = node_key(&n) {
+            if let Some(&existing) = self.dedup.get(&key) {
+                return existing;
+            }
+            let i = self.nodes.len() as u32;
+            self.nodes.push(n);
+            self.dedup.insert(key, i);
+            return i;
+        }
         let i = self.nodes.len() as u32;
         self.nodes.push(n);
         i
@@ -539,8 +624,10 @@ struct SliceCodegen<'a> {
     g: &'a Graph,
     yinv_slot: HashMap<u32, usize>,
     yvar_slot: HashMap<u32, usize>,
-    col_noise_slot: HashMap<(usize, u64), usize>,
-    col_noise_list: Vec<(usize, f64)>,
+    col_noise_slot: HashMap<(usize, u64, u64), usize>,
+    col_noise_list: Vec<(usize, f64, f64)>,
+    col_deep_only: Vec<bool>,
+    col_arm_filter: Vec<Option<(usize, Option<f32>, Option<f32>)>>,
     has_blended: bool,
     fn_nodes: Vec<u32>,
 }
@@ -594,10 +681,10 @@ impl<'a> SliceCodegen<'a> {
             if matches!(node, Node::OldBlendedNoise { .. }) { has_blended = true; }
             if let Node::Noise { noise_id, xz_scale, y_scale, shift_x: None, shift_z: None } = node {
                 if *y_scale != 0.0 {
-                    let key = (*noise_id, xz_scale.to_bits());
+                    let key = (*noise_id, xz_scale.to_bits(), y_scale.to_bits());
                     if !col_noise_slot.contains_key(&key) {
                         col_noise_slot.insert(key, col_noise_list.len());
-                        col_noise_list.push((*noise_id, *xz_scale));
+                        col_noise_list.push((*noise_id, *xz_scale, *y_scale));
                     }
                 }
             }
@@ -612,39 +699,229 @@ impl<'a> SliceCodegen<'a> {
                 fn_nodes.push(idx);
             }
         }
-        Self { g, yinv_slot, yvar_slot, col_noise_slot, col_noise_list, has_blended, fn_nodes }
+
+        // Classify `deep_only` (reachable exclusively under `RangeChoice(sloped_cheese, -1e6, 1.5625)`'s
+        // `when_out_of_range` arm) and `col_arm_filter` (exclusively inside one `IntervalSelect` arm).
+        let ncn = col_noise_list.len();
+        let mut col_deep_only = vec![false; ncn];
+        let mut col_arm_filter: Vec<Option<(usize, Option<f32>, Option<f32>)>> = vec![None; ncn];
+        if ncn > 0 && ncn <= 32 {
+            let sc_node = (0..g.nodes.len()).find(|&i| {
+                visited[i]
+                    && matches!(g.nodes[i], Node::Binary(BinaryKind::Add, _, b) if matches!(g.nodes[b as usize], Node::OldBlendedNoise { .. }))
+            }).map(|i| i as u32);
+            let unwrap_node = |mut u: u32| -> u32 {
+                loop {
+                    match g.nodes[u as usize] {
+                        Node::Cache(inner) | Node::BlendDensity(inner) => u = inner,
+                        _ => return u,
+                    }
+                }
+            };
+            if let Some(sc_idx) = sc_node {
+                let mut reach_shallow = vec![false; g.nodes.len()];
+                let mut reach_deep = vec![false; g.nodes.len()];
+                let mut dummy_rc = vec![0usize; g.nodes.len()];
+                for i in 0..g.nodes.len() {
+                    if !visited[i] { continue; }
+                    if let Node::RangeChoice { input, min_inclusive, max_exclusive, when_in_range, when_out_of_range } = g.nodes[i] {
+                        if unwrap_node(input) == sc_idx
+                            && min_inclusive == -1_000_000.0f32
+                            && max_exclusive == 1.5625f32
+                        {
+                            visit(g, when_in_range, &mut dummy_rc, &mut reach_shallow);
+                            visit(g, when_out_of_range, &mut dummy_rc, &mut reach_deep);
+                        }
+                    }
+                }
+                for s in 0..ncn {
+                    let mut seen_deep = false;
+                    let mut seen_shallow = false;
+                    for i in 0..g.nodes.len() {
+                        if !visited[i] { continue; }
+                        if let Node::Noise { noise_id, xz_scale, y_scale, shift_x: None, shift_z: None } = g.nodes[i] {
+                            if y_scale != 0.0 && col_noise_slot.get(&(noise_id, xz_scale.to_bits(), y_scale.to_bits())) == Some(&s) {
+                                if reach_deep[i] { seen_deep = true; }
+                                if reach_shallow[i] { seen_shallow = true; }
+                            }
+                        }
+                    }
+                    col_deep_only[s] = seen_deep && !seen_shallow;
+                }
+            }
+            let mut slot_arm_count = vec![0usize; ncn];
+            let mut slot_total_nodes = vec![0usize; ncn];
+            for i in 0..g.nodes.len() {
+                if !visited[i] { continue; }
+                if let Node::Noise { noise_id, xz_scale, y_scale, shift_x: None, shift_z: None } = g.nodes[i] {
+                    if y_scale != 0.0 {
+                        if let Some(&s) = col_noise_slot.get(&(noise_id, xz_scale.to_bits(), y_scale.to_bits())) {
+                            slot_total_nodes[s] += 1;
+                        }
+                    }
+                }
+            }
+            for i in 0..g.nodes.len() {
+                if !visited[i] { continue; }
+                if let Node::IntervalSelect { input, thresholds, functions } = &g.nodes[i] {
+                    let inp_u = unwrap_node(*input);
+                    let Some(&in_slot) = (match g.nodes[inp_u as usize] {
+                        Node::Noise { noise_id, xz_scale, y_scale, shift_x: None, shift_z: None } if y_scale != 0.0 => {
+                            col_noise_slot.get(&(noise_id, xz_scale.to_bits(), y_scale.to_bits()))
+                        }
+                        _ => None,
+                    }) else { continue };
+                    for (arm_i, &arm_root) in functions.iter().enumerate() {
+                        let lo = if arm_i == 0 { None } else { Some(thresholds[arm_i - 1]) };
+                        let hi = thresholds.get(arm_i).copied();
+                        let mut arm_vis = vec![false; g.nodes.len()];
+                        let mut dummy_rc = vec![0usize; g.nodes.len()];
+                        visit(g, arm_root, &mut dummy_rc, &mut arm_vis);
+                        for j in 0..g.nodes.len() {
+                            if !arm_vis[j] { continue; }
+                            if let Node::Noise { noise_id, xz_scale, y_scale, shift_x: None, shift_z: None } = g.nodes[j] {
+                                if y_scale != 0.0 {
+                                    if let Some(&s) = col_noise_slot.get(&(noise_id, xz_scale.to_bits(), y_scale.to_bits())) {
+                                        if s != in_slot {
+                                            slot_arm_count[s] += 1;
+                                            match col_arm_filter[s] {
+                                                None => col_arm_filter[s] = Some((in_slot, lo, hi)),
+                                                Some(prev) if prev == (in_slot, lo, hi) => {}
+                                                _ => col_arm_filter[s] = Some((usize::MAX, None, None)),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for s in 0..ncn {
+                if let Some((in_slot, _, _)) = col_arm_filter[s] {
+                    if in_slot == usize::MAX || slot_arm_count[s] != slot_total_nodes[s] {
+                        col_arm_filter[s] = None;
+                    }
+                }
+            }
+        }
+        Self { g, yinv_slot, yvar_slot, col_noise_slot, col_noise_list, col_deep_only, col_arm_filter, has_blended, fn_nodes }
     }
 
     fn emit_struct(&self, struct_name: &str, root: u32, is_column_slice: bool, noises_trait: &str, out: &mut String) {
         let (nyi, nyv, ncn) = (self.yinv_slot.len(), self.yvar_slot.len(), self.col_noise_list.len());
+        let use_col_batch = is_column_slice && ncn > 0 && ncn <= 32;
+        let use_blended_batch = is_column_slice && self.has_blended && ncn == 0;
+        let keep_ncols = ncn > 0 && !use_col_batch;
+        let keep_blended_col = self.has_blended && !use_col_batch && !use_blended_batch;
         writeln!(out, "struct {struct_name}<'a, N: {noises_trait}> {{").unwrap();
         writeln!(out, "    noises: &'a N, x: i32, z: i32,").unwrap();
         if nyi > 0 { writeln!(out, "    yinv: [Option<f32>; {nyi}],").unwrap(); }
         if nyv > 0 { writeln!(out, "    yvar: [Option<f32>; {nyv}],").unwrap(); }
-        if ncn > 0 { writeln!(out, "    ncols: [Option<N::Col>; {ncn}],").unwrap(); }
-        if self.has_blended { writeln!(out, "    blended_col: Option<N::BlendedCol>,").unwrap(); }
+        if keep_ncols { writeln!(out, "    ncols: [Option<N::Col>; {ncn}],").unwrap(); }
+        if use_col_batch {
+            writeln!(out, "    batch_ys: [i32; 64], batch_len: usize, batch_pos: usize, deep_mask: u64,").unwrap();
+            writeln!(out, "    batch_vals: [[f32; 64]; {ncn}], batch_filled: u32,").unwrap();
+        }
+        if use_blended_batch {
+            writeln!(out, "    blended_batch: [f32; 64], blended_batch_len: usize, blended_batch_pos: usize,").unwrap();
+        }
+        if keep_blended_col { writeln!(out, "    blended_col: Option<N::BlendedCol>,").unwrap(); }
         writeln!(out, "}}").unwrap();
         writeln!(out, "#[allow(clippy::all, unused_parens, unused_variables)]").unwrap();
         writeln!(out, "impl<'a, N: {noises_trait}> {struct_name}<'a, N> {{").unwrap();
         writeln!(out, "    #[inline] fn new(noises: &'a N, x: i32, z: i32) -> Self {{ Self {{ noises, x, z,").unwrap();
         if nyi > 0 { writeln!(out, "        yinv: [None; {nyi}],").unwrap(); }
         if nyv > 0 { writeln!(out, "        yvar: [None; {nyv}],").unwrap(); }
-        if ncn > 0 { writeln!(out, "        ncols: [const {{ None }}; {ncn}],").unwrap(); }
-        if self.has_blended { writeln!(out, "        blended_col: None,").unwrap(); }
+        if keep_ncols { writeln!(out, "        ncols: [const {{ None }}; {ncn}],").unwrap(); }
+        if use_col_batch {
+            writeln!(out, "        batch_ys: [0; 64], batch_len: 0, batch_pos: 0, deep_mask: 0,").unwrap();
+            writeln!(out, "        batch_vals: [[0.0f32; 64]; {ncn}], batch_filled: 0,").unwrap();
+        }
+        if use_blended_batch {
+            writeln!(out, "        blended_batch: [0.0f32; 64], blended_batch_len: 0, blended_batch_pos: 0,").unwrap();
+        }
+        if keep_blended_col { writeln!(out, "        blended_col: None,").unwrap(); }
         writeln!(out, "    }} }}").unwrap();
         if is_column_slice && nyv > 0 {
             writeln!(out, "    #[inline(always)] fn reset_y(&mut self) {{ self.yvar = [None; {nyv}]; }}").unwrap();
         }
-        for (slot, &(noise_id, xz_scale)) in self.col_noise_list.iter().enumerate() {
-            writeln!(out, "    #[inline] fn sample_ncol_{slot}(&mut self, y_scaled: f64) -> f32 {{").unwrap();
-            writeln!(out, "        let col = self.ncols[{slot}].get_or_insert_with(|| self.noises.prepare_col({noise_id}, self.x as f64 * {}, self.z as f64 * {}));", f64_lit(xz_scale), f64_lit(xz_scale)).unwrap();
-            writeln!(out, "        self.noises.sample_col({noise_id}, col, y_scaled)").unwrap();
-            writeln!(out, "    }}").unwrap();
+        if use_col_batch {
+            let yinv_reset = if nyi > 0 { format!("self.yinv = [None; {nyi}]; ") } else { String::new() };
+            let yvar_reset = if nyv > 0 { format!("self.yvar = [None; {nyv}]; ") } else { String::new() };
+            writeln!(out, "    #[inline(always)] fn reset_col(&mut self, x: i32, z: i32) {{ self.x = x; self.z = z; {yinv_reset}{yvar_reset}self.batch_len = 0; self.batch_pos = 0; self.batch_filled = 0; }}").unwrap();
+            if nyi > 0 {
+                writeln!(out, "    #[inline(always)] fn reset_col_yinv(&mut self, x: i32, z: i32, yinv: [Option<f32>; {nyi}]) {{ self.x = x; self.z = z; self.yinv = yinv; {yvar_reset}self.batch_len = 0; self.batch_pos = 0; self.batch_filled = 0; }}").unwrap();
+            }
+            writeln!(out, "    #[inline(always)] fn set_batch(&mut self, ys: &[i32], deep_mask: u64) {{ let n = ys.len().min(64); self.batch_ys[..n].copy_from_slice(&ys[..n]); self.batch_len = n; self.batch_pos = 0; self.deep_mask = deep_mask; self.batch_filled = 0; }}").unwrap();
+            writeln!(out, "    #[inline(always)] fn set_batch_pos(&mut self, pos: usize) {{ self.batch_pos = pos; }}").unwrap();
+        }
+        if use_blended_batch {
+            writeln!(out, "    #[inline(always)] fn prefill_blended_batch(&mut self, ys: &[i32]) {{ let n = ys.len().min(64); self.noises.blended_column(self.x, self.z, &ys[..n], &mut self.blended_batch[..n]); self.blended_batch_len = n; self.blended_batch_pos = 0; }}").unwrap();
+            writeln!(out, "    #[inline(always)] fn set_blended_batch_pos(&mut self, pos: usize) {{ self.blended_batch_pos = pos; }}").unwrap();
+        }
+        for (slot, &(noise_id, xz_scale, y_scale)) in self.col_noise_list.iter().enumerate() {
+            if use_col_batch {
+                let deep_only = self.col_deep_only[slot];
+                let arm = self.col_arm_filter[slot];
+                writeln!(out, "    #[inline] fn sample_ncol_{slot}(&mut self, y: i32, y_scaled: f64) -> f32 {{").unwrap();
+                writeln!(out, "        if self.batch_len > 0 && y == self.batch_ys[self.batch_pos] {{").unwrap();
+                writeln!(out, "            if (self.batch_filled & (1u32 << {slot})) == 0 {{").unwrap();
+                writeln!(out, "                self.batch_filled |= 1u32 << {slot};").unwrap();
+                match arm {
+                    None if !deep_only => {
+                        writeln!(out, "                let start = self.batch_pos; let len = self.batch_len;").unwrap();
+                        writeln!(out, "                self.noises.noise_column_ys({noise_id}, self.x as f64 * {}, self.z as f64 * {}, {}, &self.batch_ys[start..len], &mut self.batch_vals[{slot}][start..len]);", f64_lit(xz_scale), f64_lit(xz_scale), f64_lit(y_scale)).unwrap();
+                    }
+                    None => {
+                        writeln!(out, "                let mut sub_ys = [0i32; 64]; let mut sub_ks = [0u8; 64]; let mut m = 0usize;").unwrap();
+                        writeln!(out, "                for k in self.batch_pos..self.batch_len {{ if ((self.deep_mask >> k) & 1) != 0 {{ sub_ys[m] = self.batch_ys[k]; sub_ks[m] = k as u8; m += 1; }} }}").unwrap();
+                        writeln!(out, "                let mut sub_out = [0.0f32; 64];").unwrap();
+                        writeln!(out, "                self.noises.noise_column_ys({noise_id}, self.x as f64 * {}, self.z as f64 * {}, {}, &sub_ys[..m], &mut sub_out[..m]);", f64_lit(xz_scale), f64_lit(xz_scale), f64_lit(y_scale)).unwrap();
+                        writeln!(out, "                for j in 0..m {{ self.batch_vals[{slot}][sub_ks[j] as usize] = sub_out[j]; }}").unwrap();
+                    }
+                    Some((in_slot, lo, hi)) => {
+                        let cond = match (lo, hi) {
+                            (None, Some(h)) => format!("v < {}", f32_lit(h)),
+                            (Some(l), Some(h)) => format!("v >= {} && v < {}", f32_lit(l), f32_lit(h)),
+                            (Some(l), None) => format!("v >= {}", f32_lit(l)),
+                            (None, None) => "true".to_string(),
+                        };
+                        let deep_cond = if deep_only { "((self.deep_mask >> k) & 1) != 0 && " } else { "" };
+                        writeln!(out, "                let mut sub_ys = [0i32; 64]; let mut sub_ks = [0u8; 64]; let mut m = 0usize;").unwrap();
+                        writeln!(out, "                if (self.batch_filled & (1u32 << {in_slot})) != 0 {{").unwrap();
+                        writeln!(out, "                    for k in self.batch_pos..self.batch_len {{ if {deep_cond}{{ let v = self.batch_vals[{in_slot}][k]; {cond} }} {{ sub_ys[m] = self.batch_ys[k]; sub_ks[m] = k as u8; m += 1; }} }}").unwrap();
+                        writeln!(out, "                }} else {{").unwrap();
+                        writeln!(out, "                    sub_ys[0] = y; sub_ks[0] = self.batch_pos as u8; m = 1;").unwrap();
+                        writeln!(out, "                }}").unwrap();
+                        writeln!(out, "                let mut sub_out = [0.0f32; 64];").unwrap();
+                        writeln!(out, "                self.noises.noise_column_ys({noise_id}, self.x as f64 * {}, self.z as f64 * {}, {}, &sub_ys[..m], &mut sub_out[..m]);", f64_lit(xz_scale), f64_lit(xz_scale), f64_lit(y_scale)).unwrap();
+                        writeln!(out, "                for j in 0..m {{ self.batch_vals[{slot}][sub_ks[j] as usize] = sub_out[j]; }}").unwrap();
+                    }
+                }
+                writeln!(out, "            }}").unwrap();
+                writeln!(out, "            return self.batch_vals[{slot}][self.batch_pos];").unwrap();
+                writeln!(out, "        }}").unwrap();
+                writeln!(out, "        self.noises.noise({noise_id}, self.x as f64 * {}, y_scaled, self.z as f64 * {})", f64_lit(xz_scale), f64_lit(xz_scale)).unwrap();
+                writeln!(out, "    }}").unwrap();
+            } else {
+                writeln!(out, "    #[inline] fn sample_ncol_{slot}(&mut self, _y: i32, y_scaled: f64) -> f32 {{").unwrap();
+                writeln!(out, "        let col = self.ncols[{slot}].get_or_insert_with(|| self.noises.prepare_col({noise_id}, self.x as f64 * {}, self.z as f64 * {}));", f64_lit(xz_scale), f64_lit(xz_scale)).unwrap();
+                writeln!(out, "        self.noises.sample_col({noise_id}, col, y_scaled)").unwrap();
+                writeln!(out, "    }}").unwrap();
+            }
         }
         if self.has_blended {
             writeln!(out, "    #[inline] fn sample_blended(&mut self, y: i32) -> f32 {{").unwrap();
-            writeln!(out, "        let col = self.blended_col.get_or_insert_with(|| self.noises.prepare_blended_col(self.x, self.z));").unwrap();
-            writeln!(out, "        self.noises.sample_blended_col(col, y)").unwrap();
+            if use_blended_batch {
+                writeln!(out, "        if self.blended_batch_pos < self.blended_batch_len {{ return self.blended_batch[self.blended_batch_pos]; }}").unwrap();
+            }
+            if keep_blended_col {
+                writeln!(out, "        let col = self.blended_col.get_or_insert_with(|| self.noises.prepare_blended_col(self.x, self.z));").unwrap();
+                writeln!(out, "        self.noises.sample_blended_col(col, y)").unwrap();
+            } else {
+                writeln!(out, "        let mut out = [0.0f32; 1]; self.noises.blended_column(self.x, self.z, &[y], &mut out); out[0]").unwrap();
+            }
             writeln!(out, "    }}").unwrap();
         }
         let mut spline_fns = String::new();
@@ -658,6 +935,27 @@ impl<'a> SliceCodegen<'a> {
             }
         }
         let root_expr = self.emit_ref(root, &mut spline_fns, &mut spline_counter);
+        // If this graph contains `sloped_cheese = sc_base + OldBlendedNoise`, emit
+        // `eval_sc_base` / `set_sc_cached` helpers so chunk-level sky pruning can
+        // evaluate `sloped_cheese` once and skip cave noises on proven all-air sky cells.
+        if is_column_slice && self.has_blended {
+            let mut found_sc: Option<(u32, u32, usize)> = None;
+            for &idx in &self.fn_nodes {
+                if let Node::Binary(BinaryKind::Add, base_n, blend_n) = self.g.nodes[idx as usize] {
+                    if matches!(self.g.nodes[blend_n as usize], Node::OldBlendedNoise { .. }) {
+                        if let Some(&slot) = self.yvar_slot.get(&idx) {
+                            found_sc = Some((idx, base_n, slot));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some((_sc_idx, base_n, slot)) = found_sc {
+                let base_expr = self.emit_ref(base_n, &mut spline_fns, &mut spline_counter);
+                writeln!(out, "    #[inline(always)] fn eval_sc_base(&mut self, y: i32) -> f32 {{ {base_expr} }}").unwrap();
+                writeln!(out, "    #[inline(always)] fn set_sc_cached(&mut self, val: f32) {{ self.yvar[{slot}] = Some(val); }}").unwrap();
+            }
+        }
         out.push_str(&spline_fns);
         writeln!(out, "    #[inline(always)] fn eval_root(&mut self, y: i32) -> f32 {{ {root_expr} }}").unwrap();
         writeln!(out, "}}").unwrap();
@@ -694,8 +992,8 @@ impl<'a> SliceCodegen<'a> {
             Node::Slice { .. } => panic!("unexpected X/Z slice"),
             Node::Noise { noise_id, xz_scale, y_scale, shift_x, shift_z } => {
                 if shift_x.is_none() && shift_z.is_none() && *y_scale != 0.0 {
-                    let slot = self.col_noise_slot[&(*noise_id, xz_scale.to_bits())];
-                    format!("self.sample_ncol_{slot}(y as f64 * {})", f64_lit(*y_scale))
+                    let slot = self.col_noise_slot[&(*noise_id, xz_scale.to_bits(), y_scale.to_bits())];
+                    format!("self.sample_ncol_{slot}(y, y as f64 * {})", f64_lit(*y_scale))
                 } else {
                     let sx = match shift_x { None => format!("self.x as f64 * {} + 0.0", f64_lit(*xz_scale)), Some(s) => format!("self.x as f64 * {} + ({}) as f64", f64_lit(*xz_scale), self.emit_ref(*s, sf, sc)) };
                     let sy = if *y_scale == 0.0 { "0.0f64".to_string() } else { format!("y as f64 * {}", f64_lit(*y_scale)) };
@@ -937,15 +1235,48 @@ fn main() {
     let cg0 = SliceCodegen::analyze(&final_graph, interps[0].1);
     cg0.emit_struct("FinalInterp0", interps[0].1, true, "OverworldNoises", &mut code);
 
+    // Compute exact proven upper bound of `OldBlendedNoise` for sky-air pruning.
+    let blended_max_abs = final_graph
+        .nodes
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| matches!(n, Node::OldBlendedNoise { .. }).then(|| final_graph.max_v[i] + 1e-3f32))
+        .expect("overworld final_density contains old_blended_noise");
+    let noodle_pats: Vec<RangeNoiseColumn> = interps
+        .iter()
+        .skip(1)
+        .map(|&(_, inner)| match_range_noise_column(&final_graph, inner).expect("noodle column pattern"))
+        .collect();
+    assert_eq!(noodle_pats.len(), 4);
+
     writeln!(code, "#[allow(clippy::all, unused_parens)]").unwrap();
     writeln!(code, "#[inline(always)] pub fn fill_overworld_final_slice<N: OverworldNoises>(noises: &N, x: i32, z: i32, y_start: i32, y_step: i32, out0: &mut [f32], out1: &mut [f32], out2: &mut [f32], out3: &mut [f32], out4: &mut [f32]) {{").unwrap();
     writeln!(code, "    let mut eval0 = FinalInterp0::new(noises, x, z);").unwrap();
-    writeln!(code, "    for (i, dst) in out0.iter_mut().enumerate() {{").unwrap();
-    if !cg0.yvar_slot.is_empty() { writeln!(code, "        eval0.reset_y();").unwrap(); }
-    writeln!(code, "        *dst = eval0.eval_root(y_start + i as i32 * y_step);").unwrap();
+    writeln!(code, "    if out0.len() <= 64 {{").unwrap();
+    writeln!(code, "        let ny = out0.len();").unwrap();
+    writeln!(code, "        let mut ys = [0i32; 64]; let mut sb_arr = [0.0f32; 64]; let mut blend_ys = [0i32; 64]; let mut blend_is = [0u8; 64]; let mut bn = 0usize;").unwrap();
+    writeln!(code, "        for i in 0..ny {{ let y = y_start + i as i32 * y_step; ys[i] = y; if y > -64 && y < 256 {{ sb_arr[i] = eval0.eval_sc_base(y); blend_ys[bn] = y; blend_is[bn] = i as u8; bn += 1; }} }}").unwrap();
+    writeln!(code, "        let mut sc_vals = [0.0f32; 64]; let mut sc_has = 0u64; let mut deep_mask = 0u64;").unwrap();
+    writeln!(code, "        if bn > 0 {{").unwrap();
+    writeln!(code, "            let mut blend_out = [0.0f32; 64];").unwrap();
+    writeln!(code, "            noises.blended_column(x, z, &blend_ys[..bn], &mut blend_out[..bn]);").unwrap();
+    writeln!(code, "            for k in 0..bn {{ let i = blend_is[k] as usize; let v = sb_arr[i] + blend_out[k]; sc_vals[i] = v; sc_has |= 1u64 << i; if !(v >= -1_000_000.0f32 && v < 1.5625f32) {{ deep_mask |= 1u64 << i; }} }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "        eval0.set_batch(&ys[..ny], deep_mask);").unwrap();
+    writeln!(code, "        for i in 0..ny {{").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "            eval0.reset_y();").unwrap(); }
+    writeln!(code, "            eval0.set_batch_pos(i);").unwrap();
+    writeln!(code, "            if ((sc_has >> i) & 1) != 0 {{ eval0.set_sc_cached(sc_vals[i]); }}").unwrap();
+    writeln!(code, "            out0[i] = eval0.eval_root(ys[i]);").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }} else {{").unwrap();
+    writeln!(code, "        for (i, dst) in out0.iter_mut().enumerate() {{").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "            eval0.reset_y();").unwrap(); }
+    writeln!(code, "            *dst = eval0.eval_root(y_start + i as i32 * y_step);").unwrap();
+    writeln!(code, "        }}").unwrap();
     writeln!(code, "    }}").unwrap();
-    for (slot, &(_, inner)) in interps.iter().enumerate().skip(1) {
-        let pat = match_range_noise_column(&final_graph, inner).expect("noodle column pattern");
+    for (k, pat) in noodle_pats.iter().enumerate() {
+        let slot = k + 1;
         writeln!(code, "    {{ let out = out{slot}; let len = out.len();").unwrap();
         writeln!(code, "      let lo = (0..len).position(|i| {{ let y = y_start + i as i32 * y_step; y >= {} && y < {} }}).unwrap_or(len);", pat.y_min, pat.y_max).unwrap();
         writeln!(code, "      let hi = (lo..len).position(|i| {{ let y = y_start + i as i32 * y_step; !(y >= {} && y < {}) }}).map_or(len, |d| lo + d);", pat.y_min, pat.y_max).unwrap();
@@ -962,6 +1293,415 @@ fn main() {
         }
         writeln!(code, "      }} }}").unwrap();
     }
+    writeln!(code, "}}").unwrap();
+
+    // Chunk-wide exact pruned Overworld AOT kernel for 4×4 XZ cell chunks (`5 × 5 × ny`, `ny <= 64`):
+    // 1. When `!has_beardifier && sky_prune_above_y < y_max`, evaluates `sloped_cheese` first (skipping
+    //    `old_blended_noise` above `sky_prune_above_y` where `sc_base <= -BLENDED_MAX`) and omits all 8
+    //    3D entrance/spaghetti cave noises on corners whose incident cells are all-air sky above `sky_prune_above_y`.
+    // 2. Evaluates `noodle` toggle (`out1`) only on Y spans touching cells with `max(out0) > -0.320f32`.
+    // 3. Evaluates `noodle_thickness` / `noodle_ridge_a` / `noodle_ridge_b` (`out2..out4`) only on Y spans
+    //    touching cells where `max(out0) > -0.320f32` AND `out1` can reach `>= 0.0` (eliminating ~97% of noodle noise).
+    let p1 = &noodle_pats[0];
+    let p2 = &noodle_pats[1];
+    let p3 = &noodle_pats[2];
+    let p4 = &noodle_pats[3];
+    assert_eq!((p1.y_min, p1.y_max), (p2.y_min, p2.y_max));
+    assert_eq!((p1.y_min, p1.y_max), (p3.y_min, p3.y_max));
+    assert_eq!((p1.y_min, p1.y_max), (p4.y_min, p4.y_max));
+    assert!(p1.mul.is_none() && p1.add.is_none());
+    assert!(p3.mul.is_none() && p3.add.is_none());
+    assert!(p4.mul.is_none() && p4.add.is_none());
+    writeln!(code, "#[allow(clippy::all, unused_parens)]").unwrap();
+    writeln!(code, "#[inline(always)] pub fn fill_overworld_chunk_slices<N: OverworldNoises>(").unwrap();
+    writeln!(code, "    noises: &N, bx0: i32, bz0: i32, y_start: i32, y_step: i32, ny: usize,").unwrap();
+    writeln!(code, "    sky_prune_above_y: i32, has_beardifier: bool,").unwrap();
+    writeln!(code, "    out0: &mut [f32], out1: &mut [f32], out2: &mut [f32], out3: &mut [f32], out4: &mut [f32],").unwrap();
+    writeln!(code, ") {{").unwrap();
+    writeln!(code, "    debug_assert!(ny <= 64 && out0.len() >= 25 * ny && out1.len() >= 25 * ny && out2.len() >= 25 * ny && out3.len() >= 25 * ny && out4.len() >= 25 * ny);").unwrap();
+    writeln!(code, "    let y_max = y_start + (ny as i32 - 1) * y_step;").unwrap();
+    writeln!(code, "    let can_cache_border = y_start == -64 && y_step == 8 && ny == 49;").unwrap();
+    writeln!(code, "    let valid_cells_mask: u64 = if ny >= 2 {{ (1u64 << (ny - 1)) - 1 }} else {{ 0 }};").unwrap();
+    writeln!(code, "    let all_ny_mask: u64 = if ny == 64 {{ !0u64 }} else {{ (1u64 << ny) - 1 }};").unwrap();
+    writeln!(code, "    let mut border_hit = [false; 25];").unwrap();
+    writeln!(code, "    let mut cached_out0 = [[0.0f32; 49]; 25];").unwrap();
+    writeln!(code, "    let mut cached_exact = [0u64; 25];").unwrap();
+    writeln!(code, "    let mut sc_pos_mask = [0u64; 25];").unwrap();
+    writeln!(code, "    if can_cache_border {{").unwrap();
+    writeln!(code, "        for gx in 0..5usize {{").unwrap();
+    writeln!(code, "            let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "            for gz in 0..5usize {{").unwrap();
+    writeln!(code, "                if gx != 0 && gx != 4 && gz != 0 && gz != 4 {{ continue; }}").unwrap();
+    writeln!(code, "                let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "                if let Some(c) = noises.get_border_col(bx, bz) {{").unwrap();
+    writeln!(code, "                    let col = gx * 5 + gz;").unwrap();
+    writeln!(code, "                    border_hit[col] = true;").unwrap();
+    writeln!(code, "                    cached_out0[col] = c.out0;").unwrap();
+    writeln!(code, "                    cached_exact[col] = c.exact_mask;").unwrap();
+    writeln!(code, "                    sc_pos_mask[col] = c.sc_pos_mask;").unwrap();
+    writeln!(code, "                }}").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+    writeln!(code, "    let mut out0_gt_noodle = [0u64; 25];").unwrap();
+    writeln!(code, "    let mut eval0 = FinalInterp0::new(noises, bx0, bz0);").unwrap();
+    // Discover Pass-1 2D shifted climate slots (`ShiftA`, `ShiftB`, and shifted 2D `continentalness`/`erosion`/`ridge`)
+    // so we can batch-evaluate all non-border-hit columns of Pass 1 via SIMD `noise_xz_batch`.
+    let mut shift_a_info: Option<(u32, usize, usize)> = None;
+    let mut shift_b_info: Option<(u32, usize, usize)> = None;
+    for (&node_idx, &slot) in &cg0.yinv_slot {
+        match cg0.g.nodes[node_idx as usize] {
+            Node::Shift { kind: ShiftKind::ShiftA, noise_id } => shift_a_info = Some((node_idx, slot, noise_id)),
+            Node::Shift { kind: ShiftKind::ShiftB, noise_id } => shift_b_info = Some((node_idx, slot, noise_id)),
+            _ => {}
+        }
+    }
+    let mut shifted_2d_info: Vec<(usize, usize, f64)> = Vec::new();
+    if let (Some((sa_idx, _, _)), Some((sb_idx, _, _))) = (shift_a_info, shift_b_info) {
+        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+        for (&node_idx, &slot) in &cg0.yinv_slot {
+            if let Node::Noise { noise_id, xz_scale, y_scale, shift_x: Some(sx), shift_z: Some(sz) } = cg0.g.nodes[node_idx as usize] {
+                if y_scale == 0.0 && sx == sa_idx && sz == sb_idx {
+                    pairs.push((slot, noise_id, xz_scale));
+                }
+            }
+        }
+        pairs.sort_by_key(|&(slot, _, _)| slot);
+        shifted_2d_info = pairs;
+    }
+    writeln!(code, "    if !has_beardifier && sky_prune_above_y < y_max && y_step > 0 {{").unwrap();
+    writeln!(code, "        const BLENDED_MAX: f32 = {};", f32_lit(blended_max_abs)).unwrap();
+    writeln!(code, "        let mut sc_grid = [0.0f32; 25 * 64];").unwrap();
+    writeln!(code, "        let mut sc_approx = [0u64; 25];").unwrap();
+    let yinv_len = cg0.yinv_slot.len();
+    if yinv_len > 0 {
+        writeln!(code, "        let mut yinv_saved = [[None::<f32>; {yinv_len}]; 25];").unwrap();
+    }
+    if let (Some((_, sa_slot, sa_nid)), Some((_, sb_slot, sb_nid))) = (shift_a_info, shift_b_info) {
+        if !shifted_2d_info.is_empty() && yinv_len > 0 {
+            writeln!(code, "        let mut miss_cols = [0u8; 25]; let mut mxs = [0.0f64; 25]; let mut mzs = [0.0f64; 25]; let mut mc = 0usize;").unwrap();
+            writeln!(code, "        for gx in 0..5usize {{ let bx = (bx0 + (gx as i32) * 4) as f64; for gz in 0..5usize {{ let col = gx * 5 + gz; if !border_hit[col] {{ miss_cols[mc] = col as u8; mxs[mc] = bx * 0.25; mzs[mc] = (bz0 + (gz as i32) * 4) as f64 * 0.25; mc += 1; }} }} }}").unwrap();
+            writeln!(code, "        if mc > 0 {{").unwrap();
+            writeln!(code, "            let mut sa_out = [0.0f32; 25]; noises.noise_xz_batch({sa_nid}, &mxs[..mc], &mzs[..mc], &mut sa_out[..mc]);").unwrap();
+            writeln!(code, "            let mut sxs = [0.0f64; 25]; let mut szs = [0.0f64; 25];").unwrap();
+            writeln!(code, "            for k in 0..mc {{").unwrap();
+            writeln!(code, "                let col = miss_cols[k] as usize;").unwrap();
+            writeln!(code, "                let sa = 4.0f32 * sa_out[k];").unwrap();
+            writeln!(code, "                let sb = 4.0f32 * noises.noise({sb_nid}, mzs[k], mxs[k], 0.0);").unwrap();
+            writeln!(code, "                yinv_saved[col][{sa_slot}] = Some(sa);").unwrap();
+            writeln!(code, "                yinv_saved[col][{sb_slot}] = Some(sb);").unwrap();
+            writeln!(code, "                sxs[k] = mxs[k] + sa as f64; szs[k] = mzs[k] + sb as f64;").unwrap();
+            writeln!(code, "            }}").unwrap();
+            let first_scale = shifted_2d_info[0].2;
+            let same_scale = shifted_2d_info.iter().all(|&(_, _, s)| s == 0.25 && s == first_scale);
+            if same_scale {
+                writeln!(code, "            let mut n2d_out = [0.0f32; 25];").unwrap();
+                for &(slot, nid, _) in &shifted_2d_info {
+                    writeln!(code, "            noises.noise_xz_batch({nid}, &sxs[..mc], &szs[..mc], &mut n2d_out[..mc]);").unwrap();
+                    writeln!(code, "            for k in 0..mc {{ yinv_saved[miss_cols[k] as usize][{slot}] = Some(n2d_out[k]); }}").unwrap();
+                }
+            }
+            writeln!(code, "        }}").unwrap();
+        }
+    }
+    writeln!(code, "        for gx in 0..5usize {{").unwrap();
+    writeln!(code, "            let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "            for gz in 0..5usize {{").unwrap();
+    writeln!(code, "                let col = gx * 5 + gz;").unwrap();
+    writeln!(code, "                if border_hit[col] {{ continue; }}").unwrap();
+    writeln!(code, "                let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "                let base = col * ny;").unwrap();
+    if yinv_len > 0 {
+        writeln!(code, "                eval0.reset_col_yinv(bx, bz, yinv_saved[col]);").unwrap();
+    } else {
+        writeln!(code, "                eval0.reset_col(bx, bz);").unwrap();
+    }
+    writeln!(code, "                let mut pos_m = 0u64;").unwrap();
+    writeln!(code, "                let mut sb_arr = [0.0f32; 64]; let mut blend_ys = [0i32; 64]; let mut blend_yis = [0u8; 64]; let mut blend_n = 0usize;").unwrap();
+    writeln!(code, "                for yi in 0..ny {{").unwrap();
+    writeln!(code, "                    let y = y_start + (yi as i32) * y_step;").unwrap();
+    writeln!(code, "                    if y <= -64 {{").unwrap();
+    writeln!(code, "                        sc_grid[base + yi] = 1.0f32;").unwrap();
+    writeln!(code, "                        pos_m |= 1u64 << yi;").unwrap();
+    writeln!(code, "                    }} else if y >= 256 {{").unwrap();
+    writeln!(code, "                        sc_grid[base + yi] = -1.0f32;").unwrap();
+    writeln!(code, "                    }} else {{").unwrap();
+    writeln!(code, "                        let sb = eval0.eval_sc_base(y);").unwrap();
+    writeln!(code, "                        if y > sky_prune_above_y && sb <= -BLENDED_MAX {{").unwrap();
+    writeln!(code, "                            sc_grid[base + yi] = -10.0f32;").unwrap();
+    writeln!(code, "                            sc_approx[col] |= 1u64 << yi;").unwrap();
+    writeln!(code, "                        }} else {{").unwrap();
+    writeln!(code, "                            sb_arr[yi] = sb; blend_ys[blend_n] = y; blend_yis[blend_n] = yi as u8; blend_n += 1;").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                }}").unwrap();
+    writeln!(code, "                if blend_n > 0 {{").unwrap();
+    writeln!(code, "                    let mut blend_out = [0.0f32; 64];").unwrap();
+    writeln!(code, "                    noises.blended_column(bx, bz, &blend_ys[..blend_n], &mut blend_out[..blend_n]);").unwrap();
+    writeln!(code, "                    for k in 0..blend_n {{").unwrap();
+    writeln!(code, "                        let yi = blend_yis[k] as usize;").unwrap();
+    writeln!(code, "                        let v = sb_arr[yi] + blend_out[k];").unwrap();
+    writeln!(code, "                        sc_grid[base + yi] = v;").unwrap();
+    writeln!(code, "                        if v > 0.0f32 {{ pos_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                }}").unwrap();
+    writeln!(code, "                sc_pos_mask[col] = pos_m;").unwrap();
+    if yinv_len > 0 {
+        writeln!(code, "                yinv_saved[col] = eval0.yinv;").unwrap();
+    }
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "        let mut low_y_mask = 0u64;").unwrap();
+    writeln!(code, "        for cy in 0..(ny - 1) {{ if y_start + (cy as i32) * y_step <= sky_prune_above_y {{ low_y_mask |= 1u64 << cy; }} }}").unwrap();
+    writeln!(code, "        let mut need_exact = [0u64; 25];").unwrap();
+    writeln!(code, "        for cx in 0..4usize {{").unwrap();
+    writeln!(code, "            for cz in 0..4usize {{").unwrap();
+    writeln!(code, "                let c00 = cx * 5 + cz; let c10 = (cx + 1) * 5 + cz;").unwrap();
+    writeln!(code, "                let c01 = cx * 5 + cz + 1; let c11 = (cx + 1) * 5 + cz + 1;").unwrap();
+    writeln!(code, "                let pos_any = sc_pos_mask[c00] | sc_pos_mask[c10] | sc_pos_mask[c01] | sc_pos_mask[c11];").unwrap();
+    writeln!(code, "                let active_cells = (low_y_mask | pos_any | (pos_any >> 1)) & valid_cells_mask;").unwrap();
+    writeln!(code, "                let corner_mask = active_cells | (active_cells << 1);").unwrap();
+    writeln!(code, "                need_exact[c00] |= corner_mask; need_exact[c10] |= corner_mask;").unwrap();
+    writeln!(code, "                need_exact[c01] |= corner_mask; need_exact[c11] |= corner_mask;").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "        for gx in 0..5usize {{").unwrap();
+    writeln!(code, "            let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "            for gz in 0..5usize {{").unwrap();
+    writeln!(code, "                let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "                let col = gx * 5 + gz;").unwrap();
+    writeln!(code, "                let base = col * ny;").unwrap();
+    writeln!(code, "                let dst = &mut out0[base..base + ny];").unwrap();
+    writeln!(code, "                let is_border = gx == 0 || gx == 4 || gz == 0 || gz == 4;").unwrap();
+    writeln!(code, "                if border_hit[col] {{").unwrap();
+    writeln!(code, "                    let c_exact = cached_exact[col];").unwrap();
+    writeln!(code, "                    let mut gt_m = 0u64;").unwrap();
+    writeln!(code, "                    for yi in 0..ny {{").unwrap();
+    writeln!(code, "                        let v = if ((c_exact >> yi) & 1) != 0 {{ cached_out0[col][yi] }} else {{ -1.0f32 }};").unwrap();
+    writeln!(code, "                        dst[yi] = v;").unwrap();
+    writeln!(code, "                        if v > -0.320f32 {{ gt_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    let missing = need_exact[col] & !c_exact;").unwrap();
+    writeln!(code, "                    if missing != 0 {{").unwrap();
+    writeln!(code, "                        eval0.reset_col(bx, bz);").unwrap();
+    writeln!(code, "                        let mut b_ys = [0i32; 64]; let mut b_yis = [0u8; 64]; let mut bn = 0usize;").unwrap();
+    writeln!(code, "                        let mut m = missing;").unwrap();
+    writeln!(code, "                        while m != 0 {{ let yi = m.trailing_zeros() as usize; m &= m - 1; b_ys[bn] = y_start + (yi as i32) * y_step; b_yis[bn] = yi as u8; bn += 1; }}").unwrap();
+    writeln!(code, "                        eval0.set_batch(&b_ys[..bn], !0u64);").unwrap();
+    writeln!(code, "                        for bi in 0..bn {{").unwrap();
+    writeln!(code, "                            let yi = b_yis[bi] as usize;").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "                            eval0.reset_y();").unwrap(); }
+    writeln!(code, "                            eval0.set_batch_pos(bi);").unwrap();
+    writeln!(code, "                            let v = eval0.eval_root(b_ys[bi]);").unwrap();
+    writeln!(code, "                            dst[yi] = v;").unwrap();
+    writeln!(code, "                            if v > -0.320f32 {{ gt_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                        let mut arr = cached_out0[col];").unwrap();
+    writeln!(code, "                        for bi in 0..bn {{ let yi = b_yis[bi] as usize; arr[yi] = dst[yi]; }}").unwrap();
+    writeln!(code, "                        noises.put_border_col(bx, bz, &CachedBorderCol {{ out0: arr, exact_mask: c_exact | missing, sc_pos_mask: sc_pos_mask[col] }});").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    out0_gt_noodle[col] = gt_m;").unwrap();
+    writeln!(code, "                }} else {{").unwrap();
+    writeln!(code, "                    dst.fill(-1.0f32);").unwrap();
+    writeln!(code, "                    let mut gt_m = 0u64;").unwrap();
+    writeln!(code, "                    let mut m = need_exact[col];").unwrap();
+    writeln!(code, "                    if m != 0 {{").unwrap();
+    writeln!(code, "                        let approx = sc_approx[col];").unwrap();
+    if yinv_len > 0 {
+        writeln!(code, "                        eval0.reset_col_yinv(bx, bz, yinv_saved[col]);").unwrap();
+    } else {
+        writeln!(code, "                        eval0.reset_col(bx, bz);").unwrap();
+    }
+    writeln!(code, "                        let mut b_ys = [0i32; 64]; let mut b_yis = [0u8; 64]; let mut bn = 0usize; let mut dm = 0u64;").unwrap();
+    writeln!(code, "                        while m != 0 {{").unwrap();
+    writeln!(code, "                            let yi = m.trailing_zeros() as usize; m &= m - 1;").unwrap();
+    writeln!(code, "                            let y = y_start + (yi as i32) * y_step;").unwrap();
+    writeln!(code, "                            b_ys[bn] = y; b_yis[bn] = yi as u8;").unwrap();
+    writeln!(code, "                            if y > -64 && y < 256 {{").unwrap();
+    writeln!(code, "                                if ((approx >> yi) & 1) != 0 {{ dm |= 1u64 << bn; }} else {{ let sc = sc_grid[base + yi]; if !(sc >= -1_000_000.0f32 && sc < 1.5625f32) {{ dm |= 1u64 << bn; }} }}").unwrap();
+    writeln!(code, "                            }}").unwrap();
+    writeln!(code, "                            bn += 1;").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                        eval0.set_batch(&b_ys[..bn], dm);").unwrap();
+    writeln!(code, "                        for bi in 0..bn {{").unwrap();
+    writeln!(code, "                            let yi = b_yis[bi] as usize; let y = b_ys[bi];").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "                            eval0.reset_y();").unwrap(); }
+    writeln!(code, "                            eval0.set_batch_pos(bi);").unwrap();
+    writeln!(code, "                            if ((approx >> yi) & 1) == 0 && y > -64 && y < 256 {{").unwrap();
+    writeln!(code, "                                eval0.set_sc_cached(sc_grid[base + yi]);").unwrap();
+    writeln!(code, "                            }}").unwrap();
+    writeln!(code, "                            let v = eval0.eval_root(y);").unwrap();
+    writeln!(code, "                            dst[yi] = v;").unwrap();
+    writeln!(code, "                            if v > -0.320f32 {{ gt_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    out0_gt_noodle[col] = gt_m;").unwrap();
+    writeln!(code, "                    if can_cache_border && is_border {{").unwrap();
+    writeln!(code, "                        let mut arr = [0.0f32; 49];").unwrap();
+    writeln!(code, "                        arr.copy_from_slice(dst);").unwrap();
+    writeln!(code, "                        noises.put_border_col(bx, bz, &CachedBorderCol {{ out0: arr, exact_mask: need_exact[col], sc_pos_mask: sc_pos_mask[col] }});").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                }}").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }} else {{").unwrap();
+    writeln!(code, "        for gx in 0..5usize {{").unwrap();
+    writeln!(code, "            let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "            for gz in 0..5usize {{").unwrap();
+    writeln!(code, "                let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "                let col = gx * 5 + gz;").unwrap();
+    writeln!(code, "                let base = col * ny;").unwrap();
+    writeln!(code, "                let dst = &mut out0[base..base + ny];").unwrap();
+    writeln!(code, "                let is_border = gx == 0 || gx == 4 || gz == 0 || gz == 4;").unwrap();
+    writeln!(code, "                let mut gt_m = 0u64;").unwrap();
+    writeln!(code, "                if border_hit[col] {{").unwrap();
+    writeln!(code, "                    let c_exact = cached_exact[col];").unwrap();
+    writeln!(code, "                    for yi in 0..ny {{ if ((c_exact >> yi) & 1) != 0 {{ let v = cached_out0[col][yi]; dst[yi] = v; if v > -0.320f32 {{ gt_m |= 1u64 << yi; }} }} }}").unwrap();
+    writeln!(code, "                    let mut missing = all_ny_mask & !c_exact;").unwrap();
+    writeln!(code, "                    if missing != 0 {{").unwrap();
+    writeln!(code, "                        eval0.reset_col(bx, bz);").unwrap();
+    writeln!(code, "                        let mut b_ys = [0i32; 64]; let mut b_yis = [0u8; 64]; let mut bn = 0usize;").unwrap();
+    writeln!(code, "                        while missing != 0 {{ let yi = missing.trailing_zeros() as usize; missing &= missing - 1; b_ys[bn] = y_start + (yi as i32) * y_step; b_yis[bn] = yi as u8; bn += 1; }}").unwrap();
+    writeln!(code, "                        eval0.set_batch(&b_ys[..bn], !0u64);").unwrap();
+    writeln!(code, "                        for bi in 0..bn {{").unwrap();
+    writeln!(code, "                            let yi = b_yis[bi] as usize;").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "                            eval0.reset_y();").unwrap(); }
+    writeln!(code, "                            eval0.set_batch_pos(bi);").unwrap();
+    writeln!(code, "                            let v = eval0.eval_root(b_ys[bi]);").unwrap();
+    writeln!(code, "                            dst[yi] = v;").unwrap();
+    writeln!(code, "                            if v > -0.320f32 {{ gt_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                        let mut arr = [0.0f32; 49];").unwrap();
+    writeln!(code, "                        arr.copy_from_slice(dst);").unwrap();
+    writeln!(code, "                        noises.put_border_col(bx, bz, &CachedBorderCol {{ out0: arr, exact_mask: all_ny_mask, sc_pos_mask: sc_pos_mask[col] }});").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                }} else {{").unwrap();
+    writeln!(code, "                    eval0.reset_col(bx, bz);").unwrap();
+    writeln!(code, "                    let mut pos_m = 0u64;").unwrap();
+    writeln!(code, "                    let mut ys = [0i32; 64]; let mut sb_arr = [0.0f32; 64]; let mut blend_ys = [0i32; 64]; let mut blend_yis = [0u8; 64]; let mut blend_n = 0usize;").unwrap();
+    writeln!(code, "                    for yi in 0..ny {{").unwrap();
+    writeln!(code, "                        let y = y_start + (yi as i32) * y_step; ys[yi] = y;").unwrap();
+    writeln!(code, "                        if y <= -64 {{ pos_m |= 1u64 << yi; }} else if y < 256 {{ sb_arr[yi] = eval0.eval_sc_base(y); blend_ys[blend_n] = y; blend_yis[blend_n] = yi as u8; blend_n += 1; }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    let mut sc_vals = [0.0f32; 64]; let mut sc_has = 0u64; let mut dm = 0u64;").unwrap();
+    writeln!(code, "                    if blend_n > 0 {{").unwrap();
+    writeln!(code, "                        let mut blend_out = [0.0f32; 64];").unwrap();
+    writeln!(code, "                        noises.blended_column(bx, bz, &blend_ys[..blend_n], &mut blend_out[..blend_n]);").unwrap();
+    writeln!(code, "                        for k in 0..blend_n {{").unwrap();
+    writeln!(code, "                            let yi = blend_yis[k] as usize; let v = sb_arr[yi] + blend_out[k];").unwrap();
+    writeln!(code, "                            sc_vals[yi] = v; sc_has |= 1u64 << yi;").unwrap();
+    writeln!(code, "                            if v > 0.0f32 {{ pos_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                            if !(v >= -1_000_000.0f32 && v < 1.5625f32) {{ dm |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                        }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    eval0.set_batch(&ys[..ny], dm);").unwrap();
+    writeln!(code, "                    for yi in 0..ny {{").unwrap();
+    if !cg0.yvar_slot.is_empty() { writeln!(code, "                        eval0.reset_y();").unwrap(); }
+    writeln!(code, "                        eval0.set_batch_pos(yi);").unwrap();
+    writeln!(code, "                        if ((sc_has >> yi) & 1) != 0 {{ eval0.set_sc_cached(sc_vals[yi]); }}").unwrap();
+    writeln!(code, "                        let v = eval0.eval_root(ys[yi]);").unwrap();
+    writeln!(code, "                        dst[yi] = v;").unwrap();
+    writeln!(code, "                        if v > -0.320f32 {{ gt_m |= 1u64 << yi; }}").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                    if can_cache_border && is_border {{").unwrap();
+    writeln!(code, "                        let mut arr = [0.0f32; 49];").unwrap();
+    writeln!(code, "                        arr.copy_from_slice(dst);").unwrap();
+    writeln!(code, "                        noises.put_border_col(bx, bz, &CachedBorderCol {{ out0: arr, exact_mask: all_ny_mask, sc_pos_mask: pos_m }});").unwrap();
+    writeln!(code, "                    }}").unwrap();
+    writeln!(code, "                }}").unwrap();
+    writeln!(code, "                out0_gt_noodle[col] = gt_m;").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+
+    // Pass 3: Noodle toggle (`out1`) only on cells where `max(out0) > -0.320f32`
+    // (`squeeze(-0.320) = -0.158635 < -0.15833333 = 0xbe222222`, where noodle is never read).
+    writeln!(code, "    let mut need_n1 = [0u64; 25];").unwrap();
+    writeln!(code, "    if has_beardifier {{").unwrap();
+    writeln!(code, "        need_n1.fill(all_ny_mask);").unwrap();
+    writeln!(code, "    }} else {{").unwrap();
+    writeln!(code, "        for cx in 0..4usize {{").unwrap();
+    writeln!(code, "            for cz in 0..4usize {{").unwrap();
+    writeln!(code, "                let c00 = cx * 5 + cz; let c10 = (cx + 1) * 5 + cz;").unwrap();
+    writeln!(code, "                let c01 = cx * 5 + cz + 1; let c11 = (cx + 1) * 5 + cz + 1;").unwrap();
+    writeln!(code, "                let gt_any = out0_gt_noodle[c00] | out0_gt_noodle[c10] | out0_gt_noodle[c01] | out0_gt_noodle[c11];").unwrap();
+    writeln!(code, "                let active_cells = (gt_any | (gt_any >> 1)) & valid_cells_mask;").unwrap();
+    writeln!(code, "                let corner_mask = active_cells | (active_cells << 1);").unwrap();
+    writeln!(code, "                need_n1[c00] |= corner_mask; need_n1[c10] |= corner_mask;").unwrap();
+    writeln!(code, "                need_n1[c01] |= corner_mask; need_n1[c11] |= corner_mask;").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+    writeln!(code, "    let mut valid_noodle_mask = 0u64;").unwrap();
+    writeln!(code, "    for yi in 0..ny {{ let y = y_start + (yi as i32) * y_step; if y >= {} && y < {} {{ valid_noodle_mask |= 1u64 << yi; }} }}", p1.y_min, p1.y_max).unwrap();
+    writeln!(code, "    let mut n1_unsafe = [0u64; 25];").unwrap();
+    writeln!(code, "    for gx in 0..5usize {{").unwrap();
+    writeln!(code, "        let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "        for gz in 0..5usize {{").unwrap();
+    writeln!(code, "            let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "            let col = gx * 5 + gz; let base = col * ny;").unwrap();
+    writeln!(code, "            let dst = &mut out1[base..base + ny];").unwrap();
+    writeln!(code, "            dst.fill({});", f32_lit(p1.out_const)).unwrap();
+    writeln!(code, "            let m = need_n1[col] & valid_noodle_mask;").unwrap();
+    writeln!(code, "            if m != 0 {{").unwrap();
+    writeln!(code, "                let lo = m.trailing_zeros() as usize;").unwrap();
+    writeln!(code, "                let hi = 64 - m.leading_zeros() as usize;").unwrap();
+    writeln!(code, "                noises.noise_column({}, bx as f64 * {} + 0.0, bz as f64 * {} + 0.0, y_start + (lo as i32) * y_step, y_step, {}, &mut dst[lo..hi]);", p1.noise_id, f64_lit(p1.xz_scale), f64_lit(p1.xz_scale), f64_lit(p1.y_scale)).unwrap();
+    writeln!(code, "                let mut u_m = 0u64;").unwrap();
+    writeln!(code, "                for yi in lo..hi {{ let v = dst[yi]; if !(v >= -999_999.0f32 && v <= -1e-4f32) {{ u_m |= 1u64 << yi; }} }}").unwrap();
+    writeln!(code, "                n1_unsafe[col] = u_m;").unwrap();
+    writeln!(code, "            }}").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+
+    // Pass 4: Noodle detail noises (`out2..out4`) only on cells where BOTH `max(out0) > -0.320f32`
+    // AND `out1` can escape `[-1_000_000, 0.0)` (~3% of cells!).
+    writeln!(code, "    let mut need_n234 = [0u64; 25];").unwrap();
+    writeln!(code, "    for cx in 0..4usize {{").unwrap();
+    writeln!(code, "        for cz in 0..4usize {{").unwrap();
+    writeln!(code, "            let c00 = cx * 5 + cz; let c10 = (cx + 1) * 5 + cz;").unwrap();
+    writeln!(code, "            let c01 = cx * 5 + cz + 1; let c11 = (cx + 1) * 5 + cz + 1;").unwrap();
+    writeln!(code, "            let u_any = n1_unsafe[c00] | n1_unsafe[c10] | n1_unsafe[c01] | n1_unsafe[c11];").unwrap();
+    writeln!(code, "            let u_cells = (u_any | (u_any >> 1)) & valid_cells_mask;").unwrap();
+    writeln!(code, "            let active_cells = if has_beardifier {{ u_cells }} else {{").unwrap();
+    writeln!(code, "                let gt_any = out0_gt_noodle[c00] | out0_gt_noodle[c10] | out0_gt_noodle[c01] | out0_gt_noodle[c11];").unwrap();
+    writeln!(code, "                u_cells & (gt_any | (gt_any >> 1))").unwrap();
+    writeln!(code, "            }};").unwrap();
+    writeln!(code, "            let corner_mask = active_cells | (active_cells << 1);").unwrap();
+    writeln!(code, "            need_n234[c00] |= corner_mask; need_n234[c10] |= corner_mask;").unwrap();
+    writeln!(code, "            need_n234[c01] |= corner_mask; need_n234[c11] |= corner_mask;").unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+    writeln!(code, "    for gx in 0..5usize {{").unwrap();
+    writeln!(code, "        let bx = bx0 + (gx as i32) * 4;").unwrap();
+    writeln!(code, "        for gz in 0..5usize {{").unwrap();
+    writeln!(code, "            let bz = bz0 + (gz as i32) * 4;").unwrap();
+    writeln!(code, "            let col = gx * 5 + gz; let base = col * ny;").unwrap();
+    writeln!(code, "            if need_n234[col] == 0 {{ continue; }}").unwrap();
+    writeln!(code, "            let m = need_n234[col] & valid_noodle_mask;").unwrap();
+    writeln!(code, "            let d2 = &mut out2[base..base + ny];").unwrap();
+    writeln!(code, "            let d3 = &mut out3[base..base + ny];").unwrap();
+    writeln!(code, "            let d4 = &mut out4[base..base + ny];").unwrap();
+    writeln!(code, "            if m == 0 {{ d2.fill({}); d3.fill({}); d4.fill({}); continue; }}", f32_lit(p2.out_const), f32_lit(p3.out_const), f32_lit(p4.out_const)).unwrap();
+    writeln!(code, "            let lo = m.trailing_zeros() as usize;").unwrap();
+    writeln!(code, "            let hi = 64 - m.leading_zeros() as usize;").unwrap();
+    writeln!(code, "            d2[..lo].fill({}); d2[hi..].fill({});", f32_lit(p2.out_const), f32_lit(p2.out_const)).unwrap();
+    writeln!(code, "            noises.noise_column({}, bx as f64 * {} + 0.0, bz as f64 * {} + 0.0, y_start + (lo as i32) * y_step, y_step, {}, &mut d2[lo..hi]);", p2.noise_id, f64_lit(p2.xz_scale), f64_lit(p2.xz_scale), f64_lit(p2.y_scale)).unwrap();
+    if let Some(m) = p2.mul {
+        if let Some(a) = p2.add {
+            writeln!(code, "            for v in &mut d2[lo..hi] {{ let l = *v; let p = if l == 0.0f32 {{ 0.0f32 }} else {{ l * {} }}; *v = p + {}; }}", f32_lit(m), f32_lit(a)).unwrap();
+        }
+    }
+    writeln!(code, "            d3[..lo].fill({}); d3[hi..].fill({});", f32_lit(p3.out_const), f32_lit(p3.out_const)).unwrap();
+    writeln!(code, "            noises.noise_column({}, bx as f64 * {} + 0.0, bz as f64 * {} + 0.0, y_start + (lo as i32) * y_step, y_step, {}, &mut d3[lo..hi]);", p3.noise_id, f64_lit(p3.xz_scale), f64_lit(p3.xz_scale), f64_lit(p3.y_scale)).unwrap();
+    writeln!(code, "            d4[..lo].fill({}); d4[hi..].fill({});", f32_lit(p4.out_const), f32_lit(p4.out_const)).unwrap();
+    writeln!(code, "            noises.noise_column({}, bx as f64 * {} + 0.0, bz as f64 * {} + 0.0, y_start + (lo as i32) * y_step, y_step, {}, &mut d4[lo..hi]);", p4.noise_id, f64_lit(p4.xz_scale), f64_lit(p4.xz_scale), f64_lit(p4.y_scale)).unwrap();
+    writeln!(code, "        }}").unwrap();
+    writeln!(code, "    }}").unwrap();
+    writeln!(code, "}}").unwrap();
+    writeln!(code, "#[inline(always)] pub fn fill_overworld_final_cell_squeeze_only(i0: &[f32], out: &mut [f32]) {{").unwrap();
+    writeln!(code, "    let n = out.len(); assert!(i0.len() >= n);").unwrap();
+    writeln!(code, "    for k in 0..n {{ out[k] = squeeze_f32(i0[k]) + 0.0f32; }}").unwrap();
     writeln!(code, "}}").unwrap();
 
     let expr_no_beard = emit_cell_expr(&final_graph, final_graph.root, &interp_map, false);
@@ -1014,9 +1754,21 @@ fn main() {
     writeln!(nether_code, "#[allow(clippy::all, unused_parens)]").unwrap();
     writeln!(nether_code, "#[inline(always)] pub fn fill_nether_final_slice<N: NetherNoises>(noises: &N, x: i32, z: i32, y_start: i32, y_step: i32, out0: &mut [f32]) {{").unwrap();
     writeln!(nether_code, "    let mut eval0 = FinalNetherInterp0::new(noises, x, z);").unwrap();
-    writeln!(nether_code, "    for (i, dst) in out0.iter_mut().enumerate() {{").unwrap();
-    if !ncg0.yvar_slot.is_empty() { writeln!(nether_code, "        eval0.reset_y();").unwrap(); }
-    writeln!(nether_code, "        *dst = eval0.eval_root(y_start + i as i32 * y_step);").unwrap();
+    writeln!(nether_code, "    if out0.len() <= 64 {{").unwrap();
+    writeln!(nether_code, "        let ny = out0.len();").unwrap();
+    writeln!(nether_code, "        let mut ys = [0i32; 64];").unwrap();
+    writeln!(nether_code, "        for i in 0..ny {{ ys[i] = y_start + i as i32 * y_step; }}").unwrap();
+    writeln!(nether_code, "        eval0.prefill_blended_batch(&ys[..ny]);").unwrap();
+    writeln!(nether_code, "        for i in 0..ny {{").unwrap();
+    if !ncg0.yvar_slot.is_empty() { writeln!(nether_code, "            eval0.reset_y();").unwrap(); }
+    writeln!(nether_code, "            eval0.set_blended_batch_pos(i);").unwrap();
+    writeln!(nether_code, "            out0[i] = eval0.eval_root(ys[i]);").unwrap();
+    writeln!(nether_code, "        }}").unwrap();
+    writeln!(nether_code, "    }} else {{").unwrap();
+    writeln!(nether_code, "        for (i, dst) in out0.iter_mut().enumerate() {{").unwrap();
+    if !ncg0.yvar_slot.is_empty() { writeln!(nether_code, "            eval0.reset_y();").unwrap(); }
+    writeln!(nether_code, "            *dst = eval0.eval_root(y_start + i as i32 * y_step);").unwrap();
+    writeln!(nether_code, "        }}").unwrap();
     writeln!(nether_code, "    }}").unwrap();
     writeln!(nether_code, "}}").unwrap();
 

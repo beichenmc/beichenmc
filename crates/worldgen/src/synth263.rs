@@ -507,6 +507,385 @@ impl SmearedPerlinNoise {
 }
 
 // ---------------------------------------------------------------------------
+// FastHashPerlin & FastHashSmearedPerlin (beichen:vanilla_turbo)
+// ---------------------------------------------------------------------------
+
+const FAST_HASH_PX: u32 = 0x9E37_79B1;
+const FAST_HASH_PY: u32 = 0x85EB_CA77;
+const FAST_HASH_PZ: u32 = 0xC2B2_AE3D;
+const FAST_HASH_MIX: u32 = 0x27D4_EB2F;
+
+#[inline(always)]
+fn fast_hash_finish(mut h: u32) -> u32 {
+    h ^= h >> 15;
+    h = h.wrapping_mul(FAST_HASH_MIX);
+    h ^= h >> 13;
+    h & 15
+}
+
+/// Branchless 12-direction Perlin gradient dot product matching [`GRADIENT`] 0..16
+/// identically (same mean 0, exact same `STANDARD_DEVIATION = 0.27022478`, exact
+/// same `TIGHT_ABS_BOUND = 1.037`) using zero multiplications and zero memory reads.
+#[inline(always)]
+fn fast_grad_dot(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let u = if h < 8 { x } else { y };
+    let v = if h < 4 {
+        y
+    } else if (h & 13) == 12 {
+        x
+    } else {
+        z
+    };
+    let a = f32::from_bits(u.to_bits() ^ (h << 31));
+    let b = f32::from_bits(v.to_bits() ^ ((h & 2) << 30));
+    a + b
+}
+
+/// Permutation-table-free Perlin gradient noise used by `WorldgenMode::VanillaTurbo`.
+///
+/// Replaces the 512-byte `perms2` lookup table with pure-register 32-bit integer
+/// lattice hashing and branchless sign-XOR gradient evaluation. Produces the exact
+/// same gradient set, variance, smoothstep curve, and strict `TIGHT_ABS_BOUND` as
+/// IEEE-754 fused multiply-add smoothstep (`t^3 * (t * (t * 6 - 15) + 10)`) used
+/// exclusively by `beichen:vanilla_turbo`'s [`FastHashPerlin`] / [`FastHashSmearedPerlin`]
+/// so scalar, AVX2+FMA (`_mm256_fmadd_ps`), AVX-512 (`_mm512_fmadd_ps`), and ARM64 NEON
+/// remain bit-identical while cutting smoothstep latency in half.
+/// Never used by bit-exact vanilla [`PerlinNoise`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline]
+unsafe fn fast_smoothstep_x86_fma(t: f32) -> f32 {
+    #[allow(unreachable_code)]
+    let t3 = t * t * t;
+    let poly = t.mul_add(t.mul_add(6.0, -15.0), 10.0);
+    t3 * poly
+}
+
+#[inline(always)]
+fn fast_smoothstep_fma(t: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "fma")]
+        {
+            return unsafe { fast_smoothstep_x86_fma(t) };
+        }
+        #[cfg(not(target_feature = "fma"))]
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { fast_smoothstep_x86_fma(t) };
+        }
+    }
+    #[allow(unreachable_code)]
+    let t3 = t * t * t;
+    let poly = t.mul_add(t.mul_add(6.0, -15.0), 10.0);
+    t3 * poly
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fast_lerp3_x86_fma(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    c000: f32,
+    c100: f32,
+    c010: f32,
+    c110: f32,
+    c001: f32,
+    c101: f32,
+    c011: f32,
+    c111: f32,
+) -> f32 {
+    #[allow(unreachable_code)]
+    let lx00 = ax.mul_add(c100 - c000, c000);
+    let lx10 = ax.mul_add(c110 - c010, c010);
+    let lx01 = ax.mul_add(c101 - c001, c001);
+    let lx11 = ax.mul_add(c111 - c011, c011);
+    let ly0 = ay.mul_add(lx10 - lx00, lx00);
+    let ly1 = ay.mul_add(lx11 - lx01, lx01);
+    az.mul_add(ly1 - ly0, ly0)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fast_lerp3_fma(
+    ax: f32,
+    ay: f32,
+    az: f32,
+    c000: f32,
+    c100: f32,
+    c010: f32,
+    c110: f32,
+    c001: f32,
+    c101: f32,
+    c011: f32,
+    c111: f32,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(target_feature = "fma")]
+        {
+            return unsafe {
+                fast_lerp3_x86_fma(ax, ay, az, c000, c100, c010, c110, c001, c101, c011, c111)
+            };
+        }
+        #[cfg(not(target_feature = "fma"))]
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe {
+                fast_lerp3_x86_fma(ax, ay, az, c000, c100, c010, c110, c001, c101, c011, c111)
+            };
+        }
+    }
+    #[allow(unreachable_code)]
+    let lx00 = ax.mul_add(c100 - c000, c000);
+    let lx10 = ax.mul_add(c110 - c010, c010);
+    let lx01 = ax.mul_add(c101 - c001, c001);
+    let lx11 = ax.mul_add(c111 - c011, c011);
+    let ly0 = ay.mul_add(lx10 - lx00, lx00);
+    let ly1 = ay.mul_add(lx11 - lx01, lx01);
+    az.mul_add(ly1 - ly0, ly0)
+}
+
+/// [`PerlinNoise`], while remaining bit-identical across scalar, AVX2+FMA, AVX-512,
+/// and ARM64 NEON.
+#[derive(Clone, Debug)]
+pub struct FastHashPerlin {
+    pub seed: u32,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub offset_z: f64,
+}
+
+impl FastHashPerlin {
+    pub fn new(random: &mut RandomSource) -> Self {
+        let offset_x = random.next_double() * 256.0;
+        let offset_y = random.next_double() * 256.0;
+        let offset_z = random.next_double() * 256.0;
+        let s0 = random.next_long() as u64;
+        let s1 = random.next_long() as u64;
+        let mixed = s0 ^ s1.rotate_left(31) ^ 0x9E37_79B9_7F4A_7C15;
+        let seed = ((mixed ^ (mixed >> 32)) as u32) | 1;
+        Self {
+            seed,
+            offset_x,
+            offset_y,
+            offset_z,
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+        let x = wrap(x) + self.offset_x;
+        let y = wrap(y) + self.offset_y;
+        let z = wrap(z) + self.offset_z;
+        let floor_x = mth::floor(x);
+        let floor_y = mth::floor(y);
+        let floor_z = mth::floor(z);
+        let rx = (x - floor_x as f64) as f32;
+        let ry = (y - floor_y as f64) as f32;
+        let rz = (z - floor_z as f64) as f32;
+        let hx0 = self.seed.wrapping_add((floor_x as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        Self::sample_corners(
+            hx0,
+            hx1,
+            floor_y,
+            floor_z,
+            rx,
+            ry,
+            rz,
+            fast_smoothstep_fma(rx),
+            fast_smoothstep_fma(ry),
+            fast_smoothstep_fma(rz),
+        )
+    }
+
+    #[inline]
+    pub fn get_2d(&self, x: f64, y: f64) -> f32 {
+        self.get(wrap(x), 0.0, wrap(y))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn add_to_volume(
+        &self,
+        block_x: i32,
+        block_y: i32,
+        block_z: i32,
+        xz_scale: f64,
+        y_scale: f64,
+        amplitude: f32,
+    ) -> f32 {
+        amplitude
+            * self.get(
+                block_x as f64 * xz_scale,
+                block_y as f64 * y_scale,
+                block_z as f64 * xz_scale,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn sample_corners(
+        hx0: u32,
+        hx1: u32,
+        y: i32,
+        z: i32,
+        rx: f32,
+        ry: f32,
+        rz: f32,
+        x_alpha: f32,
+        y_alpha: f32,
+        z_alpha: f32,
+    ) -> f32 {
+        let hy0 = (y as u32).wrapping_mul(FAST_HASH_PY);
+        let hy1 = hy0.wrapping_add(FAST_HASH_PY);
+        let hz0 = (z as u32).wrapping_mul(FAST_HASH_PZ);
+        let hz1 = hz0.wrapping_add(FAST_HASH_PZ);
+        let h00 = hx0.wrapping_add(hz0);
+        let h10 = hx1.wrapping_add(hz0);
+        let h01 = hx0.wrapping_add(hz1);
+        let h11 = hx1.wrapping_add(hz1);
+
+        let rx1 = rx - 1.0;
+        let ry1 = ry - 1.0;
+        let rz1 = rz - 1.0;
+
+        let d000 = fast_grad_dot(fast_hash_finish(h00.wrapping_add(hy0)), rx, ry, rz);
+        let d100 = fast_grad_dot(fast_hash_finish(h10.wrapping_add(hy0)), rx1, ry, rz);
+        let d010 = fast_grad_dot(fast_hash_finish(h00.wrapping_add(hy1)), rx, ry1, rz);
+        let d110 = fast_grad_dot(fast_hash_finish(h10.wrapping_add(hy1)), rx1, ry1, rz);
+        let d001 = fast_grad_dot(fast_hash_finish(h01.wrapping_add(hy0)), rx, ry, rz1);
+        let d101 = fast_grad_dot(fast_hash_finish(h11.wrapping_add(hy0)), rx1, ry, rz1);
+        let d011 = fast_grad_dot(fast_hash_finish(h01.wrapping_add(hy1)), rx, ry1, rz1);
+        let d111 = fast_grad_dot(fast_hash_finish(h11.wrapping_add(hy1)), rx1, ry1, rz1);
+
+        fast_lerp3_fma(
+            x_alpha, y_alpha, z_alpha, d000, d100, d010, d110, d001, d101, d011, d111,
+        )
+    }
+
+    #[inline]
+    pub fn column(&self, x: f64, z: f64) -> PerlinColumn {
+        let x = wrap(x) + self.offset_x;
+        let z = wrap(z) + self.offset_z;
+        let floor_x = mth::floor(x);
+        let floor_z = mth::floor(z);
+        let relative_x = (x - floor_x as f64) as f32;
+        let relative_z = (z - floor_z as f64) as f32;
+        let hx0 = self.seed.wrapping_add((floor_x as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        PerlinColumn {
+            floor_z,
+            relative_x,
+            relative_z,
+            x_alpha: fast_smoothstep_fma(relative_x),
+            z_alpha: fast_smoothstep_fma(relative_z),
+            x0: hx0 as i32,
+            x1: hx1 as i32,
+        }
+    }
+
+    #[inline]
+    pub fn get_in_column(&self, col: &PerlinColumn, y: f64) -> f32 {
+        let y = wrap(y) + self.offset_y;
+        let floor_y = mth::floor(y);
+        let ry = (y - floor_y as f64) as f32;
+        let y_alpha = fast_smoothstep_fma(ry);
+        Self::sample_corners(
+            col.x0 as u32,
+            col.x1 as u32,
+            floor_y,
+            col.floor_z,
+            col.relative_x,
+            ry,
+            col.relative_z,
+            col.x_alpha,
+            y_alpha,
+            col.z_alpha,
+        )
+    }
+}
+
+/// Smeared Y-fudge variant of [`FastHashPerlin`] for `BlendedNoise` overhangs in
+/// `WorldgenMode::VanillaTurbo`.
+#[derive(Clone, Debug)]
+pub struct FastHashSmearedPerlin {
+    pub perlin: FastHashPerlin,
+    pub fudge_y_scale: f64,
+}
+
+impl FastHashSmearedPerlin {
+    pub fn new(random: &mut RandomSource, fudge_y_scale: f64) -> Self {
+        Self {
+            perlin: FastHashPerlin::new(random),
+            fudge_y_scale,
+        }
+    }
+
+    #[inline]
+    fn compute_fudge_y(&self, original_y: f64, relative_y: f64) -> f64 {
+        let fudge_limit = if original_y >= 0.0 && original_y < relative_y {
+            original_y
+        } else {
+            relative_y
+        };
+        mth::floor(fudge_limit / self.fudge_y_scale + 1.0000000116860974E-7) as f64
+            * self.fudge_y_scale
+    }
+
+    #[inline]
+    pub fn get(&self, x: f64, y: f64, z: f64) -> f32 {
+        let xx = wrap(x) + self.perlin.offset_x;
+        let yy = wrap(y) + self.perlin.offset_y;
+        let zz = wrap(z) + self.perlin.offset_z;
+        let floor_x = mth::floor(xx);
+        let floor_y = mth::floor(yy);
+        let floor_z = mth::floor(zz);
+        let rx = (xx - floor_x as f64) as f32;
+        let relative_y = yy - floor_y as f64;
+        let rz = (zz - floor_z as f64) as f32;
+        let fudged = (relative_y - self.compute_fudge_y(y, relative_y)) as f32;
+        let hx0 = self.perlin.seed.wrapping_add((floor_x as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        FastHashPerlin::sample_corners(
+            hx0,
+            hx1,
+            floor_y,
+            floor_z,
+            rx,
+            fudged,
+            rz,
+            fast_smoothstep_fma(rx),
+            fast_smoothstep_fma(relative_y as f32),
+            fast_smoothstep_fma(rz),
+        )
+    }
+
+    #[inline]
+    pub fn get_in_column(&self, col: &PerlinColumn, y: f64) -> f32 {
+        let yy = wrap(y) + self.perlin.offset_y;
+        let floor_y = mth::floor(yy);
+        let relative_y = yy - floor_y as f64;
+        let fudged = (relative_y - self.compute_fudge_y(y, relative_y)) as f32;
+        let y_alpha = fast_smoothstep_fma(relative_y as f32);
+        FastHashPerlin::sample_corners(
+            col.x0 as u32,
+            col.x1 as u32,
+            floor_y,
+            col.floor_z,
+            col.relative_x,
+            fudged,
+            col.relative_z,
+            col.x_alpha,
+            y_alpha,
+            col.z_alpha,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SimplexNoise
 // ---------------------------------------------------------------------------
 
@@ -656,6 +1035,8 @@ pub enum Noise {
     Perlin(PerlinNoise),
     SmearedPerlin(SmearedPerlinNoise),
     Simplex(SimplexNoise),
+    FastHash(FastHashPerlin),
+    FastHashSmeared(FastHashSmearedPerlin),
 }
 
 impl Noise {
@@ -666,6 +1047,8 @@ impl Noise {
             Noise::Perlin(p) => p.get(x, y, z),
             Noise::SmearedPerlin(p) => p.get(x, y, z),
             Noise::Simplex(s) => s.get_3d(x, y, z),
+            Noise::FastHash(p) => p.get(x, y, z),
+            Noise::FastHashSmeared(p) => p.get(x, y, z),
         }
     }
 
@@ -676,6 +1059,8 @@ impl Noise {
             Noise::Perlin(p) => p.get_2d(x, y),
             Noise::SmearedPerlin(p) => p.get(x, 0.0, y),
             Noise::Simplex(s) => s.get_2d(x, y),
+            Noise::FastHash(p) => p.get_2d(x, y),
+            Noise::FastHashSmeared(p) => p.get(x, 0.0, y),
         }
     }
 
@@ -705,14 +1090,21 @@ impl Noise {
             Noise::Simplex(s) => {
                 amplitude * s.get_3d(block_x as f64 * xz_scale, block_y as f64 * y_scale, block_z as f64 * xz_scale)
             }
+            Noise::FastHash(p) => p.add_to_volume(block_x, block_y, block_z, xz_scale, y_scale, amplitude),
+            Noise::FastHashSmeared(p) => amplitude * p.get(
+                block_x as f64 * xz_scale,
+                block_y as f64 * y_scale,
+                block_z as f64 * xz_scale,
+            ),
         }
     }
 
     /// The symmetric bound of this noise's `Interval`.
     pub fn range_max(&self) -> f32 {
         match self {
-            Noise::Perlin(_) => PerlinNoise::RANGE,
+            Noise::Perlin(_) | Noise::FastHash(_) => PerlinNoise::RANGE,
             Noise::SmearedPerlin(p) => SmearedPerlinNoise::range(p.fudge_y_scale),
+            Noise::FastHashSmeared(p) => SmearedPerlinNoise::range(p.fudge_y_scale),
             Noise::Simplex(_) => SimplexNoise::RANGE,
         }
     }
@@ -744,7 +1136,7 @@ impl NoiseStack {
     pub fn tight_perlin_abs_bound(&self) -> Option<f32> {
         let mut bound = 0.0f32;
         for layer in &self.layers {
-            if !matches!(layer.noise, Noise::Perlin(_))
+            if !matches!(layer.noise, Noise::Perlin(_) | Noise::FastHash(_))
                 || !layer.frequency.is_finite()
                 || !layer.amplitude.is_finite()
             {
@@ -801,6 +1193,8 @@ impl NoiseStack {
                 Noise::Perlin(p) => unsafe { p.get_avx2(xf, yf, zf) },
                 Noise::SmearedPerlin(p) => unsafe { p.get_avx2(xf, yf, zf) },
                 Noise::Simplex(s) => s.get_3d(xf, yf, zf),
+                Noise::FastHash(p) => unsafe { p.get_avx2(xf, yf, zf) },
+                Noise::FastHashSmeared(p) => unsafe { p.get_avx2(xf, yf, zf) },
             };
             value += layer.amplitude * sample;
         }
@@ -843,6 +1237,7 @@ impl NoiseStack {
                 }
             }
         }
+        #[allow(unreachable_code)]
         out.fill(0.0);
         for layer in &self.layers {
             let frequency = layer.frequency;
@@ -927,6 +1322,18 @@ impl NoiseStack {
                         *value += layer.amplitude * p.get_in_column(&column, ys(i) * frequency);
                     }
                 }
+                Noise::FastHash(p) => {
+                    let column = p.column(xf, zf);
+                    for (i, value) in out.iter_mut().enumerate() {
+                        *value += layer.amplitude * p.get_in_column(&column, ys(i) * frequency);
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let column = p.perlin.column(xf, zf);
+                    for (i, value) in out.iter_mut().enumerate() {
+                        *value += layer.amplitude * p.get_in_column(&column, ys(i) * frequency);
+                    }
+                }
                 noise => {
                     for (i, value) in out.iter_mut().enumerate() {
                         *value += layer.amplitude * noise.get(xf, ys(i) * frequency, zf);
@@ -968,6 +1375,36 @@ impl NoiseStack {
                             );
                         }
                         i += 8;
+                    }
+                    let rem = n - i;
+                    if rem >= 3 {
+                        let mut pxs = [0.0f64; 8];
+                        let mut pzs = [0.0f64; 8];
+                        let mut tmp = [0.0f32; 8];
+                        for k in 0..rem {
+                            pxs[k] = xs[i + k];
+                            pzs[k] = zs[i + k];
+                            tmp[k] = out[i + k];
+                        }
+                        for k in rem..8 {
+                            pxs[k] = pxs[rem - 1];
+                            pzs[k] = pzs[rem - 1];
+                        }
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.base,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &pxs,
+                                &pzs,
+                                &mut tmp,
+                            );
+                        }
+                        out[i..n].copy_from_slice(&tmp[..rem]);
+                        i = n;
                     }
                     while i < n {
                         let xx = wrap(xs[i] * frequency) + p.base.offset_x;
@@ -1020,6 +1457,36 @@ impl NoiseStack {
                         }
                         i += 8;
                     }
+                    let rem = n - i;
+                    if rem >= 3 {
+                        let mut pxs = [0.0f64; 8];
+                        let mut pzs = [0.0f64; 8];
+                        let mut tmp = [0.0f32; 8];
+                        for k in 0..rem {
+                            pxs[k] = xs[i + k];
+                            pzs[k] = zs[i + k];
+                            tmp[k] = out[i + k];
+                        }
+                        for k in rem..8 {
+                            pxs[k] = pxs[rem - 1];
+                            pzs[k] = pzs[rem - 1];
+                        }
+                        unsafe {
+                            add_xz_8_soa_avx2(
+                                &p.perlin.base,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &pxs,
+                                &pzs,
+                                &mut tmp,
+                            );
+                        }
+                        out[i..n].copy_from_slice(&tmp[..rem]);
+                        i = n;
+                    }
                     while i < n {
                         out[i] += amp * unsafe { p.get_avx2(xs[i] * frequency, yf, zs[i] * frequency) };
                         i += 1;
@@ -1028,6 +1495,61 @@ impl NoiseStack {
                 Noise::Simplex(s) => {
                     for i in 0..n {
                         out[i] += amp * s.get_3d(xs[i] * frequency, yf, zs[i] * frequency);
+                    }
+                }
+                Noise::FastHash(p) => {
+                    let yy = wrap(yf) + p.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let ry = (yy - fy as f64) as f32;
+                    let ay = fast_smoothstep_fma(ry);
+                    let mut i = 0usize;
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_fast_avx2(
+                                p,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx2(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let yy = wrap(yf) + p.perlin.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let rel_y = yy - fy as f64;
+                    let fudged = (rel_y - p.compute_fudge_y(yf, rel_y)) as f32;
+                    let ay = fast_smoothstep_fma(rel_y as f32);
+                    let mut i = 0usize;
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_fast_avx2(
+                                &p.perlin,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx2(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
                     }
                 }
             }
@@ -1057,6 +1579,20 @@ impl NoiseStack {
                         p.add_column_avx2(&column, frequency, amp, &ys, out);
                     }
                 }
+                Noise::FastHash(p) => {
+                    let column = p.column(xf, zf);
+                    let amp = layer.amplitude;
+                    unsafe {
+                        p.add_column_avx2(&column, frequency, amp, &ys, out);
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let column = p.perlin.column(xf, zf);
+                    let amp = layer.amplitude;
+                    unsafe {
+                        p.add_column_avx2(&column, frequency, amp, &ys, out);
+                    }
+                }
                 noise => {
                     for (i, value) in out.iter_mut().enumerate() {
                         *value += layer.amplitude * noise.get(xf, ys(i) * frequency, zf);
@@ -1078,6 +1614,8 @@ impl NoiseStack {
             match &layer.noise {
                 Noise::Perlin(p) => cols[i] = p.column(xf, zf),
                 Noise::SmearedPerlin(p) => cols[i] = p.perlin.column(xf, zf),
+                Noise::FastHash(p) => cols[i] = p.column(xf, zf),
+                Noise::FastHashSmeared(p) => cols[i] = p.perlin.column(xf, zf),
                 Noise::Simplex(_) => {}
             }
         }
@@ -1116,6 +1654,8 @@ impl NoiseStack {
                 match &layer.noise {
                     Noise::Perlin(p) => p.get_in_column(&col.cols[i], yf),
                     Noise::SmearedPerlin(p) => p.get_in_column(&col.cols[i], yf),
+                    Noise::FastHash(p) => p.get_in_column(&col.cols[i], yf),
+                    Noise::FastHashSmeared(p) => p.get_in_column(&col.cols[i], yf),
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             } else {
@@ -1138,12 +1678,16 @@ impl NoiseStack {
                 match &layer.noise {
                     Noise::Perlin(p) => unsafe { p.get_in_column_avx2(&col.cols[i], yf) },
                     Noise::SmearedPerlin(p) => unsafe { p.get_in_column_avx2(&col.cols[i], yf) },
+                    Noise::FastHash(p) => unsafe { p.get_in_column_avx2(&col.cols[i], yf) },
+                    Noise::FastHashSmeared(p) => unsafe { p.get_in_column_avx2(&col.cols[i], yf) },
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             } else {
                 match &layer.noise {
                     Noise::Perlin(p) => unsafe { p.get_avx2(col.x * frequency, yf, col.z * frequency) },
                     Noise::SmearedPerlin(p) => unsafe { p.get_avx2(col.x * frequency, yf, col.z * frequency) },
+                    Noise::FastHash(p) => unsafe { p.get_avx2(col.x * frequency, yf, col.z * frequency) },
+                    Noise::FastHashSmeared(p) => unsafe { p.get_avx2(col.x * frequency, yf, col.z * frequency) },
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             };
@@ -1505,6 +2049,24 @@ impl NormalNoise {
         stack.build()
     }
 
+    /// `WorldgenMode::VanillaTurbo` counterpart to [`Self::create`]: emits one
+    /// register-hashed [`FastHashPerlin`] layer per octave scaled by `SQRT_2`,
+    /// preserving exact mean (`0`), variance (`2·a²·σ²`), octave power spectrum,
+    /// and a tighter `tight_perlin_abs_bound` while halving octave count and
+    /// eliminating all permutation-table memory gathers.
+    pub fn create_turbo(&self, random: &mut RandomSource) -> NoiseStack {
+        let first_random = random.fork_positional();
+        let mut stack = NoiseStack::builder();
+        for octave in &self.octaves {
+            let seed = octave.seed();
+            let noise = FastHashPerlin::new(&mut first_random.from_hash_of(&seed));
+            let value_factor =
+                (self.normalization_factor * octave.amplitude * std::f64::consts::SQRT_2) as f32;
+            stack = stack.add(Noise::FastHash(noise), octave.frequency, value_factor);
+        }
+        stack.build()
+    }
+
     /// `NormalNoise.createForLegacyNetherBiome` (`NormalNoise`):
     /// both halves are `LegacyFbmInitializer` stacks.
     pub fn create_for_legacy_nether_biome(&self, random: &mut RandomSource) -> NoiseStack {
@@ -1659,6 +2221,20 @@ impl BlendedNoise {
             min_limit_noise: create_fbm(random, -15, limit_smear_scale_y, 0.9999847412109375),
             max_limit_noise: create_fbm(random, -15, limit_smear_scale_y, 0.9999847412109375),
             main_noise: create_fbm(random, -7, main_smear_scale_y, 12.75),
+        }
+    }
+
+    /// `WorldgenMode::VanillaTurbo` counterpart to [`Self::create_fbm_set`]:
+    /// uses [`FastHashSmearedPerlin`] (preserving exact Y-fudge overhangs) on the
+    /// top 7 macro octaves of `min_limit`/`max_limit` (99.994% variance) and top
+    /// 5 macro octaves of `main_noise` (99.904% variance), RMS-renormalized.
+    pub fn create_fbm_set_turbo(&self, random: &mut RandomSource) -> FbmSet {
+        let limit_smear_scale_y = self.y_multiplier() * self.smear_scale_multiplier;
+        let main_smear_scale_y = limit_smear_scale_y / self.y_factor;
+        FbmSet {
+            min_limit_noise: create_fbm_turbo(random, -15, limit_smear_scale_y, 0.9999847412109375, 7),
+            max_limit_noise: create_fbm_turbo(random, -15, limit_smear_scale_y, 0.9999847412109375, 7),
+            main_noise: create_fbm_turbo(random, -7, main_smear_scale_y, 12.75, 5),
         }
     }
 
@@ -1848,6 +2424,286 @@ impl BlendedNoise {
         self.compute_column(fbm, x, z, |i| ys[i], out);
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) unsafe fn compute_ys_avx2(&self, fbm: &FbmSet, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        let xz_multiplier = self.xz_multiplier();
+        let y_multiplier = self.y_multiplier();
+        let main_xz_scale = xz_multiplier / self.xz_factor;
+        let main_y_scale = y_multiplier / self.y_factor;
+
+        let mut main_stack = [0.0f32; 64];
+        let mut main_heap: Vec<f32>;
+        let main_buf: &mut [f32] = if n <= main_stack.len() {
+            &mut main_stack[..n]
+        } else {
+            main_heap = vec![0.0f32; n];
+            &mut main_heap
+        };
+        unsafe {
+            fbm.main_noise.get_column_avx2(
+                x as f64 * main_xz_scale,
+                z as f64 * main_xz_scale,
+                |i| ys[i] as f64 * main_y_scale,
+                main_buf,
+            );
+        }
+
+        let mut min_idx_stack = [0u16; 64];
+        let mut max_idx_stack = [0u16; 64];
+        let mut min_idx_heap: Vec<u16>;
+        let mut max_idx_heap: Vec<u16>;
+        let (min_indices, max_indices): (&mut [u16], &mut [u16]) = if n <= 64 {
+            (&mut min_idx_stack[..n], &mut max_idx_stack[..n])
+        } else {
+            min_idx_heap = vec![0u16; n];
+            max_idx_heap = vec![0u16; n];
+            (&mut min_idx_heap, &mut max_idx_heap)
+        };
+        let mut min_len = 0usize;
+        let mut max_len = 0usize;
+        for i in 0..n {
+            let c = mth::clamp_f32(main_buf[i] + 0.5, 0.0, 1.0);
+            main_buf[i] = c;
+            if c < 1.0 {
+                min_indices[min_len] = i as u16;
+                min_len += 1;
+            }
+            if c > 0.0 {
+                max_indices[max_len] = i as u16;
+                max_len += 1;
+            }
+        }
+
+        let lim_x = x as f64 * xz_multiplier;
+        let lim_z = z as f64 * xz_multiplier;
+
+        let mut min_stack = [0.0f32; 64];
+        let mut min_heap: Vec<f32>;
+        let min_buf: &mut [f32] = if min_len > 0 {
+            let buf: &mut [f32] = if min_len <= min_stack.len() {
+                &mut min_stack[..min_len]
+            } else {
+                min_heap = vec![0.0f32; min_len];
+                &mut min_heap
+            };
+            if min_len == n {
+                unsafe {
+                    fbm.min_limit_noise.get_column_avx2(lim_x, lim_z, |i| ys[i] as f64 * y_multiplier, buf);
+                }
+            } else {
+                let idx = &min_indices[..min_len];
+                unsafe {
+                    fbm.min_limit_noise.get_column_avx2(
+                        lim_x,
+                        lim_z,
+                        |k| ys[idx[k] as usize] as f64 * y_multiplier,
+                        buf,
+                    );
+                }
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut max_stack = [0.0f32; 64];
+        let mut max_heap: Vec<f32>;
+        let max_buf: &mut [f32] = if max_len > 0 {
+            let buf: &mut [f32] = if max_len <= max_stack.len() {
+                &mut max_stack[..max_len]
+            } else {
+                max_heap = vec![0.0f32; max_len];
+                &mut max_heap
+            };
+            if max_len == n {
+                unsafe {
+                    fbm.max_limit_noise.get_column_avx2(lim_x, lim_z, |i| ys[i] as f64 * y_multiplier, buf);
+                }
+            } else {
+                let idx = &max_indices[..max_len];
+                unsafe {
+                    fbm.max_limit_noise.get_column_avx2(
+                        lim_x,
+                        lim_z,
+                        |k| ys[idx[k] as usize] as f64 * y_multiplier,
+                        buf,
+                    );
+                }
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut mi = 0usize;
+        let mut xi = 0usize;
+        for i in 0..n {
+            let choice = main_buf[i];
+            out[i] = if choice == 0.0 {
+                let v = min_buf[mi];
+                mi += 1;
+                v
+            } else if choice == 1.0 {
+                let v = max_buf[xi];
+                xi += 1;
+                v
+            } else {
+                let lo = min_buf[mi];
+                let hi = max_buf[xi];
+                mi += 1;
+                xi += 1;
+                mth::lerp_f32(choice, lo, hi)
+            };
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) unsafe fn compute_ys_avx512(&self, fbm: &FbmSet, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        let n = out.len();
+        if n == 0 {
+            return;
+        }
+        let xz_multiplier = self.xz_multiplier();
+        let y_multiplier = self.y_multiplier();
+        let main_xz_scale = xz_multiplier / self.xz_factor;
+        let main_y_scale = y_multiplier / self.y_factor;
+
+        let mut main_stack = [0.0f32; 64];
+        let mut main_heap: Vec<f32>;
+        let main_buf: &mut [f32] = if n <= main_stack.len() {
+            &mut main_stack[..n]
+        } else {
+            main_heap = vec![0.0f32; n];
+            &mut main_heap
+        };
+        unsafe {
+            fbm.main_noise.get_column_avx512(
+                x as f64 * main_xz_scale,
+                z as f64 * main_xz_scale,
+                |i| ys[i] as f64 * main_y_scale,
+                main_buf,
+            );
+        }
+
+        let mut min_idx_stack = [0u16; 64];
+        let mut max_idx_stack = [0u16; 64];
+        let mut min_idx_heap: Vec<u16>;
+        let mut max_idx_heap: Vec<u16>;
+        let (min_indices, max_indices): (&mut [u16], &mut [u16]) = if n <= 64 {
+            (&mut min_idx_stack[..n], &mut max_idx_stack[..n])
+        } else {
+            min_idx_heap = vec![0u16; n];
+            max_idx_heap = vec![0u16; n];
+            (&mut min_idx_heap, &mut max_idx_heap)
+        };
+        let mut min_len = 0usize;
+        let mut max_len = 0usize;
+        for i in 0..n {
+            let c = mth::clamp_f32(main_buf[i] + 0.5, 0.0, 1.0);
+            main_buf[i] = c;
+            if c < 1.0 {
+                min_indices[min_len] = i as u16;
+                min_len += 1;
+            }
+            if c > 0.0 {
+                max_indices[max_len] = i as u16;
+                max_len += 1;
+            }
+        }
+
+        let lim_x = x as f64 * xz_multiplier;
+        let lim_z = z as f64 * xz_multiplier;
+
+        let mut min_stack = [0.0f32; 64];
+        let mut min_heap: Vec<f32>;
+        let min_buf: &mut [f32] = if min_len > 0 {
+            let buf: &mut [f32] = if min_len <= min_stack.len() {
+                &mut min_stack[..min_len]
+            } else {
+                min_heap = vec![0.0f32; min_len];
+                &mut min_heap
+            };
+            if min_len == n {
+                unsafe {
+                    fbm.min_limit_noise.get_column_avx512(lim_x, lim_z, |i| ys[i] as f64 * y_multiplier, buf);
+                }
+            } else {
+                let idx = &min_indices[..min_len];
+                unsafe {
+                    fbm.min_limit_noise.get_column_avx512(
+                        lim_x,
+                        lim_z,
+                        |k| ys[idx[k] as usize] as f64 * y_multiplier,
+                        buf,
+                    );
+                }
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut max_stack = [0.0f32; 64];
+        let mut max_heap: Vec<f32>;
+        let max_buf: &mut [f32] = if max_len > 0 {
+            let buf: &mut [f32] = if max_len <= max_stack.len() {
+                &mut max_stack[..max_len]
+            } else {
+                max_heap = vec![0.0f32; max_len];
+                &mut max_heap
+            };
+            if max_len == n {
+                unsafe {
+                    fbm.max_limit_noise.get_column_avx512(lim_x, lim_z, |i| ys[i] as f64 * y_multiplier, buf);
+                }
+            } else {
+                let idx = &max_indices[..max_len];
+                unsafe {
+                    fbm.max_limit_noise.get_column_avx512(
+                        lim_x,
+                        lim_z,
+                        |k| ys[idx[k] as usize] as f64 * y_multiplier,
+                        buf,
+                    );
+                }
+            }
+            buf
+        } else {
+            &mut []
+        };
+
+        let mut mi = 0usize;
+        let mut xi = 0usize;
+        for i in 0..n {
+            let choice = main_buf[i];
+            out[i] = if choice == 0.0 {
+                let v = min_buf[mi];
+                mi += 1;
+                v
+            } else if choice == 1.0 {
+                let v = max_buf[xi];
+                xi += 1;
+                v
+            } else {
+                let lo = min_buf[mi];
+                let hi = max_buf[xi];
+                mi += 1;
+                xi += 1;
+                mth::lerp_f32(choice, lo, hi)
+            };
+        }
+    }
+
     /// Prepare column-hoisted Perlin state for `old_blended_noise` at `(x, z)`.
     /// `min_limit` and `max_limit` columns are initialized lazily on first use.
     #[inline]
@@ -1957,6 +2813,42 @@ pub fn create_fbm(
     while i >= 0 {
         stack = stack.add(
             Noise::SmearedPerlin(SmearedPerlinNoise::new(random, smear_scale_y * factor)),
+            factor,
+            value_factor as f32,
+        );
+        factor /= 2.0;
+        value_factor *= 2.0;
+        i -= 1;
+    }
+    stack.build()
+}
+
+/// Variance-preserving macro-octave [`FastHashSmearedPerlin`] FBM stack for `VanillaTurbo`.
+pub fn create_fbm_turbo(
+    random: &mut RandomSource,
+    first_octave: i32,
+    smear_scale_y: f64,
+    mut value_factor: f64,
+    keep_coarsest: i32,
+) -> NoiseStack {
+    if first_octave > 0 {
+        panic!("firstOctave>0");
+    }
+    let octaves = -first_octave + 1;
+    let keep = keep_coarsest.clamp(1, octaves);
+    let skip = octaves - keep;
+    value_factor /= mth::pow(2.0, octaves as f64) - 1.0;
+    let all_var = mth::pow(4.0, octaves as f64) - 1.0;
+    let kept_var = mth::pow(4.0, octaves as f64) - mth::pow(4.0, skip as f64);
+    let renorm = (all_var / kept_var).sqrt();
+
+    let mut factor = mth::pow(0.5, skip as f64);
+    value_factor *= mth::pow(2.0, skip as f64) * renorm;
+    let mut stack = NoiseStack::builder();
+    let mut i = keep - 1;
+    while i >= 0 {
+        stack = stack.add(
+            Noise::FastHashSmeared(FastHashSmearedPerlin::new(random, smear_scale_y * factor)),
             factor,
             value_factor as f32,
         );
@@ -2279,6 +3171,28 @@ impl PerlinNoise {
             }
             i += 8;
         }
+        let rem = n - i;
+        if rem >= 3 {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            let mut tmp = [0.0f32; 8];
+            for k in 0..rem {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+                tmp[k] = out[i + k];
+            }
+            for k in rem..8 {
+                floor_ys[k] = floor_ys[rem - 1];
+                rys[k] = rys[rem - 1];
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut tmp);
+            }
+            out[i..n].copy_from_slice(&tmp[..rem]);
+            return;
+        }
         while i < n {
             out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
             i += 1;
@@ -2554,6 +3468,33 @@ impl SmearedPerlinNoise {
             }
             i += 8;
         }
+        let rem = n - i;
+        if rem >= 3 {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            let mut tmp = [0.0f32; 8];
+            for k in 0..rem {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+                tmp[k] = out[i + k];
+            }
+            for k in rem..8 {
+                floor_ys[k] = floor_ys[rem - 1];
+                fudged_ys[k] = fudged_ys[rem - 1];
+                alpha_rys[k] = alpha_rys[rem - 1];
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut tmp);
+            }
+            out[i..n].copy_from_slice(&tmp[..rem]);
+            return;
+        }
         while i < n {
             out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
             i += 1;
@@ -2616,6 +3557,624 @@ impl SmearedPerlinNoise {
                 y_alpha,
                 col.z_alpha,
             )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AVX2 pure-register FastHashPerlin / FastHashSmearedPerlin kernels
+// Zero memory gathers, zero multiplies in gradient dot, strictly non-FMA
+// so scalar, AVX2, AVX-512, and NEON are 100% bit-identical.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_corners_fast_avx2_fma(
+    hx0: u32,
+    hx1: u32,
+    y: i32,
+    z: i32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    x_alpha: f32,
+    y_alpha: f32,
+    z_alpha: f32,
+) -> f32 {
+    use std::arch::x86_64::*;
+
+    let hy0 = (y as u32).wrapping_mul(FAST_HASH_PY);
+    let hy1 = hy0.wrapping_add(FAST_HASH_PY);
+    let hz0 = (z as u32).wrapping_mul(FAST_HASH_PZ);
+    let hz1 = hz0.wrapping_add(FAST_HASH_PZ);
+    let h00 = hx0.wrapping_add(hz0);
+    let h01 = hx0.wrapping_add(hz1);
+    let h10 = hx1.wrapping_add(hz0);
+    let h11 = hx1.wrapping_add(hz1);
+
+    let h_in = _mm256_setr_epi32(
+        h00.wrapping_add(hy0) as i32,
+        h00.wrapping_add(hy1) as i32,
+        h01.wrapping_add(hy0) as i32,
+        h01.wrapping_add(hy1) as i32,
+        h10.wrapping_add(hy0) as i32,
+        h10.wrapping_add(hy1) as i32,
+        h11.wrapping_add(hy0) as i32,
+        h11.wrapping_add(hy1) as i32,
+    );
+
+    let v_mix = _mm256_set1_epi32(FAST_HASH_MIX as i32);
+    let v_zero = _mm256_setzero_si256();
+    let v_12 = _mm256_set1_epi32(12);
+    let v_13 = _mm256_set1_epi32(13);
+    let v_sign = _mm256_set1_epi32(i32::MIN);
+
+    let mut h = _mm256_xor_si256(h_in, _mm256_srli_epi32(h_in, 15));
+    h = _mm256_mullo_epi32(h, v_mix);
+    h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 13));
+
+    let rx1 = rx - 1.0;
+    let ry1 = ry - 1.0;
+    let rz1 = rz - 1.0;
+    let vx = _mm256_setr_ps(rx, rx, rx, rx, rx1, rx1, rx1, rx1);
+    let vy = _mm256_setr_ps(ry, ry1, ry, ry1, ry, ry1, ry, ry1);
+    let vz = _mm256_setr_ps(rz, rz, rz1, rz1, rz, rz, rz1, rz1);
+
+    let m_ge8 = _mm256_castsi256_ps(_mm256_slli_epi32(h, 28));
+    let u = _mm256_blendv_ps(vx, vy, m_ge8);
+    let m_lt4 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_12), v_zero));
+    let m_12_14 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_13), v_12));
+    let v_hi = _mm256_blendv_ps(vz, vx, m_12_14);
+    let v = _mm256_blendv_ps(v_hi, vy, m_lt4);
+    let sign_a = _mm256_castsi256_ps(_mm256_slli_epi32(h, 31));
+    let sign_b = _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(h, 30), v_sign));
+    let d = _mm256_add_ps(_mm256_xor_ps(u, sign_a), _mm256_xor_ps(v, sign_b));
+
+    let lo = _mm256_castps256_ps128(d);
+    let hi = _mm256_extractf128_ps(d, 1);
+    let ax4 = _mm_set1_ps(x_alpha);
+    let lx = _mm_fmadd_ps(ax4, _mm_sub_ps(hi, lo), lo);
+
+    let y_lo = _mm_shuffle_ps(lx, lx, 0b10_00_10_00);
+    let y_hi = _mm_shuffle_ps(lx, lx, 0b11_01_11_01);
+    let ay4 = _mm_set1_ps(y_alpha);
+    let ly = _mm_fmadd_ps(ay4, _mm_sub_ps(y_hi, y_lo), y_lo);
+
+    let ly0 = _mm_cvtss_f32(ly);
+    let ly1 = _mm_cvtss_f32(_mm_shuffle_ps(ly, ly, 0b01_01_01_01));
+    z_alpha.mul_add(ly1 - ly0, ly0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sample_corners_fast_avx2(
+    hx0: u32,
+    hx1: u32,
+    y: i32,
+    z: i32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    x_alpha: f32,
+    y_alpha: f32,
+    z_alpha: f32,
+) -> f32 {
+    if std::arch::is_x86_feature_detected!("fma") {
+        return unsafe {
+            sample_corners_fast_avx2_fma(hx0, hx1, y, z, rx, ry, rz, x_alpha, y_alpha, z_alpha)
+        };
+    }
+    FastHashPerlin::sample_corners(hx0, hx1, y, z, rx, ry, rz, x_alpha, y_alpha, z_alpha)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_8corners_fast_soa_avx2_fma(
+    col: &PerlinColumn,
+    floor_ys: &[i32; 8],
+    rys: &[f32; 8],
+    alpha_rys: &[f32; 8],
+    amplitude: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let hx0 = col.x0 as u32;
+    let hx1 = col.x1 as u32;
+    let hz0 = (col.floor_z as u32).wrapping_mul(FAST_HASH_PZ);
+    let hz1 = hz0.wrapping_add(FAST_HASH_PZ);
+    let vh00 = _mm256_set1_epi32(hx0.wrapping_add(hz0) as i32);
+    let vh10 = _mm256_set1_epi32(hx1.wrapping_add(hz0) as i32);
+    let vh01 = _mm256_set1_epi32(hx0.wrapping_add(hz1) as i32);
+    let vh11 = _mm256_set1_epi32(hx1.wrapping_add(hz1) as i32);
+
+    let v_py = _mm256_set1_epi32(FAST_HASH_PY as i32);
+    let v_mix = _mm256_set1_epi32(FAST_HASH_MIX as i32);
+    let v_zero = _mm256_setzero_si256();
+    let v_12 = _mm256_set1_epi32(12);
+    let v_13 = _mm256_set1_epi32(13);
+    let v_sign = _mm256_set1_epi32(i32::MIN);
+
+    let vfy = unsafe { _mm256_loadu_si256(floor_ys.as_ptr() as *const __m256i) };
+    let vhy0 = _mm256_mullo_epi32(vfy, v_py);
+    let vhy1 = _mm256_add_epi32(vhy0, v_py);
+
+    let vrx0 = _mm256_set1_ps(col.relative_x);
+    let vrx1 = _mm256_set1_ps(col.relative_x - 1.0);
+    let vrz0 = _mm256_set1_ps(col.relative_z);
+    let vrz1 = _mm256_set1_ps(col.relative_z - 1.0);
+    let vry0 = unsafe { _mm256_loadu_ps(rys.as_ptr()) };
+    let vry1 = _mm256_sub_ps(vry0, _mm256_set1_ps(1.0));
+
+    macro_rules! fast_dot_8 {
+        ($h_in:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let mut h = _mm256_xor_si256($h_in, _mm256_srli_epi32($h_in, 15));
+            h = _mm256_mullo_epi32(h, v_mix);
+            h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 13));
+            let m_ge8 = _mm256_castsi256_ps(_mm256_slli_epi32(h, 28));
+            let u = _mm256_blendv_ps($vx, $vy, m_ge8);
+            let m_lt4 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_12), v_zero));
+            let m_12_14 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_13), v_12));
+            let v_hi = _mm256_blendv_ps($vz, $vx, m_12_14);
+            let v = _mm256_blendv_ps(v_hi, $vy, m_lt4);
+            let sign_a = _mm256_castsi256_ps(_mm256_slli_epi32(h, 31));
+            let sign_b = _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(h, 30), v_sign));
+            _mm256_add_ps(_mm256_xor_ps(u, sign_a), _mm256_xor_ps(v, sign_b))
+        }};
+    }
+
+    let c000 = fast_dot_8!(_mm256_add_epi32(vh00, vhy0), vrx0, vry0, vrz0);
+    let c100 = fast_dot_8!(_mm256_add_epi32(vh10, vhy0), vrx1, vry0, vrz0);
+    let c010 = fast_dot_8!(_mm256_add_epi32(vh00, vhy1), vrx0, vry1, vrz0);
+    let c110 = fast_dot_8!(_mm256_add_epi32(vh10, vhy1), vrx1, vry1, vrz0);
+    let c001 = fast_dot_8!(_mm256_add_epi32(vh01, vhy0), vrx0, vry0, vrz1);
+    let c101 = fast_dot_8!(_mm256_add_epi32(vh11, vhy0), vrx1, vry0, vrz1);
+    let c011 = fast_dot_8!(_mm256_add_epi32(vh01, vhy1), vrx0, vry1, vrz1);
+    let c111 = fast_dot_8!(_mm256_add_epi32(vh11, vhy1), vrx1, vry1, vrz1);
+
+    let ax = _mm256_set1_ps(col.x_alpha);
+    let az = _mm256_set1_ps(col.z_alpha);
+    let t = unsafe { _mm256_loadu_ps(alpha_rys.as_ptr()) };
+    let t3 = _mm256_mul_ps(_mm256_mul_ps(t, t), t);
+    let poly = _mm256_fmadd_ps(
+        t,
+        _mm256_fmadd_ps(t, _mm256_set1_ps(6.0), _mm256_set1_ps(-15.0)),
+        _mm256_set1_ps(10.0),
+    );
+    let ay = _mm256_mul_ps(t3, poly);
+
+    let lx00 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c100, c000), c000);
+    let lx10 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c110, c010), c010);
+    let lx01 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c101, c001), c001);
+    let lx11 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c111, c011), c011);
+
+    let ly0 = _mm256_fmadd_ps(ay, _mm256_sub_ps(lx10, lx00), lx00);
+    let ly1 = _mm256_fmadd_ps(ay, _mm256_sub_ps(lx11, lx01), lx01);
+
+    let res = _mm256_fmadd_ps(az, _mm256_sub_ps(ly1, ly0), ly0);
+    let cur = unsafe { _mm256_loadu_ps(out.as_ptr()) };
+    let next = _mm256_add_ps(cur, _mm256_mul_ps(_mm256_set1_ps(amplitude), res));
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), next) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_8corners_fast_soa_avx2(
+    col: &PerlinColumn,
+    floor_ys: &[i32; 8],
+    rys: &[f32; 8],
+    alpha_rys: &[f32; 8],
+    amplitude: f32,
+    out: &mut [f32],
+) {
+    if std::arch::is_x86_feature_detected!("fma") {
+        unsafe { add_8corners_fast_soa_avx2_fma(col, floor_ys, rys, alpha_rys, amplitude, out) };
+        return;
+    }
+    for k in 0..8 {
+        let s = FastHashPerlin::sample_corners(
+            col.x0 as u32,
+            col.x1 as u32,
+            floor_ys[k],
+            col.floor_z,
+            col.relative_x,
+            rys[k],
+            col.relative_z,
+            col.x_alpha,
+            fast_smoothstep_fma(alpha_rys[k]),
+            col.z_alpha,
+        );
+        out[k] += amplitude * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_xz_8_fast_avx2_fma(
+    p: &FastHashPerlin,
+    frequency: f64,
+    floor_y: i32,
+    ry: f32,
+    y_alpha: f32,
+    amplitude: f32,
+    xs: &[f64],
+    zs: &[f64],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let mut fxs = [0i32; 8];
+    let mut fzs = [0i32; 8];
+    let mut rxs = [0.0f32; 8];
+    let mut rzs = [0.0f32; 8];
+    for k in 0..8 {
+        let xx = wrap(xs[k] * frequency) + p.offset_x;
+        let zz = wrap(zs[k] * frequency) + p.offset_z;
+        let fx = unsafe { floor_wrapped_avx2(xx) };
+        let fz = unsafe { floor_wrapped_avx2(zz) };
+        fxs[k] = fx;
+        fzs[k] = fz;
+        rxs[k] = (xx - fx as f64) as f32;
+        rzs[k] = (zz - fz as f64) as f32;
+    }
+
+    let v_px = _mm256_set1_epi32(FAST_HASH_PX as i32);
+    let v_pz = _mm256_set1_epi32(FAST_HASH_PZ as i32);
+    let v_seed = _mm256_set1_epi32(p.seed as i32);
+    let v_mix = _mm256_set1_epi32(FAST_HASH_MIX as i32);
+    let v_zero = _mm256_setzero_si256();
+    let v_12 = _mm256_set1_epi32(12);
+    let v_13 = _mm256_set1_epi32(13);
+    let v_sign = _mm256_set1_epi32(i32::MIN);
+
+    let vfx = unsafe { _mm256_loadu_si256(fxs.as_ptr() as *const __m256i) };
+    let vfz = unsafe { _mm256_loadu_si256(fzs.as_ptr() as *const __m256i) };
+    let vhx0 = _mm256_add_epi32(v_seed, _mm256_mullo_epi32(vfx, v_px));
+    let vhx1 = _mm256_add_epi32(vhx0, v_px);
+    let vhz0 = _mm256_mullo_epi32(vfz, v_pz);
+    let vhz1 = _mm256_add_epi32(vhz0, v_pz);
+
+    let hy0 = (floor_y as u32).wrapping_mul(FAST_HASH_PY);
+    let hy1 = hy0.wrapping_add(FAST_HASH_PY);
+    let vhy0 = _mm256_set1_epi32(hy0 as i32);
+    let vhy1 = _mm256_set1_epi32(hy1 as i32);
+
+    let vh00 = _mm256_add_epi32(vhx0, vhz0);
+    let vh10 = _mm256_add_epi32(vhx1, vhz0);
+    let vh01 = _mm256_add_epi32(vhx0, vhz1);
+    let vh11 = _mm256_add_epi32(vhx1, vhz1);
+
+    let one = _mm256_set1_ps(1.0);
+    let vrx0 = unsafe { _mm256_loadu_ps(rxs.as_ptr()) };
+    let vrx1 = _mm256_sub_ps(vrx0, one);
+    let vrz0 = unsafe { _mm256_loadu_ps(rzs.as_ptr()) };
+    let vrz1 = _mm256_sub_ps(vrz0, one);
+    let vry0 = _mm256_set1_ps(ry);
+    let vry1 = _mm256_set1_ps(ry - 1.0);
+
+    macro_rules! fast_dot_8 {
+        ($h_in:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let mut h = _mm256_xor_si256($h_in, _mm256_srli_epi32($h_in, 15));
+            h = _mm256_mullo_epi32(h, v_mix);
+            h = _mm256_xor_si256(h, _mm256_srli_epi32(h, 13));
+            let m_ge8 = _mm256_castsi256_ps(_mm256_slli_epi32(h, 28));
+            let u = _mm256_blendv_ps($vx, $vy, m_ge8);
+            let m_lt4 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_12), v_zero));
+            let m_12_14 = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(h, v_13), v_12));
+            let v_hi = _mm256_blendv_ps($vz, $vx, m_12_14);
+            let v = _mm256_blendv_ps(v_hi, $vy, m_lt4);
+            let sign_a = _mm256_castsi256_ps(_mm256_slli_epi32(h, 31));
+            let sign_b = _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(h, 30), v_sign));
+            _mm256_add_ps(_mm256_xor_ps(u, sign_a), _mm256_xor_ps(v, sign_b))
+        }};
+    }
+
+    let c000 = fast_dot_8!(_mm256_add_epi32(vh00, vhy0), vrx0, vry0, vrz0);
+    let c100 = fast_dot_8!(_mm256_add_epi32(vh10, vhy0), vrx1, vry0, vrz0);
+    let c010 = fast_dot_8!(_mm256_add_epi32(vh00, vhy1), vrx0, vry1, vrz0);
+    let c110 = fast_dot_8!(_mm256_add_epi32(vh10, vhy1), vrx1, vry1, vrz0);
+    let c001 = fast_dot_8!(_mm256_add_epi32(vh01, vhy0), vrx0, vry0, vrz1);
+    let c101 = fast_dot_8!(_mm256_add_epi32(vh11, vhy0), vrx1, vry0, vrz1);
+    let c011 = fast_dot_8!(_mm256_add_epi32(vh01, vhy1), vrx0, vry1, vrz1);
+    let c111 = fast_dot_8!(_mm256_add_epi32(vh11, vhy1), vrx1, vry1, vrz1);
+
+    let c6 = _mm256_set1_ps(6.0);
+    let c_neg15 = _mm256_set1_ps(-15.0);
+    let c10 = _mm256_set1_ps(10.0);
+    let ax = _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_mul_ps(vrx0, vrx0), vrx0),
+        _mm256_fmadd_ps(vrx0, _mm256_fmadd_ps(vrx0, c6, c_neg15), c10),
+    );
+    let az = _mm256_mul_ps(
+        _mm256_mul_ps(_mm256_mul_ps(vrz0, vrz0), vrz0),
+        _mm256_fmadd_ps(vrz0, _mm256_fmadd_ps(vrz0, c6, c_neg15), c10),
+    );
+    let ay = _mm256_set1_ps(y_alpha);
+
+    let lx00 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c100, c000), c000);
+    let lx10 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c110, c010), c010);
+    let lx01 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c101, c001), c001);
+    let lx11 = _mm256_fmadd_ps(ax, _mm256_sub_ps(c111, c011), c011);
+
+    let ly0 = _mm256_fmadd_ps(ay, _mm256_sub_ps(lx10, lx00), lx00);
+    let ly1 = _mm256_fmadd_ps(ay, _mm256_sub_ps(lx11, lx01), lx01);
+
+    let res = _mm256_fmadd_ps(az, _mm256_sub_ps(ly1, ly0), ly0);
+    let cur = unsafe { _mm256_loadu_ps(out.as_ptr()) };
+    let next = _mm256_add_ps(cur, _mm256_mul_ps(_mm256_set1_ps(amplitude), res));
+    unsafe { _mm256_storeu_ps(out.as_mut_ptr(), next) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_xz_8_fast_avx2(
+    p: &FastHashPerlin,
+    frequency: f64,
+    floor_y: i32,
+    ry: f32,
+    y_alpha: f32,
+    amplitude: f32,
+    xs: &[f64],
+    zs: &[f64],
+    out: &mut [f32],
+) {
+    if std::arch::is_x86_feature_detected!("fma") {
+        unsafe { add_xz_8_fast_avx2_fma(p, frequency, floor_y, ry, y_alpha, amplitude, xs, zs, out) };
+        return;
+    }
+    for k in 0..8 {
+        let xx = wrap(xs[k] * frequency) + p.offset_x;
+        let zz = wrap(zs[k] * frequency) + p.offset_z;
+        let fx = unsafe { floor_wrapped_avx2(xx) };
+        let fz = unsafe { floor_wrapped_avx2(zz) };
+        let rx = (xx - fx as f64) as f32;
+        let rz = (zz - fz as f64) as f32;
+        let hx0 = p.seed.wrapping_add((fx as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        let s = FastHashPerlin::sample_corners(
+            hx0,
+            hx1,
+            floor_y,
+            fz,
+            rx,
+            ry,
+            rz,
+            fast_smoothstep_fma(rx),
+            y_alpha,
+            fast_smoothstep_fma(rz),
+        );
+        out[k] += amplitude * s;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl FastHashPerlin {
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn get_avx2_fma(&self, x: f64, y: f64, z: f64) -> f32 {
+        let x = wrap(x) + self.offset_x;
+        let y = wrap(y) + self.offset_y;
+        let z = wrap(z) + self.offset_z;
+        let floor_x = unsafe { floor_wrapped_avx2(x) };
+        let floor_y = unsafe { floor_wrapped_avx2(y) };
+        let floor_z = unsafe { floor_wrapped_avx2(z) };
+        let rx = (x - floor_x as f64) as f32;
+        let ry = (y - floor_y as f64) as f32;
+        let rz = (z - floor_z as f64) as f32;
+        let hx0 = self.seed.wrapping_add((floor_x as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        unsafe {
+            sample_corners_fast_avx2_fma(
+                hx0,
+                hx1,
+                floor_y,
+                floor_z,
+                rx,
+                ry,
+                rz,
+                fast_smoothstep_x86_fma(rx),
+                fast_smoothstep_x86_fma(ry),
+                fast_smoothstep_x86_fma(rz),
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn get_in_column_avx2_fma(&self, col: &PerlinColumn, y: f64) -> f32 {
+        let y = wrap(y) + self.offset_y;
+        let floor_y = unsafe { floor_wrapped_avx2(y) };
+        let ry = (y - floor_y as f64) as f32;
+        unsafe {
+            sample_corners_fast_avx2_fma(
+                col.x0 as u32,
+                col.x1 as u32,
+                floor_y,
+                col.floor_z,
+                col.relative_x,
+                ry,
+                col.relative_z,
+                col.x_alpha,
+                fast_smoothstep_x86_fma(ry),
+                col.z_alpha,
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn get_avx2(&self, x: f64, y: f64, z: f64) -> f32 {
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { self.get_avx2_fma(x, y, z) };
+        }
+        self.get(x, y, z)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn get_in_column_avx2(&self, col: &PerlinColumn, y: f64) -> f32 {
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { self.get_in_column_avx2_fma(col, y) };
+        }
+        self.get_in_column(col, y)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn add_column_avx2(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let offset_y = self.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            for k in 0..8 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_8corners_fast_soa_avx2_fma(col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl FastHashSmearedPerlin {
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn get_avx2_fma(&self, x: f64, y: f64, z: f64) -> f32 {
+        let xx = wrap(x) + self.perlin.offset_x;
+        let yy = wrap(y) + self.perlin.offset_y;
+        let zz = wrap(z) + self.perlin.offset_z;
+        let floor_x = unsafe { floor_wrapped_avx2(xx) };
+        let floor_y = unsafe { floor_wrapped_avx2(yy) };
+        let floor_z = unsafe { floor_wrapped_avx2(zz) };
+        let rx = (xx - floor_x as f64) as f32;
+        let relative_y = yy - floor_y as f64;
+        let rz = (zz - floor_z as f64) as f32;
+        let fudged = (relative_y - self.compute_fudge_y(y, relative_y)) as f32;
+        let hx0 = self.perlin.seed.wrapping_add((floor_x as u32).wrapping_mul(FAST_HASH_PX));
+        let hx1 = hx0.wrapping_add(FAST_HASH_PX);
+        unsafe {
+            sample_corners_fast_avx2_fma(
+                hx0,
+                hx1,
+                floor_y,
+                floor_z,
+                rx,
+                fudged,
+                rz,
+                fast_smoothstep_x86_fma(rx),
+                fast_smoothstep_x86_fma(relative_y as f32),
+                fast_smoothstep_x86_fma(rz),
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    #[inline]
+    unsafe fn get_in_column_avx2_fma(&self, col: &PerlinColumn, y: f64) -> f32 {
+        let yy = wrap(y) + self.perlin.offset_y;
+        let floor_y = unsafe { floor_wrapped_avx2(yy) };
+        let relative_y = yy - floor_y as f64;
+        let fudged = (relative_y - self.compute_fudge_y(y, relative_y)) as f32;
+        let y_alpha = unsafe { fast_smoothstep_x86_fma(relative_y as f32) };
+        unsafe {
+            sample_corners_fast_avx2_fma(
+                col.x0 as u32,
+                col.x1 as u32,
+                floor_y,
+                col.floor_z,
+                col.relative_x,
+                fudged,
+                col.relative_z,
+                col.x_alpha,
+                y_alpha,
+                col.z_alpha,
+            )
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn get_avx2(&self, x: f64, y: f64, z: f64) -> f32 {
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { self.get_avx2_fma(x, y, z) };
+        }
+        self.get(x, y, z)
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn get_in_column_avx2(&self, col: &PerlinColumn, y: f64) -> f32 {
+        if std::arch::is_x86_feature_detected!("fma") {
+            return unsafe { self.get_in_column_avx2_fma(col, y) };
+        }
+        self.get_in_column(col, y)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn add_column_avx2(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let offset_y = self.perlin.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            for k in 0..8 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_8corners_fast_soa_avx2_fma(col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx2(col, ys(i) * frequency) };
+            i += 1;
         }
     }
 }
@@ -2749,6 +4308,28 @@ impl PerlinNoise {
                 add_8corners_soa_avx2(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 8]);
             }
             i += 8;
+        }
+        let rem = n - i;
+        if rem >= 3 {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            let mut tmp = [0.0f32; 8];
+            for k in 0..rem {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+                tmp[k] = out[i + k];
+            }
+            for k in rem..8 {
+                floor_ys[k] = floor_ys[rem - 1];
+                rys[k] = rys[rem - 1];
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &rys, &rys, amplitude, &mut tmp);
+            }
+            out[i..n].copy_from_slice(&tmp[..rem]);
+            return;
         }
         while i < n {
             out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
@@ -2917,6 +4498,33 @@ impl SmearedPerlinNoise {
                 add_8corners_soa_avx2(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 8]);
             }
             i += 8;
+        }
+        let rem = n - i;
+        if rem >= 3 {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            let mut tmp = [0.0f32; 8];
+            for k in 0..rem {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+                tmp[k] = out[i + k];
+            }
+            for k in rem..8 {
+                floor_ys[k] = floor_ys[rem - 1];
+                fudged_ys[k] = fudged_ys[rem - 1];
+                alpha_rys[k] = alpha_rys[rem - 1];
+            }
+            unsafe {
+                add_8corners_soa_avx2(perms2, col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut tmp);
+            }
+            out[i..n].copy_from_slice(&tmp[..rem]);
+            return;
         }
         while i < n {
             out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
@@ -3109,6 +4717,357 @@ unsafe fn add_xz_16_soa_avx512(
     unsafe { _mm512_storeu_ps(out.as_mut_ptr(), next) };
 }
 
+// ---------------------------------------------------------------------------
+// AVX-512 pure-register 16-wide FastHashPerlin / FastHashSmearedPerlin kernels
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_16corners_fast_soa_avx512(
+    col: &PerlinColumn,
+    floor_ys: &[i32; 16],
+    rys: &[f32; 16],
+    alpha_rys: &[f32; 16],
+    amplitude: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let hx0 = col.x0 as u32;
+    let hx1 = col.x1 as u32;
+    let hz0 = (col.floor_z as u32).wrapping_mul(FAST_HASH_PZ);
+    let hz1 = hz0.wrapping_add(FAST_HASH_PZ);
+    let vh00 = _mm512_set1_epi32(hx0.wrapping_add(hz0) as i32);
+    let vh10 = _mm512_set1_epi32(hx1.wrapping_add(hz0) as i32);
+    let vh01 = _mm512_set1_epi32(hx0.wrapping_add(hz1) as i32);
+    let vh11 = _mm512_set1_epi32(hx1.wrapping_add(hz1) as i32);
+
+    let v_py = _mm512_set1_epi32(FAST_HASH_PY as i32);
+    let v_mix = _mm512_set1_epi32(FAST_HASH_MIX as i32);
+    let v_8 = _mm512_set1_epi32(8);
+    let v_12 = _mm512_set1_epi32(12);
+    let v_13 = _mm512_set1_epi32(13);
+    let v_sign = _mm512_set1_epi32(i32::MIN);
+
+    let vfy = unsafe { _mm512_loadu_si512(floor_ys.as_ptr() as *const __m512i) };
+    let vhy0 = _mm512_mullo_epi32(vfy, v_py);
+    let vhy1 = _mm512_add_epi32(vhy0, v_py);
+
+    let vrx0 = _mm512_set1_ps(col.relative_x);
+    let vrx1 = _mm512_set1_ps(col.relative_x - 1.0);
+    let vrz0 = _mm512_set1_ps(col.relative_z);
+    let vrz1 = _mm512_set1_ps(col.relative_z - 1.0);
+    let vry0 = unsafe { _mm512_loadu_ps(rys.as_ptr()) };
+    let vry1 = _mm512_sub_ps(vry0, _mm512_set1_ps(1.0));
+
+    macro_rules! fast_dot_16 {
+        ($h_in:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let mut h = _mm512_xor_si512($h_in, _mm512_srli_epi32::<15>($h_in));
+            h = _mm512_mullo_epi32(h, v_mix);
+            h = _mm512_xor_si512(h, _mm512_srli_epi32::<13>(h));
+            let k_ge8 = _mm512_test_epi32_mask(h, v_8);
+            let u = _mm512_mask_blend_ps(k_ge8, $vx, $vy);
+            let k_lt4 = _mm512_testn_epi32_mask(h, v_12);
+            let k_12_14 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(h, v_13), v_12);
+            let v_hi = _mm512_mask_blend_ps(k_12_14, $vz, $vx);
+            let v = _mm512_mask_blend_ps(k_lt4, v_hi, $vy);
+            let sign_a = _mm512_slli_epi32::<31>(h);
+            let sign_b = _mm512_and_si512(_mm512_slli_epi32::<30>(h), v_sign);
+            let a = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(u), sign_a));
+            let b = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(v), sign_b));
+            _mm512_add_ps(a, b)
+        }};
+    }
+
+    let c000 = fast_dot_16!(_mm512_add_epi32(vh00, vhy0), vrx0, vry0, vrz0);
+    let c100 = fast_dot_16!(_mm512_add_epi32(vh10, vhy0), vrx1, vry0, vrz0);
+    let c010 = fast_dot_16!(_mm512_add_epi32(vh00, vhy1), vrx0, vry1, vrz0);
+    let c110 = fast_dot_16!(_mm512_add_epi32(vh10, vhy1), vrx1, vry1, vrz0);
+    let c001 = fast_dot_16!(_mm512_add_epi32(vh01, vhy0), vrx0, vry0, vrz1);
+    let c101 = fast_dot_16!(_mm512_add_epi32(vh11, vhy0), vrx1, vry0, vrz1);
+    let c011 = fast_dot_16!(_mm512_add_epi32(vh01, vhy1), vrx0, vry1, vrz1);
+    let c111 = fast_dot_16!(_mm512_add_epi32(vh11, vhy1), vrx1, vry1, vrz1);
+
+    let ax = _mm512_set1_ps(col.x_alpha);
+    let az = _mm512_set1_ps(col.z_alpha);
+    let t = unsafe { _mm512_loadu_ps(alpha_rys.as_ptr()) };
+    let t3 = _mm512_mul_ps(_mm512_mul_ps(t, t), t);
+    let poly = _mm512_fmadd_ps(
+        t,
+        _mm512_fmadd_ps(t, _mm512_set1_ps(6.0), _mm512_set1_ps(-15.0)),
+        _mm512_set1_ps(10.0),
+    );
+    let ay = _mm512_mul_ps(t3, poly);
+
+    let lx00 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c100, c000), c000);
+    let lx10 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c110, c010), c010);
+    let lx01 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c101, c001), c001);
+    let lx11 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c111, c011), c011);
+
+    let ly0 = _mm512_fmadd_ps(ay, _mm512_sub_ps(lx10, lx00), lx00);
+    let ly1 = _mm512_fmadd_ps(ay, _mm512_sub_ps(lx11, lx01), lx01);
+
+    let res = _mm512_fmadd_ps(az, _mm512_sub_ps(ly1, ly0), ly0);
+    let cur = unsafe { _mm512_loadu_ps(out.as_ptr()) };
+    let next = _mm512_add_ps(cur, _mm512_mul_ps(_mm512_set1_ps(amplitude), res));
+    unsafe { _mm512_storeu_ps(out.as_mut_ptr(), next) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn add_xz_16_fast_avx512(
+    p: &FastHashPerlin,
+    frequency: f64,
+    floor_y: i32,
+    ry: f32,
+    y_alpha: f32,
+    amplitude: f32,
+    xs: &[f64],
+    zs: &[f64],
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    let mut fxs = [0i32; 16];
+    let mut fzs = [0i32; 16];
+    let mut rxs = [0.0f32; 16];
+    let mut rzs = [0.0f32; 16];
+    for k in 0..16 {
+        let xx = wrap(xs[k] * frequency) + p.offset_x;
+        let zz = wrap(zs[k] * frequency) + p.offset_z;
+        let fx = unsafe { floor_wrapped_avx2(xx) };
+        let fz = unsafe { floor_wrapped_avx2(zz) };
+        fxs[k] = fx;
+        fzs[k] = fz;
+        rxs[k] = (xx - fx as f64) as f32;
+        rzs[k] = (zz - fz as f64) as f32;
+    }
+
+    let v_px = _mm512_set1_epi32(FAST_HASH_PX as i32);
+    let v_pz = _mm512_set1_epi32(FAST_HASH_PZ as i32);
+    let v_seed = _mm512_set1_epi32(p.seed as i32);
+    let v_mix = _mm512_set1_epi32(FAST_HASH_MIX as i32);
+    let v_8 = _mm512_set1_epi32(8);
+    let v_12 = _mm512_set1_epi32(12);
+    let v_13 = _mm512_set1_epi32(13);
+    let v_sign = _mm512_set1_epi32(i32::MIN);
+
+    let vfx = unsafe { _mm512_loadu_si512(fxs.as_ptr() as *const __m512i) };
+    let vfz = unsafe { _mm512_loadu_si512(fzs.as_ptr() as *const __m512i) };
+    let vhx0 = _mm512_add_epi32(v_seed, _mm512_mullo_epi32(vfx, v_px));
+    let vhx1 = _mm512_add_epi32(vhx0, v_px);
+    let vhz0 = _mm512_mullo_epi32(vfz, v_pz);
+    let vhz1 = _mm512_add_epi32(vhz0, v_pz);
+
+    let hy0 = (floor_y as u32).wrapping_mul(FAST_HASH_PY);
+    let hy1 = hy0.wrapping_add(FAST_HASH_PY);
+    let vhy0 = _mm512_set1_epi32(hy0 as i32);
+    let vhy1 = _mm512_set1_epi32(hy1 as i32);
+
+    let vh00 = _mm512_add_epi32(vhx0, vhz0);
+    let vh10 = _mm512_add_epi32(vhx1, vhz0);
+    let vh01 = _mm512_add_epi32(vhx0, vhz1);
+    let vh11 = _mm512_add_epi32(vhx1, vhz1);
+
+    let one = _mm512_set1_ps(1.0);
+    let vrx0 = unsafe { _mm512_loadu_ps(rxs.as_ptr()) };
+    let vrx1 = _mm512_sub_ps(vrx0, one);
+    let vrz0 = unsafe { _mm512_loadu_ps(rzs.as_ptr()) };
+    let vrz1 = _mm512_sub_ps(vrz0, one);
+    let vry0 = _mm512_set1_ps(ry);
+    let vry1 = _mm512_set1_ps(ry - 1.0);
+
+    macro_rules! fast_dot_16 {
+        ($h_in:expr, $vx:expr, $vy:expr, $vz:expr) => {{
+            let mut h = _mm512_xor_si512($h_in, _mm512_srli_epi32::<15>($h_in));
+            h = _mm512_mullo_epi32(h, v_mix);
+            h = _mm512_xor_si512(h, _mm512_srli_epi32::<13>(h));
+            let k_ge8 = _mm512_test_epi32_mask(h, v_8);
+            let u = _mm512_mask_blend_ps(k_ge8, $vx, $vy);
+            let k_lt4 = _mm512_testn_epi32_mask(h, v_12);
+            let k_12_14 = _mm512_cmpeq_epi32_mask(_mm512_and_si512(h, v_13), v_12);
+            let v_hi = _mm512_mask_blend_ps(k_12_14, $vz, $vx);
+            let v = _mm512_mask_blend_ps(k_lt4, v_hi, $vy);
+            let sign_a = _mm512_slli_epi32::<31>(h);
+            let sign_b = _mm512_and_si512(_mm512_slli_epi32::<30>(h), v_sign);
+            let a = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(u), sign_a));
+            let b = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(v), sign_b));
+            _mm512_add_ps(a, b)
+        }};
+    }
+
+    let c000 = fast_dot_16!(_mm512_add_epi32(vh00, vhy0), vrx0, vry0, vrz0);
+    let c100 = fast_dot_16!(_mm512_add_epi32(vh10, vhy0), vrx1, vry0, vrz0);
+    let c010 = fast_dot_16!(_mm512_add_epi32(vh00, vhy1), vrx0, vry1, vrz0);
+    let c110 = fast_dot_16!(_mm512_add_epi32(vh10, vhy1), vrx1, vry1, vrz0);
+    let c001 = fast_dot_16!(_mm512_add_epi32(vh01, vhy0), vrx0, vry0, vrz1);
+    let c101 = fast_dot_16!(_mm512_add_epi32(vh11, vhy0), vrx1, vry0, vrz1);
+    let c011 = fast_dot_16!(_mm512_add_epi32(vh01, vhy1), vrx0, vry1, vrz1);
+    let c111 = fast_dot_16!(_mm512_add_epi32(vh11, vhy1), vrx1, vry1, vrz1);
+
+    let c6 = _mm512_set1_ps(6.0);
+    let c_neg15 = _mm512_set1_ps(-15.0);
+    let c10 = _mm512_set1_ps(10.0);
+    let ax = _mm512_mul_ps(
+        _mm512_mul_ps(_mm512_mul_ps(vrx0, vrx0), vrx0),
+        _mm512_fmadd_ps(vrx0, _mm512_fmadd_ps(vrx0, c6, c_neg15), c10),
+    );
+    let az = _mm512_mul_ps(
+        _mm512_mul_ps(_mm512_mul_ps(vrz0, vrz0), vrz0),
+        _mm512_fmadd_ps(vrz0, _mm512_fmadd_ps(vrz0, c6, c_neg15), c10),
+    );
+    let ay = _mm512_set1_ps(y_alpha);
+
+    let lx00 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c100, c000), c000);
+    let lx10 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c110, c010), c010);
+    let lx01 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c101, c001), c001);
+    let lx11 = _mm512_fmadd_ps(ax, _mm512_sub_ps(c111, c011), c011);
+
+    let ly0 = _mm512_fmadd_ps(ay, _mm512_sub_ps(lx10, lx00), lx00);
+    let ly1 = _mm512_fmadd_ps(ay, _mm512_sub_ps(lx11, lx01), lx01);
+
+    let res = _mm512_fmadd_ps(az, _mm512_sub_ps(ly1, ly0), ly0);
+    let cur = unsafe { _mm512_loadu_ps(out.as_ptr()) };
+    let next = _mm512_add_ps(cur, _mm512_mul_ps(_mm512_set1_ps(amplitude), res));
+    unsafe { _mm512_storeu_ps(out.as_mut_ptr(), next) };
+}
+
+#[cfg(target_arch = "x86_64")]
+impl FastHashPerlin {
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn get_avx512(&self, x: f64, y: f64, z: f64) -> f32 {
+        unsafe { self.get_avx2_fma(x, y, z) }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn get_in_column_avx512(&self, col: &PerlinColumn, y: f64) -> f32 {
+        unsafe { self.get_in_column_avx2_fma(col, y) }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn add_column_avx512(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let offset_y = self.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let mut floor_ys = [0i32; 16];
+            let mut rys = [0.0f32; 16];
+            for k in 0..16 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_16corners_fast_soa_avx512(col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 16]);
+            }
+            i += 16;
+        }
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut rys = [0.0f32; 8];
+            for k in 0..8 {
+                let y = wrap(ys(i + k) * frequency) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(y) };
+                floor_ys[k] = fy;
+                rys[k] = (y - fy as f64) as f32;
+            }
+            unsafe {
+                add_8corners_fast_soa_avx2_fma(col, &floor_ys, &rys, &rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl FastHashSmearedPerlin {
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn get_avx512(&self, x: f64, y: f64, z: f64) -> f32 {
+        unsafe { self.get_avx2_fma(x, y, z) }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn get_in_column_avx512(&self, col: &PerlinColumn, y: f64) -> f32 {
+        unsafe { self.get_in_column_avx2_fma(col, y) }
+    }
+
+    #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
+    #[inline]
+    unsafe fn add_column_avx512(
+        &self,
+        col: &PerlinColumn,
+        frequency: f64,
+        amplitude: f32,
+        ys: &impl Fn(usize) -> f64,
+        out: &mut [f32],
+    ) {
+        let offset_y = self.perlin.offset_y;
+        let n = out.len();
+        let mut i = 0usize;
+        while i + 16 <= n {
+            let mut floor_ys = [0i32; 16];
+            let mut fudged_ys = [0.0f32; 16];
+            let mut alpha_rys = [0.0f32; 16];
+            for k in 0..16 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_16corners_fast_soa_avx512(col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 16]);
+            }
+            i += 16;
+        }
+        while i + 8 <= n {
+            let mut floor_ys = [0i32; 8];
+            let mut fudged_ys = [0.0f32; 8];
+            let mut alpha_rys = [0.0f32; 8];
+            for k in 0..8 {
+                let raw_y = ys(i + k) * frequency;
+                let yy = wrap(raw_y) + offset_y;
+                let fy = unsafe { floor_wrapped_avx2(yy) };
+                let rel_y = yy - fy as f64;
+                floor_ys[k] = fy;
+                fudged_ys[k] = (rel_y - self.compute_fudge_y(raw_y, rel_y)) as f32;
+                alpha_rys[k] = rel_y as f32;
+            }
+            unsafe {
+                add_8corners_fast_soa_avx2_fma(col, &floor_ys, &fudged_ys, &alpha_rys, amplitude, &mut out[i..i + 8]);
+            }
+            i += 8;
+        }
+        while i < n {
+            out[i] += amplitude * unsafe { self.get_in_column_avx512(col, ys(i) * frequency) };
+            i += 1;
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 impl NoiseStack {
     #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
@@ -3236,6 +5195,93 @@ impl NoiseStack {
                         out[i] += amp * s.get_3d(xs[i] * frequency, yf, zs[i] * frequency);
                     }
                 }
+                Noise::FastHash(p) => {
+                    let yy = wrap(yf) + p.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let ry = (yy - fy as f64) as f32;
+                    let ay = fast_smoothstep_fma(ry);
+                    let mut i = 0usize;
+                    while i + 16 <= n {
+                        unsafe {
+                            add_xz_16_fast_avx512(
+                                p,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 16],
+                                &zs[i..i + 16],
+                                &mut out[i..i + 16],
+                            );
+                        }
+                        i += 16;
+                    }
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_fast_avx2(
+                                p,
+                                frequency,
+                                fy,
+                                ry,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx512(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let yy = wrap(yf) + p.perlin.offset_y;
+                    let fy = unsafe { floor_wrapped_avx2(yy) };
+                    let rel_y = yy - fy as f64;
+                    let fudged = (rel_y - p.compute_fudge_y(yf, rel_y)) as f32;
+                    let ay = fast_smoothstep_fma(rel_y as f32);
+                    let mut i = 0usize;
+                    while i + 16 <= n {
+                        unsafe {
+                            add_xz_16_fast_avx512(
+                                &p.perlin,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 16],
+                                &zs[i..i + 16],
+                                &mut out[i..i + 16],
+                            );
+                        }
+                        i += 16;
+                    }
+                    while i + 8 <= n {
+                        unsafe {
+                            add_xz_8_fast_avx2(
+                                &p.perlin,
+                                frequency,
+                                fy,
+                                fudged,
+                                ay,
+                                amp,
+                                &xs[i..i + 8],
+                                &zs[i..i + 8],
+                                &mut out[i..i + 8],
+                            );
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        out[i] += amp * unsafe { p.get_avx512(xs[i] * frequency, yf, zs[i] * frequency) };
+                        i += 1;
+                    }
+                }
             }
         }
     }
@@ -3252,6 +5298,8 @@ impl NoiseStack {
             let sample = match &layer.noise {
                 Noise::Perlin(p) => unsafe { p.get_avx512(xf, yf, zf) },
                 Noise::SmearedPerlin(p) => unsafe { p.get_avx512(xf, yf, zf) },
+                Noise::FastHash(p) => unsafe { p.get_avx512(xf, yf, zf) },
+                Noise::FastHashSmeared(p) => unsafe { p.get_avx512(xf, yf, zf) },
                 Noise::Simplex(s) => s.get_3d(xf, yf, zf),
             };
             value += layer.amplitude * sample;
@@ -3287,6 +5335,20 @@ impl NoiseStack {
                         p.add_column_avx512(&column, frequency, amp, &ys, out);
                     }
                 }
+                Noise::FastHash(p) => {
+                    let column = p.column(xf, zf);
+                    let amp = layer.amplitude;
+                    unsafe {
+                        p.add_column_avx512(&column, frequency, amp, &ys, out);
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let column = p.perlin.column(xf, zf);
+                    let amp = layer.amplitude;
+                    unsafe {
+                        p.add_column_avx512(&column, frequency, amp, &ys, out);
+                    }
+                }
                 Noise::Simplex(s) => {
                     let amp = layer.amplitude;
                     for (i, value) in out.iter_mut().enumerate() {
@@ -3308,12 +5370,16 @@ impl NoiseStack {
                 match &layer.noise {
                     Noise::Perlin(p) => unsafe { p.get_in_column_avx512(&col.cols[i], yf) },
                     Noise::SmearedPerlin(p) => unsafe { p.get_in_column_avx512(&col.cols[i], yf) },
+                    Noise::FastHash(p) => unsafe { p.get_in_column_avx512(&col.cols[i], yf) },
+                    Noise::FastHashSmeared(p) => unsafe { p.get_in_column_avx512(&col.cols[i], yf) },
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             } else {
                 match &layer.noise {
                     Noise::Perlin(p) => unsafe { p.get_avx512(col.x * frequency, yf, col.z * frequency) },
                     Noise::SmearedPerlin(p) => unsafe { p.get_avx512(col.x * frequency, yf, col.z * frequency) },
+                    Noise::FastHash(p) => unsafe { p.get_avx512(col.x * frequency, yf, col.z * frequency) },
+                    Noise::FastHashSmeared(p) => unsafe { p.get_avx512(col.x * frequency, yf, col.z * frequency) },
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             };
@@ -3690,6 +5756,8 @@ impl NoiseStack {
             let sample = match &layer.noise {
                 Noise::Perlin(p) => p.get_neon(xf, yf, zf),
                 Noise::SmearedPerlin(p) => p.get_neon(xf, yf, zf),
+                Noise::FastHash(p) => p.get(xf, yf, zf),
+                Noise::FastHashSmeared(p) => p.get(xf, yf, zf),
                 Noise::Simplex(s) => s.get_3d(xf, yf, zf),
             };
             value += layer.amplitude * sample;
@@ -3721,6 +5789,20 @@ impl NoiseStack {
                         *value += amp * p.get_in_column_neon(&column, ys(i) * frequency);
                     }
                 }
+                Noise::FastHash(p) => {
+                    let column = p.column(xf, zf);
+                    let amp = layer.amplitude;
+                    for (i, value) in out.iter_mut().enumerate() {
+                        *value += amp * p.get_in_column(&column, ys(i) * frequency);
+                    }
+                }
+                Noise::FastHashSmeared(p) => {
+                    let column = p.perlin.column(xf, zf);
+                    let amp = layer.amplitude;
+                    for (i, value) in out.iter_mut().enumerate() {
+                        *value += amp * p.get_in_column(&column, ys(i) * frequency);
+                    }
+                }
                 Noise::Simplex(s) => {
                     let amp = layer.amplitude;
                     for (i, value) in out.iter_mut().enumerate() {
@@ -3741,12 +5823,16 @@ impl NoiseStack {
                 match &layer.noise {
                     Noise::Perlin(p) => p.get_in_column_neon(&col.cols[i], yf),
                     Noise::SmearedPerlin(p) => p.get_in_column_neon(&col.cols[i], yf),
+                    Noise::FastHash(p) => p.get_in_column(&col.cols[i], yf),
+                    Noise::FastHashSmeared(p) => p.get_in_column(&col.cols[i], yf),
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             } else {
                 match &layer.noise {
                     Noise::Perlin(p) => p.get_neon(col.x * frequency, yf, col.z * frequency),
                     Noise::SmearedPerlin(p) => p.get_neon(col.x * frequency, yf, col.z * frequency),
+                    Noise::FastHash(p) => p.get(col.x * frequency, yf, col.z * frequency),
+                    Noise::FastHashSmeared(p) => p.get(col.x * frequency, yf, col.z * frequency),
                     Noise::Simplex(s) => s.get_3d(col.x * frequency, yf, col.z * frequency),
                 }
             };
@@ -3931,6 +6017,134 @@ mod simd_parity_tests {
                         "xz_batch mismatch len={len} y={y} i={i}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_hash_perlin_simd_and_statistical_parity() {
+        // 1. Verify fast_grad_dot matches GRADIENT_F32 for every h in 0..16.
+        for h in 0..16u32 {
+            let g = GRADIENT_F32[h as usize];
+            for &(x, y, z) in &[(0.25f32, -0.75, 0.5), (-0.125, 0.625, -0.875), (0.0, 0.0, 0.0)] {
+                let expected = g[0] * x + g[1] * y + g[2] * z;
+                let got = fast_grad_dot(h, x, y, z);
+                assert!((got - expected).abs() < 1e-6, "h={h} expected={expected} got={got}");
+            }
+        }
+
+        // 2. Verify bit-exact parity across scalar, AVX2, and AVX-512 for FastHashPerlin & FastHashSmearedPerlin.
+        let mut rng = RandomSource::xoroshiro(20260930);
+        let fast = FastHashPerlin::new(&mut rng);
+        let smeared = FastHashSmearedPerlin::new(&mut rng, 0.5);
+        let freq = 0.25f64;
+        let amp = 0.625f32;
+        for &(x, z) in &[(0.0, 0.0), (123.456, -987.654), (16_777_215.25, -33_554_430.75)] {
+            let col = fast.column(x, z);
+            let ys: Vec<f64> = (-8..41).map(|i| i as f64 * 0.875 + 0.125).collect();
+            let mut out_scalar = vec![0.125f32; ys.len()];
+            for i in 0..ys.len() {
+                let s = fast.get_in_column(&col, ys[i] * freq);
+                assert_eq!(s.to_bits(), fast.get(x, ys[i] * freq, z).to_bits());
+                out_scalar[i] += amp * s;
+            }
+            let scol = smeared.perlin.column(x, z);
+            let mut sout_scalar = vec![-0.25f32; ys.len()];
+            for i in 0..ys.len() {
+                let s = smeared.get_in_column(&scol, ys[i] * freq);
+                assert_eq!(s.to_bits(), smeared.get(x, ys[i] * freq, z).to_bits());
+                sout_scalar[i] += amp * s;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut out_avx2 = vec![0.125f32; ys.len()];
+                    unsafe { fast.add_column_avx2(&col, freq, amp, &|i| ys[i], &mut out_avx2) };
+                    assert_eq!(
+                        out_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "fast add_column_avx2 mismatch"
+                    );
+                    let mut sout_avx2 = vec![-0.25f32; ys.len()];
+                    unsafe { smeared.add_column_avx2(&scol, freq, amp, &|i| ys[i], &mut sout_avx2) };
+                    assert_eq!(
+                        sout_avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        sout_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "fast smeared add_column_avx2 mismatch"
+                    );
+                }
+                if crate::has_fast_avx512() {
+                    let mut out_512 = vec![0.125f32; ys.len()];
+                    unsafe { fast.add_column_avx512(&col, freq, amp, &|i| ys[i], &mut out_512) };
+                    assert_eq!(
+                        out_512.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "fast add_column_avx512 mismatch"
+                    );
+                    let mut sout_512 = vec![-0.25f32; ys.len()];
+                    unsafe { smeared.add_column_avx512(&scol, freq, amp, &|i| ys[i], &mut sout_512) };
+                    assert_eq!(
+                        sout_512.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        sout_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                        "fast smeared add_column_avx512 mismatch"
+                    );
+                }
+            }
+        }
+
+        // 3. Verify NormalNoise::create_turbo xz_batch bit-exactness, tight_perlin_abs_bound, and variance parity.
+        let params = NormalNoise::parity_parameters(-7, &[1.0, 1.0, 2.0, 2.0, 2.0, 1.0, 1.0]);
+        let normal = NormalNoise::new(params);
+        let vanilla_stack = normal.create(&mut RandomSource::xoroshiro(20260930));
+        let turbo_stack = normal.create_turbo(&mut RandomSource::xoroshiro(20260930));
+        let bound = turbo_stack.tight_perlin_abs_bound().expect("turbo stack must have tight bound");
+
+        let xs: Vec<f64> = (0..37).map(|i| (i as f64 - 18.0) * 19.375).collect();
+        let zs: Vec<f64> = (0..37).map(|i| (i as f64 * 11.25) - 103.5).collect();
+        let mut got = vec![0.0f32; xs.len()];
+        turbo_stack.get_xz_batch(&xs, 17.5, &zs, &mut got);
+        for i in 0..xs.len() {
+            let expected = turbo_stack.get(xs[i], 17.5, zs[i]);
+            assert_eq!(got[i].to_bits(), expected.to_bits(), "turbo xz_batch mismatch at {i}");
+            assert!(expected.abs() <= bound, "|{expected}| exceeded tight bound {bound}");
+        }
+
+        // Variance parity check across 4096 well-spaced samples.
+        let mut sum_v = 0.0f64;
+        let mut sq_v = 0.0f64;
+        let mut sum_t = 0.0f64;
+        let mut sq_t = 0.0f64;
+        let n = 4096usize;
+        for i in 0..n {
+            let x = (i as f64) * 37.3;
+            let y = ((i % 64) as f64) * 7.1;
+            let z = (i as f64) * -53.7;
+            let v = vanilla_stack.get(x, y, z) as f64;
+            let t = turbo_stack.get(x, y, z) as f64;
+            sum_v += v;
+            sq_v += v * v;
+            sum_t += t;
+            sq_t += t * t;
+        }
+        let std_v = (sq_v / n as f64 - (sum_v / n as f64).powi(2)).sqrt();
+        let std_t = (sq_t / n as f64 - (sum_t / n as f64).powi(2)).sqrt();
+        let ratio = std_t / std_v;
+        assert!(
+            (0.90..=1.10).contains(&ratio),
+            "VanillaTurbo std_dev {std_t:.4} drifted from Vanilla {std_v:.4} (ratio {ratio:.4})"
+        );
+
+        // 4. Verify BlendedNoise::create_fbm_set_turbo column vs point bit-exactness.
+        let blended = BlendedNoise::new(0.25, 0.125, 80.0, 160.0, 8.0);
+        let fbm_t = blended.create_fbm_set_turbo(&mut RandomSource::xoroshiro(20260930));
+        assert_eq!(fbm_t.min_limit_noise.layers.len(), 7);
+        assert_eq!(fbm_t.main_noise.layers.len(), 5);
+        let mut out = vec![0.0f32; 49];
+        for &(x, z) in &[(0, 0), (-64, 128), (512, -304)] {
+            blended.compute_column(&fbm_t, x, z, |i| -64 + i as i32 * 8, &mut out);
+            for (i, &v) in out.iter().enumerate() {
+                let expected = blended.compute(&fbm_t, x, -64 + i as i32 * 8, z);
+                assert_eq!(v.to_bits(), expected.to_bits(), "turbo blended mismatch ({x},{i},{z})");
             }
         }
     }

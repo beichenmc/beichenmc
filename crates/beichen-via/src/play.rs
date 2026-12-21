@@ -172,12 +172,146 @@ fn container_data_slot_cap(menu_name: &str, dst: ProtocolVersion) -> Option<i16>
 }
 
 /// Translate one Login-phase clientbound packet (`backend -> client`).
+/// True when translating strictly between Minecraft `26.4 (778)` and `26.4.1 (779)`.
+/// Packet IDs and formats are identical except serverbound `SetGameRule`.
+#[inline]
+const fn is_26_4_patch_pair(a: ProtocolVersion, b: ProtocolVersion) -> bool {
+    matches!(
+        (a, b),
+        (ProtocolVersion::V26_4, ProtocolVersion::V26_4_1)
+            | (ProtocolVersion::V26_4_1, ProtocolVersion::V26_4)
+    )
+}
+
+/// Ordered `minecraft:game_rule` registry keys for Minecraft `26.4.1` (protocol `779`).
+const GAME_RULES_26_4_1: &[&str] = &[
+    "advance_time",
+    "advance_weather",
+    "allow_entering_nether_using_portals",
+    "block_drops",
+    "block_explosion_drop_decay",
+    "command_blocks_work",
+    "command_block_output",
+    "drowning_damage",
+    "elytra_movement_check",
+    "ender_pearls_vanish_on_death",
+    "entity_drops",
+    "fall_damage",
+    "fire_damage",
+    "fire_spread_radius_around_player",
+    "forgive_dead_players",
+    "freeze_damage",
+    "global_sound_events",
+    "immediate_respawn",
+    "keep_inventory",
+    "lava_source_conversion",
+    "limited_crafting",
+    "locator_bar",
+    "log_admin_commands",
+    "max_block_modifications",
+    "max_command_forks",
+    "max_command_sequence_length",
+    "max_entity_cramming",
+    "max_minecart_speed",
+    "max_snow_accumulation_height",
+    "mob_drops",
+    "mob_explosion_drop_decay",
+    "mob_griefing",
+    "natural_health_regeneration",
+    "player_movement_check",
+    "players_nether_portal_creative_delay",
+    "players_nether_portal_default_delay",
+    "players_sleeping_percentage",
+    "projectiles_can_break_blocks",
+    "pvp",
+    "raids",
+    "random_tick_speed",
+    "reduced_debug_info",
+    "respawn_radius",
+    "send_command_feedback",
+    "show_advancement_messages",
+    "show_death_messages",
+    "spawner_blocks_work",
+    "spawn_mobs",
+    "spawn_monsters",
+    "spawn_patrols",
+    "spawn_phantoms",
+    "spawn_wandering_traders",
+    "spawn_wardens",
+    "spectators_generate_chunks",
+    "spread_vines",
+    "tnt_explodes",
+    "tnt_explosion_drop_decay",
+    "universal_anger",
+    "water_source_conversion",
+];
+
+fn translate_set_game_rule_26_4_patch(
+    body: &[u8],
+    src: ProtocolVersion,
+) -> WireResult<Vec<u8>> {
+    let mut r = body;
+    let count = read_varint(&mut r)?;
+    if count < 0 || (count as usize) > r.len() {
+        return Err(DecodeError::Other(format!(
+            "invalid SetGameRule entry count: {count}"
+        )));
+    }
+    let mut entries: Vec<(Option<usize>, String)> = Vec::with_capacity((count as usize).min(128));
+    let mut keys: Vec<(&'static str, String)> = Vec::with_capacity((count as usize).min(128));
+    if src == ProtocolVersion::V26_4_1 {
+        // 26.4.1 (VarInt id, String value) -> 26.4 (String key, String value)
+        for _ in 0..count {
+            let id = read_varint(&mut r)?;
+            let value = read_str(&mut r)?;
+            if let Ok(idx) = usize::try_from(id)
+                && let Some(&key) = GAME_RULES_26_4_1.get(idx)
+            {
+                keys.push((key, value));
+            }
+        }
+        let mut out = Vec::with_capacity(body.len() + keys.len() * 24);
+        write_varint(&mut out, keys.len() as i32);
+        for (key, value) in keys {
+            let mut full = String::with_capacity(10 + key.len());
+            full.push_str("minecraft:");
+            full.push_str(key);
+            write_str(&mut out, &full);
+            write_str(&mut out, &value);
+        }
+        Ok(out)
+    } else {
+        // 26.4 (String key, String value) -> 26.4.1 (VarInt id, String value)
+        for _ in 0..count {
+            let raw_key = read_str(&mut r)?;
+            let value = read_str(&mut r)?;
+            let bare = raw_key.strip_prefix("minecraft:").unwrap_or(&raw_key);
+            let id = GAME_RULES_26_4_1.iter().position(|&k| k == bare);
+            entries.push((id, value));
+        }
+        let mapped: Vec<(usize, String)> = entries
+            .into_iter()
+            .filter_map(|(id, v)| id.map(|i| (i, v)))
+            .collect();
+        let mut out = Vec::with_capacity(body.len());
+        write_varint(&mut out, mapped.len() as i32);
+        for (id, value) in mapped {
+            write_varint(&mut out, id as i32);
+            write_str(&mut out, &value);
+        }
+        Ok(out)
+    }
+}
+
 pub fn translate_login_clientbound(
     raw_id: i32,
     body: &[u8],
     backend_ver: ProtocolVersion,
     client_ver: ProtocolVersion,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    if is_26_4_patch_pair(backend_ver, client_ver) {
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
     let maps = ViaMappings::global();
     let Some(canon_u16) =
         maps.raw_to_canonical(Phase::Login, Direction::Clientbound, backend_ver, raw_id)
@@ -273,6 +407,9 @@ pub fn translate_login_serverbound(
     client_ver: ProtocolVersion,
     backend_ver: ProtocolVersion,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    if is_26_4_patch_pair(client_ver, backend_ver) {
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
     let maps = ViaMappings::global();
     let Some(canon_u16) =
         maps.raw_to_canonical(Phase::Login, Direction::Serverbound, client_ver, raw_id)
@@ -324,6 +461,9 @@ pub fn translate_play_clientbound(
     cfg: &mut ConfigState,
     play: &mut PlayState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    if is_26_4_patch_pair(src, dst) {
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
     let maps = ViaMappings::global();
     let Some(canon_u16) = maps.raw_to_canonical(Phase::Play, Direction::Clientbound, src, raw_id)
     else {
@@ -3100,6 +3240,14 @@ pub fn translate_play_serverbound(
         return Ok(Vec::new());
     };
 
+    if is_26_4_patch_pair(src, dst) {
+        if canon == PlayServerbound::SetGameRule {
+            let rewritten = translate_set_game_rule_26_4_patch(body, src)?;
+            return Ok(vec![(raw_id, rewritten)]);
+        }
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
+
     let mut r = body;
     let mut out = Vec::with_capacity(body.len() + 32);
 
@@ -3267,6 +3415,15 @@ pub fn translate_play_serverbound(
                         let z = read_f32(&mut r)? as f64;
                         let hand = read_varint(&mut r)?;
                         let sneaking = read_bool(&mut r)?;
+                        // Pre-26.1 clients send INTERACT_AT followed by INTERACT on a single
+                        // right-click; only armor stands consume the click position via interactAt.
+                        if play
+                            .entity_types
+                            .get(&target)
+                            .is_some_and(|t| t != "minecraft:armor_stand")
+                        {
+                            return Ok(Vec::new());
+                        }
                         if let Some(iid) = maps.play_c2s(dst, PlayServerbound::Interact) {
                             write_varint(&mut out, target);
                             write_varint(&mut out, hand);
@@ -3579,6 +3736,14 @@ pub fn translate_play_serverbound(
             }
             write_varint(&mut out, status);
             Ok(vec![(dst_id, out)])
+        }
+
+        PlayServerbound::SetGameRule => {
+            if (src >= ProtocolVersion::V26_4_1) == (dst >= ProtocolVersion::V26_4_1) {
+                return Ok(vec![(dst_id, body.to_vec())]);
+            }
+            let rewritten = translate_set_game_rule_26_4_patch(body, src)?;
+            Ok(vec![(dst_id, rewritten)])
         }
 
         PlayServerbound::SetJigsawBlock => {
@@ -4962,5 +5127,73 @@ mod play_translation_tests {
             .unwrap();
         assert_eq!(out_atk[0].0, atk_id);
         assert!(play.forward_next_main_swing);
+    }
+
+    #[test]
+    fn interact_at_is_dropped_for_non_armor_stand_entities_into_26_4() {
+        let maps = ViaMappings::global();
+        let mut play = PlayState::default();
+        play.entity_types.insert(10, "minecraft:horse".into());
+        play.entity_types.insert(20, "minecraft:armor_stand".into());
+
+        let interact_id = maps
+            .play_c2s(ProtocolVersion::V1_21_11, PlayServerbound::Interact)
+            .unwrap();
+        let encode_interact_at = |target: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, target);
+            write_varint(&mut body, 2); // INTERACT_AT
+            0.1f32.encode(&mut body);
+            1.2f32.encode(&mut body);
+            0.1f32.encode(&mut body);
+            write_varint(&mut body, 0); // MAIN_HAND
+            write_bool(&mut body, false);
+            body
+        };
+        let encode_interact = |target: i32| {
+            let mut body = Vec::new();
+            write_varint(&mut body, target);
+            write_varint(&mut body, 0); // INTERACT
+            write_varint(&mut body, 0); // MAIN_HAND
+            write_bool(&mut body, false);
+            body
+        };
+
+        let horse_at = translate_play_serverbound(
+            interact_id,
+            &encode_interact_at(10),
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_4,
+            &mut play,
+        )
+        .expect("translate horse interact_at");
+        assert!(
+            horse_at.is_empty(),
+            "1.21.11 INTERACT_AT on a horse must be dropped so a single right-click does not fire Interact twice"
+        );
+
+        let horse_use = translate_play_serverbound(
+            interact_id,
+            &encode_interact(10),
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_4,
+            &mut play,
+        )
+        .expect("translate horse interact");
+        assert_eq!(horse_use.len(), 1);
+
+        let stand_at = translate_play_serverbound(
+            interact_id,
+            &encode_interact_at(20),
+            ProtocolVersion::V1_21_11,
+            ProtocolVersion::V26_4,
+            &mut play,
+        )
+        .expect("translate armor stand interact_at");
+        assert_eq!(
+            stand_at.len(),
+            1,
+            "armor stand must keep INTERACT_AT click location"
+        );
     }
 }

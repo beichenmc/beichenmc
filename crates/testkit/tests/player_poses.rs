@@ -362,3 +362,41 @@ fn assert_either_standing_or_crouching(p: i32) {
         "out of the gap the pose grows back (got {p})"
     );
 }
+
+/// `Entity.updateSwimming` / `Player.updateSwimming`: a spectator never enters
+/// or retains the swimming shared flag in water (otherwise sprinting underwater
+/// triggers the swim flag and a speed stumble).
+#[test]
+fn spectator_cannot_enter_or_keep_swimming_in_water() {
+    let (mut srv, mut c) = boot();
+    fill_water(&mut srv, 201, 203);
+    c.move_to(&mut srv, 0.5, 201.0, 0.5, false);
+    c.sync(&mut srv, 4);
+
+    // First verify switching into spectator clears an already-active swim flag.
+    c.player_command(&mut srv, 1, 0);
+    c.input(&mut srv, true, false);
+    c.sync(&mut srv, 4);
+    assert!(swimming_flag(&srv), "precondition: survival sprint underwater swims");
+
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SPECTATOR;
+    c.sync(&mut srv, 4);
+    assert!(
+        !swimming_flag(&srv),
+        "switching to spectator in water must clear the swimming flag"
+    );
+    assert_ne!(
+        srv.player(N).pose,
+        pose::SWIMMING,
+        "spectator must not keep the SWIMMING pose"
+    );
+
+    // Sprinting underwater while already in spectator must not re-enable swimming.
+    c.player_command(&mut srv, 1, 0);
+    c.input(&mut srv, true, false);
+    c.sync(&mut srv, 4);
+    assert!(
+        !swimming_flag(&srv),
+        "spectator sprinting underwater must never enter the swimming state"
+    );
+}

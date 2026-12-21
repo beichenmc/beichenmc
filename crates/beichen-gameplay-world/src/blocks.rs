@@ -107,6 +107,16 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
             }
             let creative = creative_gm == beichen_player::GAMEMODE_CREATIVE;
             if creative {
+                let blocked_by_tool = server
+                    .players()
+                    .players
+                    .get(&player_id)
+                    .and_then(|p| p.inventory.main_hand().0.as_ref())
+                    .is_some_and(|stack| !mc_loot::can_destroy_blocks_in_creative(stack));
+                if blocked_by_tool {
+                    sync_block(server, player_level, pos);
+                    return;
+                }
                 // Clear any prior dig overlay before instant-breaking in Creative.
                 if let Some(old_pos) = server.players().players.get(&player_id).and_then(|p| p.destroying) {
                     if let Some(p) = server.players_mut().players.get_mut(&player_id) {

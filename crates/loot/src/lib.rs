@@ -78,7 +78,7 @@ pub use eval::{
     LootContext, LootRng, RaiderState, PRESENT_ENTITY, EMPTY_STACK,
 };
 pub use tool::{
-    has_correct_tool_for_drops, is_correct_tool_for_drops,
+    can_destroy_blocks_in_creative, has_correct_tool_for_drops, is_correct_tool_for_drops,
     requires_correct_tool_for_drops, tool_damage_per_block, tool_mining_speed,
 };
 pub use xp::{base_experience_reward, process_block_experience, should_drop_experience};

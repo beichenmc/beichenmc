@@ -119,3 +119,40 @@ fn a_same_level_respawn_sends_the_chunk_load_sentinel_and_the_view_again() {
         c.count_id(&srv, wp::LevelChunkWithLight::ID)
     );
 }
+
+#[test]
+fn same_level_respawn_resends_nearby_entities() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+    let mut srv = TestServer::with_profile("vanilla").expect("boot vanilla");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 10);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+
+    let boat = srv.summon_eid("minecraft:oak_boat", 4.5, 201.0, 0.5, "{}");
+    let stand = srv.summon_eid("minecraft:armor_stand", 4.5, 201.0, 2.5, "{NoGravity:1b}");
+    c.sync(&mut srv, 8);
+    let saw_add = |c: &FakeClient, eid: i32| {
+        c.all::<wp::AddEntity>().iter().any(|p| p.id == eid)
+    };
+    assert!(saw_add(&c, boat), "player initially sees oak_boat");
+    assert!(saw_add(&c, stand), "player initially sees armor_stand");
+
+    let out = srv.cmd(&format!("kill {N}"));
+    c.sync(&mut srv, 3);
+    assert!(srv.player(N).dead, "kill must land: {out}");
+
+    c.clear_journal();
+    c.respawn(&mut srv);
+    c.sync(&mut srv, 20);
+    assert!(!srv.player(N).dead, "respawn must land");
+    assert!(
+        saw_add(&c, boat),
+        "same-dimension respawn must re-send AddEntity for nearby oak_boat"
+    );
+    assert!(
+        saw_add(&c, stand),
+        "same-dimension respawn must re-send AddEntity for nearby armor_stand"
+    );
+}

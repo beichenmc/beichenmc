@@ -521,12 +521,8 @@ impl AttributeInstance {
         }
     }
 
-    /// The `restoreFrom` shape (`ServerPlayer`): a respawn's
-    /// `assignBaseValues` copies only base values, and
-    /// `assignPermanentModifiers` runs only under `keepAllPlayerData` —
-    /// transient modifiers (equipment, effects, sprint) never survive the
-    /// new `ServerPlayer`, permanent ones only when data is kept.
-    /// `keep_permanent` selects the second half.
+    /// `restoreFrom` always copies base values. The caller chooses whether
+    /// to copy permanent modifiers; transient modifiers never carry over.
     pub fn strip_respawn_modifiers(&mut self, keep_permanent: bool) {
         let before = self.modifiers.len();
         self.modifiers.retain(|(_, _, permanent)| keep_permanent && *permanent);

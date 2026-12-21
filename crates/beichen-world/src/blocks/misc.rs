@@ -4428,7 +4428,10 @@ const FROSTED_ICE_MAX_AGE: i32 = 3;
 /// game event carrying the melted state (`IceBlock`,
 /// `GameEvent.Context.of(state)`).
 fn ice_melt(server: &mut impl LevelAccess, pos: BlockPos, state: BlockState) {
-    if server.dimension_spec().water_evaporates {
+    let evaporates = server
+        .fluid_rules_at(pos)
+        .map_or_else(|| server.dimension_spec().water_evaporates, |r| r.evaporate_water);
+    if evaporates {
         server.set_block(pos, BlockState::AIR, 0);
         return;
     }
@@ -4485,7 +4488,10 @@ pub fn ice_player_destroy(server: &mut impl LevelAccess, pos: BlockPos, silk_tou
     if silk_touch {
         return;
     }
-    if server.dimension_spec().water_evaporates {
+    let evaporates = server
+        .fluid_rules_at(pos)
+        .map_or_else(|| server.dimension_spec().water_evaporates, |r| r.evaporate_water);
+    if evaporates {
         server.set_block(pos, BlockState::AIR, 0);
         return;
     }
@@ -5214,7 +5220,10 @@ pub fn sponge_try_absorb(server: &mut impl LevelAccess, pos: BlockPos) {
 /// `(1 + Level.getRandom().nextFloat() * 0.2) * 0.7`. `animateTick`
 ///  is client-side dripping particles and has no server half.
 pub fn wet_sponge_on_place(server: &mut impl LevelAccess, pos: BlockPos) {
-    if !server.dimension_spec().water_evaporates {
+    let evaporates = server
+        .fluid_rules_at(pos)
+        .map_or_else(|| server.dimension_spec().water_evaporates, |r| r.evaporate_water);
+    if !evaporates {
         return;
     }
     if let Some(dry) = Block::from_name("minecraft:sponge") {

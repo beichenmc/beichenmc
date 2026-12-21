@@ -698,7 +698,13 @@ impl FlyingMoveControl {
             if yd.abs() > 9.999999747378752e-6 || sd > 9.999999747378752e-6 {
                 let x_rot_d = (-(mth::atan2(yd, sd) * 57.2957763671875)) as f32;
                 mob.x_rot = MoveControl::rotlerp(mob.x_rot, x_rot_d, self.max_turn as f32);
-                mob.yya = if yd > 0.0 { speed } else { -speed };
+                mob.yya = if yd > 9.999999747378752e-6 {
+                    speed
+                } else if yd < -9.999999747378752e-6 {
+                    -speed
+                } else {
+                    0.0
+                };
             }
         } else {
             if !self.hovers_in_place {

@@ -130,9 +130,15 @@ pub struct Config {
     /// Vanilla `level-seed` (`server.properties`): empty/unset keeps the
     /// profile's `[world] seed`; set it overrides that seed.
     pub level_seed: Option<i64>,
-    /// Vanilla `level-type` (`server.properties`): `"minecraft:normal"` (default)
-    /// or `"minecraft:flat"` / `"flat"` for superflat overworld generation.
+    /// Vanilla `level-type` (`server.properties`): `"minecraft:normal"` (default),
+    /// `"minecraft:flat"` / `"flat"` for superflat, or `"beichen:turbo"` for the
+    /// experimental Turbo worldgen profile.
     pub level_type: String,
+    /// Optional decoupled private seed salt (`worldgen-salt` in `server.properties`,
+    /// or `BEICHEN_WORLDGEN_SALT` env fallback). Works orthogonally with both
+    /// Exact Vanilla 26.4 and Experimental Turbo worldgen profiles.
+    #[serde(default)]
+    pub worldgen_salt: String,
     /// Vanilla `generator-settings` (`server.properties`): JSON flat preset
     /// (`{"layers":[...],"biome":"minecraft:plains"}`) or `"{}"` for classic flat.
     pub generator_settings: String,
@@ -250,6 +256,7 @@ impl Default for Config {
             op_permission_level: 4,
             level_seed: None,
             level_type: "minecraft:normal".into(),
+            worldgen_salt: String::new(),
             generator_settings: "{}".into(),
             allow_nether: true,
             spawn_protection: 16,
@@ -1117,6 +1124,9 @@ impl Config {
                     value.into()
                 };
             }
+            "worldgen-salt" => {
+                self.worldgen_salt = value.trim().into();
+            }
             "generator-settings" => {
                 self.generator_settings = if value.is_empty() {
                     "{}".into()
@@ -1181,6 +1191,7 @@ impl Config {
             "level-name" => self.world_dir.display().to_string(),
             "level-seed" => self.level_seed.map(|s| s.to_string()).unwrap_or_default(),
             "level-type" => self.level_type.clone(),
+            "worldgen-salt" => self.worldgen_salt.clone(),
             "generator-settings" => self.generator_settings.clone(),
             "allow-nether" => self.allow_nether.to_string(),
             "spawn-protection" => self.spawn_protection.to_string(),
@@ -1223,6 +1234,14 @@ impl Config {
             .or_else(|| raw.strip_prefix("MINECRAFT:"))
             .unwrap_or(raw);
         stripped.eq_ignore_ascii_case("flat")
+    }
+
+    /// True when `server.properties` explicitly selects the experimental Turbo
+    /// worldgen profile (`level-type=beichen:turbo`, `beichen:vanilla_turbo`, or `turbo`).
+    pub fn is_turbo_world(&self) -> bool {
+        let raw = self.level_type.trim().to_ascii_lowercase();
+        let stripped = raw.strip_prefix("beichen:").unwrap_or(&raw);
+        matches!(stripped, "turbo" | "vanilla_turbo" | "vanilla-turbo")
     }
 
     /// `DedicatedServerProperties.getServerPackInfo`
@@ -2516,8 +2535,19 @@ level = 2
 
         let mut cfg_plain = Config::default();
         assert!(!cfg_plain.is_flat_world());
+        assert!(!cfg_plain.is_turbo_world());
         cfg_plain.apply_server_property("level-type", "FLAT").unwrap();
         assert!(cfg_plain.is_flat_world());
+        assert!(!cfg_plain.is_turbo_world());
+
+        cfg_plain.apply_server_property("level-type", "beichen:turbo").unwrap();
+        assert!(cfg_plain.is_turbo_world());
+        assert!(!cfg_plain.is_flat_world());
+        cfg_plain.apply_server_property("level-type", "beichen:vanilla_turbo").unwrap();
+        assert!(cfg_plain.is_turbo_world());
+        cfg_plain.apply_server_property("worldgen-salt", "uhc-season-4").unwrap();
+        assert_eq!(cfg_plain.worldgen_salt, "uhc-season-4");
+        assert_eq!(cfg_plain.server_property_value("worldgen-salt").as_deref(), Some("uhc-season-4"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

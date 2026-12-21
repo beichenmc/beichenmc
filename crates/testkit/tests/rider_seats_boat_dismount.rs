@@ -707,3 +707,103 @@ fn a_removed_vehicle_drops_its_rider_where_it_stands() {
         got.pos
     );
 }
+
+#[test]
+fn dismounting_nonliving_passengers_from_minecart_keeps_vehicle_xz() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(6, 200, 0), 2);
+    srv.cmd("fill 0 200 -2 12 200 2 minecraft:stone");
+    srv.cmd("fill 0 201 -2 12 205 2 minecraft:air");
+    srv.cmd("setblock 2 201 0 minecraft:rail");
+    srv.cmd("setblock 6 201 0 minecraft:rail");
+    srv.cmd("setblock 10 201 0 minecraft:rail");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 2.5);
+    c.sync(&mut srv, 2);
+
+    let v_pig = srv.summon("minecraft:minecart", 2.5, 201.0, 0.5, "{}");
+    let pig = srv.summon("minecraft:pig", 2.5, 201.0, 0.5, "{NoAI:1b}");
+    let v_cart = srv.summon("minecraft:minecart", 6.5, 201.0, 0.5, "{}");
+    let cart_p = srv.summon("minecraft:minecart", 6.5, 201.0, 0.5, "{}");
+    let v_boat = srv.summon("minecraft:minecart", 10.5, 201.0, 0.5, "{}");
+    let boat_p = srv.summon("minecraft:oak_boat", 10.5, 201.0, 0.5, "{}");
+    srv.tick_n(2);
+
+    assert!(passengers::mount(&mut srv.server, pig, v_pig));
+    assert!(passengers::mount(&mut srv.server, cart_p, v_cart));
+    assert!(passengers::mount(&mut srv.server, boat_p, v_boat));
+    srv.tick_n(2);
+
+    passengers::dismount_from(&mut srv.server, pig, v_pig);
+    passengers::dismount_from(&mut srv.server, cart_p, v_cart);
+    passengers::dismount_from(&mut srv.server, boat_p, v_boat);
+    srv.tick_n(6);
+
+    let pig_f = srv.server.entity_of(pig).expect("pig").feet_pos();
+    let cart_f = srv.server.entity_of(cart_p).expect("cart_p").feet_pos();
+    let boat_f = srv.server.entity_of(boat_p).expect("boat_p").feet_pos();
+    assert!(
+        (pig_f.z - -0.5).abs() < 1e-3,
+        "living pig still uses minecart exit search (z=-0.5), got {pig_f:?}"
+    );
+    assert!(
+        (cart_f.x - 6.5).abs() < 1e-3 && (cart_f.z - 0.5).abs() < 1e-3 && (cart_f.y - 201.0625).abs() < 1e-3,
+        "non-living minecart passenger must stay on rail XZ [6.5, 201.0625, 0.5], got {cart_f:?}"
+    );
+    assert!(
+        (boat_f.x - 10.5).abs() < 1e-3 && (boat_f.z - 0.5).abs() < 1e-3 && (boat_f.y - 201.0).abs() < 1e-2,
+        "non-living oak_boat passenger must stay at vehicle XZ [10.5, 201.0, 0.5], got {boat_f:?}"
+    );
+}
+
+#[test]
+fn horse_dismount_outside_shrunk_worldborder_stays_at_horse() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(0, 200, 0), 1);
+    srv.cmd("fill -4 200 -4 6 200 4 minecraft:stone");
+    srv.cmd("worldborder center 0 0");
+    srv.cmd("worldborder set 2 0");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+
+    let horse = srv.summon("minecraft:horse", 2.5, 201.0, 0.5, "{NoAI:1b,Tame:1b,Rotation:[0.0f,0.0f]}");
+    srv.tick_n(2);
+    let peid = srv.eid(N);
+    assert!(passengers::mount(&mut srv.server, peid, horse));
+    c.sync(&mut srv, 2);
+    passengers::dismount(&mut srv.server, peid);
+    c.sync(&mut srv, 4);
+
+    let pos = srv.player(N).pos;
+    assert!(
+        (pos.x - 2.5).abs() < 1e-2 && (pos.z - 0.5).abs() < 1e-2,
+        "dismounting horse outside shrunk border (east edge 1.5) must stay at horse [2.5, 0.5], got {pos:?}"
+    );
+}
+
+#[test]
+fn mounted_no_ai_horse_in_waterlogged_trapdoor_stays_at_floor() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(0, 200, 0), 1);
+    srv.cmd("fill -4 200 -4 6 200 4 minecraft:stone");
+    srv.cmd("setblock 2 201 0 minecraft:oak_trapdoor[open=true,waterlogged=true]");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+
+    let horse = srv.summon("minecraft:horse", 2.5, 201.0, 0.5, "{NoAI:1b,Tame:1b}");
+    srv.tick_n(2);
+    let peid = srv.eid(N);
+    assert!(passengers::mount(&mut srv.server, peid, horse));
+    srv.tick_n(50);
+
+    let feet = srv.server.entity_of(horse).expect("horse").feet_pos();
+    assert!(
+        (feet.y - 201.0).abs() < 1e-2,
+        "mounted NoAI unsaddled horse in waterlogged open trapdoor must stay at floor y=201.0, got {feet:?}"
+    );
+}

@@ -562,7 +562,7 @@ pub struct Context<'a> {
     /// biome, `biome_at` returns it directly without zoom or cell lookup.
     single_biome: Option<u16>,
     /// Already-cached 3×3 neighbour biome palettes (`(dz + 1) * 3 + (dx + 1)`, center `[4]` unused).
-    neighbor_palettes: [Option<Arc<Vec<[u16; 64]>>>; 9],
+    neighbor_palettes: [Option<Arc<crate::chunk::CachedBiomePalette>>; 9],
     /// True iff all 8 surrounding chunk biome palettes were present in cache at pass start.
     neighbors_cached: bool,
 }
@@ -623,6 +623,18 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// Install a recycled `uniform_cells` scratch buffer owned by `CompiledSurfaceRule`.
+    #[inline]
+    pub(crate) fn install_uniform_cells_buf(&mut self, buf: Vec<u32>) {
+        self.uniform_cells = buf;
+    }
+
+    /// Return the recycled `uniform_cells` scratch buffer to `CompiledSurfaceRule`.
+    #[inline]
+    pub(crate) fn take_uniform_cells_buf(self) -> Vec<u32> {
+        self.uniform_cells
+    }
+
     /// Turn on the biome shortcut for a full-chunk pass, returning
     /// `(present_biomes_mask, single_biome)` when all 8 neighbour biome palettes
     /// are already cached (always true during `GenDriver::Surface`, since
@@ -631,6 +643,37 @@ impl<'a> Context<'a> {
         let cx = self.chunk.chunk_x;
         let cz = self.chunk.chunk_z;
         let sec_count = self.chunk.section_count();
+
+        // `beichen:vanilla_turbo`: read biomes directly at `(x >> 2, y >> 2, z >> 2)` from
+        // this chunk's own palette (skipping 3D Voronoi neighbor lookups).
+        if self.system.is_turbo() {
+            let (mask, overflow) = self.chunk.present_biomes_mask();
+            let present = *mask;
+            let all_under_256 = overflow.is_empty();
+            let mut single_biome = None;
+            let mut single = true;
+            for s in 0..sec_count {
+                let u = self.chunk.uniform_section_biome(s);
+                if u == u16::MAX {
+                    single = false;
+                    break;
+                }
+                match single_biome {
+                    None => single_biome = Some(u),
+                    Some(fb) if fb != u => {
+                        single = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if single && let Some(fb) = single_biome {
+                self.single_biome = Some(fb);
+                return (all_under_256.then_some(present), Some(fb));
+            }
+            return (all_under_256.then_some(present), None);
+        }
+
         let mut all_neighbors = true;
         for dz in -1..=1i32 {
             for dx in -1..=1i32 {
@@ -639,7 +682,7 @@ impl<'a> Context<'a> {
                 }
                 let idx = ((dz + 1) * 3 + (dx + 1)) as usize;
                 match self.biome_cache.get_cached_palette((cx + dx, cz + dz)) {
-                    Some(p) if p.len() >= sec_count => self.neighbor_palettes[idx] = Some(p),
+                    Some(p) if p.sections.len() >= sec_count => self.neighbor_palettes[idx] = Some(p),
                     _ => {
                         all_neighbors = false;
                     }
@@ -649,15 +692,33 @@ impl<'a> Context<'a> {
         self.neighbors_cached = all_neighbors;
 
         if all_neighbors {
-            let mut present = [0u64; 4];
-            let mut all_under_256 = true;
+            let (chunk_mask, chunk_overflow) = self.chunk.present_biomes_mask();
+            let mut present = *chunk_mask;
+            let mut all_under_256 = chunk_overflow.is_empty();
             let mut first_biome: Option<u16> = None;
             let mut single = true;
-            let mut visit = |b: u16| {
+            for s in 0..sec_count {
+                let u = self.chunk.uniform_section_biome(s);
+                if u == u16::MAX {
+                    single = false;
+                    break;
+                }
                 match first_biome {
-                    None => first_biome = Some(b),
-                    Some(fb) if fb != b => single = false,
+                    None => first_biome = Some(u),
+                    Some(fb) if fb != u => {
+                        single = false;
+                        break;
+                    }
                     _ => {}
+                }
+            }
+            let mut visit = |b: u16| {
+                if single {
+                    match first_biome {
+                        None => first_biome = Some(b),
+                        Some(fb) if fb != b => single = false,
+                        _ => {}
+                    }
                 }
                 let bi = b as usize;
                 if bi < 256 {
@@ -666,13 +727,8 @@ impl<'a> Context<'a> {
                     all_under_256 = false;
                 }
             };
-            for s in 0..sec_count {
-                for &b in self.chunk.biome_section(s) {
-                    visit(b);
-                }
-            }
-            // Scan the 1-quart reachable outer border across the 8 cached neighbours.
-            // Palette pack order is `((qy << 2) | qz) << 2 | qx`.
+            // Scan the 1-quart reachable outer border across the 8 cached neighbours,
+            // using each neighbour's precomputed `section_uniform` for O(1) uniform sections.
             for dz in -1..=1i32 {
                 for dx in -1..=1i32 {
                     if dx == 0 && dz == 0 {
@@ -690,7 +746,13 @@ impl<'a> Context<'a> {
                         1 => &[0],
                         _ => &[0, 1, 2, 3],
                     };
-                    for sec in pal.iter().take(sec_count) {
+                    for s in 0..sec_count {
+                        let u = pal.section_uniform.get(s).copied().unwrap_or(u16::MAX);
+                        if u != u16::MAX {
+                            visit(u);
+                            continue;
+                        }
+                        let sec = &pal.sections[s];
                         for qy in 0..4usize {
                             let y_off = qy << 4;
                             for &qz in zs {
@@ -710,12 +772,16 @@ impl<'a> Context<'a> {
                 }
             }
             self.uniform_ny = (self.chunk.height >> 2) + 1;
-            self.uniform_cells = vec![CELL_UNKNOWN; 25 * self.uniform_ny as usize];
+            let need = 25 * self.uniform_ny as usize;
+            self.uniform_cells.clear();
+            self.uniform_cells.resize(need, CELL_UNKNOWN);
             return (all_under_256.then_some(present), None);
         }
 
         self.uniform_ny = (self.chunk.height >> 2) + 1;
-        self.uniform_cells = vec![CELL_UNKNOWN; 9 * self.uniform_ny as usize];
+        let need = 9 * self.uniform_ny as usize;
+        self.uniform_cells.clear();
+        self.uniform_cells.resize(need, CELL_UNKNOWN);
         (None, None)
     }
 
@@ -729,7 +795,7 @@ impl<'a> Context<'a> {
             let idx = ((dz + 1) * 3 + (dx + 1)) as usize;
             let pal = self.neighbor_palettes[idx].as_deref().unwrap();
             crate::chunk::palette_get_noise_biome(
-                pal,
+                &pal.sections,
                 self.chunk.min_y,
                 self.chunk.height,
                 qx,
@@ -752,6 +818,18 @@ impl<'a> Context<'a> {
         let local_x = parent_x.wrapping_sub(self.chunk.chunk_x << 2);
         let local_z = parent_z.wrapping_sub(self.chunk.chunk_z << 2);
         let parent_y = y.wrapping_sub(2) >> 2;
+        // O(1) interior uniform-section shortcut: when all 8 parent corners lie inside
+        // one uniform biome section of this chunk, skip `uniform_cells` completely.
+        if (local_x as u32) <= 2 && (local_z as u32) <= 2 && (parent_y & 3) != 3 {
+            let quart_min_y = self.chunk.min_y >> 2;
+            let qy_rel = parent_y - quart_min_y;
+            if qy_rel >= 0 && qy_rel < (self.chunk.height >> 2) {
+                let u = self.chunk.uniform_section_biome((qy_rel >> 2) as usize);
+                if u != u16::MAX {
+                    return Some(u);
+                }
+            }
+        }
         let slot = parent_y.wrapping_sub((self.chunk.min_y >> 2) - 1);
         if (slot as u32) >= self.uniform_ny as u32 {
             return None;
@@ -820,6 +898,19 @@ impl<'a> Context<'a> {
     /// quart-Y clamp) and the neighbour chunk's
     /// palette otherwise.
     pub fn biome_at(&mut self, x: i32, y: i32, z: i32) -> u16 {
+        if self.system.is_turbo() {
+            if let Some(b) = self.single_biome {
+                return b;
+            }
+            let quart_min_y = self.chunk.min_y >> 2;
+            let quart_max_y = quart_min_y + (self.chunk.height >> 2) - 1;
+            let qx_min = self.chunk.chunk_x << 2;
+            let qz_min = self.chunk.chunk_z << 2;
+            let qx = (x >> 2).clamp(qx_min, qx_min + 3);
+            let qz = (z >> 2).clamp(qz_min, qz_min + 3);
+            let qy = (y >> 2).clamp(quart_min_y, quart_max_y);
+            return self.chunk.get_noise_biome(qx, qy, qz);
+        }
         if let Some(biome) = self.uniform_biome(x, y, z) {
             return biome;
         }
@@ -852,9 +943,36 @@ impl<'a> Context<'a> {
         }
     }
 
+    /// `Context.updateXZ` using pre-computed `surface_depth`, optional pre-computed
+    /// `minecraft:surface` 2D noise value, and optional pre-computed `surface_secondary` value.
+    #[inline]
+    pub(crate) fn update_xz_with_precomputed(
+        &mut self,
+        block_x: i32,
+        block_z: i32,
+        surface_depth: i32,
+        surface_noise: f64,
+        surface_noise_slot: Option<usize>,
+        surface_secondary: Option<f64>,
+    ) {
+        self.last_update_xz += 1;
+        self.last_update_y += 1;
+        self.block_x = block_x;
+        self.block_z = block_z;
+        self.surface_depth = surface_depth;
+        if let Some(slot) = surface_noise_slot {
+            self.noise_samples[slot] = Some((self.last_update_xz, surface_noise));
+        }
+        if let Some(sec) = surface_secondary {
+            self.last_surface_depth2_update = self.last_update_xz;
+            self.surface_secondary = sec;
+        }
+    }
+
     /// `Context.updateXZ` using a pre-computed `surface_depth` (from batched 16×16 SIMD
     /// `surface_noise` in `SurfaceSystem::build_surface`, `EG7`).
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn update_xz_with_depth(&mut self, block_x: i32, block_z: i32, surface_depth: i32) {
         self.last_update_xz += 1;
         self.last_update_y += 1;
@@ -960,6 +1078,7 @@ impl<'a> Context<'a> {
     }
 
     /// Return `Some(min_surface_level)` once computed for this `(x, z)` column.
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn cached_min_surface_level(&self) -> Option<i32> {
         (self.last_min_surface_level_update == self.last_update_xz).then_some(self.min_surface_level)
@@ -1192,9 +1311,15 @@ fn compute_condition(kind: &mut ConditionKind, ctx: &mut Context) -> bool {
 }
 
 /// The in-between band of `VerticalGradientConditionSource`: a positional random decides
-#[inline(never)]
-fn gradient_random(ctx: &Context, true_at_and_below: i32, false_at_and_above: i32, random_factory: &PositionalRandomFactory) -> bool {
-    let block_y = ctx.block_y;
+#[inline(always)]
+fn gradient_random_at(
+    block_x: i32,
+    block_y: i32,
+    block_z: i32,
+    true_at_and_below: i32,
+    false_at_and_above: i32,
+    random_factory: &PositionalRandomFactory,
+) -> bool {
     let probability = mth::map(
         block_y as f64,
         true_at_and_below as f64,
@@ -1202,8 +1327,14 @@ fn gradient_random(ctx: &Context, true_at_and_below: i32, false_at_and_above: i3
         1.0,
         0.0,
     );
-    let mut random = random_factory.at(ctx.block_x, block_y, ctx.block_z);
+    let mut random = random_factory.at(block_x, block_y, block_z);
     (random.next_float() as f64) < probability
+}
+
+/// The in-between band of `VerticalGradientConditionSource`: a positional random decides
+#[inline(never)]
+fn gradient_random(ctx: &Context, true_at_and_below: i32, false_at_and_above: i32, random_factory: &PositionalRandomFactory) -> bool {
+    gradient_random_at(ctx.block_x, ctx.block_y, ctx.block_z, true_at_and_below, false_at_and_above, random_factory)
 }
 
 /// `SteepMaterialCondition`.
@@ -1343,6 +1474,12 @@ struct OverworldUndergroundFast {
     deepslate_state: BlockState,
     /// Optional trailing unconditional fallback block (e.g. `minecraft:stone` in 26.4 `overworld.json`).
     fallback_state: Option<BlockState>,
+    /// Sound upper bound `extra` such that no rule inside `AbovePreliminarySurface`'s
+    /// `then` branch can emit a block whenever `stone_depth_above > 1 + surface_depth.max(0) + extra`.
+    /// `None` if an unguarded rule (e.g. Badlands terracotta bands) is reachable.
+    max_surface_stone_depth_extra: Option<i32>,
+    /// PC of the first live op inside `AbovePreliminarySurface`'s `then` branch (`next_true[p3]`).
+    above_prelim_then_pc: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1356,6 +1493,12 @@ pub struct SurfaceRule {
     resolve_scratch: Vec<u32>,
     /// Structurally-verified Overworld underground fast path for the current chunk.
     ow_underground: Option<OverworldUndergroundFast>,
+    /// Strict finite IEEE upper bound on `|surface_secondary_noise(x, 0, z)|`, if provable.
+    surface_secondary_abs_bound: Option<f64>,
+    /// Noise-sample slot for 2D `minecraft:surface`, if referenced by any `NoiseThreshold`.
+    surface_2d_noise_slot: Option<usize>,
+    /// True iff any live reachable op in the current chunk reads `surface_secondary`.
+    uses_surface_secondary: bool,
 }
 
 /// One instruction of a [`SurfaceRule`] program.
@@ -1379,6 +1522,7 @@ pub struct OreVeinEvaluator {
     pub raw_ore_block: BlockState,
     pub filler_block: BlockState,
     pub raw_ore_chance: f32,
+    is_copper: bool,
     density: PointDensitySampler,
     positive_y_band: Option<std::ops::Range<i32>>,
     richness: PointDensitySampler,
@@ -1476,6 +1620,7 @@ impl SurfaceRule {
             }
         }
         self.ow_underground = None;
+        self.uses_surface_secondary = true;
         if n == 0 {
             self.start_pc = 0;
         }
@@ -1493,6 +1638,7 @@ impl SurfaceRule {
         };
         let n = self.ops.len();
         if n == 0 {
+            self.uses_surface_secondary = false;
             return;
         }
         self.resolve_scratch.resize(n + 1, n as u32);
@@ -1517,6 +1663,48 @@ impl SurfaceRule {
             }
         }
         self.ow_underground = self.detect_overworld_underground();
+        // Forward reachability sweep over live ops to detect whether `surface_secondary`
+        // can ever be evaluated in this chunk.
+        fn cond_uses_secondary(kind: &ConditionKind) -> bool {
+            match kind {
+                ConditionKind::StoneDepth { secondary_depth_range, .. } => *secondary_depth_range != 0,
+                ConditionKind::Not(inner) => cond_uses_secondary(&inner.kind),
+                _ => false,
+            }
+        }
+        if n <= 1024 {
+            let mut reach = [0u64; 16];
+            let mut uses_sec = false;
+            if self.start_pc < n {
+                reach[self.start_pc >> 6] |= 1u64 << (self.start_pc & 63);
+            }
+            for i in self.start_pc..n {
+                if (reach[i >> 6] & (1u64 << (i & 63))) == 0 {
+                    continue;
+                }
+                match &self.ops[i] {
+                    Op::Test { condition, .. } => {
+                        uses_sec |= cond_uses_secondary(&condition.kind);
+                        let nt = self.next_true[i] as usize;
+                        if nt < n {
+                            reach[nt >> 6] |= 1u64 << (nt & 63);
+                        }
+                        let nf = self.next_false[i] as usize;
+                        if nf < n {
+                            reach[nf >> 6] |= 1u64 << (nf & 63);
+                        }
+                    }
+                    Op::OreVein(_) => {
+                        let nt = self.next_true[i] as usize;
+                        if nt < n {
+                            reach[nt >> 6] |= 1u64 << (nt & 63);
+                        }
+                    }
+                    Op::State(_) | Op::Bandlands => {}
+                }
+            }
+            self.uses_surface_secondary = uses_sec;
+        }
     }
 
     /// Structurally match the chunk-pruned op sequence against Overworld's exact
@@ -1564,11 +1752,14 @@ impl SurfaceRule {
         };
         // 4. AbovePreliminarySurface -> [surface] ; on false -> p4
         let p3 = self.next_true[p2] as usize;
-        match self.ops.get(p3) {
-            Some(Op::Test { condition, .. })
-                if matches!(condition.kind, ConditionKind::AbovePreliminarySurface) => {}
+        let p3_then_end = match self.ops.get(p3) {
+            Some(Op::Test { condition, skip })
+                if matches!(condition.kind, ConditionKind::AbovePreliminarySurface) =>
+            {
+                (*skip as usize).min(n)
+            }
             _ => return None,
-        }
+        };
         // 5. Below preliminary surface: VerticalGradient(deepslate) -> State(deepslate), on false -> END
         let p4 = self.next_false[p3] as usize;
         let (deepslate_true_below, deepslate_false_above, deepslate_rng) = match self.ops.get(p4) {
@@ -1598,6 +1789,9 @@ impl SurfaceRule {
                 _ => return None,
             }
         };
+        let above_prelim_then_pc = self.next_true[p3] as usize;
+        let max_surface_stone_depth_extra =
+            self.compute_max_surface_stone_depth_extra(above_prelim_then_pc, p3_then_end);
         Some(OverworldUndergroundFast {
             bedrock_true_below,
             bedrock_false_above,
@@ -1614,7 +1808,95 @@ impl SurfaceRule {
             deepslate_rng,
             deepslate_state,
             fallback_state,
+            max_surface_stone_depth_extra,
+            above_prelim_then_pc,
         })
+    }
+
+    /// Sound forward reachability sweep over the specialized `AbovePreliminarySurface`
+    /// `then` body (`[start..then_end)`). Returns the smallest `extra` in `{0, 12, 60}`
+    /// such that when `stone_depth_above > 1 + surface_depth.max(0) + extra`, NO emitting
+    /// op (`Op::State`, `Op::Bandlands`, `Op::OreVein`) is reachable.
+    fn compute_max_surface_stone_depth_extra(&self, start: usize, then_end: usize) -> Option<i32> {
+        if start >= then_end {
+            return Some(0);
+        }
+        if then_end > 1024 {
+            return None;
+        }
+        'cand: for extra in [0i32, 12, 60] {
+            let mut reach = [0u64; 16];
+            reach[start >> 6] |= 1u64 << (start & 63);
+            for i in start..then_end {
+                if (reach[i >> 6] & (1u64 << (i & 63))) == 0 {
+                    continue;
+                }
+                match &self.ops[i] {
+                    Op::State(_) | Op::Bandlands | Op::OreVein(_) => continue 'cand,
+                    Op::Test { condition, .. } => {
+                        let provably_false = match &condition.kind {
+                            ConditionKind::StoneDepth {
+                                offset,
+                                secondary_depth_range,
+                                ceiling: false,
+                                ..
+                            } => Self::stone_depth_upper_extra(
+                                *offset,
+                                *secondary_depth_range,
+                                self.surface_secondary_abs_bound,
+                            )
+                            .is_some_and(|bound| bound <= extra as i64),
+                            _ => false,
+                        };
+                        let nf = self.next_false[i] as usize;
+                        if nf < then_end {
+                            reach[nf >> 6] |= 1u64 << (nf & 63);
+                        }
+                        if !provably_false {
+                            let nt = self.next_true[i] as usize;
+                            if nt < then_end {
+                                reach[nt >> 6] |= 1u64 << (nt & 63);
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(extra);
+        }
+        None
+    }
+
+    /// Sound upper bound `B` such that for any column with `|surface_secondary| <= max_abs`,
+    /// `offset + secondary_surface_depth <= B`, meaning `stone_depth_above > 1 + surface_depth.max(0) + B`
+    /// guarantees `StoneDepth(ceiling=false)` evaluates to `false`.
+    ///
+    /// Handles negative `secondary_depth_range` values (custom datapacks) safely: when `max_abs > 1.0`,
+    /// `surface_secondary < -1.0` maps `mth::map(s, -1, 1, 0, R)` to a *positive* value for `R < 0`.
+    fn stone_depth_upper_extra(
+        offset: i32,
+        secondary_depth_range: i32,
+        surface_secondary_abs_bound: Option<f64>,
+    ) -> Option<i64> {
+        let max_secondary: i64 = if secondary_depth_range == 0 {
+            0
+        } else {
+            let max_abs = surface_secondary_abs_bound?;
+            if !max_abs.is_finite() || max_abs < 0.0 {
+                return None;
+            }
+            let bound_f = if secondary_depth_range > 0 {
+                ((max_abs + 1.0) * 0.5) * (secondary_depth_range as f64)
+            } else if max_abs <= 1.0 {
+                0.0
+            } else {
+                ((max_abs - 1.0) * 0.5) * (-(secondary_depth_range as i64) as f64)
+            };
+            if !bound_f.is_finite() || bound_f > (i32::MAX as f64) {
+                return None;
+            }
+            bound_f.ceil() as i64
+        };
+        Some((offset as i64).saturating_add(max_secondary))
     }
 
     #[inline(always)]
@@ -1622,11 +1904,238 @@ impl SurfaceRule {
         self.ow_underground.is_some()
     }
 
+    #[inline(always)]
+    pub(crate) fn uses_surface_secondary(&self) -> bool {
+        self.uses_surface_secondary
+    }
+
+    #[inline(always)]
+    pub(crate) fn surface_2d_noise_slot(&self) -> Option<usize> {
+        self.surface_2d_noise_slot
+    }
+
+    /// Bulk contiguous-section Overworld underground pass for vein-free chunks without
+    /// eroded badlands (~85% of Overworld chunks). Processes every block strictly below
+    /// `min_msl` in `[end_y .. min(min_msl, above_all_y))` in contiguous `&mut [u16]`
+    /// section/slice order (auto-vectorizing `stone -> deepslate` and `stone -> bedrock`
+    /// across 16 blocks/cycle via AVX2) and returns `bulk_done_below_y`:
+    /// - If `bulk_done_below_y >= above_all_y`, every column entering `y < col_msl` is
+    ///   100% finished and can `break` immediately in O(1).
+    /// - Otherwise, the per-column underground tail only needs to scan down to
+    ///   `bulk_done_below_y` (stopping there instead of `end_y`).
+    pub(crate) fn apply_overworld_underground_bulk(
+        &self,
+        chunk: &mut ProtoChunkSections,
+        min_msl: i32,
+        end_y: i32,
+        default_block: BlockState,
+        clear_unmatched: bool,
+    ) -> (i32, bool) {
+        let Some(f) = self.ow_underground else {
+            return (end_y, false);
+        };
+        let no_op_above_deepslate =
+            f.fallback_state == Some(default_block) || (!clear_unmatched && f.fallback_state.is_none());
+        let default_phys = default_block.physics();
+        let bed_phys = f.bedrock_state.physics();
+        let deep_phys = f.deepslate_state.physics();
+        if !no_op_above_deepslate
+            || f.bedrock_state.is_air()
+            || f.deepslate_state.is_air()
+            || bed_phys.has_fluid
+            || deep_phys.has_fluid
+            || bed_phys.blocks_motion != default_phys.blocks_motion
+            || deep_phys.blocks_motion != default_phys.blocks_motion
+        {
+            return (end_y, false);
+        }
+        let above_all_y = f.deepslate_false_above.max(f.bedrock_false_above).max(f.iron_y_end);
+        let limit_y = min_msl.min(above_all_y);
+        if limit_y <= end_y {
+            return (end_y, false);
+        }
+        let default_raw = default_block.0;
+        let deepslate_raw = f.deepslate_state.0;
+        let bedrock_raw = f.bedrock_state.0;
+        let min_block_x = chunk.chunk_x << 4;
+        let min_block_z = chunk.chunk_z << 4;
+        let max_sec = ((limit_y - 1 - end_y) >> 4).min(chunk.section_count() as i32 - 1);
+
+        for section_y in 0..=max_sec {
+            let sec_bottom = end_y + (section_y << 4);
+            let sec_top = (sec_bottom + 15).min(limit_y - 1);
+            let sec = chunk.section_mut(section_y as usize);
+            // Whole remaining slice of this section is guaranteed deepslate (`[-59..=0]`):
+            // one contiguous linear loop (auto-vectorizes to AVX2 16×u16/cycle).
+            if sec_top <= f.deepslate_true_below && sec_bottom >= f.bedrock_false_above {
+                let count = ((sec_top - sec_bottom + 1) as usize) << 8;
+                for cell in &mut sec[..count] {
+                    if *cell == default_raw {
+                        *cell = deepslate_raw;
+                    }
+                }
+                continue;
+            }
+            for cy in sec_bottom..=sec_top {
+                let y_off = ((cy - sec_bottom) as usize) << 8;
+                let slice = &mut sec[y_off..y_off + 256];
+                if cy <= f.bedrock_true_below {
+                    for cell in slice.iter_mut() {
+                        if *cell == default_raw {
+                            *cell = bedrock_raw;
+                        }
+                    }
+                } else if cy >= f.bedrock_false_above {
+                    if cy <= f.deepslate_true_below {
+                        for cell in slice.iter_mut() {
+                            if *cell == default_raw {
+                                *cell = deepslate_raw;
+                            }
+                        }
+                    } else if cy < f.deepslate_false_above {
+                        let prob = mth::map(
+                            cy as f64,
+                            f.deepslate_true_below as f64,
+                            f.deepslate_false_above as f64,
+                            1.0,
+                            0.0,
+                        );
+                        for lz in 0..16usize {
+                            let bz = min_block_z + lz as i32;
+                            let row = &mut slice[(lz << 4)..((lz + 1) << 4)];
+                            for lx in 0..16usize {
+                                if row[lx] == default_raw {
+                                    let mut rng = f.deepslate_rng.at(min_block_x + lx as i32, cy, bz);
+                                    if (rng.next_float() as f64) < prob {
+                                        row[lx] = deepslate_raw;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Inside bedrock gradient `(bedrock_true_below .. bedrock_false_above)`.
+                    let bed_prob = mth::map(
+                        cy as f64,
+                        f.bedrock_true_below as f64,
+                        f.bedrock_false_above as f64,
+                        1.0,
+                        0.0,
+                    );
+                    let always_deep = cy <= f.deepslate_true_below;
+                    let deep_prob = if !always_deep && cy < f.deepslate_false_above {
+                        Some(mth::map(
+                            cy as f64,
+                            f.deepslate_true_below as f64,
+                            f.deepslate_false_above as f64,
+                            1.0,
+                            0.0,
+                        ))
+                    } else {
+                        None
+                    };
+                    for lz in 0..16usize {
+                        let bz = min_block_z + lz as i32;
+                        let row = &mut slice[(lz << 4)..((lz + 1) << 4)];
+                        for lx in 0..16usize {
+                            if row[lx] == default_raw {
+                                let bx = min_block_x + lx as i32;
+                                let mut brng = f.bedrock_rng.at(bx, cy, bz);
+                                if (brng.next_float() as f64) < bed_prob {
+                                    row[lx] = bedrock_raw;
+                                } else if always_deep {
+                                    row[lx] = deepslate_raw;
+                                } else if let Some(dp) = deep_prob {
+                                    let mut drng = f.deepslate_rng.at(bx, cy, bz);
+                                    if (drng.next_float() as f64) < dp {
+                                        row[lx] = deepslate_raw;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (limit_y, min_msl >= above_all_y)
+    }
+
+    /// Query chunk-wide `(has_copper, has_iron)` vein presence once per chunk.
+    /// In `turbo_mode`, copper noodle veins are disabled (`false`) while iron veins stay active.
+    #[inline]
+    pub(crate) fn overworld_chunk_vein_presence(&mut self, turbo_mode: bool) -> (bool, bool) {
+        let Some(f) = self.ow_underground else {
+            return (!turbo_mode, true);
+        };
+        if !turbo_mode && f.copper_op != f.iron_op {
+            let (lo, hi) = if f.copper_op < f.iron_op {
+                (f.copper_op, f.iron_op)
+            } else {
+                (f.iron_op, f.copper_op)
+            };
+            let (left, right) = self.ops.split_at_mut(hi);
+            let (c_op, i_op) = if f.copper_op < f.iron_op {
+                (&mut left[lo], &mut right[0])
+            } else {
+                (&mut right[0], &mut left[lo])
+            };
+            if let (Op::OreVein(cv), Op::OreVein(iv)) = (c_op, i_op) {
+                if let Some(pair) = crate::density_sampler::PointDensitySampler::chunk_has_copper_and_iron_veins(
+                    &mut cv.density,
+                    &mut iv.density,
+                ) {
+                    return pair;
+                }
+            }
+        }
+        let has_copper = if turbo_mode {
+            false
+        } else {
+            match &mut self.ops[f.copper_op] {
+                Op::OreVein(vein) => vein.density.chunk_has_any_vein().unwrap_or(true),
+                _ => true,
+            }
+        };
+        let has_iron = match &mut self.ops[f.iron_op] {
+            Op::OreVein(vein) => vein.density.chunk_has_any_vein().unwrap_or(true),
+            _ => true,
+        };
+        (has_copper, has_iron)
+    }
+
+    #[inline(always)]
+    pub(crate) fn overworld_deep_stone_skip_extra(
+        &self,
+        clear_unmatched: bool,
+        default_block: BlockState,
+    ) -> Option<i32> {
+        let f = self.ow_underground?;
+        let no_op_above_deepslate =
+            f.fallback_state == Some(default_block) || (!clear_unmatched && f.fallback_state.is_none());
+        if !no_op_above_deepslate {
+            return None;
+        }
+        f.max_surface_stone_depth_extra
+    }
+
+    #[inline(always)]
+    pub(crate) fn overworld_deep_stone_y_floor(&self, chunk_has_copper: bool) -> i32 {
+        let Some(f) = self.ow_underground else {
+            return i32::MAX;
+        };
+        let mut floor = f.deepslate_false_above.max(f.bedrock_false_above).max(f.iron_y_end);
+        if chunk_has_copper {
+            floor = floor.max(f.copper_y_end);
+        }
+        floor
+    }
+
     /// Bulk 8-block Y-span underground evaluator for Overworld columns strictly below
     /// `ctx.min_surface_level` (`EG6`): once `y < msl`, `y` monotonically decreases down to
     /// `end_y` and `try_apply_overworld_underground` never reads biome/depth/water_height.
-    /// Uses `RuntimeOreVeinFast::cell_can_have_vein` once per 8-block cell to skip no-op
-    /// stone cells in O(1) and bulk-convert `default_block -> deepslate` in `[-59, 0]`.
+    /// Uses chunk-wide + 8-block cell vein pruning to skip no-op stone spans in O(1),
+    /// bulk-convert `default_block -> deepslate` in `[-59, 0]`, and skip copper noodle veins
+    /// in `VanillaTurbo` while keeping iron noodle veins intact.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_overworld_underground_column_tail(
         &mut self,
@@ -1634,19 +2143,108 @@ impl SurfaceRule {
         col: usize,
         start_y: i32,
         end_y: i32,
+        stop_y: i32,
         default_block: BlockState,
         clear_unmatched: bool,
         only_default_stone: bool,
+        chunk_has_copper: bool,
+        chunk_has_iron: bool,
     ) {
         let f = self.ow_underground.unwrap();
         let bx = ctx.block_x;
         let bz = ctx.block_z;
         let default_raw = default_block.0;
         let deepslate_raw = f.deepslate_state.0;
+        let bedrock_raw = f.bedrock_state.0;
         let no_op_above_deepslate =
             f.fallback_state == Some(default_block) || (!clear_unmatched && f.fallback_state.is_none());
 
         let mut y = start_y;
+
+        // O(1) whole-span jump above deepslate/bedrock/iron whenever copper veins are absent
+        // (always true in `VanillaTurbo` and on ~85% of chunks in `Vanilla`).
+        let above_all_y = f.deepslate_false_above.max(f.bedrock_false_above).max(f.iron_y_end);
+        if !chunk_has_copper && no_op_above_deepslate && only_default_stone && y >= above_all_y {
+            y = above_all_y - 1;
+        }
+        if y < stop_y {
+            return;
+        }
+
+        // Fast whole-column path when NEITHER copper NOR iron veins exist anywhere in this chunk
+        // (~85% of all Overworld chunks) and only default stone is present: handles deepslate
+        // gradient `[1..=7]`, bulk guaranteed deepslate `[-59..=0]`, and bedrock `[-64..=-60]`
+        // directly per section with zero vein checks and zero virtual rule dispatch.
+        if !chunk_has_copper && !chunk_has_iron && only_default_stone && no_op_above_deepslate {
+            while y >= stop_y {
+                let section_y = (y - end_y) >> 4;
+                let sec_bottom = (end_y + (section_y << 4)).max(stop_y);
+                let sec = ctx.chunk.section_mut(section_y as usize);
+                // Entire remaining slice of this section is guaranteed deepslate (`[-59..=0]`)!
+                if y <= f.deepslate_true_below && sec_bottom >= f.bedrock_false_above {
+                    let mut cy = y;
+                    while cy >= sec_bottom {
+                        let idx = col | (((cy as usize) & 15) << 8);
+                        if sec[idx] == default_raw {
+                            sec[idx] = deepslate_raw;
+                        }
+                        cy -= 1;
+                    }
+                    y = sec_bottom - 1;
+                    continue;
+                }
+                let mut cy = y;
+                while cy >= sec_bottom {
+                    let idx = col | (((cy as usize) & 15) << 8);
+                    if sec[idx] == default_raw {
+                        if cy < f.bedrock_false_above {
+                            if cy <= f.bedrock_true_below
+                                || gradient_random_at(
+                                    bx,
+                                    cy,
+                                    bz,
+                                    f.bedrock_true_below,
+                                    f.bedrock_false_above,
+                                    &f.bedrock_rng,
+                                )
+                            {
+                                sec[idx] = bedrock_raw;
+                            } else if cy <= f.deepslate_true_below {
+                                sec[idx] = deepslate_raw;
+                            } else if cy < f.deepslate_false_above
+                                && gradient_random_at(
+                                    bx,
+                                    cy,
+                                    bz,
+                                    f.deepslate_true_below,
+                                    f.deepslate_false_above,
+                                    &f.deepslate_rng,
+                                )
+                            {
+                                sec[idx] = deepslate_raw;
+                            }
+                        } else if cy <= f.deepslate_true_below {
+                            sec[idx] = deepslate_raw;
+                        } else if cy < f.deepslate_false_above
+                            && gradient_random_at(
+                                bx,
+                                cy,
+                                bz,
+                                f.deepslate_true_below,
+                                f.deepslate_false_above,
+                                &f.deepslate_rng,
+                            )
+                        {
+                            sec[idx] = deepslate_raw;
+                        }
+                    }
+                    cy -= 1;
+                }
+                y = sec_bottom - 1;
+            }
+            return;
+        }
+
         while y >= end_y {
             let section_y = (y - end_y) >> 4;
             let sec_bottom = end_y + (section_y << 4);
@@ -1661,7 +2259,7 @@ impl SurfaceRule {
                 && span_lo >= f.bedrock_false_above
                 && span_lo >= f.iron_y_end
             {
-                let copper_possible = if y >= f.copper_y_start && span_lo < f.copper_y_end {
+                let copper_possible = if chunk_has_copper && y >= f.copper_y_start && span_lo < f.copper_y_end {
                     match &mut self.ops[f.copper_op] {
                         Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
                         _ => true,
@@ -1678,7 +2276,7 @@ impl SurfaceRule {
             // Fast span 2: guaranteed deepslate band (`y <= f.deepslate_true_below && span_lo >= f.bedrock_false_above`)
             // with no active iron (or copper) vein in `[cell_y0, cell_y0 + 8)`: bulk-convert `default_block -> deepslate`.
             if y <= f.deepslate_true_below && span_lo >= f.bedrock_false_above && only_default_stone {
-                let iron_possible = if y >= f.iron_y_start && span_lo < f.iron_y_end {
+                let iron_possible = if chunk_has_iron && y >= f.iron_y_start && span_lo < f.iron_y_end {
                     match &mut self.ops[f.iron_op] {
                         Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
                         _ => true,
@@ -1686,7 +2284,11 @@ impl SurfaceRule {
                 } else {
                     false
                 };
-                let copper_possible = if !iron_possible && y >= f.copper_y_start && span_lo < f.copper_y_end {
+                let copper_possible = if !iron_possible
+                    && chunk_has_copper
+                    && y >= f.copper_y_start
+                    && span_lo < f.copper_y_end
+                {
                     match &mut self.ops[f.copper_op] {
                         Op::OreVein(vein) => vein.density.cell_can_have_vein(bx, cell_y0, bz).unwrap_or(true),
                         _ => true,
@@ -1717,7 +2319,9 @@ impl SurfaceRule {
                 let old_raw = ctx.chunk.section(section_y as usize)[idx];
                 if old_raw == default_raw {
                     ctx.block_y = cy;
-                    if let Some(state) = self.try_apply_overworld_underground(ctx) {
+                    if let Some(state) =
+                        self.try_apply_overworld_underground(ctx, chunk_has_copper, chunk_has_iron)
+                    {
                         if state.0 != old_raw {
                             ctx.chunk.section_mut(section_y as usize)[idx] = state.0;
                         }
@@ -1728,7 +2332,9 @@ impl SurfaceRule {
                     let old = BlockState(old_raw);
                     if !old.is_air() && !old.physics().has_fluid {
                         ctx.block_y = cy;
-                        if let Some(state) = self.try_apply_overworld_underground(ctx) {
+                        if let Some(state) =
+                            self.try_apply_overworld_underground(ctx, chunk_has_copper, chunk_has_iron)
+                        {
                             if state != old {
                                 ctx.chunk.set_column_block(bx, cy, bz, state);
                             }
@@ -1746,7 +2352,12 @@ impl SurfaceRule {
     /// Structurally-verified zero-loop underground evaluator for blocks strictly below
     /// `ctx.min_surface_level`. Bit-identical to `try_apply(ctx)`.
     #[inline]
-    pub(crate) fn try_apply_overworld_underground(&mut self, ctx: &mut Context) -> Option<BlockState> {
+    pub(crate) fn try_apply_overworld_underground(
+        &mut self,
+        ctx: &mut Context,
+        chunk_has_copper: bool,
+        chunk_has_iron: bool,
+    ) -> Option<BlockState> {
         let f = self.ow_underground.unwrap();
         let y = ctx.block_y;
         // 1. Bedrock floor
@@ -1757,16 +2368,16 @@ impl SurfaceRule {
                 return Some(f.bedrock_state);
             }
         }
-        // 2. Copper ore vein
-        if y >= f.copper_y_start && y < f.copper_y_end {
+        // 2. Copper ore vein (skipped in `VanillaTurbo` and when chunk-wide scan proved absent)
+        if chunk_has_copper && y >= f.copper_y_start && y < f.copper_y_end {
             if let Op::OreVein(vein) = &mut self.ops[f.copper_op] {
                 if let Some(s) = vein.apply(ctx) {
                     return Some(s);
                 }
             }
         }
-        // 3. Iron ore vein
-        if y >= f.iron_y_start && y < f.iron_y_end {
+        // 3. Iron ore vein (always kept in both Vanilla and `VanillaTurbo`)
+        if chunk_has_iron && y >= f.iron_y_start && y < f.iron_y_end {
             if let Op::OreVein(vein) = &mut self.ops[f.iron_op] {
                 if let Some(s) = vein.apply(ctx) {
                     return Some(s);
@@ -1784,15 +2395,41 @@ impl SurfaceRule {
         f.fallback_state
     }
 
+    /// Fast above-MSL Overworld entry: when `y >= col_msl` and strictly outside bedrock
+    /// and any active copper/iron ore-vein band, jump directly into `AbovePreliminarySurface`'s
+    /// `then` body (`above_prelim_then_pc`), skipping 4 rule dispatches per surface block.
+    #[inline]
+    pub(crate) fn try_apply_overworld_above_msl(
+        &mut self,
+        ctx: &mut Context,
+        chunk_has_copper: bool,
+        chunk_has_iron: bool,
+    ) -> Option<BlockState> {
+        if let Some(f) = self.ow_underground {
+            let y = ctx.block_y;
+            if y >= f.bedrock_false_above
+                && (!chunk_has_copper || y < f.copper_y_start || y >= f.copper_y_end)
+                && (!chunk_has_iron || y < f.iron_y_start || y >= f.iron_y_end)
+            {
+                return self.try_apply_from_pc(ctx, f.above_prelim_then_pc);
+            }
+        }
+        self.try_apply_from_pc(ctx, self.start_pc)
+    }
+
     /// Material-rule evaluation, including `OreVeinRule.compile`'s ordered
     /// short circuits and random draws
     #[inline]
     pub fn try_apply(&mut self, ctx: &mut Context) -> Option<BlockState> {
+        self.try_apply_from_pc(ctx, self.start_pc)
+    }
+
+    #[inline]
+    fn try_apply_from_pc(&mut self, ctx: &mut Context, mut pc: usize) -> Option<BlockState> {
         let ops = &mut self.ops[..];
         let next_true = &self.next_true[..];
         let next_false = &self.next_false[..];
         let n = ops.len();
-        let mut pc = self.start_pc;
         while pc < n {
             match &mut ops[pc] {
                 Op::Test { condition, .. } => {
@@ -1846,7 +2483,9 @@ impl SurfaceRule {
                 Op::State(state) => return Some(*state),
                 Op::Bandlands => return Some(ctx.system.get_band(ctx.block_x, ctx.block_y, ctx.block_z)),
                 Op::OreVein(vein) => {
-                    if vein.positive_y_band.as_ref().map_or(true, |b| b.contains(&ctx.block_y)) {
+                    if !(ctx.system.is_turbo() && vein.is_copper)
+                        && vein.positive_y_band.as_ref().map_or(true, |b| b.contains(&ctx.block_y))
+                    {
                         if let Some(state) = vein.apply(ctx) {
                             return Some(state);
                         }
@@ -1863,6 +2502,7 @@ impl SurfaceRule {
 pub struct CompiledSurfaceRule {
     rule: SurfaceRule,
     noise_samples: Box<[NoiseSample]>,
+    uniform_cells_buf: Vec<u32>,
 }
 
 impl CompiledSurfaceRule {
@@ -1870,6 +2510,15 @@ impl CompiledSurfaceRule {
         self.rule.reset((chunk.chunk_x << 4, chunk.min_y, chunk.chunk_z << 4), chunk.height);
         self.noise_samples.fill(None);
         (&mut self.rule, &mut self.noise_samples)
+    }
+
+    pub(crate) fn start_pass_with_buf(
+        &mut self,
+        chunk: &ProtoChunkSections,
+    ) -> (&mut SurfaceRule, &mut [NoiseSample], &mut Vec<u32>) {
+        self.rule.reset((chunk.chunk_x << 4, chunk.min_y, chunk.chunk_z << 4), chunk.height);
+        self.noise_samples.fill(None);
+        (&mut self.rule, &mut self.noise_samples, &mut self.uniform_cells_buf)
     }
 }
 
@@ -1879,7 +2528,11 @@ impl RuleSource {
     pub fn apply(&self, ctx_min_y: i32, ctx_height: i32, sea_level: i32, rs: &mut RandomState) -> CompiledSurfaceRule {
         let mut slots = NoiseSlots::default();
         let rule = self.compile(ctx_min_y, ctx_height, sea_level, rs, &mut slots);
-        CompiledSurfaceRule { rule, noise_samples: vec![None; slots.len()].into_boxed_slice() }
+        CompiledSurfaceRule {
+            rule,
+            noise_samples: vec![None; slots.len()].into_boxed_slice(),
+            uniform_cells_buf: Vec::new(),
+        }
     }
 
     fn compile(
@@ -1897,6 +2550,11 @@ impl RuleSource {
                 _ => (i + 1) as u32,
             })
             .collect();
+        let surface_secondary_abs_bound = rs
+            .get_or_create_noise263("minecraft:surface_secondary")
+            .tight_perlin_abs_bound()
+            .map(f64::from);
+        let surface_2d_noise_slot = slots.get(&("minecraft:surface".to_string(), false)).copied();
         SurfaceRule {
             ops,
             start_pc: 0,
@@ -1904,6 +2562,9 @@ impl RuleSource {
             next_false,
             resolve_scratch: Vec::with_capacity(n + 1),
             ow_underground: None,
+            surface_secondary_abs_bound,
+            surface_2d_noise_slot,
+            uses_surface_secondary: true,
         }
     }
 
@@ -1941,6 +2602,7 @@ impl RuleSource {
                     raw_ore_block: *raw_ore_block,
                     filler_block: *filler_block,
                     raw_ore_chance: *raw_ore_chance,
+                    is_copper: density.ends_with("copper_density"),
                     positive_y_band: vein_density.positive_y_band(),
                     density: vein_density,
                     richness: PointDensitySampler::for_surface(rs.named_density(richness)
@@ -2160,5 +2822,22 @@ mod anchor_sea_level_tests {
             "surface_depth_multiplier": 0, "add_stone_depth": false});
         let why = parse_condition_source(&condition).expect_err("an unknown anchor shape is an error");
         assert!(why.contains("vertical anchor"), "reason: {why}");
+    }
+
+    #[test]
+    fn stone_depth_upper_extra_handles_negative_secondary_range_and_unbounded_noise() {
+        // Negative secondary_depth_range with positive offset must NEVER allow the negative term
+        // to cancel out offset (the old `offset + range * 2` gave 20 - 60 = -40 <= 0).
+        let bound = SurfaceRule::stone_depth_upper_extra(20, -30, Some(2.0)).unwrap();
+        assert_eq!(bound, 35, "20 + ((2.0 - 1.0) / 2.0) * 30 = 35");
+        // When max_abs <= 1.0, mth::map(s, -1, 1, 0, -30) <= 0, so upper bound stays at offset.
+        assert_eq!(SurfaceRule::stone_depth_upper_extra(20, -30, Some(1.0)), Some(20));
+        // Positive secondary_depth_range scales with (max_abs + 1) / 2.
+        assert_eq!(SurfaceRule::stone_depth_upper_extra(0, 6, Some(2.0)), Some(9));
+        // Zero secondary_depth_range ignores noise bound completely.
+        assert_eq!(SurfaceRule::stone_depth_upper_extra(4, 0, None), Some(4));
+        // Unbounded custom noise with non-zero secondary_depth_range declines the skip soundly.
+        assert_eq!(SurfaceRule::stone_depth_upper_extra(0, -10, None), None);
+        assert_eq!(SurfaceRule::stone_depth_upper_extra(0, 6, None), None);
     }
 }

@@ -64,9 +64,12 @@ pub fn update_swimming(
     in_water: bool,
 ) -> bool {
     let was = p.shared_flag_bits & beichen_player::shared_flags::SWIMMING != 0;
+    let spectator = p.gamemode == beichen_player::GAMEMODE_SPECTATOR;
     let sprinting = p.is_sprinting();
     let passenger = p.vehicle.is_some();
-    let now = if was {
+    let now = if spectator {
+        false
+    } else if was {
         sprinting && in_water && !passenger
     } else {
         sprinting && !passenger && in_water && is_under_water(world, p.pos, p.pose)

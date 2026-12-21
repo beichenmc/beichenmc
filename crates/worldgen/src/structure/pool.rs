@@ -828,6 +828,27 @@ pub fn jigsaw_top(state: BlockState) -> Direction {
 /// `FrontAndTop` (`FrontAndTop`) from the `orientation` block-state
 /// property.
 pub fn front_and_top(state: BlockState) -> (Direction, Direction) {
+    static JIGSAW_LUT: std::sync::LazyLock<(u16, Box<[(Direction, Direction)]>)> =
+        std::sync::LazyLock::new(|| {
+            let Some(block) = mc_data::block::Block::from_name("minecraft:jigsaw") else {
+                return (u16::MAX, Box::new([]));
+            };
+            let range = block.states();
+            let start = *range.start();
+            let entries: Vec<(Direction, Direction)> = range
+                .map(|id| front_and_top_slow(BlockState(id)))
+                .collect();
+            (start, entries.into_boxed_slice())
+        });
+    let (start, lut) = &*JIGSAW_LUT;
+    let idx = state.0.wrapping_sub(*start) as usize;
+    if let Some(&pair) = lut.get(idx) {
+        return pair;
+    }
+    front_and_top_slow(state)
+}
+
+fn front_and_top_slow(state: BlockState) -> (Direction, Direction) {
     match state.property("orientation").unwrap_or("north_up") {
         "down_east" => (Direction::Down, Direction::East),
         "down_north" => (Direction::Down, Direction::North),

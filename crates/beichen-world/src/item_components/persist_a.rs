@@ -514,14 +514,23 @@ fn explosion_to_nbt(explosion: &FireworkExplosion) -> Option<Compound> {
     Some(c)
 }
 
+fn int_array_or_list(tag: Option<&Tag>) -> Option<Vec<i32>> {
+    match tag {
+        None => Some(Vec::new()),
+        Some(Tag::IntArray(v)) => Some(v.clone()),
+        Some(Tag::List(list)) => list.iter().map(int_of).collect(),
+        Some(_) => None,
+    }
+}
+
 fn explosion_from_nbt(tag: &Tag) -> Option<FireworkExplosion> {
     let c = tag.as_compound()?;
     let shape_name = c.get_str("shape")?;
     let shape = SHAPE_NAMES.iter().position(|s| *s == shape_name)? as i32;
     Some(FireworkExplosion {
         shape,
-        colors: list_of(c.get("colors"), int_of)?,
-        fade_colors: list_of(c.get("fade_colors"), int_of)?,
+        colors: int_array_or_list(c.get("colors"))?,
+        fade_colors: int_array_or_list(c.get("fade_colors"))?,
         has_trail: bool_field(c, "has_trail")?,
         has_twinkle: bool_field(c, "has_twinkle")?,
     })

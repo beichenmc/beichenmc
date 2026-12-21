@@ -169,9 +169,9 @@ mod tests {
 
     #[test]
     fn mappings_load_and_cover_all_15_versions() {
-        assert_eq!(ProtocolVersion::ALL.len(), 16);
+        assert_eq!(ProtocolVersion::ALL.len(), 17);
         assert_eq!(ProtocolVersion::ALL[0], ProtocolVersion::V1_20);
-        assert_eq!(*ProtocolVersion::ALL.last().unwrap(), ProtocolVersion::V26_4);
+        assert_eq!(*ProtocolVersion::ALL.last().unwrap(), ProtocolVersion::V26_4_1);
         let maps = require_via_mappings!();
         for &v in &ProtocolVersion::ALL {
             assert!(
@@ -4607,5 +4607,95 @@ mod security_tests {
             mapped_12111("minecraft:straw_bed", &[]),
             target_12111("minecraft:yellow_bed", &[])
         );
+    }
+
+    #[test]
+    fn protocol_26_4_1_translates_set_game_rule_and_passes_through_other_packets() {
+        let maps = ViaMappings::init_native_26_3_fallback();
+        let set_gr_id = maps
+            .play_c2s(ProtocolVersion::V26_4_1, PlayServerbound::SetGameRule)
+            .expect("SetGameRule id");
+        assert_eq!(
+            maps.play_c2s(ProtocolVersion::V26_4, PlayServerbound::SetGameRule),
+            Some(set_gr_id)
+        );
+
+        // 26.4.1 (id 18 = keep_inventory, unknown id 999 dropped) -> 26.4 (minecraft:keep_inventory)
+        let mut c2s_779 = Vec::new();
+        write_varint(&mut c2s_779, 2);
+        write_varint(&mut c2s_779, 18); // keep_inventory
+        write_str(&mut c2s_779, "true");
+        write_varint(&mut c2s_779, 999); // unknown rule dropped
+        write_str(&mut c2s_779, "false");
+
+        let mut up = ViaSession::new(ProtocolVersion::V26_4_1, ProtocolVersion::V26_4);
+        let out_up = up
+            .translate_serverbound(Phase::Play, set_gr_id, &c2s_779)
+            .expect("translate 26.4.1 -> 26.4 SetGameRule");
+        assert_eq!(out_up.len(), 1);
+        assert_eq!(out_up[0].0, set_gr_id);
+        let mut r = out_up[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_str(&mut r).unwrap(), "minecraft:keep_inventory");
+        assert_eq!(read_str(&mut r).unwrap(), "true");
+        assert!(r.is_empty());
+
+        // Reverse: 26.4 -> 26.4.1
+        let mut dn = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V26_4_1);
+        let out_dn = dn
+            .translate_serverbound(Phase::Play, set_gr_id, &out_up[0].1)
+            .expect("translate 26.4 -> 26.4.1 SetGameRule");
+        assert_eq!(out_dn.len(), 1);
+        let mut r = out_dn[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 18);
+        assert_eq!(read_str(&mut r).unwrap(), "true");
+        assert!(r.is_empty());
+
+        // Reject absurd entry count before allocating
+        let mut bad = Vec::new();
+        write_varint(&mut bad, i32::MAX);
+        assert!(up.translate_serverbound(Phase::Play, set_gr_id, &bad).is_err());
+
+        // Non-SetGameRule packets pass through verbatim in Play/Config/Login
+        let sample = vec![1u8, 2, 3, 4];
+        assert_eq!(
+            up.translate_clientbound(Phase::Play, 0x20, &sample).unwrap(),
+            vec![(0x20, sample.clone())]
+        );
+        assert_eq!(
+            up.translate_clientbound(Phase::Configuration, 0x05, &sample).unwrap(),
+            vec![(0x05, sample.clone())]
+        );
+        assert_eq!(
+            up.translate_serverbound(Phase::Login, 0x00, &sample).unwrap(),
+            vec![(0x00, sample)]
+        );
+    }
+
+    #[test]
+    fn legacy_26_3_set_game_rule_translates_to_26_4_1_varint_ids() {
+        let maps = require_via_mappings!();
+        let c2s_263 = maps
+            .play_c2s(ProtocolVersion::V26_3, PlayServerbound::SetGameRule)
+            .expect("26.3 SetGameRule id");
+        let c2s_2641 = maps
+            .play_c2s(ProtocolVersion::V26_4_1, PlayServerbound::SetGameRule)
+            .expect("26.4.1 SetGameRule id");
+        let mut body = Vec::new();
+        write_varint(&mut body, 1);
+        write_str(&mut body, "minecraft:keep_inventory");
+        write_str(&mut body, "true");
+        let mut sess = ViaSession::new(ProtocolVersion::V26_3, ProtocolVersion::V26_4_1);
+        let out = sess
+            .translate_serverbound(Phase::Play, c2s_263, &body)
+            .expect("translate 26.3 -> 26.4.1 SetGameRule");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, c2s_2641);
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 18);
+        assert_eq!(read_str(&mut r).unwrap(), "true");
+        assert!(r.is_empty());
     }
 }

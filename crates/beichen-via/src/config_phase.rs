@@ -180,7 +180,7 @@ fn core_pack_versions(ver: ProtocolVersion) -> &'static [&'static str] {
         ProtocolVersion::V1_21_7 => &["1.21.8", "1.21.7"],
         ProtocolVersion::V1_21_9 => &["1.21.10", "1.21.9"],
         ProtocolVersion::V26_1 => &["26.1.2", "26.1.1", "26.1"],
-        ProtocolVersion::V26_4 => &["26.4.1", "26.4"],
+        ProtocolVersion::V26_4 | ProtocolVersion::V26_4_1 => &["26.4.1", "26.4"],
         _ => std::slice::from_ref(match ver {
             ProtocolVersion::V1_20 => &"1.20.1",
             ProtocolVersion::V1_20_2 => &"1.20.2",
@@ -1344,6 +1344,13 @@ pub fn translate_config_clientbound(
     client_ver: ProtocolVersion,
     state: &mut ConfigState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    if matches!(
+        (backend_ver, client_ver),
+        (ProtocolVersion::V26_4, ProtocolVersion::V26_4_1)
+            | (ProtocolVersion::V26_4_1, ProtocolVersion::V26_4)
+    ) {
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
     let maps = ViaMappings::global();
     let Some(canon_u16) = maps.raw_to_canonical(
         crate::Phase::Configuration,
@@ -1603,6 +1610,13 @@ pub fn translate_config_serverbound(
     backend_ver: ProtocolVersion,
     state: &mut ConfigState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    if matches!(
+        (client_ver, backend_ver),
+        (ProtocolVersion::V26_4, ProtocolVersion::V26_4_1)
+            | (ProtocolVersion::V26_4_1, ProtocolVersion::V26_4)
+    ) {
+        return Ok(vec![(raw_id, body.to_vec())]);
+    }
     let maps = ViaMappings::global();
     let Some(canon_u16) = maps.raw_to_canonical(
         crate::Phase::Configuration,

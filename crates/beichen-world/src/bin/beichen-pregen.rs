@@ -28,16 +28,24 @@ fn usage() -> &'static str {
         "\n",
         "usage: beichen-pregen --seed <s> --cells <n> --out <dir> [--datapack <dir>]\n",
         "                   [--threads N] [--pregen-radius <blocks>]\n",
+        "                   [--profile vanilla|turbo] [--salt <hex|u64|text>] [--overwrite]\n",
         "\n",
         "  --seed <s>        world seed (WorldGenSettings.seed written to level.dat)\n",
         "  --cells <n>       number of bank cells; cell i is column i % 24, row i / 24,\n",
         "                    centers on the 200-block grid (arena_bank.py geometry)\n",
-        "  --out <dir>       output world dir (removed first when it already exists);\n",
+        "  --out <dir>       output world dir (fails if non-empty unless --overwrite is passed);\n",
         "                    region files land at <dir>/dimensions/minecraft/overworld/region\n",
+        "  --overwrite       allow deleting and replacing an existing non-empty --out dir\n",
+        "                    (alias `--force`)\n",
         "  --datapack <path> datapack terrain pack(s): a pack directory (has pack.mcmeta),\n",
         "                    a `.zip` datapack archive, or a directory of packs (e.g. run/datapacks).\n",
         "                    Repeatable; later packs win per id (datapack priority order)\n",
         "  --threads N       generator threads (default: every core)\n",
+        "  --profile <mode>  generation profile: `vanilla` (default, 100% exact Vanilla 26.4)\n",
+        "                    or `turbo` (experimental fast approximation); alias `--engine`\n",
+        "  --salt <value>    optional decoupled private seed salt (`0x...`, decimal u64, or\n",
+        "                    passphrase); falls back to BEICHEN_WORLDGEN_SALT when omitted.\n",
+        "                    Works identically with both `vanilla` and `turbo` profiles\n",
         "  --timing          opt-in generation timing + memory report (carver stage mean,\n",
         "                    local/shared cache hits, lock ns, prelim hits, maintain rounds,\n",
         "                    process memory before/after) printed as key=value lines to stderr;\n",
@@ -55,6 +63,9 @@ fn parse_args(argv: &[String]) -> Result<Args> {
     let mut datapack: Vec<PathBuf> = Vec::new();
     let mut threads: Option<usize> = None;
     let mut pregen_radius: Option<i32> = None;
+    let mut profile = mc_worldgen::WorldgenProfile::Vanilla;
+    let mut explicit_salt: Option<String> = None;
+    let mut overwrite = false;
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -115,6 +126,24 @@ fn parse_args(argv: &[String]) -> Result<Args> {
                 }
                 pregen_radius = Some(n);
             }
+            "--profile" | "--engine" => {
+                i += 1;
+                let raw = argv
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--profile needs `vanilla` or `turbo`"))?;
+                profile = mc_worldgen::WorldgenProfile::parse(raw)
+                    .map_err(|e| anyhow!("--profile: {e}"))?;
+            }
+            "--salt" => {
+                i += 1;
+                let raw = argv
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--salt needs a hex/u64/text value"))?;
+                explicit_salt = Some(raw.clone());
+            }
+            "--overwrite" | "--force" => {
+                overwrite = true;
+            }
             "--help" | "-h" => {
                 println!("{}", usage());
                 std::process::exit(0);
@@ -141,6 +170,11 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
         }),
         pregen_radius: pregen_radius.unwrap_or(DEFAULT_PREGEN_RADIUS_BLOCKS),
+        worldgen_config: mc_worldgen::WorldgenConfig::new(
+            profile,
+            mc_worldgen::WorldgenConfig::resolve_salt(explicit_salt.as_deref()),
+        ),
+        overwrite,
     })
 }
 
@@ -198,6 +232,11 @@ fn format_timing_report(
             "run.seed={}\n",
             "run.cells={}\n",
             "run.threads={}\n",
+            "timing.indexed_carver_targets={}\n",
+            "timing.carver_source_positions={}\n",
+            "timing.carver_biome_queries={}\n",
+            "timing.reference_windows={}\n",
+            "timing.start_entry_lookups={}\n",
             "timing.carver_stage_calls={}\n",
             "timing.carver_stage_ns={}\n",
             "timing.carver_stage_mean_ns={}\n",
@@ -206,6 +245,7 @@ fn format_timing_report(
             "timing.carver_shared_hits={}\n",
             "timing.carver_shared_builds={}\n",
             "timing.carver_shared_lock_ns={}\n",
+            "timing.prelim_page_lookups={}\n",
             "timing.prelim_hits={}\n",
             "timing.prelim_misses={}\n",
             "timing.prelim_lock_ns={}\n",
@@ -226,6 +266,11 @@ fn format_timing_report(
         seed,
         cells,
         threads,
+        timing.indexed_carver_targets,
+        timing.carver_source_positions,
+        timing.carver_biome_queries,
+        timing.reference_windows,
+        timing.start_entry_lookups,
         timing.carver_stage_calls,
         timing.carver_stage_ns,
         timing.carver_stage_mean_ns(),
@@ -234,6 +279,7 @@ fn format_timing_report(
         timing.carver_shared_hits,
         timing.carver_shared_builds,
         timing.carver_shared_lock_ns,
+        timing.prelim_page_lookups,
         timing.prelim_hits,
         timing.prelim_misses,
         timing.prelim_lock_ns,
@@ -362,6 +408,41 @@ mod timing_cli_tests {
         .expect("extract");
         let args = parse_args(&rest).expect("stripped argv parses as before");
         assert_eq!((args.seed, args.cells, args.threads), (42, 1, 1));
+        assert_eq!(args.worldgen_config.profile, mc_worldgen::WorldgenProfile::Vanilla);
+    }
+
+    #[test]
+    fn profile_and_salt_flags_parse_orthogonally() {
+        let a = parse_args(&argv(&[
+            "--seed", "1", "--cells", "1", "--out", "o", "--profile", "vanilla", "--salt", "uhc-2026",
+        ]))
+        .expect("vanilla + salt");
+        assert_eq!(a.worldgen_config.profile, mc_worldgen::WorldgenProfile::Vanilla);
+        assert!(a.worldgen_config.is_salted());
+        assert_eq!(a.worldgen_config.seed_salt, mc_worldgen::WorldgenConfig::parse_salt("uhc-2026"));
+
+        let b = parse_args(&argv(&[
+            "--seed", "1", "--cells", "1", "--out", "o", "--profile", "turbo", "--salt", "0x0",
+        ]))
+        .expect("turbo + zero salt");
+        assert_eq!(b.worldgen_config.profile, mc_worldgen::WorldgenProfile::Turbo);
+        assert!(!b.worldgen_config.is_salted());
+        assert!(!b.overwrite, "--overwrite must default to false");
+
+        let c = parse_args(&argv(&[
+            "--seed", "1", "--cells", "1", "--out", "o", "--overwrite",
+        ]))
+        .expect("overwrite flag");
+        assert!(c.overwrite);
+        let d = parse_args(&argv(&[
+            "--seed", "1", "--cells", "1", "--out", "o", "--force",
+        ]))
+        .expect("force alias");
+        assert!(d.overwrite);
+
+        assert!(parse_args(&argv(&[
+            "--seed", "1", "--cells", "1", "--out", "o", "--profile", "bogus",
+        ])).is_err());
     }
 
     /// The report is stable `key=value` lines with computed deltas and the
@@ -382,6 +463,11 @@ mod timing_cli_tests {
             heap_mmapped: 64,
         };
         let timing = GenTimingSnapshot {
+            indexed_carver_targets: 4,
+            carver_source_positions: 400,
+            carver_biome_queries: 8,
+            reference_windows: 5,
+            start_entry_lookups: 321,
             carver_stage_calls: 4,
             carver_stage_ns: 800,
             carver_local_hits: 90,
@@ -389,6 +475,7 @@ mod timing_cli_tests {
             carver_shared_hits: 10,
             carver_shared_builds: 0,
             carver_shared_lock_ns: 120,
+            prelim_page_lookups: 11,
             prelim_hits: 70,
             prelim_misses: 30,
             prelim_lock_ns: 45,
@@ -408,10 +495,16 @@ mod timing_cli_tests {
             "timing.wall_ns=123456",
             "run.seed=-7",
             "run.cells=1",
+            "timing.indexed_carver_targets=4",
+            "timing.carver_source_positions=400",
+            "timing.carver_biome_queries=8",
+            "timing.reference_windows=5",
+            "timing.start_entry_lookups=321",
             "timing.carver_stage_calls=4",
             "timing.carver_stage_mean_ns=200",
             "timing.carver_local_hits=90",
             "timing.carver_shared_builds=0",
+            "timing.prelim_page_lookups=11",
             "timing.prelim_lock_ns=45",
             "timing.maintain_ns=60",
             "memory.rss_before_bytes=10000",

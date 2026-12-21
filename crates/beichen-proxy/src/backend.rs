@@ -79,7 +79,13 @@ pub async fn connect_backend(
             build_legacy_forwarding_host(original_host, client_ip, uuid, properties)
         }
         ForwardingMode::Modern | ForwardingMode::None => {
-            let clean = original_host.split('\0').next().unwrap_or(fallback_host);
+            let clean = original_host
+                .split('\0')
+                .next()
+                .unwrap_or(fallback_host)
+                .split('?')
+                .next()
+                .unwrap_or(fallback_host);
             if clean.is_empty() {
                 fallback_host.to_owned()
             } else {

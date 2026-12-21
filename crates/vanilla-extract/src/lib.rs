@@ -28,11 +28,11 @@ use sha2::Sha256;
 
 pub type Res<T> = Result<T, String>;
 
-const DEFAULT_VERSION: &str = "26.4";
+const DEFAULT_VERSION: &str = "26.4.1";
 const MOJANG_EULA_URL: &str = "https://aka.ms/MinecraftEULA";
 const STAMP_FILE: &str = ".vanilla-assets-stamp.json";
 
-const EMBEDDED_VERSION_DEFAULT: &str = include_str!("../../../versions/26.4.toml");
+const EMBEDDED_VERSION_DEFAULT: &str = include_str!("../../../versions/26.4.1.toml");
 const EMBEDDED_EXTRACTOR_JAVA: &str = include_str!("../../../tools/extractor/Extractor.java");
 const EMBEDDED_BOOTSTRAP_JAVA: &str = include_str!("../../../tools/extractor/VanillaBootstrap.java");
 const EMBEDDED_TOOL_DUMP_JAVA: &str = include_str!("../../../tools/extractor/RequiresCorrectToolDump.java");
@@ -391,7 +391,7 @@ fn cmd_extract(repo_root: Option<&Path>, args: &[String]) -> Res<i32> {
                 i += 1;
                 opts.version = args
                     .get(i)
-                    .ok_or("--version requires a release id (e.g. 26.4)")?
+                    .ok_or("--version requires a release id (e.g. 26.4.1)")?
                     .clone();
             }
             "--jar" => {
@@ -649,7 +649,7 @@ fn check_via_mappings_hint(out_dir: &Path) {
     if !via_dst.is_file() {
         println!(
             "Note: optional multi-version Java 1.20–26.2 proxy tables (`{}`) are not generated.\n\
-             Native MC 26.4 passthrough + Bedrock run without them; to generate 1.20–26.3 tables locally\n\
+             Native MC 26.4.1 passthrough + Bedrock run without them; to generate 1.20–26.4 tables locally\n\
              under the Minecraft EULA, run:\n\
              \tpython3 tools/via-gen/gen_mappings.py --accept-eula --out {}",
             via_dst.display(),

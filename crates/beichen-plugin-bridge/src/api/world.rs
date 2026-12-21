@@ -1350,6 +1350,7 @@ fn runtime_generate(
         cache_budget_bytes: beichen_world::chunkgen::DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
         spill_dir: None,
         flat: None,
+        worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
     })
 }
 
@@ -1393,9 +1394,11 @@ impl wit::world::Host for ServerCtx {
 
     fn fill(&mut self, world: wt::WorldId, ops: Vec<wt::FillOp>) -> R<()> {
         let ops: Vec<FillOp> = ops.into_iter().filter_map(wit_fill_op).collect();
-        let mut api = self.api()?;
-        api.apply_fill(&world, &ops);
-        Ok(())
+        beichen_plugin_host::stats::run_host_budget_exempt("world.fill", || {
+            let mut api = self.api()?;
+            api.apply_fill(&world, &ops);
+            Ok(())
+        })
     }
 
     fn get_blocks(
@@ -1403,37 +1406,39 @@ impl wit::world::Host for ServerCtx {
         world: wt::WorldId,
         positions: Vec<wt::BlockPos>,
     ) -> R<Vec<wt::BlockState>> {
-        let api = self.api()?;
-        let Some(level) = level_id_for(api.server, &world) else {
-            return Ok(vec![String::new(); positions.len()]);
-        };
-        let w = &api.server.level(level).world;
-        let mut out = Vec::with_capacity(positions.len());
-        let mut cached_cp: Option<(ChunkPos, Option<&beichen_world::state::LoadedChunk>)> = None;
-        for p in &positions {
-            let pos = wit_pos(*p);
-            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-            let lc = match cached_cp {
-                Some((prev_cp, prev_lc)) if prev_cp == cp => prev_lc,
-                _ => {
-                    let fetched = w.chunks.get(&cp);
-                    cached_cp = Some((cp, fetched));
-                    fetched
-                }
+        beichen_plugin_host::stats::run_host_budget_exempt("world.get-blocks", || {
+            let api = self.api()?;
+            let Some(level) = level_id_for(api.server, &world) else {
+                return Ok(vec![String::new(); positions.len()]);
             };
-            match lc {
-                Some(lc) => {
-                    let state = if w.range.contains_y(pos.y) {
-                        lc.chunk.get_block(pos)
-                    } else {
-                        BlockState::AIR
-                    };
-                    out.push(block_state_string(state));
+            let w = &api.server.level(level).world;
+            let mut out = Vec::with_capacity(positions.len());
+            let mut cached_cp: Option<(ChunkPos, Option<&beichen_world::state::LoadedChunk>)> = None;
+            for p in &positions {
+                let pos = wit_pos(*p);
+                let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+                let lc = match cached_cp {
+                    Some((prev_cp, prev_lc)) if prev_cp == cp => prev_lc,
+                    _ => {
+                        let fetched = w.chunks.get(&cp);
+                        cached_cp = Some((cp, fetched));
+                        fetched
+                    }
+                };
+                match lc {
+                    Some(lc) => {
+                        let state = if w.range.contains_y(pos.y) {
+                            lc.chunk.get_block(pos)
+                        } else {
+                            BlockState::AIR
+                        };
+                        out.push(block_state_string(state));
+                    }
+                    None => out.push(String::new()),
                 }
-                None => out.push(String::new()),
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     fn set_blocks(
@@ -1441,33 +1446,35 @@ impl wit::world::Host for ServerCtx {
         world: wt::WorldId,
         changes: Vec<(wt::BlockPos, wt::BlockState)>,
     ) -> R<u32> {
-        let api = self.api()?;
-        let Some(level) = level_id_for(api.server, &world) else {
-            return Ok(0);
-        };
-        let mut written = 0u32;
-        for (pos, state) in changes {
-            if !api.shared.take_block_budget() {
-                break;
-            }
-            let Some(parsed) = parse_block_state_str(&state) else {
-                continue;
+        beichen_plugin_host::stats::run_host_budget_exempt("world.set-blocks", || {
+            let api = self.api()?;
+            let Some(level) = level_id_for(api.server, &world) else {
+                return Ok(0);
             };
-            let pos = wit_pos(pos);
-            let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
-            let lvl = api.server.level_mut(level);
-            if !lvl.world.chunks.contains_key(&cp) {
-                continue;
+            let mut written = 0u32;
+            for (pos, state) in changes {
+                if !api.shared.take_block_budget() {
+                    break;
+                }
+                let Some(parsed) = parse_block_state_str(&state) else {
+                    continue;
+                };
+                let pos = wit_pos(pos);
+                let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+                let lvl = api.server.level_mut(level);
+                if !lvl.world.chunks.contains_key(&cp) {
+                    continue;
+                }
+                if lvl.world.set_block(pos, parsed) {
+                    api.server.queue_block_update(level, pos);
+                    written += 1;
+                }
             }
-            if lvl.world.set_block(pos, parsed) {
-                api.server.queue_block_update(level, pos);
-                written += 1;
+            if written > 0 {
+                api.server.forget_replaced_container_counters(level);
             }
-        }
-        if written > 0 {
-            api.server.forget_replaced_container_counters(level);
-        }
-        Ok(written)
+            Ok(written)
+        })
     }
 
     /// `world.replace-blocks`. The `from` and `to` states are the
@@ -1483,8 +1490,10 @@ impl wit::world::Host for ServerCtx {
         let Some(to) = parse_block_state_str(&to) else {
             return Ok(0);
         };
-        let mut api = self.api()?;
-        Ok(api.replace_blocks(&world, wit_pos(min), wit_pos(max), &from, to))
+        beichen_plugin_host::stats::run_host_budget_exempt("world.replace-blocks", || {
+            let mut api = self.api()?;
+            Ok(api.replace_blocks(&world, wit_pos(min), wit_pos(max), &from, to))
+        })
     }
 
     fn set_world_border(&mut self, world: wt::WorldId, border: wt::BorderSpec) -> R<()> {

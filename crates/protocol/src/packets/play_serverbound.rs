@@ -1586,15 +1586,15 @@ impl<'a> Decode<'a> for SetCommandMinecart {
 }
 
 /// `ServerboundSetGameRulePacket` — `List<Entry>` where each entry is
-/// `ResourceKey(game_rule) Identifier | utf8 value`.
+/// `VarInt game_rule_id | utf8 value` (Minecraft 26.4.1, protocol 779).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetGameRule {
     pub entries: Vec<SetGameRuleEntry>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct SetGameRuleEntry {
-    /// `ResourceKey<GameRule<?>>` — Identifier wire form.
-    pub game_rule: Identifier,
+    /// Protocol ID in `minecraft:game_rule`.
+    pub game_rule_id: i32,
     pub value: String,
 }
 impl SetGameRule {
@@ -1602,10 +1602,8 @@ impl SetGameRule {
 }
 impl<'a> Decode<'a> for SetGameRule {
     fn decode(r: &mut &'a [u8]) -> Result<Self, DecodeError> {
-        // The vanilla list has no smaller codec limit than i32::MAX
-        // (`ServerboundSetGameRulePacket`,
-        // `ByteBufCodecs`).
-        // Each entry needs at least two string length prefixes.
+        // The vanilla list has no smaller codec limit than i32::MAX.
+        // Each entry needs at least one VarInt byte and one string length prefix.
         let n = read_count(r, i32::MAX as usize)?;
         let max = r.len() / 2;
         if n > max {
@@ -1614,7 +1612,7 @@ impl<'a> Decode<'a> for SetGameRule {
         let mut entries = Vec::with_capacity(n.min(MAX_INITIAL_LIST_CAPACITY));
         for _ in 0..n {
             entries.push(SetGameRuleEntry {
-                game_rule: Identifier::decode(r)?,
+                game_rule_id: VarInt::decode(r)?.0,
                 value: read_utf8(r, 32767)?,
             });
         }
@@ -2134,11 +2132,12 @@ mod tests {
             Err(DecodeError::TooManyElements(_, _)),
         ));
         let mut wire = vec![1];
-        Identifier::new("minecraft", "keep_inventory").encode(&mut wire);
+        VarInt(18).encode(&mut wire);
         write_utf8(&mut wire, "true", 32767);
         let mut r = wire.as_slice();
         let rules = SetGameRule::decode(&mut r).unwrap();
         assert_eq!(rules.entries.len(), 1);
+        assert_eq!(rules.entries[0].game_rule_id, 18);
         assert_eq!(rules.entries[0].value, "true");
         assert!(r.is_empty());
     }

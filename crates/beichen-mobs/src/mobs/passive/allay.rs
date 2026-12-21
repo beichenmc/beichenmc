@@ -37,6 +37,8 @@ use beichen_world::allay_vibration::{self as av, AllayUser};
 use beichen_world::game_event::GameEvent;
 use beichen_world::vibration::{self, VibrationData};
 use beichen_world::list_container::ListBackedContainer as _;
+use mc_ai::util::{AirAndWaterRandomPos, HoverRandomPos};
+use mc_ai::{Flag, Flags, Goal, GoalCtx};
 use mc_data::math::{BlockPos, Vec3};
 use mc_protocol::item::ItemStack;
 
@@ -85,6 +87,41 @@ const DATA_CAN_DUPLICATE: u8 = 17;
 
 /// `Allay.registerGoals` (`Allay`) — brain-driven in vanilla; the look
 /// goals keep the body tracking while [`pre_tick`] owns the behaviours.
+/// Idle air-wander goal for `Allay` so an idle, non-dancing allay takes off
+/// via `FlyingMoveControl` (setting `no_gravity = true`) instead of dropping to
+/// the ground and freezing.
+struct AllayWanderGoal;
+
+impl Goal for AllayWanderGoal {
+    fn can_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
+        !ctx.mob.allay_busy && ctx.nav.is_done() && ctx.random.next_int(10) == 0
+    }
+
+    fn can_continue_to_use(&mut self, ctx: &mut GoalCtx<'_>) -> bool {
+        !ctx.mob.allay_busy && ctx.nav.is_in_progress()
+    }
+
+    fn start(&mut self, ctx: &mut GoalCtx<'_>) {
+        const HALF_PI: f64 = 1.5707963705062866;
+        let view = mc_rules::projectile::calculate_view_vector(ctx.mob.x_rot, ctx.mob.y_rot);
+        let pos = HoverRandomPos::get_pos(ctx.mob, ctx.world, ctx.random, 8, 7, view.x, view.z, HALF_PI, 3, 1)
+            .or_else(|| {
+                AirAndWaterRandomPos::get_pos(ctx.mob, ctx.world, ctx.random, 8, 4, -2, view.x, view.z, HALF_PI)
+            });
+        if let Some(pos) = pos {
+            ctx.nav.move_to_xyz(ctx.world, ctx.mob, pos.x, pos.y, pos.z, 1.0);
+        }
+    }
+
+    fn stop(&mut self, ctx: &mut GoalCtx<'_>) {
+        ctx.nav.stop();
+    }
+
+    fn flags(&self) -> Flags {
+        Flags::new(&[Flag::Move])
+    }
+}
+
 pub fn register_goals(mob: &mut MobData) {
     // `Allay` ctor (`Allay`):
     // `this.moveControl = new FlyingMoveControl<>(this, 20, true)`.
@@ -92,6 +129,7 @@ pub fn register_goals(mob: &mut MobData) {
     // an idle allay hovers instead of dropping (`FlyingMoveControl`).
     mob.ai.controls.flying_move_control =
         Some(mc_ai::control::FlyingMoveControl::new(20, true));
+    mob.ai.goals.add_goal(8, Box::new(AllayWanderGoal));
 }
 
 /// The allay's level, `None` for anything that is not a live allay.
@@ -173,10 +211,18 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     count_down_cooldowns(server, eid);
     sync_vibration_listener(server, eid);
     deliver_vibrations(server, eid, level);
-    if !pickup_step(server, eid) {
-        deposit_step(server, eid, level);
-    }
+    let pickup_active = pickup_step(server, eid);
+    let deposit_active = if !pickup_active {
+        deposit_step(server, eid, level)
+    } else {
+        false
+    };
     ai_step_tail(server, eid, level);
+    let dancing = matches!(variant(server, eid), Some(MobVariant::Allay { dancing: true, .. }));
+    let busy = dancing || pickup_active || deposit_active;
+    if let Some(m) = mob_mut(server, eid) {
+        m.ai.state.allay_busy = busy;
+    }
 }
 
 /// `CountDownCooldownTicks` (CORE, `AllayAi`): decrement, and the memory is
@@ -306,6 +352,10 @@ fn pickup_step(server: &mut beichen_state::ServerState, eid: i32) -> bool {
     // Fly toward the item (the `GoToWantedItem` move-control stand-in).
     let len = (delta.x * delta.x + delta.z * delta.z).sqrt().max(1.0e-6);
     if let Some(e) = server.entity_of_mut(eid) {
+        e.no_gravity = true;
+        if let EntData::Mob(mob) = &mut e.data {
+            mob.ai.navigation.stop();
+        }
         e.vel.x += delta.x / len * 0.22;
         e.vel.z += delta.z / len * 0.22;
         e.vel.y += (delta.y * 0.2).clamp(-0.12, 0.12);
@@ -333,27 +383,32 @@ struct DepositTarget {
 
 /// `GoAndGiveItemsToTarget` (IDLE): with an item held and a target, fly to it and
 /// throw one item per tick while within 3 blocks of the target (`GoAndGiveItemsToTarget`).
-fn deposit_step(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) {
+fn deposit_step(server: &mut beichen_state::ServerState, eid: i32, level: LevelId) -> bool {
     if !has_item_to_throw(server, eid) {
-        return;
+        return false;
     }
-    let Some(target) = deposit_target(server, eid, level) else { return };
-    let Some(feet) = feet(server, eid) else { return };
+    let Some(target) = deposit_target(server, eid, level) else { return false };
+    let Some(feet) = feet(server, eid) else { return false };
     let eye = Vec3::new(feet.x, feet.y + eye_height(server, eid), feet.z);
     let to_target = Vec3::new(target.position.x - eye.x, target.position.y - eye.y, target.position.z - eye.z);
     if distance(target.position, eye) < CLOSE_ENOUGH_DISTANCE_TO_TARGET {
         throw_one(server, eid, level, target);
-        return;
+        return true;
     }
     // `setWalkAndLookTargetMemories(body, tracker, 2.25F, 3)`: the deposit speed is the
     // pickup stand-in scaled by 2.25 / 1.75 (`AllayAi`, the 2.25F deposit speed).
     let len = (to_target.x * to_target.x + to_target.z * to_target.z).sqrt().max(1.0e-6);
     let step = 0.22 * (2.25 / 1.75);
     if let Some(e) = server.entity_of_mut(eid) {
+        e.no_gravity = true;
+        if let EntData::Mob(mob) = &mut e.data {
+            mob.ai.navigation.stop();
+        }
         e.vel.x += to_target.x / len * step;
         e.vel.z += to_target.z / len * step;
         e.vel.y += (to_target.y * 0.2).clamp(-0.12, 0.12);
     }
+    true
 }
 
 /// `getItemDepositPosition` (`AllayAi`): the liked note block while it still

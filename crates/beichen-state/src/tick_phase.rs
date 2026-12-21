@@ -51,6 +51,8 @@ pub mod phase {
     pub const ENTITIES: u8 = 11;
     pub const GAME_HOOK: u8 = 12;
     pub const PLUGINS: u8 = 13;
+    /// Datapack `#minecraft:tick` / `#minecraft:load` and `/schedule` timer queue.
+    pub const FUNCTIONS: u8 = 22;
 
     /// The phase's display name — owned because dynamic `tick-section`
     /// labels live in the [`super::label`] registry, not in this table.
@@ -80,6 +82,7 @@ pub mod phase {
             DEFERRED_COMMANDS => "deferred-commands".into(),
             NET_FLUSH => "net-flush".into(),
             PLUGINS => "plugins".into(),
+            FUNCTIONS => "functions".into(),
             _ => super::label::name_of(p),
         }
     }

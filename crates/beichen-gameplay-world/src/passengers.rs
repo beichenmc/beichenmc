@@ -44,6 +44,22 @@ use beichen_state::misc_state::SoundSource;
 /// the vehicle's tracking viewers and, when a player mounted, to that
 /// player's own connection. Returns `true` when the link was made.
 pub fn mount(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i32) -> bool {
+    mount_impl(server, passenger, vehicle, false)
+}
+
+/// Like [`mount`], with `force = true` (`/ride mount`): skips `canRide` and
+/// `canAddPassenger` seat limits while preserving self/player-vehicle/cycle
+/// checks and `EntityMountEvent`.
+pub fn mount_forced(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i32) -> bool {
+    mount_impl(server, passenger, vehicle, true)
+}
+
+fn mount_impl(
+    server: &mut beichen_state::ServerState,
+    passenger: i32,
+    vehicle: i32,
+    force: bool,
+) -> bool {
     if passenger == vehicle {
         return false;
     }
@@ -57,8 +73,8 @@ pub fn mount(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i
     }
     // `canRide(vehicle)`: `!isShiftKeyDown() && boardingCooldown <= 0`
     // (`Entity`; gate call `Entity`); `boardingCooldown` is set by
-    // `removePassenger` (`Entity`).
-    if passenger_is_player {
+    // `removePassenger` (`Entity`). Skipped when `force` is true.
+    if !force && passenger_is_player {
         let can_ride = server
             .players().players
             .get(&passenger)
@@ -68,8 +84,8 @@ pub fn mount(server: &mut beichen_state::ServerState, passenger: i32, vehicle: i
             return false;
         }
     }
-    // `canAddPassenger` per vehicle kind.
-    if !can_add_passenger(server, vehicle, passenger) {
+    // `canAddPassenger` per vehicle kind (skipped when `force` is true).
+    if !force && !can_add_passenger(server, vehicle, passenger) {
         return false;
     }
     // `entityToRide == this.vehicle` → already riding it (`Entity`).
@@ -559,7 +575,15 @@ pub fn dismount_from(server: &mut beichen_state::ServerState, passenger: i32, ve
     // BEFORE `PlayerPosition` so the client dismounts locally first and then
     // applies the authoritative safe-exit teleport instead of overwriting it
     // with the boat's bottom position on `SetPassengers`.
-    let target = dismount::location_for(server, vehicle, passenger);
+    // Non-living passengers (carts, boats) stop riding in place. Use the
+    // entity kind so dragons and mannequins also get a living safe exit.
+    let is_living = server.players().players.contains_key(&passenger)
+        || server.entity_of(passenger).is_some_and(|e| e.kind.is_living());
+    let target = if is_living {
+        dismount::location_for(server, vehicle, passenger)
+    } else {
+        None
+    };
     broadcast_set_passengers(server, vehicle, Some(passenger));
     if let Some(to) = target {
         if server.players().players.contains_key(&passenger) {

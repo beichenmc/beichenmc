@@ -371,8 +371,8 @@ async fn async_main() -> Result<()> {
     if let Err(err) = beichen_via::ViaMappings::try_global() {
         tracing::warn!(
             "Optional multi-version `beichen-via` tables (`via/mappings.bin.zlib`) not found ({err}); \
-             running in native MC 26.4 (protocol 778) passthrough + Bedrock mode. \
-             To enable Java 1.20–26.3 cross-version translation, generate local mappings under the \
+             running in native MC 26.4.1 (protocol 779) passthrough + Bedrock mode. \
+             To enable Java 1.20–26.4 cross-version translation, generate local mappings under the \
              Minecraft EULA via: python3 tools/via-gen/gen_mappings.py --accept-eula --out ./vanilla-data/via/mappings.bin.zlib"
         );
         beichen_via::ViaMappings::init_native_26_3_fallback();

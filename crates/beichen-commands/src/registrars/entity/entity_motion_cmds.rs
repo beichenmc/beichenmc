@@ -105,7 +105,7 @@ fn ride_mount(ctx: &mut CommandCtx) -> Result<(), String> {
     if level_of(ctx.server, target) != level_of(ctx.server, vehicle) {
         return Err(lang_msg("commands.ride.mount.failure.wrong_dimension", &[]));
     }
-    if !ctx.server.passengers_mount(target, vehicle) {
+    if !ctx.server.passengers_mount_forced(target, vehicle) {
         return Err(lang_msg("commands.ride.mount.failure.generic", &[&target_name, &vehicle_name]));
     }
     let line = lang_msg("commands.ride.mount.success", &[&target_name, &vehicle_name]);

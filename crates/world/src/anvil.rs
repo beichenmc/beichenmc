@@ -1033,6 +1033,92 @@ impl RegionFile {
         .map(Some)
     }
 
+    /// Read the raw framed compression version + compressed stream bytes without
+    /// decompressing, so callers can decompress and decode batches in parallel.
+    pub fn read_raw_chunk_stream(
+        &mut self,
+        pos: ChunkPos,
+        scratch: &mut ReadScratch,
+    ) -> Result<Option<(u8, Vec<u8>)>, AnvilError> {
+        self.refuse_if_malformed(pos)?;
+        self.refuse_if_rollback_failed(pos)?;
+        let i = Self::offset_index(pos);
+        let result =
+            Self::read_raw_at_offset(&mut self.file, &self.external_dir, pos, self.offsets[i], scratch);
+        if matches!(result, Err(AnvilError::MalformedHeader(_))) {
+            self.malformed[i] = true;
+        }
+        self.unchecked[i] = result.is_err() && !self.malformed[i];
+        result
+    }
+
+    fn read_raw_at_offset(
+        file: &mut File,
+        external_dir: &Path,
+        pos: ChunkPos,
+        offset: i32,
+        scratch: &mut ReadScratch,
+    ) -> Result<Option<(u8, Vec<u8>)>, AnvilError> {
+        if offset == 0 {
+            return Ok(None);
+        }
+        let sector = get_sector_number(offset);
+        let count = get_num_sectors(offset);
+        scratch.sectors.clear();
+        scratch.sectors.resize(count * SECTOR_BYTES, 0);
+        file.seek(SeekFrom::Start((sector * SECTOR_BYTES) as u64))?;
+        let mut got = 0usize;
+        while got < scratch.sectors.len() {
+            match file.read(&mut scratch.sectors[got..])? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        scratch.sectors.truncate(got);
+        if scratch.sectors.len() < CHUNK_HEADER_SIZE {
+            return Err(AnvilError::MalformedHeader(format!(
+                "chunk {pos:?} truncated chunk header: {} of {CHUNK_HEADER_SIZE} bytes",
+                scratch.sectors.len()
+            )));
+        }
+        let length = i32::from_be_bytes(scratch.sectors[0..4].try_into().unwrap());
+        let version = scratch.sectors[4];
+        if length <= 0 {
+            return Err(AnvilError::MalformedHeader(format!(
+                "chunk {pos:?} has invalid length {length} in chunk header"
+            )));
+        }
+        let stream_len = length as usize - 1;
+        if version & EXTERNAL_STREAM_FLAG != 0 {
+            let real_version = version & !EXTERNAL_STREAM_FLAG;
+            let path = Self::external_chunk_path(external_dir, pos);
+            let mut raw = Vec::new();
+            match File::open(&path) {
+                Ok(mut f) => {
+                    f.read_to_end(&mut raw)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(AnvilError::MalformedHeader(format!(
+                        "chunk {pos:?} external stream {} is missing",
+                        path.display()
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            return Ok(Some((real_version, raw)));
+        }
+        if stream_len > scratch.sectors.len() - CHUNK_HEADER_SIZE {
+            return Err(AnvilError::MalformedHeader(format!(
+                "chunk {pos:?} truncated: expected {stream_len} stream bytes, {} available",
+                scratch.sectors.len() - CHUNK_HEADER_SIZE
+            )));
+        }
+        Ok(Some((
+            version,
+            scratch.sectors[CHUNK_HEADER_SIZE..CHUNK_HEADER_SIZE + stream_len].to_vec(),
+        )))
+    }
+
     /// Write a chunk payload (already-compressed bytes NOT expected — pass
     /// the raw serialized NBT; compression happens here, zlib by default
     /// like `RegionFileVersion.DEFAULT`).
@@ -1973,6 +2059,32 @@ fn decompress_into<'a>(
     }
 }
 
+/// Reusable per-worker stream decompressor for raw chunk streams read by
+/// [`RegionFile::read_raw_chunk_stream`].
+pub struct StreamDecompressor {
+    buf: Vec<u8>,
+    zlib: flate2::Decompress,
+}
+
+impl StreamDecompressor {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            zlib: flate2::Decompress::new(true),
+        }
+    }
+
+    pub fn decompress<'a>(&'a mut self, data: &'a [u8], version: u8) -> Result<&'a [u8], AnvilError> {
+        decompress_into(data, version, &mut self.buf, &mut self.zlib)
+    }
+}
+
+impl Default for StreamDecompressor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 fn decompress(data: &[u8], version: u8) -> Result<Vec<u8>, AnvilError> {
     let mut out = Vec::new();
@@ -2182,6 +2294,8 @@ thread_local! {
         let level = region_zlib_level();
         std::cell::RefCell::new((level, Compressor::new(libdeflate_level(level))))
     };
+    static ENCODE_ZLIB_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        std::cell::RefCell::new(Vec::with_capacity(64 * 1024));
 }
 
 fn compress_zlib(data: &[u8]) -> Vec<u8> {
@@ -2198,12 +2312,20 @@ fn compress_zlib_at(data: &[u8], want: u32) -> Vec<u8> {
             *applied = want;
         }
         let max_len = comp.zlib_compress_bound(data.len());
-        let mut out = vec![0u8; max_len];
-        let written = comp
-            .zlib_compress(data, &mut out)
-            .expect("libdeflater zlib_compress_bound is always sufficient");
-        out.truncate(written);
-        out
+        ENCODE_ZLIB_SCRATCH.with(|sc| {
+            let mut scratch = sc.borrow_mut();
+            if scratch.len() < max_len {
+                scratch.resize(max_len, 0);
+            }
+            let written = comp
+                .zlib_compress(data, &mut scratch[..max_len])
+                .expect("libdeflater zlib_compress_bound is always sufficient");
+            let out = scratch[..written].to_vec();
+            if scratch.capacity() > 1024 * 1024 {
+                *scratch = Vec::with_capacity(64 * 1024);
+            }
+            out
+        })
     })
 }
 
@@ -2364,6 +2486,38 @@ impl ChunkStore {
             return Ok(None);
         };
         decode_stored_chunk(bytes, self.range, pos).map(Some)
+    }
+
+    /// Read a stored chunk's compression codec byte and raw compressed payload
+    /// without decompressing. Pair with [`Self::decode_compressed`] to decode
+    /// reloaded chunk batches across worker threads.
+    pub fn read_compressed(&mut self, pos: ChunkPos) -> Result<Option<(u8, Vec<u8>)>, AnvilError> {
+        let key = (pos.x >> 5, pos.z >> 5);
+        let Some(rf) = self.files.get_or_open(key, false)? else {
+            return Ok(None);
+        };
+        rf.read_raw_chunk_stream(pos, &mut self.scratch)
+    }
+
+    /// Decompress and NBT-decode a raw chunk payload produced by
+    /// [`Self::read_compressed`]. Pure over inputs, using a thread-local
+    /// `ReadScratch` so batches decode in parallel without lock contention.
+    pub fn decode_compressed(
+        version: u8,
+        compressed: &[u8],
+        range: crate::chunk::HeightRange,
+        pos: ChunkPos,
+    ) -> Result<Chunk, AnvilError> {
+        thread_local! {
+            static DECODE_SCRATCH: std::cell::RefCell<ReadScratch> =
+                std::cell::RefCell::new(ReadScratch::new());
+        }
+        DECODE_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let ReadScratch { payload, zlib, .. } = &mut *scratch;
+            let bytes = decompress_into(compressed, version, payload, zlib)?;
+            decode_stored_chunk(bytes, range, pos)
+        })
     }
 
     /// Build an old-chunk bitmap in Anvil slot order (Z * 32 + X).

@@ -326,3 +326,48 @@ fn a_piston_cannot_push_a_block_that_stands_outside_the_border() {
     assert_eq!(srv.block_name(BlockPos::new(5, 201, -3)), "minecraft:stone", "the outside block stays");
     assert_eq!(srv.block_name(BlockPos::new(4, 201, -3)), "minecraft:gold_block", "the inside block stays");
 }
+
+#[test]
+fn respawn_clamps_world_spawn_inside_active_worldborder() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(BlockPos::new(0, 200, 0), 1);
+    srv.ensure_chunks(BlockPos::new(200, 200, 0), 2);
+    srv.cmd("setworldspawn 0 201 0");
+    srv.cmd("worldborder center 200 0");
+    srv.cmd("worldborder set 10 0");
+    for x in 195..=205 {
+        for z in -5..=5 {
+            srv.cmd(&format!("setblock {x} 200 {z} minecraft:stone"));
+        }
+    }
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 200.5, 201.0, 0.5);
+    c.sync(&mut srv, 2);
+
+    srv.cmd(&format!("kill {N}"));
+    c.sync(&mut srv, 2);
+    assert!(srv.player(N).dead, "player must be dead before respawn");
+
+    c.respawn(&mut srv);
+    c.sync(&mut srv, 4);
+
+    let pos = srv.player(N).pos;
+    let b = border(&srv);
+    assert!(
+        b.is_within_xz(pos.x, pos.z),
+        "respawn must clamp world spawn (0, 0) inside active worldborder [195..205, -5..5], got {pos:?}"
+    );
+
+    // Both walls fall between a block corner and its center. Rounding the
+    // clamped X/Z down and then adding 0.5 would put both axes outside.
+    srv.cmd("worldborder center 200.75 -4.75");
+    srv.cmd(&format!("kill {N}"));
+    c.sync(&mut srv, 2);
+    c.respawn(&mut srv);
+    c.sync(&mut srv, 4);
+    let pos = srv.player(N).pos;
+    assert!(!srv.player(N).dead);
+    assert!(border(&srv).is_within_xz(pos.x, pos.z), "fractional border: {pos:?}");
+    assert_eq!((pos.x, pos.z), (196.5, -0.5));
+}

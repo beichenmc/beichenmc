@@ -498,6 +498,33 @@ impl CommandHost for Server {
         crate::gameplay::mobs::hurt_mob(self, eid, source, amount, attacker)
     }
 
+    fn hurt_vehicle(
+        &mut self,
+        eid: i32,
+        source: &DamageSource<'_>,
+        amount: f32,
+        attacker: Option<i32>,
+    ) -> bool {
+        let creative = attacker
+            .and_then(|id| self.players.players.get(&id))
+            .is_some_and(|p| p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+        let Some(e) = self.entity_of(eid) else { return false };
+        if e.is_invulnerable() && !creative && !source.is("bypasses_invulnerability") {
+            return false;
+        }
+        match &e.data {
+            EntData::Boat(_) => crate::gameplay::vehicle::boat::hurt_boat(self, eid, amount, creative),
+            EntData::MinecartTnt { .. } if source.is("is_fire") || source.is("is_explosion") => {
+                crate::gameplay::entities::hurt_minecart_tnt(self, eid, source, None, attacker);
+                true
+            }
+            EntData::Minecart(_) | EntData::MinecartTnt { .. } => {
+                crate::gameplay::vehicle::minecart::hurt_minecart(self, eid, amount, creative, attacker)
+            }
+            _ => false,
+        }
+    }
+
     fn hurt_armor_stand(
         &mut self,
         eid: i32,
@@ -550,6 +577,10 @@ impl CommandHost for Server {
 
     fn passengers_mount(&mut self, passenger: i32, vehicle: i32) -> bool {
         crate::gameplay::passengers::mount(self, passenger, vehicle)
+    }
+
+    fn passengers_mount_forced(&mut self, passenger: i32, vehicle: i32) -> bool {
+        crate::gameplay::passengers::mount_forced(self, passenger, vehicle)
     }
 
     fn passengers_dismount(&mut self, passenger: i32) {

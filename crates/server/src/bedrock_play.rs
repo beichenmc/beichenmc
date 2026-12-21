@@ -921,7 +921,9 @@ pub fn handle_auth_input(server: &mut Server, eid: i32, input: BedrockAuthInputE
             }
 
             let was_swimming = (p.shared_flag_bits & shared_flags::SWIMMING) != 0;
-            let next_swim = if input.flags.start_swimming {
+            let next_swim = if p.gamemode == crate::player::GAMEMODE_SPECTATOR {
+                false
+            } else if input.flags.start_swimming {
                 true
             } else if input.flags.stop_swimming {
                 false

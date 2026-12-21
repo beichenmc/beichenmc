@@ -175,6 +175,26 @@ pub(super) fn find_respawn_and_use_spawn_block(
     None
 }
 
+/// Request and resolve the same column, including when a moving border has
+/// left the original spawn chunk behind. The player stands at a block center.
+fn shared_respawn_target(server: &ServerState) -> Vec3 {
+    fn center(block: i32, min: f64, max: f64) -> f64 {
+        let first = (min - 0.5).ceil() + 0.5;
+        let last = (max - 0.5).ceil() - 0.5;
+        if first > last {
+            return (min + max) * 0.5;
+        }
+        (block as f64 + 0.5).clamp(first, last)
+    }
+    let spawn = server.spawn_block();
+    let bounds = server.overworld().border.bounds();
+    Vec3::new(
+        center(spawn.x, bounds.min_x, bounds.max_x),
+        spawn.y as f64,
+        center(spawn.z, bounds.min_z, bounds.max_z),
+    )
+}
+
 /// `TeleportTransition.createDefault`/`missingRespawnBlock` position: the
 /// respawn dimension's shared spawn (`ServerLevel.getRespawnData`), adjusted
 /// for the player (`Entity.adjustSpawnLocation` — the first motion-blocking
@@ -182,17 +202,17 @@ pub(super) fn find_respawn_and_use_spawn_block(
 /// angles, stored in `LevelDat::spawn_yaw` / `spawn_pitch`.
 pub(super) fn default_respawn_transition(server: &ServerState) -> RespawnTransition {
     let level = beichen_state::level::LevelId::OVERWORLD;
-    let spawn_bp = server.spawn_block();
+    let spawn = shared_respawn_target(server);
     // `top_solid` reads a non-resident column as the build ceiling (y=320 → 321 mid-air, a fatal fall). Vanilla
     // loads the chunk, so a column that is still cold (the respawn wait timed out) keeps the spawn's own Y, as
     // the first join does (`Server::join_player`, bug sheet row 4).
-    let y = match server.level(level).world.top_solid_opt(spawn_bp.x, spawn_bp.z) {
+    let y = match server.level(level).world.top_solid_opt(spawn.x.floor() as i32, spawn.z.floor() as i32) {
         Some(surface) => surface + 1,
-        None => spawn_bp.y,
+        None => spawn.y as i32,
     };
     RespawnTransition {
         level,
-        pos: Vec3::new(spawn_bp.x as f64 + 0.5, y.max(-60) as f64, spawn_bp.z as f64 + 0.5),
+        pos: Vec3::new(spawn.x, y.max(-60) as f64, spawn.z),
         yaw: server.overworld().world.level_dat.spawn_yaw,
         pitch: server.overworld().world.level_dat.spawn_pitch,
         missing_respawn_block: false,
@@ -615,8 +635,9 @@ pub(super) fn respawn_chunks_ready(server: &mut ServerState, eid: i32) -> bool {
     if let Some((level, pos)) = respawn_config_location(server, eid) {
         needed.push((level, ChunkPos::new(pos.x >> 4, pos.z >> 4)));
     }
-    let spawn = server.spawn_block();
-    needed.push((beichen_state::level::LevelId::OVERWORLD, ChunkPos::new(spawn.x >> 4, spawn.z >> 4)));
+    let spawn = shared_respawn_target(server);
+    let column = ChunkPos::new((spawn.x.floor() as i32) >> 4, (spawn.z.floor() as i32) >> 4);
+    needed.push((beichen_state::level::LevelId::OVERWORLD, column));
     let mut ready = true;
     for (level, cp) in needed {
         if server.level(level).world.chunk(cp).is_none() {
@@ -716,6 +737,9 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         server.detach_player_from_level(eid);
     }
     let keep_inv = gamerules::get_bool(&server.core().gamerules, gamerules::rules::KEEP_INVENTORY);
+    // Vanilla copies permanent modifiers only on the credits return. Paper
+    // and Purpur preserve them on death too, independently of keepInventory.
+    let keep_permanent = keep_all_player_data || server.core().knobs.base != beichen_paper::KnobBase::Vanilla;
     let hardcore_spectate;
     let (pos, gamemode) = {
         server.mob_ai_players_changed();
@@ -746,16 +770,8 @@ pub fn respawn_with(server: &mut ServerState, eid: i32, keep_all_player_data: bo
         // `handleClientCommand` PERFORM_RESPAWN /).
         p.waiting_for_respawn = false;
         p.client_load_timeout = 60;
-        // `restoreFrom` (`ServerPlayer`): the fresh
-        // `ServerPlayer` never holds a modifier - `assignBaseValues` copies
-        // base values only (`AttributeMap`), and
-        // `assignPermanentModifiers` runs only under
-        // `keepAllPlayerData`. A plugin-set `jump_strength` base or an
-        // `/attribute` permanent modifier survives a death only when
-        // `keepInventory` (or `conquerEnd`) kept the player's data; every
-        // transient modifier is dropped.
         for inst in p.attributes.instances_mut() {
-            inst.strip_respawn_modifiers(keep_all_player_data);
+            inst.strip_respawn_modifiers(keep_permanent);
         }
         // `PlayerList.respawn` (`PlayerList`) builds a NEW `ServerPlayer`
         // and `restoreFrom` → `AttributeMap.assignBaseValues` (`AttributeMap`)

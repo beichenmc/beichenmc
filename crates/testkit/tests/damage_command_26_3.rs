@@ -192,6 +192,60 @@ fn damage_applied_to_an_end_crystal_explodes_it() {
     );
 }
 
+#[test]
+fn damage_uses_vehicle_hurt_and_spills_chest_contents_once() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    srv.summon("minecraft:pig", 1.5, 201.0, 0.5, "{NoAI:1b}");
+    assert!(srv.cmd("damage @e[type=minecraft:pig,limit=1] 50 minecraft:generic").starts_with("Applied"));
+    for (name, source) in [
+        ("minecraft:oak_boat", "minecraft:generic"),
+        ("minecraft:cherry_boat", "minecraft:player_attack"),
+        ("minecraft:pale_oak_chest_boat", "minecraft:generic"),
+        ("minecraft:minecart", "minecraft:player_attack"),
+    ] {
+        let nbt = if name == "minecraft:pale_oak_chest_boat" {
+            r#"{Items:[{Slot:0b,id:"minecraft:emerald",count:3}]}"#
+        } else {
+            "{}"
+        };
+        let eid = srv.summon(name, 3.5, 201.0, 0.5, nbt);
+        let target = format!("@e[type={name},limit=1]");
+        assert!(alive(&srv, eid));
+        let out = srv.cmd(&format!("damage {target} 50 {source}"));
+        assert!(!alive(&srv, eid), "{name} survived: {out}");
+        assert!(out.starts_with("Applied"), "{out}");
+        assert_eq!(dropped(&srv, name), 1, "{name} must drop once");
+    }
+    let emeralds: i32 = srv.server.overworld().entities.iter().filter_map(|e| match &e.data {
+        EntData::Item { stack, .. } if !e.removed && stack.item.name() == "minecraft:emerald" => Some(stack.count),
+        _ => None,
+    }).sum();
+    assert_eq!(emeralds, 3, "the chest boat spills exactly its cargo");
+
+    // Vehicle damage accumulates at ten times the hit and must exceed 40.
+    let cart = srv.summon("minecraft:minecart", 5.5, 201.0, 0.5, "{}");
+    srv.cmd("damage @e[type=minecraft:minecart,limit=1] 4");
+    assert!(alive(&srv, cart));
+    srv.cmd("damage @e[type=minecraft:minecart,limit=1] 1");
+    assert!(!alive(&srv, cart));
+}
+
+#[test]
+fn vehicle_damage_respects_invulnerability_and_creative_cause() {
+    let (mut srv, _c) = boot();
+    let boat = srv.summon("minecraft:oak_boat", 3.5, 201.0, 0.5, "{Invulnerable:1b}");
+    assert!(srv.server.entity_of(boat).unwrap().is_invulnerable());
+    let before = dropped(&srv, "minecraft:oak_boat");
+    let cmd = format!("damage @e[type=minecraft:oak_boat,limit=1] 50 minecraft:player_attack by {P}");
+    assert_eq!(srv.cmd(&cmd), "Target is invulnerable to the given damage type");
+    assert!(alive(&srv, boat));
+    srv.player_mut(P).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    assert!(srv.cmd(&cmd).starts_with("Applied"));
+    assert!(!alive(&srv, boat));
+    assert_eq!(dropped(&srv, "minecraft:oak_boat"), before);
+}
+
 /// Whether a store entity is present and not removed.
 fn alive(srv: &TestServer, eid: i32) -> bool {
     srv.server.entity_of(eid).is_some_and(|e| !e.removed)

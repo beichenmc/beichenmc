@@ -235,6 +235,14 @@ impl Heightmap {
         self.data.raw()
     }
 
+    /// Pack 256 world-Y heights directly into inline storage (zero heap allocations).
+    pub fn set_from_world_heights(&mut self, values: &[i32; 256]) {
+        let min_y = self.min_y;
+        for (i, &h) in values.iter().enumerate() {
+            self.data.set(i, (h - min_y) as u32);
+        }
+    }
+
     /// `setRawData`: adopt raw longs; returns false (caller should prime
     /// instead) when the length mismatches (Heightmap).
     pub fn set_raw(&mut self, data: &[i64]) -> bool {

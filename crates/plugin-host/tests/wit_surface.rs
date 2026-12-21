@@ -172,7 +172,8 @@ fn load() -> (Wit, String) {
         .chain(wit_files("wit-lunge"))
         .chain(wit_files("wit-db-write"))
         .chain(wit_files("wit-item-meta"))
-        .chain(wit_files("wit-hot-restart"));
+        .chain(wit_files("wit-hot-restart"))
+        .chain(wit_files("wit-fluid-regions"));
     let mut wit = Wit {
         ifaces: BTreeMap::new(),
         events: Vec::new(),
@@ -511,6 +512,14 @@ fn hot_restart_0_1_0_is_frozen_independently() {
     assert_eq!(
         sha256_hex(&normalised_wit("wit-hot-restart")),
         "5e756305dc3b4739e206d18ab2fa4d106301c9f787406d026a46989ddf05878e"
+    );
+}
+
+#[test]
+fn fluid_regions_0_1_0_is_frozen_independently() {
+    assert_eq!(
+        sha256_hex(&normalised_wit("wit-fluid-regions")),
+        "6eada037f0de8ac28d92f419d6331552a20d1e7693d217e6792cfdf854a573ff"
     );
 }
 

@@ -640,6 +640,11 @@ pub struct PathMob {
     /// `Phantom.moveTargetPoint` (`Phantom`) — the current point the
     /// `PhantomMoveControl` steers towards (set by the circle/sweep goals).
     pub phantom_move_target: Vec3,
+    /// Transient flight target position for `minecraft:bat` (not persisted).
+    pub bat_target_pos: Option<mc_data::math::BlockPos>,
+    /// Transient flag set by `allay::pre_tick` while dancing or actively
+    /// chasing/depositing items so idle wandering yields cleanly.
+    pub allay_busy: bool,
     /// `Mob.getLightLevelDependentMagicValue()` at the mob's block position
     /// (`LevelReader.getLightLevelDependentMagicValue`, `LevelReader`)
     /// — the spider's `>= 0.5F` target/attack gates
@@ -893,6 +898,8 @@ impl Default for PathMob {
             phantom_phase: 0,
             phantom_anchor_set: false,
             phantom_move_target: Vec3::new(0.0, 0.0, 0.0),
+            bat_target_pos: None,
+            allay_busy: false,
             light_level_magic: 0.0,
             slime_move_to: false,
             slime_speed_modifier: 0.0,

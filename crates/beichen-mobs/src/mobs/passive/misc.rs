@@ -144,6 +144,106 @@ pub fn register_goals(name: &str, mob: &mut MobData) {
 /// Goat's head-lowering tick, the armadillo roll state machine, frog/axolotl
 /// brain activities and turtle egg laying are all either client cosmetics or
 /// brain-driven; nothing server-visible is left here (see the module docs).
+/// Per-tick outcome for [`bat_custom_server_ai_step`].
+#[derive(Default)]
+pub struct BatAiOutcome {
+    /// New `DATA_ID_RESTING` (index 16) value when the resting flag toggled.
+    pub meta_resting: Option<bool>,
+    /// True when the bat woke up from resting and should emit level event 1025.
+    pub takeoff_event: bool,
+}
+
+/// Pure, parallel-safe flight and ceiling-resting step for `minecraft:bat`.
+#[allow(clippy::too_many_arguments)]
+pub fn bat_custom_server_ai_step(
+    mob: &mut MobData,
+    feet: mc_data::math::Vec3,
+    vel: &mut mc_data::math::Vec3,
+    y_rot: &mut f32,
+    on_ground: bool,
+    block_state: impl Fn(mc_data::math::BlockPos) -> mc_data::block::BlockState,
+    min_y: i32,
+    max_y: i32,
+    player_near_4: bool,
+    rng: &mut impl RandomSource,
+) -> BatAiOutcome {
+    use mc_data::math::{BlockPos, Vec3};
+    let mut out = BatAiOutcome::default();
+    let MobVariant::Bat { resting } = &mut mob.variant else {
+        return out;
+    };
+    let bx = feet.x.floor() as i32;
+    let by = feet.y.floor() as i32;
+    let bz = feet.z.floor() as i32;
+    let above = BlockPos::new(bx, by + 1, bz);
+    let ceiling_solid = block_state(above).physics().is_redstone_conductor;
+
+    if *resting {
+        *vel = Vec3::ZERO;
+        mob.ai.state.xxa = 0.0;
+        mob.ai.state.yya = 0.0;
+        mob.ai.state.zza = 0.0;
+        if !ceiling_solid || player_near_4 {
+            *resting = false;
+            out.meta_resting = Some(false);
+            out.takeoff_event = true;
+        } else if rng.next_int(200) == 0 {
+            mob.ai.state.y_head_rot = rng.next_int(360) as f32;
+        }
+        return out;
+    }
+
+    // Flying: apply vertical flap damping before steering toward target.
+    vel.y *= 0.6;
+    if let Some(tp) = mob.ai.state.bat_target_pos {
+        if !block_state(tp).is_air() || tp.y <= min_y {
+            mob.ai.state.bat_target_pos = None;
+        }
+    }
+    let need_new_target = match mob.ai.state.bat_target_pos {
+        None => true,
+        Some(tp) => {
+            let dx = tp.x as f64 + 0.5 - feet.x;
+            let dy = tp.y as f64 + 0.5 - feet.y;
+            let dz = tp.z as f64 + 0.5 - feet.z;
+            rng.next_int(30) == 0 || (dx * dx + dy * dy + dz * dz) < 4.0
+        }
+    };
+    if need_new_target {
+        let tx = bx + rng.next_int(7) - rng.next_int(7);
+        let mut ty = by + rng.next_int(6) - 2;
+        if on_ground && ty <= by {
+            ty = by + 1;
+        }
+        ty = ty.clamp(min_y + 1, max_y - 1);
+        let tz = bz + rng.next_int(7) - rng.next_int(7);
+        mob.ai.state.bat_target_pos = Some(BlockPos::new(tx, ty, tz));
+    }
+    if let Some(tp) = mob.ai.state.bat_target_pos {
+        let dx = tp.x as f64 + 0.5 - feet.x;
+        let dy = tp.y as f64 + 0.1 - feet.y;
+        let dz = tp.z as f64 + 0.5 - feet.z;
+        vel.x += (dx.signum() * 0.5 - vel.x) * 0.1;
+        vel.y += (dy.signum() * 0.7 - vel.y) * 0.1;
+        vel.z += (dz.signum() * 0.5 - vel.z) * 0.1;
+        let target_yaw = (mc_ai::mth::atan2(vel.z, vel.x) * 57.2957763671875) as f32 - 90.0;
+        let diff = mc_ai::mth::wrap_degrees(target_yaw - *y_rot);
+        *y_rot += diff;
+        mob.ai.state.y_rot = *y_rot;
+        mob.ai.state.y_head_rot = *y_rot;
+        mob.ai.state.y_body_rot = *y_rot;
+        mob.ai.state.zza = 0.5;
+    }
+    if rng.next_int(100) == 0 && ceiling_solid && !player_near_4 {
+        *resting = true;
+        *vel = Vec3::ZERO;
+        mob.ai.state.zza = 0.0;
+        mob.ai.state.bat_target_pos = None;
+        out.meta_resting = Some(true);
+    }
+    out
+}
+
 pub fn custom_server_ai_step(
     _mob: &mut MobData,
     _actions: &mut Vec<AiAction>,

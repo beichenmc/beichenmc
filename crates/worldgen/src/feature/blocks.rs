@@ -42,9 +42,17 @@ pub fn is_replaceable(state: BlockState) -> bool {
 
 /// `block instanceof LiquidBlock` — only the two vanilla
 /// fluid blocks qualify.
-#[inline]
+#[inline(always)]
 pub fn is_liquid_block(state: BlockState) -> bool {
-    matches!(block_name(state), "minecraft:water" | "minecraft:lava")
+    static LIQUIDS: std::sync::LazyLock<(Block, Block)> = std::sync::LazyLock::new(|| {
+        (
+            Block::from_name("minecraft:water").unwrap(),
+            Block::from_name("minecraft:lava").unwrap(),
+        )
+    });
+    let (w, l) = *LIQUIDS;
+    let b = state.block();
+    b == w || b == l
 }
 
 /// `BlockStateBase.isSolid()` — the legacy flag.
@@ -342,27 +350,39 @@ pub fn fluid_state_of(state: BlockState) -> FluidState {
     }
 }
 
-/// `HolderSet<Fluid>` for `matching_fluids`.
-#[derive(Clone, Debug)]
-pub struct FluidSet(pub Vec<String>);
+/// `HolderSet<Fluid>` for `matching_fluids`, compiled to a 3-bit mask
+/// (`bit 0 = empty`, `bit 1 = water`, `bit 2 = lava`).
+#[derive(Clone, Copy, Debug)]
+pub struct FluidSet(u8);
 
 impl FluidSet {
+    fn bit_for_name(name: &str) -> u8 {
+        match name {
+            "minecraft:empty" => 1 << FLUID_EMPTY,
+            "minecraft:water" | "minecraft:flowing_water" => 1 << FLUID_WATER,
+            "minecraft:lava" | "minecraft:flowing_lava" => 1 << FLUID_LAVA,
+            other => panic!("unknown fluid {other}"),
+        }
+    }
+
     pub fn parse(v: &Value) -> FluidSet {
         if let Some(s) = v.as_str() {
-            return FluidSet(vec![s.to_string()]);
+            return FluidSet(Self::bit_for_name(s));
         }
-        FluidSet(
-            v.as_array()
-                .unwrap_or_else(|| panic!("fluid set needs a string or array: {v}"))
-                .iter()
-                .map(|e| e.as_str().unwrap().to_string())
-                .collect(),
-        )
+        let mut mask = 0u8;
+        for e in v
+            .as_array()
+            .unwrap_or_else(|| panic!("fluid set needs a string or array: {v}"))
+        {
+            mask |= Self::bit_for_name(e.as_str().unwrap());
+        }
+        FluidSet(mask)
     }
 
     /// `FluidState.is(HolderSet<Fluid>)`.
+    #[inline(always)]
     pub fn matches(&self, state: FluidState) -> bool {
-        self.0.iter().any(|f| state.is_named(f))
+        state.0 < 8 && (self.0 & (1u8 << state.0)) != 0
     }
 }
 
@@ -511,87 +531,122 @@ pub fn is_face_full(state: BlockState, direction: crate::feature::Direction) -> 
 /// ( `canSurvive`), and the hanging roots of `rooted_sulfur_spring`
 /// (`sulfur`). An unlisted block means a `would_survive`
 /// predicate or root state that was never audited: panic loudly.
-pub fn can_survive(state: BlockState, level: &dyn FeatureLevel, pos: BlockPos) -> bool {
-    let name = block_name(state);
-    match name {
-        // `Blocks.SULFUR` is `new Block(...)` with no `canSurvive` override,
-        // so it takes the default `true`.
-        "minecraft:sulfur" => true,
-        "minecraft:mangrove_propagule" => {
-            if state.property("hanging") == Some("true") {
-                is_in_tag(
-                    level.get_block_state(pos.above(1)),
-                    "minecraft:supports_hanging_mangrove_propagule",
-                )
-            } else {
-                is_in_tag(
-                    level.get_block_state(pos.below(1)),
-                    "minecraft:supports_mangrove_propagule",
-                )
+#[derive(Clone, Copy)]
+enum CanSurviveKind {
+    Unported,
+    AlwaysTrue,
+    MangrovePropaguleGround,
+    MangrovePropaguleHanging,
+    HangingRoots,
+    Vegetation,
+    SugarCane,
+    Cactus,
+}
+
+struct CanSurviveTable {
+    kinds: Box<[CanSurviveKind]>,
+    supports_vegetation: &'static [u64],
+    supports_mangrove: &'static [u64],
+    supports_hanging_mangrove: &'static [u64],
+    supports_sugar_cane: &'static [u64],
+    supports_sugar_cane_adj: &'static [u64],
+    supports_cactus: &'static [u64],
+    sugar_cane_block: Block,
+    cactus_block: Block,
+}
+
+static CAN_SURVIVE_TABLE: std::sync::LazyLock<CanSurviveTable> = std::sync::LazyLock::new(|| {
+    let count = BlockState::count();
+    let mut kinds = vec![CanSurviveKind::Unported; count];
+    for id in 0..count {
+        let s = BlockState(id as u16);
+        let name = s.block().name();
+        kinds[id] = match name {
+            "minecraft:sulfur" => CanSurviveKind::AlwaysTrue,
+            "minecraft:mangrove_propagule" => {
+                if s.property("hanging") == Some("true") {
+                    CanSurviveKind::MangrovePropaguleHanging
+                } else {
+                    CanSurviveKind::MangrovePropaguleGround
+                }
             }
+            "minecraft:hanging_roots" => CanSurviveKind::HangingRoots,
+            "minecraft:firefly_bush" => CanSurviveKind::Vegetation,
+            "minecraft:sugar_cane" => CanSurviveKind::SugarCane,
+            "minecraft:cactus" => CanSurviveKind::Cactus,
+            _ if name.ends_with("_sapling") => CanSurviveKind::Vegetation,
+            _ => CanSurviveKind::Unported,
+        };
+    }
+    let req_bits = |tag: &str| -> &'static [u64] {
+        mc_data::tags::block_bitset(tag).unwrap_or(&[])
+    };
+    CanSurviveTable {
+        kinds: kinds.into_boxed_slice(),
+        supports_vegetation: req_bits("minecraft:supports_vegetation"),
+        supports_mangrove: req_bits("minecraft:supports_mangrove_propagule"),
+        supports_hanging_mangrove: req_bits("minecraft:supports_hanging_mangrove_propagule"),
+        supports_sugar_cane: req_bits("minecraft:supports_sugar_cane"),
+        supports_sugar_cane_adj: req_bits("minecraft:supports_sugar_cane_adjacently"),
+        supports_cactus: req_bits("minecraft:supports_cactus"),
+        sugar_cane_block: Block::from_name("minecraft:sugar_cane").unwrap(),
+        cactus_block: Block::from_name("minecraft:cactus").unwrap(),
+    }
+});
+
+#[inline(always)]
+fn bitset_has(bits: &[u64], state: BlockState) -> bool {
+    mc_data::tags::bitset_contains(bits, state.block().0)
+}
+
+pub fn can_survive(state: BlockState, level: &dyn FeatureLevel, pos: BlockPos) -> bool {
+    let t = &*CAN_SURVIVE_TABLE;
+    match t.kinds[state.0 as usize] {
+        CanSurviveKind::AlwaysTrue => true,
+        CanSurviveKind::MangrovePropaguleHanging => {
+            bitset_has(t.supports_hanging_mangrove, level.get_block_state(pos.above(1)))
         }
-        // `HangingRootsBlock.canSurvive`.
-        "minecraft:hanging_roots" => is_face_sturdy(
+        CanSurviveKind::MangrovePropaguleGround => {
+            bitset_has(t.supports_mangrove, level.get_block_state(pos.below(1)))
+        }
+        CanSurviveKind::HangingRoots => is_face_sturdy(
             level.get_block_state(pos.above(1)),
             crate::feature::Direction::Down,
         ),
-        // `VegetationBlock`-derived plants: the saplings (`SaplingBlock
-        // extends VegetationBlock`) and the firefly bush
-        //  share `mayPlaceOn` =
-        // `BlockTags.SUPPORTS_VEGETATION`.
-        "minecraft:firefly_bush" => is_in_tag(
-            level.get_block_state(pos.below(1)),
-            "minecraft:supports_vegetation",
-        ),
-        // `SugarCaneBlock.canSurvive`: on more
-        // sugar cane, or on `BlockTags.SUPPORTS_SUGAR_CANE` with a neighbour
-        // that is `BlockTags.SUPPORTS_SUGAR_CANE_ADJACENTLY` (frosted_ice) or
-        // `FluidTags.SUPPORTS_SUGAR_CANE_ADJACENTLY` — the generated fluid tag
-        // is `#minecraft:water`
-        // (`generated/data/minecraft/tags/fluid/supports_sugar_cane_adjacently.json`).
-        "minecraft:sugar_cane" => {
+        CanSurviveKind::Vegetation => {
+            bitset_has(t.supports_vegetation, level.get_block_state(pos.below(1)))
+        }
+        CanSurviveKind::SugarCane => {
             let below = pos.below(1);
             let below_state = level.get_block_state(below);
-            if is_block(below_state, "minecraft:sugar_cane") {
+            if below_state.block() == t.sugar_cane_block {
                 true
-            } else if is_in_tag(below_state, "minecraft:supports_sugar_cane") {
+            } else if bitset_has(t.supports_sugar_cane, below_state) {
                 crate::feature::Direction::PLANE_HORIZONTAL
                     .iter()
                     .any(|direction| {
                         let neighbour = below.relative(*direction);
-                        level.get_fluid_state(neighbour).is_water()
-                            || is_in_tag(
-                                level.get_block_state(neighbour),
-                                "minecraft:supports_sugar_cane_adjacently",
-                            )
+                        let ns = level.get_block_state(neighbour);
+                        fluid_state_of(ns).is_water()
+                            || bitset_has(t.supports_sugar_cane_adj, ns)
                     })
             } else {
                 false
             }
         }
-        // `CactusBlock.canSurvive`: no solid or lava neighbour, on cactus /
-        // `BlockTags.SUPPORTS_CACTUS`, and not under a liquid
-        // (`BlockBehaviour.BlockStateBase.liquid()` = non-empty fluid state,
-        // so waterlogged blocks count).
-        "minecraft:cactus" => {
+        CanSurviveKind::Cactus => {
             for direction in crate::feature::Direction::PLANE_HORIZONTAL {
                 let neighbour = pos.relative(direction);
-                if is_solid(level.get_block_state(neighbour))
-                    || level.get_fluid_state(neighbour).is_lava()
-                {
+                let ns = level.get_block_state(neighbour);
+                if is_solid(ns) || fluid_state_of(ns).is_lava() {
                     return false;
                 }
             }
             let below = level.get_block_state(pos.below(1));
-            (is_block(below, "minecraft:cactus")
-                || is_in_tag(below, "minecraft:supports_cactus"))
+            (below.block() == t.cactus_block || bitset_has(t.supports_cactus, below))
                 && level.get_fluid_state(pos.above(1)).is_empty()
         }
-        _ if name.ends_with("_sapling") => is_in_tag(
-            level.get_block_state(pos.below(1)),
-            "minecraft:supports_vegetation",
-        ),
-        other => panic!("can_survive not ported for {other}"),
+        CanSurviveKind::Unported => panic!("can_survive not ported for {}", block_name(state)),
     }
 }
 
@@ -604,10 +659,24 @@ pub fn can_survive(state: BlockState, level: &dyn FeatureLevel, pos: BlockPos) -
 /// `Blocks` installs exactly four hooks: `postProcessSelf` on
 /// `brown_mushroom`/`red_mushroom` and
 /// `postProcessAbove` on `soul_sand`/`magma_block`.
+/// Precomputed in an L1-resident per-`BlockState` byte table (`0 = none, 1 = self, 2 = above`).
+#[inline(always)]
 pub fn post_process_pos(state: BlockState, pos: BlockPos) -> Option<BlockPos> {
-    match block_name(state) {
-        "minecraft:brown_mushroom" | "minecraft:red_mushroom" => Some(pos),
-        "minecraft:soul_sand" | "minecraft:magma_block" => Some(pos.above(1)),
-        _ => None,
+    static LUT: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+        let count = BlockState::count();
+        let mut table = vec![0u8; count];
+        for id in 0..count {
+            table[id] = match BlockState(id as u16).block().name() {
+                "minecraft:brown_mushroom" | "minecraft:red_mushroom" => 1,
+                "minecraft:soul_sand" | "minecraft:magma_block" => 2,
+                _ => 0,
+            };
+        }
+        table.into_boxed_slice()
+    });
+    match LUT[state.0 as usize] {
+        0 => None,
+        1 => Some(pos),
+        _ => Some(pos.above(1)),
     }
 }

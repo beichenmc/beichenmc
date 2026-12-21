@@ -32,7 +32,7 @@ from pathlib import Path
 
 
 # Minecraft 26.4 protocol constants (verified against crates/data/src/{lib,packets}.rs).
-MC_PROTOCOL_VERSION = 778
+MC_PROTOCOL_VERSION = 779
 # Login
 S2C_LOGIN_DISCONNECT = 0
 S2C_LOGIN_FINISHED = 2

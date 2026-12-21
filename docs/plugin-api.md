@@ -36,6 +36,7 @@ Each extension package is versioned and frozen independently so existing `beiche
 | `beichenmc:db-write@0.1.0` | `crates/plugin-host/wit-db-write/` | `[db]` | Asynchronous, operator-owned prepared statements on a separate pool. |
 | `beichenmc:runtime-tuning@0.1.0` | `crates/plugin-host/wit-runtime-tuning/` | none | Optional host import for live view-distance and mob-cap tuning, container memory limit inspection, and zero-generation pregen coverage queries. |
 | `beichenmc:hot-restart@0.1.0` | `crates/plugin-host/wit-hot-restart/` | none | Optional guest export for stateful zero-drop hot restarts (`hot-restart.on-hot-save`, `hot-restart.on-hot-restore`). |
+| `beichenmc:fluid-regions@0.1.0` | `crates/plugin-host/wit-fluid-regions/` | `[fluid-regions] allow = true` | Temporary, plugin-owned regional fluid physics overrides (`fluid-regions.put`, `fluid-regions.remove`). |
 
 ## Type Conventions
 
@@ -106,6 +107,7 @@ call_budget_ms = 25
 - **`[db]`**: `allow = true`, `connection = "<name>"` binds the guest to a named `[db.<name>]` connection from `server.toml` (connection credentials never reach the guest).
 - **`[egress]`**: controls outbound HTTP destinations and optional `allow-udp-bind = [...]` bindings for `beichenmc:udp`.
 - **`[world-nbt]`**: `allow = true` opts a plugin into `beichenmc:world-nbt`.
+- **`[fluid-regions]`**: `allow = true` opts a plugin into `beichenmc:fluid-regions`.
 
 ### Custom level bundles
 
@@ -555,6 +557,15 @@ World bundles may be staged under `<world_dir>/<calling-plugin>/`. Custom dimens
 |---|---|
 | `biome-blocks.set-biome-blocks(%world: string, entries: list<tuple<block-pos, string>>) -> u32` | Paint biome registry IDs at exact 1x1x1 block coordinates `(x, y, z)` in `%world` (MC 26.4+), mark affected chunks dirty, and broadcast `ChunksBiomes` packets to tracking players. Requires `[world-nbt] allow = true`. |
 
+#### `beichenmc:fluid-regions@0.1.0`
+
+| WIT function | Description |
+|---|---|
+| `fluid-regions.put(dimension: string, key: string, min: point, max: point, physics: rules, ticks: u32) -> result<_, string>` | Create or renew a temporary, plugin-owned fluid physics override over the inclusive cuboid `[min, max]` in `dimension` for `ticks` ticks. Errors leave any prior lease intact. |
+| `fluid-regions.remove(dimension: string, key: string) -> bool` | Remove a plugin-owned fluid physics override by `key` in `dimension`; returns `true` if removed. |
+
+Types: `point { x: s32, y: s32, z: s32 }`, `rules { evaporate-water: bool, lava-delay: u16, lava-drop: u8, lava-slope: u8, contain-lava: bool }`.
+
 #### `beichenmc:damage@0.1.0`
 
 `damage.on-committed(hit: receipt)` observes a player hit after all vetoes, mitigation and health writes, before death or totem handling. `victim` and the optional responsible player `attacker` are UUIDs; `cause` and optional `direct-type` are registry names. `dealt` is actual health lost (excluding overkill); `absorbed` counts lost absorption hearts in health points. An absorption-only hit reports zero `dealt`. Cancelled hits and hits that change neither value produce no receipt. Like other nested notifications, hits raised by guest host calls are delivered in order when the guest returns, not reentrantly. This callback cannot cancel damage.
@@ -732,6 +743,8 @@ Every record, enum, variant, flags, resource, and type alias across `beichenmc:p
 | `udp` | `datagram` | record | `peer`, `data` |
 | `world-nbt` | `block-pos` | record | `x`, `y`, `z` |
 | `world-nbt` | `entity-nbt-info` | record | `uuid`, `kind`, `x`, `y`, `z`, `nbt` |
+| `fluid-regions` | `point` | record | `x`, `y`, `z` |
+| `fluid-regions` | `rules` | record | `evaporate-water`, `lava-delay`, `lava-drop`, `lava-slope`, `contain-lava` |
 | `biome-blocks` | `block-pos` | record | `x`, `y`, `z` |
 | `block-physics` | `block-pos` | record | `x`, `y`, `z` |
 | `damage` | `receipt` | record | `victim`, `attacker`, `cause`, `direct-type`, `dealt`, `absorbed` |

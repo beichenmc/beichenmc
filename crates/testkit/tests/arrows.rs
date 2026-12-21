@@ -655,3 +655,66 @@ fn an_arrow_damages_the_ender_dragon() {
     srv.tick_n(6);
     assert!(health(&srv) < h0, "an arrow must damage the ender dragon ({h0} -> {})", health(&srv));
 }
+
+#[test]
+fn arrow_spectral_arrow_and_trident_hit_item_frames() {
+    use beichen_player::entity::store::EntData;
+    use beichen_server::level::LevelId;
+    use mc_data::math::Vec3;
+
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir())
+        .expect("boot empty");
+    srv.ensure_chunks(mc_data::math::BlockPos::new(0, 200, 0), 2);
+    srv.cmd("fill -4 200 -4 8 200 10 minecraft:stone");
+    // Backing wall at x = 4 (west face is at x = 4.0, frame hangs in cell x = 3 facing west = 4).
+    srv.cmd("fill 4 201 -2 4 204 8 minecraft:stone");
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, -2.5, 201.0, 0.5);
+    c.sync(&mut srv, 4);
+
+    // Three frames: empty item_frame (arrow), filled glow_item_frame (spectral_arrow),
+    // and filled item_frame (trident).
+    let empty_frame = srv.summon_eid("minecraft:item_frame", 3.5, 202.5, 0.5, "{Facing:4b}");
+    let glow_filled = srv.summon_eid(
+        "minecraft:glow_item_frame",
+        3.5,
+        202.5,
+        3.5,
+        "{Facing:4b,Item:{id:\"minecraft:diamond\",count:1}}",
+    );
+    let trident_filled = srv.summon_eid(
+        "minecraft:item_frame",
+        3.5,
+        202.5,
+        6.5,
+        "{Facing:4b,Item:{id:\"minecraft:diamond\",count:1}}",
+    );
+    srv.tick_n(2);
+
+    // Aim fast horizontal projectiles straight into each frame's wall plane (x = 3.96875).
+    let arrow = srv.summon_eid("minecraft:arrow", 1.5, 202.5, 0.5, "{NoGravity:1b}");
+    let spectral = srv.summon_eid("minecraft:spectral_arrow", 1.5, 202.5, 3.5, "{NoGravity:1b}");
+    let trident = srv.summon_eid("minecraft:trident", 1.5, 202.5, 6.5, "{NoGravity:1b}");
+    for p in [arrow, spectral, trident] {
+        let e = srv.server.entity_of_mut(p).expect("projectile");
+        e.vel = Vec3::new(3.0, 0.0, 0.0);
+    }
+    srv.tick_n(6);
+
+    assert!(
+        srv.server.level(LevelId::OVERWORLD).entities.get(empty_frame).is_none_or(|e| e.removed),
+        "arrow must break empty item_frame"
+    );
+    match &srv.server.level(LevelId::OVERWORLD).entities.get(glow_filled).expect("glow frame stays").data {
+        EntData::ItemFrame { item, .. } => {
+            assert!(item.is_none(), "spectral_arrow must pop diamond out of glow_item_frame");
+        }
+        _ => panic!("expected ItemFrame for glow_filled"),
+    }
+    match &srv.server.level(LevelId::OVERWORLD).entities.get(trident_filled).expect("trident frame stays").data {
+        EntData::ItemFrame { item, .. } => {
+            assert!(item.is_none(), "trident must pop diamond out of item_frame");
+        }
+        _ => panic!("expected ItemFrame for trident_filled"),
+    }
+}

@@ -275,9 +275,10 @@ fn java_shuffle<T>(list: &mut [T], random: &mut dyn Rng) {
     }
 }
 
-/// `Direction.allShuffled` (`Direction`).
-fn shuffled_directions(random: &mut dyn Rng) -> Vec<Direction> {
-    let mut list = Direction::VALUES.to_vec();
+/// `Direction.allShuffled` (`Direction`), stack-allocated.
+#[inline]
+fn shuffled_directions(random: &mut dyn Rng) -> [Direction; 6] {
+    let mut list = Direction::VALUES;
     java_shuffle(&mut list, random);
     list
 }
@@ -659,37 +660,122 @@ impl MultifaceKind {
     }
 }
 
-/// `MultifaceBlock.hasFace` (`MultifaceBlock`) —
-/// `state.getValueOrElse(getFaceProperty(dir), false)`.
-fn multiface_has_face(state: BlockState, face_direction: Direction) -> bool {
-    state.property(face_direction.name()) == Some("true")
+struct PatchLut {
+    water_block: Block,
+    water_default: BlockState,
+    air_default: BlockState,
+    sculk_block: Block,
+    sculk_default: BlockState,
+    sculk_vein_block: Block,
+    sculk_catalyst_block: Block,
+    sculk_sensor_block: Block,
+    sculk_sensor_default: BlockState,
+    sculk_sensor_waterlogged: BlockState,
+    sculk_shrieker_block: Block,
+    sculk_shrieker_wg: [BlockState; 2],
+    sculk_shrieker_nowg: [BlockState; 2],
+    moving_piston_block: Block,
+    magma_default: BlockState,
+    fire_bits: &'static [u64],
+    sculk_replaceable: &'static [u64],
+    sculk_replaceable_wg: &'static [u64],
+    /// Per-`BlockState`: bit 7 = is multiface (`glow_lichen` or `sculk_vein`),
+    /// bit 6 = waterlogged, bits 0..6 = face bitmask in `Direction::VALUES` order.
+    multiface_bits: Box<[u8]>,
+    /// Precomputed `glow_lichen` / `sculk_vein` states indexed by `(waterlogged << 6) | face_bits`.
+    glow_lichen_states: [BlockState; 128],
+    sculk_vein_states: [BlockState; 128],
 }
 
-/// `MultifaceBlock.hasAnyFace` (`MultifaceBlock`).
-fn multiface_has_any_face(state: BlockState) -> bool {
-    Direction::VALUES
-        .iter()
-        .any(|dir| multiface_has_face(state, *dir))
-}
+static PATCH_LUT: std::sync::LazyLock<PatchLut> = std::sync::LazyLock::new(|| {
+    let req = |name: &str| Block::from_name(name).unwrap();
+    let water_block = req("minecraft:water");
+    let glow_lichen_block = req("minecraft:glow_lichen");
+    let sculk_block = req("minecraft:sculk");
+    let sculk_vein_block = req("minecraft:sculk_vein");
+    let sculk_catalyst_block = req("minecraft:sculk_catalyst");
+    let sculk_sensor_block = req("minecraft:sculk_sensor");
+    let sculk_shrieker_block = req("minecraft:sculk_shrieker");
+    let moving_piston_block = req("minecraft:moving_piston");
+    let magma_default = req("minecraft:magma_block").default_state();
+    let sculk_sensor_default = sculk_sensor_block.default_state();
+    let sculk_sensor_waterlogged = blocks::set_prop(sculk_sensor_default, "waterlogged", "true");
+    let sh_wg = blocks::set_prop(sculk_shrieker_block.default_state(), "can_summon", "true");
+    let sh_nowg = blocks::set_prop(sculk_shrieker_block.default_state(), "can_summon", "false");
+    let sculk_shrieker_wg = [sh_wg, blocks::set_prop(sh_wg, "waterlogged", "true")];
+    let sculk_shrieker_nowg = [sh_nowg, blocks::set_prop(sh_nowg, "waterlogged", "true")];
 
-/// `MultifaceBlock.availableFaces` (`MultifaceBlock`) — a
-/// `Set<Direction>` walked in `Direction.values()` order (`EnumSet`).
-fn multiface_available_faces(state: BlockState) -> Vec<Direction> {
-    let name = blocks::block_name(state);
-    if name != "minecraft:glow_lichen" && name != "minecraft:sculk_vein" {
-        // `state.getBlock() instanceof MultifaceBlock` fails → `Set.of()`.
-        return Vec::new();
-    }
-    let mut faces = Vec::new();
-    for direction in Direction::VALUES {
-        if multiface_has_face(state, direction) {
-            faces.push(direction);
+    let count = BlockState::count();
+    let mut multiface_bits = vec![0u8; count];
+    let mut glow_lichen_states = [glow_lichen_block.default_state(); 128];
+    let mut sculk_vein_states = [sculk_vein_block.default_state(); 128];
+    for raw in 0..count {
+        let st = BlockState(raw as u16);
+        let blk = st.block();
+        if blk == glow_lichen_block || blk == sculk_vein_block {
+            let mut bits = 0x80u8;
+            if st.property("waterlogged") == Some("true") {
+                bits |= 0x40;
+            }
+            for (di, &dir) in Direction::VALUES.iter().enumerate() {
+                if st.property(dir.name()) == Some("true") {
+                    bits |= 1u8 << di;
+                }
+            }
+            multiface_bits[raw] = bits;
+            let idx = (bits & 0x7F) as usize;
+            if blk == glow_lichen_block {
+                glow_lichen_states[idx] = st;
+            } else {
+                sculk_vein_states[idx] = st;
+            }
         }
     }
-    faces
+    PatchLut {
+        water_block,
+        water_default: water_block.default_state(),
+        air_default: BlockState::AIR,
+        sculk_block,
+        sculk_default: sculk_block.default_state(),
+        sculk_vein_block,
+        sculk_catalyst_block,
+        sculk_sensor_block,
+        sculk_sensor_default,
+        sculk_sensor_waterlogged,
+        sculk_shrieker_block,
+        sculk_shrieker_wg,
+        sculk_shrieker_nowg,
+        moving_piston_block,
+        magma_default,
+        fire_bits: mc_data::tags::block_bitset("minecraft:fire").unwrap_or(&[]),
+        sculk_replaceable: mc_data::tags::block_bitset("minecraft:sculk_replaceable").unwrap_or(&[]),
+        sculk_replaceable_wg: mc_data::tags::block_bitset("minecraft:sculk_replaceable_world_gen")
+            .unwrap_or(&[]),
+        multiface_bits: multiface_bits.into_boxed_slice(),
+        glow_lichen_states,
+        sculk_vein_states,
+    }
+});
+
+/// `MultifaceBlock.hasFace` (`MultifaceBlock`) — O(1) LUT lookup.
+#[inline(always)]
+fn multiface_has_face(state: BlockState, face_direction: Direction) -> bool {
+    (PATCH_LUT.multiface_bits[state.0 as usize] & (1u8 << dir_bit_index(face_direction))) != 0
+}
+
+/// `MultifaceBlock.availableFaces` as a 6-bit mask in `Direction::VALUES` order.
+#[inline(always)]
+fn multiface_available_faces_mask(state: BlockState) -> u8 {
+    let bits = PATCH_LUT.multiface_bits[state.0 as usize];
+    if (bits & 0x80) == 0 {
+        0
+    } else {
+        bits & 0x3F
+    }
 }
 
 /// `MultifaceBlock.isValidStateForPlacement` (`MultifaceBlock`).
+#[inline]
 fn multiface_valid_state_for_placement(
     level: &dyn FeatureLevel,
     old_state: BlockState,
@@ -708,7 +794,8 @@ fn multiface_valid_state_for_placement(
 }
 
 /// `MultifaceBlock.getStateForPlacement(BlockState, BlockGetter, BlockPos, Direction)`
-/// (`MultifaceBlock`) — `Option` for the nullable return.
+/// (`MultifaceBlock`) — O(1) LUT state construction (zero string property lookups).
+#[inline]
 fn multiface_state_for_placement(
     old_state: BlockState,
     level: &dyn FeatureLevel,
@@ -720,17 +807,19 @@ fn multiface_state_for_placement(
     {
         return None;
     }
-
-    let mut new_state = if old_state.block() == kind.block() {
-        old_state
+    let lut = &*PATCH_LUT;
+    let face_bit = 1u8 << dir_bit_index(placement_direction);
+    let idx = if old_state.block() == kind.block() {
+        ((lut.multiface_bits[old_state.0 as usize] & 0x7F) | face_bit) as usize
     } else if blocks::fluid_state_of(old_state).is_water() && old_state.physics().fluid_source {
-        // `oldState.getFluidState().isSourceOfType(Fluids.WATER)`.
-        blocks::set_prop(blocks::block(kind.name()), "waterlogged", "true")
+        (0x40 | face_bit) as usize
     } else {
-        blocks::block(kind.name())
+        face_bit as usize
     };
-    new_state = blocks::set_prop(new_state, placement_direction.name(), "true");
-    Some(new_state)
+    Some(match kind {
+        MultifaceKind::GlowLichen => lut.glow_lichen_states[idx],
+        MultifaceKind::SculkVein => lut.sculk_vein_states[idx],
+    })
 }
 
 /// `MultifaceSpreader.SpreadType` (`MultifaceSpreader`).
@@ -843,20 +932,23 @@ impl Spreader {
     /// `SculkVeinSpreaderConfig.isOtherBlockValidAsSource`
     /// (`SculkVeinBlock`); the `DefaultSpreaderConfig` keeps the
     /// `false` default (`MultifaceSpreader`).
+    #[inline(always)]
     fn is_other_block_valid_as_source(self, state: BlockState) -> bool {
-        self.vein_config && !blocks::is_block(state, "minecraft:sculk_vein")
+        self.vein_config && state.block() != PATCH_LUT.sculk_vein_block
     }
 
     /// `SpreadConfig.canSpreadFrom` (`MultifaceSpreader`).
+    #[inline(always)]
     fn can_spread_from(self, state: BlockState, face: Direction) -> bool {
         self.is_other_block_valid_as_source(state) || self.has_face(state, face)
     }
 
     /// `DefaultSpreaderConfig.stateCanBeReplaced` (`MultifaceSpreader`).
+    #[inline(always)]
     fn default_state_can_be_replaced(self, existing_state: BlockState) -> bool {
         existing_state.is_air()
             || existing_state.block() == self.kind.block()
-            || (blocks::is_block(existing_state, "minecraft:water")
+            || (existing_state.block() == PATCH_LUT.water_block
                 && existing_state.physics().fluid_source)
     }
 
@@ -873,10 +965,11 @@ impl Spreader {
         if !self.vein_config {
             return self.default_state_can_be_replaced(existing_state);
         }
-        let against_state = level.get_block_state(placement_pos.relative(placement_direction));
-        if blocks::is_block(against_state, "minecraft:sculk")
-            || blocks::is_block(against_state, "minecraft:sculk_catalyst")
-            || blocks::is_block(against_state, "minecraft:moving_piston")
+        let lut = &*PATCH_LUT;
+        let against_block = level.get_block_state(placement_pos.relative(placement_direction)).block();
+        if against_block == lut.sculk_block
+            || against_block == lut.sculk_catalyst_block
+            || against_block == lut.moving_piston_block
         {
             return false;
         }
@@ -891,7 +984,7 @@ impl Spreader {
         if !fluid_state.is_empty() && !fluid_state.is_water() {
             return false;
         }
-        if blocks::is_in_tag(existing_state, "minecraft:fire") {
+        if mc_data::tags::bitset_contains(lut.fire_bits, existing_state.block().0) {
             return false;
         }
         existing_state.physics().replaceable || self.default_state_can_be_replaced(existing_state)
@@ -1130,28 +1223,32 @@ impl MultifaceGrowthConfiguration {
     }
 
     /// `MultifaceGrowthConfiguration.getShuffledDirections`
-    /// (`MultifaceGrowthConfiguration`).
-    fn get_shuffled_directions(&self, random: &mut dyn Rng) -> Vec<Direction> {
-        let mut list = self.valid_directions.clone();
-        java_shuffle(&mut list, random);
-        list
+    /// (`MultifaceGrowthConfiguration`), stack-allocated to avoid heap churn.
+    fn get_shuffled_directions_stack(&self, random: &mut dyn Rng) -> ([Direction; 6], usize) {
+        let mut buf = [Direction::Down; 6];
+        let len = self.valid_directions.len().min(6);
+        buf[..len].copy_from_slice(&self.valid_directions[..len]);
+        java_shuffle(&mut buf[..len], random);
+        (buf, len)
     }
 
     /// `MultifaceGrowthConfiguration.getShuffledDirectionsExcept`
-    /// (`MultifaceGrowthConfiguration`).
-    fn get_shuffled_directions_except(
+    /// (`MultifaceGrowthConfiguration`), stack-allocated to avoid heap churn.
+    fn get_shuffled_directions_except_stack(
         &self,
         random: &mut dyn Rng,
         exclude_direction: Direction,
-    ) -> Vec<Direction> {
-        let mut list: Vec<Direction> = self
-            .valid_directions
-            .iter()
-            .copied()
-            .filter(|direction| *direction != exclude_direction)
-            .collect();
-        java_shuffle(&mut list, random);
-        list
+    ) -> ([Direction; 6], usize) {
+        let mut buf = [Direction::Down; 6];
+        let mut len = 0usize;
+        for &direction in &self.valid_directions {
+            if direction != exclude_direction && len < 6 {
+                buf[len] = direction;
+                len += 1;
+            }
+        }
+        java_shuffle(&mut buf[..len], random);
+        (buf, len)
     }
 }
 
@@ -1161,34 +1258,36 @@ pub fn place_multiface_growth(
     config: &MultifaceGrowthConfiguration,
 ) -> bool {
     let origin = ctx.origin;
-    if !is_air_or_water(ctx.level.get_block_state(origin)) {
+    let origin_state = ctx.level.get_block_state(origin);
+    if !is_air_or_water(origin_state) {
         return false;
     }
 
-    let search_directions = config.get_shuffled_directions(ctx.random);
+    let (search_buf, search_len) = config.get_shuffled_directions_stack(ctx.random);
+    let search_directions = &search_buf[..search_len];
     if place_growth_if_possible(
         ctx,
         origin,
-        ctx.level.get_block_state(origin),
+        origin_state,
         config,
-        &search_directions,
+        search_directions,
     ) {
         return true;
     }
 
-    for search_direction in &search_directions {
-        // `pos.setWithOffset(origin, searchDirection)` — vanilla re-tests the
-        // same adjacent column `searchRange` times
-        // (`MultifaceGrowthFeature`).
-        let placement_directions =
-            config.get_shuffled_directions_except(ctx.random, search_direction.opposite());
-        for _ in 0..config.search_range {
-            let pos = origin.relative(*search_direction);
+    for &search_direction in search_directions {
+        // `pos.setWithOffset(origin, searchDirection)` — vanilla resets `pos` to
+        // `origin.relative(searchDirection)` on every iteration of `0..search_range`.
+        // Because `place_growth_if_possible` consumes zero RNG and mutates nothing when
+        // it returns `false`, checking once for `search_range > 0` is 100% bit-exact.
+        let (place_buf, place_len) =
+            config.get_shuffled_directions_except_stack(ctx.random, search_direction.opposite());
+        if config.search_range > 0 {
+            let pos = origin.relative(search_direction);
             let state = ctx.level.get_block_state(pos);
-            if !is_air_or_water(state) && state.block() != config.place_block.block() {
-                break;
-            }
-            if place_growth_if_possible(ctx, pos, state, config, &placement_directions) {
+            if (is_air_or_water(state) || state.block() == config.place_block.block())
+                && place_growth_if_possible(ctx, pos, state, config, &place_buf[..place_len])
+            {
                 return true;
             }
         }
@@ -1243,8 +1342,14 @@ fn place_growth_if_possible(
 }
 
 /// `MultifaceGrowthFeature.isAirOrWater` (`MultifaceGrowthFeature`).
+#[inline(always)]
 fn is_air_or_water(state: BlockState) -> bool {
-    state.is_air() || blocks::is_block(state, "minecraft:water")
+    if state.is_air() {
+        return true;
+    }
+    static WATER: std::sync::LazyLock<Block> =
+        std::sync::LazyLock::new(|| Block::from_name("minecraft:water").unwrap());
+    state.block() == *WATER
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,11 +1367,16 @@ enum SculkBehaviour {
     SculkVein,
 }
 
+#[inline(always)]
 fn sculk_behaviour_of(state: BlockState) -> SculkBehaviour {
-    match blocks::block_name(state) {
-        "minecraft:sculk" => SculkBehaviour::Sculk,
-        "minecraft:sculk_vein" => SculkBehaviour::SculkVein,
-        _ => SculkBehaviour::Default,
+    let lut = &*PATCH_LUT;
+    let blk = state.block();
+    if blk == lut.sculk_block {
+        SculkBehaviour::Sculk
+    } else if blk == lut.sculk_vein_block {
+        SculkBehaviour::SculkVein
+    } else {
+        SculkBehaviour::Default
     }
 }
 
@@ -1297,39 +1407,42 @@ fn sculk_vein_regrow(
     level: &mut dyn FeatureLevel,
     pos: BlockPos,
     existing: BlockState,
-    faces: &[Direction],
+    faces_mask: u8,
 ) -> bool {
-    let mut new_state = blocks::block("minecraft:sculk_vein");
-    let mut has_at_least_one_face = false;
-    for face in faces {
-        let neighbour_pos = pos.relative(*face);
+    let mut placed_mask = 0u8;
+    for (di, &face) in Direction::VALUES.iter().enumerate() {
+        if (faces_mask & (1u8 << di)) == 0 {
+            continue;
+        }
+        let neighbour_pos = pos.relative(face);
         let neighbour_state = level.get_block_state(neighbour_pos);
-        if can_attach_to_face(neighbour_state, *face) {
-            new_state = blocks::set_prop(new_state, face.name(), "true");
-            has_at_least_one_face = true;
+        if can_attach_to_face(neighbour_state, face) {
+            placed_mask |= 1u8 << di;
         }
     }
-    if !has_at_least_one_face {
+    if placed_mask == 0 {
         return false;
     }
-    if !blocks::fluid_state_of(existing).is_empty() {
-        new_state = blocks::set_prop(new_state, "waterlogged", "true");
-    }
+    let wl = if !blocks::fluid_state_of(existing).is_empty() { 0x40 } else { 0 };
+    let new_state = PATCH_LUT.sculk_vein_states[(wl | placed_mask) as usize];
     // `level.setBlock(pos, newState, 3)`.
     level.set_block(pos, new_state, 3);
     true
 }
 
 /// `SculkVeinBlock.hasSubstrateAccess` (`SculkVeinBlock`).
+#[inline]
 fn sculk_vein_has_substrate_access(level: &dyn FeatureLevel, state: BlockState, pos: BlockPos) -> bool {
-    if !blocks::is_block(state, "minecraft:sculk_vein") {
+    let lut = &*PATCH_LUT;
+    if state.block() != lut.sculk_vein_block {
         return false;
     }
-    for direction in Direction::VALUES {
-        if multiface_has_face(state, direction)
-            && blocks::is_in_tag(
-                level.get_block_state(pos.relative(direction)),
-                "minecraft:sculk_replaceable",
+    let mask = lut.multiface_bits[state.0 as usize] & 0x3F;
+    for (di, &direction) in Direction::VALUES.iter().enumerate() {
+        if (mask & (1u8 << di)) != 0
+            && mc_data::tags::bitset_contains(
+                lut.sculk_replaceable,
+                level.get_block_state(pos.relative(direction)).block().0,
             )
         {
             return true;
@@ -1343,7 +1456,7 @@ fn sculk_default_attempt_spread_vein(
     level: &mut dyn FeatureLevel,
     pos: BlockPos,
     state: BlockState,
-    facings: &Option<Vec<Direction>>,
+    facings: Option<u8>,
     post_process: bool,
 ) -> bool {
     match facings {
@@ -1351,7 +1464,7 @@ fn sculk_default_attempt_spread_vein(
         None => Spreader::sculk_vein_same_space()
             .spread_all(level.get_block_state(pos), level, pos, post_process)
             > 0,
-        Some(faces) if !faces.is_empty() => {
+        Some(faces) if faces != 0 => {
             if !state.is_air() && !blocks::fluid_state_of(state).is_water() {
                 false
             } else {
@@ -1439,39 +1552,42 @@ fn sculk_block_random_growth_state(
     random: &mut dyn Rng,
     is_world_gen: bool,
 ) -> BlockState {
-    let state = if random.next_int_bound(11) == 0 {
-        let can_summon = if is_world_gen { "true" } else { "false" };
-        blocks::set_prop(blocks::block("minecraft:sculk_shrieker"), "can_summon", can_summon)
+    let lut = &*PATCH_LUT;
+    let wl = usize::from(!level.get_fluid_state(pos).is_empty());
+    if random.next_int_bound(11) == 0 {
+        if is_world_gen {
+            lut.sculk_shrieker_wg[wl]
+        } else {
+            lut.sculk_shrieker_nowg[wl]
+        }
+    } else if wl != 0 {
+        lut.sculk_sensor_waterlogged
     } else {
-        blocks::block("minecraft:sculk_sensor")
-    };
-    if state.property("waterlogged").is_some() && !level.get_fluid_state(pos).is_empty() {
-        blocks::set_prop(state, "waterlogged", "true")
-    } else {
-        state
+        lut.sculk_sensor_default
     }
 }
 
 /// `SculkBlock.canPlaceGrowth` (`SculkBlock`).
 fn sculk_block_can_place_growth(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
+    let lut = &*PATCH_LUT;
     let state_above = level.get_block_state(pos.above(1));
     if state_above.is_air()
-        || (blocks::is_block(state_above, "minecraft:water")
+        || (state_above.block() == lut.water_block
             && blocks::fluid_state_of(state_above).is_water())
     {
         let mut growth_count = 0;
+        let sensor = lut.sculk_sensor_block;
+        let shrieker = lut.sculk_shrieker_block;
         // `BlockPos.betweenClosed(pos.offset(-4, 0, -4), pos.offset(4, 2, 4))`.
         for z in pos.z - 4..=pos.z + 4 {
             for y in pos.y..=pos.y + 2 {
                 for x in pos.x - 4..=pos.x + 4 {
-                    let state = level.get_block_state(BlockPos::new(x, y, z));
-                    if blocks::is_block(state, "minecraft:sculk_sensor")
-                        || blocks::is_block(state, "minecraft:sculk_shrieker")
-                    {
+                    let blk = level.get_block_state(BlockPos::new(x, y, z)).block();
+                    if blk == sensor || blk == shrieker {
                         growth_count += 1;
-                    }
-                    if growth_count > 2 {
-                        return false;
+                        if growth_count > 2 {
+                            return false;
+                        }
                     }
                 }
             }
@@ -1507,15 +1623,17 @@ fn sculk_vein_attempt_place_sculk(
     random: &mut dyn Rng,
     spreader: &SculkSpreader,
 ) -> bool {
+    let lut = &*PATCH_LUT;
     let state = level.get_block_state(pos);
+    let mask = lut.multiface_bits[state.0 as usize];
     for support in shuffled_directions(random) {
-        if !multiface_has_face(state, support) {
+        if (mask & (1u8 << dir_bit_index(support))) == 0 {
             continue;
         }
         let support_pos = pos.relative(support);
         let support_state = level.get_block_state(support_pos);
-        if blocks::is_in_tag(support_state, spreader.replaceable_blocks) {
-            let default_sculk = blocks::block("minecraft:sculk");
+        if mc_data::tags::bitset_contains(spreader.replaceable_bits, support_state.block().0) {
+            let default_sculk = lut.sculk_default;
             level.set_block(support_pos, default_sculk, 3);
             // `Block.pushEntitiesUp` — a no-op during world generation.
             Spreader::sculk_vein().spread_all(
@@ -1529,7 +1647,7 @@ fn sculk_vein_attempt_place_sculk(
                 if vein_blocks != skip {
                     let vein_pos = support_pos.relative(vein_blocks);
                     let possible_vein_block = level.get_block_state(vein_pos);
-                    if blocks::is_block(possible_vein_block, "minecraft:sculk_vein") {
+                    if possible_vein_block.block() == lut.sculk_vein_block {
                         sculk_vein_on_discharged(level, possible_vein_block, vein_pos, random);
                     }
                 }
@@ -1547,26 +1665,30 @@ fn sculk_vein_on_discharged(
     pos: BlockPos,
     _random: &mut dyn Rng,
 ) {
-    if !blocks::is_block(state, "minecraft:sculk_vein") {
+    let lut = &*PATCH_LUT;
+    if state.block() != lut.sculk_vein_block {
         return;
     }
-    let mut state = state;
-    for direction in Direction::VALUES {
-        if multiface_has_face(state, direction)
-            && blocks::is_block(level.get_block_state(pos.relative(direction)), "minecraft:sculk")
+    let raw_bits = lut.multiface_bits[state.0 as usize];
+    let mut face_bits = raw_bits & 0x3F;
+    for (di, &direction) in Direction::VALUES.iter().enumerate() {
+        let bit = 1u8 << di;
+        if (face_bits & bit) != 0
+            && level.get_block_state(pos.relative(direction)).block() == lut.sculk_block
         {
-            state = blocks::set_prop(state, direction.name(), "false");
+            face_bits &= !bit;
         }
     }
-    if !multiface_has_any_face(state) {
-        let fluid_state = level.get_fluid_state(pos);
-        state = if fluid_state.is_empty() {
-            blocks::block("minecraft:air")
+    let out_state = if face_bits == 0 {
+        if level.get_fluid_state(pos).is_empty() {
+            lut.air_default
         } else {
-            blocks::block("minecraft:water")
-        };
-    }
-    level.set_block(pos, state, 3);
+            lut.water_default
+        }
+    } else {
+        lut.sculk_vein_states[((raw_bits & 0x40) | face_bits) as usize]
+    };
+    level.set_block(pos, out_state, 3);
 }
 
 /// `SculkBehaviour.attemptSpreadVein` dispatch
@@ -1576,7 +1698,7 @@ fn sculk_attempt_spread_vein(
     level: &mut dyn FeatureLevel,
     pos: BlockPos,
     state: BlockState,
-    facings: &Option<Vec<Direction>>,
+    facings: Option<u8>,
     post_process: bool,
 ) -> bool {
     match behaviour {
@@ -1669,8 +1791,8 @@ struct ChargeCursor {
     charge: i32,
     update_delay: i32,
     decay_delay: i32,
-    /// `@Nullable Set<Direction> facings` (`EnumSet` order).
-    facings: Option<Vec<Direction>>,
+    /// `@Nullable Set<Direction> facings` packed as 6-bit mask in `Direction::VALUES` order.
+    facings: Option<u8>,
 }
 
 impl ChargeCursor {
@@ -1729,7 +1851,7 @@ impl ChargeCursor {
                 level,
                 self.pos,
                 current_state,
-                &self.facings,
+                self.facings,
                 spreader.is_world_generation,
             )
         {
@@ -1771,7 +1893,7 @@ impl ChargeCursor {
             }
 
             if sculk_behaviour_of(current_state) != SculkBehaviour::Default {
-                self.facings = Some(multiface_available_faces(current_state));
+                self.facings = Some(multiface_available_faces_mask(current_state));
             }
 
             self.decay_delay = sculk_update_decay_delay(behaviour, self.decay_delay);
@@ -1791,7 +1913,7 @@ fn sculk_valid_movement_pos(
     random: &mut dyn Rng,
 ) -> Option<BlockPos> {
     let mut sculk_position = pos;
-    let mut offsets = NON_CORNER_NEIGHBOURS.to_vec();
+    let mut offsets = NON_CORNER_NEIGHBOURS;
     java_shuffle(&mut offsets, random);
     for (dx, dy, dz) in offsets {
         let neighbour = pos.offset(dx, dy, dz);
@@ -1849,7 +1971,7 @@ fn is_unobstructed(level: &dyn FeatureLevel, from: BlockPos, direction: Directio
 /// configuration (`createWorldGenSpreader`, `SculkSpreader`).
 struct SculkSpreader {
     is_world_generation: bool,
-    replaceable_blocks: &'static str,
+    replaceable_bits: &'static [u64],
     growth_spawn_cost: i32,
     no_growth_radius: i32,
     charge_decay_rate: i32,
@@ -1863,7 +1985,7 @@ impl SculkSpreader {
     fn world_gen() -> SculkSpreader {
         SculkSpreader {
             is_world_generation: true,
-            replaceable_blocks: "minecraft:sculk_replaceable_world_gen",
+            replaceable_bits: PATCH_LUT.sculk_replaceable_wg,
             growth_spawn_cost: 50,
             no_growth_radius: 1,
             charge_decay_rate: 5,
@@ -2018,7 +2140,7 @@ fn can_spread_from(level: &dyn FeatureLevel, origin: BlockPos) -> bool {
         return true;
     }
     if !start.is_air()
-        && (!blocks::is_block(start, "minecraft:water") || !start.physics().fluid_source)
+        && (start.block() != PATCH_LUT.water_block || !start.physics().fluid_source)
     {
         return false;
     }
@@ -2079,7 +2201,7 @@ pub fn place_underwater_magma(
                     && is_valid_magma_placement(ctx.level, pos)
                 {
                     // `level.setBlock(pos, Blocks.MAGMA_BLOCK.defaultBlockState(), 2)`.
-                    ctx.level.set_block(pos, blocks::block("minecraft:magma_block"), 2);
+                    ctx.level.set_block(pos, PATCH_LUT.magma_default, 2);
                     placed += 1;
                 }
             }
@@ -2099,7 +2221,7 @@ fn get_floor_y(
     origin: BlockPos,
     config: &UnderwaterMagmaConfiguration,
 ) -> Option<i32> {
-    if !blocks::is_block(level.get_block_state(origin), "minecraft:water") {
+    if level.get_block_state(origin).block() != PATCH_LUT.water_block {
         return None;
     }
     let nearest_empty_y = origin.y;
@@ -2123,13 +2245,16 @@ fn scan_water_column(
     start_y: i32,
     direction: Direction,
 ) -> Option<i32> {
+    let water = PATCH_LUT.water_block;
     let mut pos = origin.at_y(start_y);
     let mut i = 1;
-    while i < search_range && blocks::is_block(level.get_block_state(pos), "minecraft:water") {
+    let mut blk = level.get_block_state(pos).block();
+    while i < search_range && blk == water {
         pos = pos.relative(direction);
         i += 1;
+        blk = level.get_block_state(pos).block();
     }
-    if !blocks::is_block(level.get_block_state(pos), "minecraft:water") {
+    if blk != water {
         Some(pos.y)
     } else {
         None
@@ -2155,8 +2280,9 @@ fn is_valid_magma_placement(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
 }
 
 /// `UnderwaterMagmaFeature.isWaterOrAir` (`UnderwaterMagmaFeature`).
+#[inline(always)]
 fn is_water_or_air(state: BlockState) -> bool {
-    blocks::is_block(state, "minecraft:water") || state.is_air()
+    state.is_air() || state.block() == PATCH_LUT.water_block
 }
 
 #[cfg(test)]

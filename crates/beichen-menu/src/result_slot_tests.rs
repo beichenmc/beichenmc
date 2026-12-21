@@ -345,6 +345,81 @@ fn swap_crafting_result_records_the_swapped_count_as_crafted() {
 }
 
 #[test]
+fn quick_move_full_inventory_does_not_scale_or_award_a_map() {
+    let world = test_world("full-crafting-map");
+    let mut inv = Inventory::default();
+    inv.slots[9..45].fill(to_slot(item("minecraft:stone", 64)));
+    let mut menu = menus::crafting_menu(POS, 1);
+    for slot in 1..=9 {
+        slot_set(&mut menu, &mut inv, slot, item("minecraft:paper", 1));
+    }
+    slot_set(&mut menu, &mut inv, 5, map_stack(1, None));
+    menu.locals[0] = to_slot(map_stack(1, Some(1)));
+    let before = menu.locals.clone();
+    let mut maps = TestMaps { post_processed: Vec::new() };
+    let mut c = ctx(&mut inv, &world, Some(&mut maps));
+    clicked(&mut c, &mut menu, 0, 0, input::QUICK_MOVE);
+    assert!(c.crafted_items.is_empty());
+    assert!(c.crafted.is_empty());
+    assert!(c.drops.is_empty());
+    assert_eq!(menu.locals, before);
+    assert!(maps.post_processed.is_empty());
+}
+
+#[test]
+fn quick_move_filling_last_stack_awards_only_the_consumed_recipe() {
+    let world = test_world("partial-crafting-sticks");
+    let mut inv = Inventory::default();
+    inv.slots[9..45].fill(to_slot(item("minecraft:stone", 64)));
+    inv.slots[44] = to_slot(item("minecraft:stick", 63));
+    let mut menu = menus::crafting_menu(POS, 1);
+    for slot in [1, 4] {
+        slot_set(&mut menu, &mut inv, slot, item("minecraft:oak_planks", 2));
+    }
+    menu.locals[0] = to_slot(item("minecraft:stick", 4));
+    let mut c = ctx(&mut inv, &world, None);
+    clicked(&mut c, &mut menu, 0, 0, input::QUICK_MOVE);
+    assert_eq!(c.crafted_items, vec![("minecraft:stick".to_string(), 4)]);
+    assert_eq!(c.crafted.len(), 1);
+    assert_eq!(c.drops.len(), 1);
+    assert_eq!(c.drops[0].0.count, 3);
+    assert_eq!(slot_get(&menu, c.inv, 45).count, 64);
+    for slot in [1, 4] {
+        assert_eq!(slot_get(&menu, c.inv, slot).count, 1);
+    }
+}
+
+#[test]
+fn quick_move_crafting_map_extending_clears_post_processing_and_scales() {
+    let world = test_world("crafting-quick-move-map");
+    let mut inv = Inventory::default();
+    let mut menu = menus::crafting_menu(POS, 1);
+    for slot in [1, 2, 3, 4, 6, 7, 8, 9] {
+        slot_set(&mut menu, &mut inv, slot, item("minecraft:paper", 1));
+    }
+    slot_set(&mut menu, &mut inv, 5, map_stack(1, None));
+    menu.locals[0] = to_slot(map_stack(1, Some(1)));
+    let mut maps = TestMaps { post_processed: Vec::new() };
+    let mut c = ctx(&mut inv, &world, Some(&mut maps));
+    clicked(&mut c, &mut menu, 0, 0, input::QUICK_MOVE);
+    let crafted_items = std::mem::take(&mut c.crafted_items);
+    drop(c);
+
+    let moved = inv
+        .slots
+        .iter()
+        .filter_map(|s| s.0.as_ref())
+        .find(|s| s.item.name() == "minecraft:filled_map")
+        .expect("quick-moved filled_map in player inventory");
+    assert!(
+        moved.patch.get_named("map_post_processing").is_none(),
+        "quick_move on crafting table must clear map_post_processing"
+    );
+    assert_eq!(maps.post_processed, vec![7], "quick_move must invoke crafted_post_process");
+    assert_eq!(crafted_items, vec![("minecraft:filled_map".to_string(), 1)]);
+}
+
+#[test]
 fn swap_furnace_result_pins_vanillas_zero_remove_count() {
     // `FurnaceResultSlot` does not override `onSwapCraft`; its `onTake` calls
     // `onCraftedBy` with removeCount == 0 (`FurnaceResultSlot` and

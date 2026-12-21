@@ -23,15 +23,15 @@ use parking_lot::MutexGuard;
 use crate::biome_manager::BiomeManager;
 use crate::chunk::{BiomePaletteCache, NoiseGeneratorSettings, ProtoChunkSections};
 use crate::climate::Sampler;
-use crate::feature::decoration::{apply_biome_decoration_staged, StructurePlacement};
+use crate::feature::decoration::{apply_biome_decoration_staged_with_turbo, StructurePlacement};
 use crate::feature::region::{FeatureChunk, RegionChunks};
 use crate::feature::WorldgenContext;
-use crate::chunkgen::cache::{unpack, DecoOrder, EntryState, EntryStatus, GenCache, GenShell, StatusView};
+use crate::chunkgen::cache::{unpack, DecoOrder, EntryState, EntryStatus, GenCache, GenEntry, GenShell, StatusView};
 use crate::chunkgen::status::{step_to, ChunkStatus};
 use crate::random_state::RandomState;
 use crate::structure::beardifier::Beardifier;
 use crate::structure::check::{
-    can_create_structure, create_structure_starts, fill_structure_references,
+    can_create_structure, create_structure_starts,
     resolve_structure_placement, StructureCheck, StructureCheckResult,
 };
 use crate::structure::column::NoiseChunkGenerator;
@@ -73,9 +73,9 @@ pub struct GenDriver {
     structure_state: Arc<StructureState>,
     sampler: Sampler,
     settings: NoiseGeneratorSettings,
-    rule_source: crate::surface_rules::RuleSource,
+    rule_source: Arc<crate::surface_rules::RuleSource>,
     compiled_surface: Option<crate::surface_rules::CompiledSurfaceRule>,
-    surface_system: crate::surface_system::SurfaceSystem,
+    surface_system: Arc<crate::surface_system::SurfaceSystem>,
     biome_cache: BiomePaletteCache,
     worldgen: WorldgenContext,
     /// The chunk's `LevelHeightAccessor` (the dimension's `DimensionType`
@@ -119,33 +119,84 @@ impl GenDriver {
         level_min_y: i32,
         level_height: i32,
     ) -> Self {
-        let data = data.unwrap_or_else(|| Arc::new(WorldgenData::vanilla()));
-        let generator = NoiseChunkGenerator::from_data(&data, preset);
-        let settings = generator.settings.clone();
+        let data = data.unwrap_or_else(crate::chunkgen::cache::canonical_vanilla_data);
         let settings_id = data.settings_for_preset(preset);
-        let mut rs = RandomState::from_data(&data, &settings_id, cache.seed);
+        let profile = cache.config.profile;
+        // Build the heavy immutable router / AOT noises / surface system / material rules
+        // once per `(GenCache, preset, data)` and share `Arc` handles across all workers.
+        let shared = cache.shared_driver_init(preset, &data, || {
+            let gen_tmp = NoiseChunkGenerator::from_data(&data, preset);
+            let settings = gen_tmp.settings;
+            let mut rs_init =
+                RandomState::from_data_with_profile(&data, &settings_id, cache.seed, profile);
+            rs_init.prelim_cache = cache.prelim_cache.clone();
+            rs_init.carver_cache = cache.carver_cache.clone();
+            rs_init.border_density_cache = Some(cache.border_density_cache.clone());
+            rs_init.aquifer_cache = Some(cache.aquifer_cache.clone());
+            let router = rs_init.router_arc();
+            #[cfg(feature = "vanilla-aot")]
+            let aot_overworld = rs_init.overworld_aot_noises();
+            #[cfg(feature = "vanilla-aot")]
+            let aot_nether = rs_init.nether_aot_noises();
+            // 26.3 replaced `noise_settings.surface_rule` with `material_rule`
+            // (`NoiseGeneratorSettings`), a *reference* to a
+            // `worldgen/material_rule/*` document that itself may reference more.
+            // Pack documents are validated at overlay load (`Overlay::from_set`),
+            // so a failure here is an embedded-asset/port error.
+            let rule_source = Arc::new(
+                crate::surface_rules::parse_rule_source_with(
+                    &data,
+                    &rs_init.settings_json()["material_rule"],
+                )
+                .unwrap_or_else(|why| panic!("noise settings {settings_id} material_rule: {why}")),
+            );
+            let surface_system = Arc::new(
+                crate::surface_system::SurfaceSystem::new_with(
+                    &data,
+                    &mut rs_init,
+                    settings.default_block,
+                    settings.sea_level,
+                )
+                .with_clear_unmatched_to_air(settings.clear_unmatched_to_air)
+                .with_turbo(profile.is_turbo()),
+            );
+            let worldgen = WorldgenContext::for_settings(&settings, &data, cache.seed);
+            let (noise263_seed_cache, positional_randoms_seed) = rs_init.export_cached_noises();
+            crate::chunkgen::cache::SharedDriverInit {
+                settings,
+                router,
+                #[cfg(feature = "vanilla-aot")]
+                aot_overworld,
+                #[cfg(feature = "vanilla-aot")]
+                aot_nether,
+                rule_source,
+                surface_system,
+                worldgen,
+                noise263_seed_cache,
+                positional_randoms_seed,
+            }
+        });
+        let settings = shared.settings.clone();
+        // Each worker keeps its own `BiomeSource` (sharing the immutable `Arc<ParameterIndex>`
+        // while keeping its private `RTree` `last_result` tie-break cursor isolated).
+        let generator = NoiseChunkGenerator {
+            biome_source: crate::biome_source::BiomeSource::from_data(&data, preset),
+            settings: settings.clone(),
+        };
+        let mut rs = RandomState::from_data_with_profile(&data, &settings_id, cache.seed, profile);
         rs.prelim_cache = cache.prelim_cache.clone();
         rs.carver_cache = cache.carver_cache.clone();
+        rs.border_density_cache = Some(cache.border_density_cache.clone());
+        rs.aquifer_cache = Some(cache.aquifer_cache.clone());
+        rs.install_shared_router(Arc::clone(&shared.router));
+        #[cfg(feature = "vanilla-aot")]
+        rs.install_shared_aot(shared.aot_overworld.clone(), shared.aot_nether.clone());
+        rs.import_cached_noises(&shared.noise263_seed_cache, &shared.positional_randoms_seed);
         let sampler = Sampler::from_router(rs.router());
-        // 26.3 replaced `noise_settings.surface_rule` with `material_rule`
-        // (`NoiseGeneratorSettings`), a *reference* to a
-        // `worldgen/material_rule/*` document that itself may reference more.
-        // Pack documents are validated at overlay load (`Overlay::from_set`),
-        // so a failure here is an embedded-asset/port error.
-        let rule_source = crate::surface_rules::parse_rule_source_with(
-            &data,
-            &rs.settings_json()["material_rule"],
-        )
-        .unwrap_or_else(|why| panic!("noise settings {settings_id} material_rule: {why}"));
-        let surface_system = crate::surface_system::SurfaceSystem::new_with(
-            &data,
-            &mut rs,
-            settings.default_block,
-            settings.sea_level,
-        )
-        .with_clear_unmatched_to_air(settings.clear_unmatched_to_air);
+        let rule_source = Arc::clone(&shared.rule_source);
+        let surface_system = Arc::clone(&shared.surface_system);
         let structure_state = cache.structure_state(&data, &generator.biome_source, &sampler);
-        let worldgen = WorldgenContext::for_settings(&settings, &data, cache.seed);
+        let worldgen = shared.worldgen.clone();
         // The chunk's `LevelHeightAccessor` (`ChunkMap.createEmptyChunk`):
         // structure generation's `Structure.GenerationContext.heightAccessor`
         // is the *chunk* (`Structure`, `ChunkGenerator`),
@@ -174,6 +225,13 @@ impl GenDriver {
             shape_updater: None,
             structure_check: StructureCheck::default(),
         }
+    }
+
+    /// Materialize all lazy concentric-ring structure positions (for live-server `/locate`,
+    /// Eye of Ender, and eager boot initialization).
+    pub fn ensure_all_structure_rings(&self) {
+        self.structure_state
+            .ensure_all_rings(&self.generator.biome_source, &self.sampler);
     }
 
     /// Install the `Block.updateFromNeighbourShapes` host for every
@@ -585,26 +643,25 @@ impl GenDriver {
     /// job's own chunk must reach `Done` — otherwise `generate` could copy a
     /// chunk mid-decoration.
     pub fn ensure(&mut self, pos: ChunkPos, target: ChunkStatus) -> Result<(), String> {
-        self.ensure_inner(pos, target, false)
+        self.ensure_entry(&self.cache.entry(pos), target, false)
     }
 
     /// `ensure` + wait for the exact status to complete (the delivery path).
     pub fn ensure_complete(&mut self, pos: ChunkPos, target: ChunkStatus) -> Result<(), String> {
-        self.ensure_inner(pos, target, true)
+        self.ensure_entry(&self.cache.entry(pos), target, true)
     }
 
-    fn ensure_inner(
+    fn ensure_entry(
         &mut self,
-        pos: ChunkPos,
+        entry: &Arc<GenEntry>,
         target: ChunkStatus,
         complete: bool,
     ) -> Result<(), String> {
         if target == ChunkStatus::Empty {
-            let _ = self.cache.entry(pos);
             return Ok(());
         }
+        let pos = entry.pos;
         loop {
-            let entry = self.cache.entry(pos);
             if entry.completed_at_least(target) {
                 return Ok(());
             }
@@ -634,7 +691,7 @@ impl GenDriver {
             // A stored old chunk is final terrain: at its BIOMES step it is read from storage instead of generated
             // (vanilla never runs the terrain steps of a chunk on disk). Its structure starts and references are
             // ordinary steps and already ran, so a new neighbour's beardifier sees the old structures.
-            if next == ChunkStatus::Biomes && self.install_stored_if_old(pos, &entry)? {
+            if next == ChunkStatus::Biomes && self.install_stored_if_old(pos, entry)? {
                 continue;
             }
 
@@ -642,9 +699,14 @@ impl GenDriver {
             //    semantics: a running neighbour counts).
             for (req, radius) in step_to(next).requires {
                 let r = *radius as i32;
+                if next == ChunkStatus::StructureReferences && *req == ChunkStatus::StructureStarts {
+                    // Fused with the reference gather below, in the same source order.
+                    debug_assert_eq!(r, 8);
+                    continue;
+                }
                 for dx in -r..=r {
                     for dz in -r..=r {
-                        self.ensure_inner(ChunkPos::new(pos.x + dx, pos.z + dz), *req, false)?;
+                        self.ensure(ChunkPos::new(pos.x + dx, pos.z + dz), *req)?;
                     }
                 }
             }
@@ -655,9 +717,9 @@ impl GenDriver {
 
             // 4. Claim + run.
             if next == ChunkStatus::Features {
-                self.run_features(pos, entry, inputs)?;
+                self.run_features(pos, entry.clone(), inputs)?;
             } else {
-                self.run_step(pos, entry, next, inputs)?;
+                self.run_step(pos, entry.clone(), next, inputs)?;
             }
         }
     }
@@ -701,23 +763,10 @@ impl GenDriver {
     fn gather(&mut self, status: ChunkStatus, pos: ChunkPos) -> Result<StepInputs, String> {
         Ok(match status {
             ChunkStatus::StructureReferences => {
-                // `ChunkGenerator.createReferences`: every start of the r8 ring, checked against this chunk's
-                // block area. The starts are locked here, before the claim: a body runs under its entry lock, and
-                // a decoration pass holds a start while its `CacheReads` wait on ring entries, so a body that
-                // locked a start would close a cycle with it.
-                let mut sources: Vec<(ChunkPos, Arc<GenShell>)> = Vec::new();
-                for dx in -8..=8 {
-                    for dz in -8..=8 {
-                        let p = ChunkPos::new(pos.x + dx, pos.z + dz);
-                        if let Some(shell) = self.cache.shell_if_non_empty(p) {
-                            sources.push((p, shell));
-                        }
-                    }
-                }
-                StepInputs::References(fill_structure_references(
-                    pos,
-                    sources.iter().map(|(p, shell)| (*p, &shell.starts)),
-                ))
+                let cache = self.cache.clone();
+                StepInputs::References(cache.start_index.references(&cache, pos, |entry| {
+                    self.ensure_entry(entry, ChunkStatus::StructureStarts, false)
+                })?)
             }
             ChunkStatus::Noise => {
                 // `Beardifier.forStructuresInChunk(structureManager, pos)`.
@@ -978,20 +1027,35 @@ impl GenDriver {
                         &mut self.rs,
                     )
                 });
-                let mask = crate::carver::apply_carvers_traced(
-                    &mut self.rs,
-                    self.cache.seed,
-                    &mut core.sections,
-                    noise,
-                    &self.generator.biome_source,
-                    &self.sampler,
-                    compiled,
-                    &self.surface_system,
-                    &mut self.biome_cache,
-                    self.data.carvers_table(),
-                    None,
-                );
-                core.sections.carving_mask = Some(mask);
+                if self.cache.config.is_turbo() {
+                    core.sections.carving_mask = crate::carver::apply_canyon_carvers(
+                        &mut self.rs,
+                        self.cache.seed,
+                        &mut core.sections,
+                        noise,
+                        &self.generator.biome_source,
+                        &self.sampler,
+                        compiled,
+                        &self.surface_system,
+                        &mut self.biome_cache,
+                        self.data.carvers_table(),
+                    );
+                } else {
+                    let mask = crate::carver::apply_carvers_traced(
+                        &mut self.rs,
+                        self.cache.seed,
+                        &mut core.sections,
+                        noise,
+                        &self.generator.biome_source,
+                        &self.sampler,
+                        compiled,
+                        &self.surface_system,
+                        &mut self.biome_cache,
+                        self.data.carvers_table(),
+                        None,
+                    );
+                    core.sections.carving_mask = Some(mask);
+                }
                 Ok(())
             }
             other => Err(format!("unexpected step body {other:?}")),
@@ -1231,7 +1295,7 @@ impl GenDriver {
         // keeps its old answer (every column lit), since its brightness is block light, which the model does not carry.
         let decorated_before = (self.preset != "nether" && !crate::feature::region::light_model_off())
             .then(|| self.cache.decorated_neighbours(center));
-        let result = apply_biome_decoration_staged(
+        let result = apply_biome_decoration_staged_with_turbo(
             &mut region,
             (center.x, center.z),
             &self.preset,
@@ -1245,6 +1309,7 @@ impl GenDriver {
             self.shape_updater.clone(),
             Some(self.data.clone()),
             decorated_before,
+            self.cache.config.is_turbo(),
         );
         self.cache
             .stats
@@ -1621,9 +1686,19 @@ pub struct BiomeProbe {
 
 impl BiomeProbe {
     pub fn new(data: &WorldgenData, preset: &str, seed: i64) -> Self {
+        Self::new_with_config(data, preset, seed, crate::WorldgenConfig::vanilla())
+    }
+
+    pub fn new_with_config(
+        data: &WorldgenData,
+        preset: &str,
+        seed: i64,
+        config: crate::WorldgenConfig,
+    ) -> Self {
         let generator = NoiseChunkGenerator::from_data(data, preset);
         let settings_id = data.settings_for_preset(preset);
-        let rs = RandomState::from_data(data, &settings_id, seed);
+        let eff_seed = config.effective_seed(seed);
+        let rs = RandomState::from_data_with_profile(data, &settings_id, eff_seed, config.profile);
         let sampler = Sampler::from_router(rs.router());
         Self { biome_source: generator.biome_source, sampler }
     }
@@ -1631,5 +1706,450 @@ impl BiomeProbe {
     /// `BiomeSource.getNoiseBiome(quartX, quartY, quartZ, sampler)`.
     pub fn uncached_noise_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> u16 {
         self.biome_source.get_noise_biome(quart_x, quart_y, quart_z, &self.sampler)
+    }
+}
+
+#[cfg(test)]
+mod structure_start_cache_tests {
+    use crate::structure::check::fill_structure_references;
+    use rustc_hash::FxHashMap;
+    use std::sync::atomic::Ordering;
+    use super::*;
+    use crate::structure::{
+        BoundingBox, ChunkGeneratorAccess, PieceState, PiecesContainer, StructurePiece,
+        StructurePiecesBuilder, StructureRef, StructureStart, StructureLevel, TerrainAdjustment,
+    };
+
+    type Starts = FxHashMap<String, Arc<parking_lot::Mutex<StructureStart>>>;
+
+    struct TestPiece {
+        state: PieceState,
+    }
+
+    impl StructurePiece for TestPiece {
+        fn state(&self) -> &PieceState {
+            &self.state
+        }
+
+        fn state_mut(&mut self) -> &mut PieceState {
+            &mut self.state
+        }
+
+        fn get_type_name(&self) -> &'static str {
+            "test:piece"
+        }
+
+        fn post_process(
+            &self,
+            _level: &mut dyn StructureLevel,
+            _generator: &dyn ChunkGeneratorAccess,
+            _random: &mut mc_random::WorldgenRandom,
+            _chunk_bb: &BoundingBox,
+            _chunk_pos: ChunkPos,
+            _reference_pos: mc_data::math::BlockPos,
+        ) {
+        }
+    }
+
+    fn valid_start(id: &str, source: ChunkPos, bb: BoundingBox) -> StructureStart {
+        let mut builder = StructurePiecesBuilder::new();
+        builder.add_piece(Box::new(TestPiece {
+            state: PieceState::new(0, bb),
+        }));
+        StructureStart {
+            structure: Some(StructureRef {
+                id: id.to_string(),
+                terrain_adaptation: TerrainAdjustment::None,
+            }),
+            piece_container: builder.build(),
+            chunk_pos: source,
+            references: 0,
+        }
+    }
+
+    fn invalid_start(id: &str, source: ChunkPos) -> StructureStart {
+        StructureStart {
+            structure: Some(StructureRef {
+                id: id.to_string(),
+                terrain_adaptation: TerrainAdjustment::None,
+            }),
+            piece_container: PiecesContainer::default(),
+            chunk_pos: source,
+            references: 0,
+        }
+    }
+
+    fn starts(entries: Vec<(&str, StructureStart)>) -> Starts {
+        entries
+            .into_iter()
+            .map(|(id, start)| (id.to_string(), Arc::new(parking_lot::Mutex::new(start))))
+            .collect()
+    }
+
+    fn mark_starts_done(cache: &GenCache, pos: ChunkPos) -> Arc<GenEntry> {
+        let entry = cache.entry(pos);
+        let mut st = entry.lock.lock();
+        st.status = EntryStatus::Done(ChunkStatus::StructureStarts);
+        entry.complete(ChunkStatus::StructureStarts);
+        drop(st);
+        entry
+    }
+
+    fn publish_starts(cache: &GenCache, pos: ChunkPos, shell_starts: Starts) {
+        let entry = cache.entry(pos);
+        assert!(
+            entry
+                .shell
+                .set(Arc::new(GenShell { pos, starts: shell_starts }))
+                .is_ok(),
+            "shell published twice for {pos:?}"
+        );
+        mark_starts_done(cache, pos);
+    }
+
+    fn publish_empty(cache: &GenCache, pos: ChunkPos) {
+        publish_starts(cache, pos, Starts::default());
+    }
+
+    fn legacy_references(cache: &GenCache, target: ChunkPos) -> FxHashMap<String, Vec<i64>> {
+        let mut sources: Vec<(ChunkPos, Arc<GenShell>)> = Vec::new();
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let p = ChunkPos::new(target.x + dx, target.z + dz);
+                if let Some(shell) = cache.shell_if_non_empty(p) {
+                    sources.push((p, shell));
+                }
+            }
+        }
+        fill_structure_references(
+            target,
+            sources.iter().map(|(p, shell)| (*p, &shell.starts)),
+        )
+    }
+
+    /// Differential check against the previous full-ring shared-map scan,
+    /// including source order for `fill_structure_references`, empty shells,
+    /// invalid starts, non-intersecting starts, and a completed entry without
+    /// a published shell (fallback path). Then an adjacent target reuses the
+    /// shared index: only the new column's sources miss, even on a different worker.
+    #[test]
+    fn references_match_legacy_ring_scan_and_adjacent_reuse() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        let target = ChunkPos::new(0, 0);
+
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let p = ChunkPos::new(target.x + dx, target.z + dz);
+                match (dx, dz) {
+                    (0, 0) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:alpha",
+                            valid_start("test:alpha", p, BoundingBox::new(2, 64, 3, 4, 66, 5)),
+                        )]),
+                    ),
+                    (-8, 8) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:alpha",
+                            valid_start("test:alpha", p, BoundingBox::new(0, 64, 0, 1, 64, 1)),
+                        )]),
+                    ),
+                    (-5, -5) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![("test:alpha", invalid_start("test:alpha", p))]),
+                    ),
+                    (0, -2) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:alpha",
+                            valid_start("test:alpha", p, BoundingBox::new(-2, 0, 4, 3, 4, 18)),
+                        )]),
+                    ),
+                    (2, 0) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:alpha",
+                            valid_start("test:alpha", p, BoundingBox::new(0, 10, 0, 10, 12, 10)),
+                        )]),
+                    ),
+                    (-1, 0) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:beta",
+                            valid_start("test:beta", p, BoundingBox::new(-10, 60, -5, 4, 70, 3)),
+                        )]),
+                    ),
+                    (5, 5) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:gamma",
+                            valid_start("test:gamma", p, BoundingBox::new(100, 0, 100, 120, 10, 120)),
+                        )]),
+                    ),
+                    (8, -8) => publish_starts(
+                        &cache,
+                        p,
+                        starts(vec![(
+                            "test:beta",
+                            valid_start("test:beta", p, BoundingBox::new(15, 64, 15, 20, 65, 20)),
+                        )]),
+                    ),
+                    (3, -3) => {
+                        // Completed STRUCTURE_STARTS with no published shell:
+                        // this is not evidence that the source is permanently empty.
+                        mark_starts_done(&cache, p);
+                    }
+                    _ => publish_empty(&cache, p),
+                }
+            }
+        }
+
+        let expected = legacy_references(&cache, target);
+        assert!(expected.contains_key("test:alpha"), "expected alpha references");
+        assert!(expected.contains_key("test:beta"), "expected beta references");
+        assert!(!expected.contains_key("test:gamma"), "gamma does not intersect the target");
+
+        let mut driver = GenDriver::new(cache.clone(), "overworld", None, -64, 384);
+        driver
+            .ensure(target, ChunkStatus::StructureReferences)
+            .expect("references step");
+        let actual = cache
+            .with_references(target, |refs| refs.clone())
+            .expect("non-empty references published");
+        assert_eq!(actual, expected, "references must match the legacy ring scan exactly");
+        assert!(cache.has_nonempty_refs());
+        cache.with_published_ref_ids(|ids| {
+            assert!(ids.contains("test:alpha"));
+            assert!(ids.contains("test:beta"));
+            assert!(!ids.contains("test:gamma"));
+        });
+
+        assert_eq!(cache.start_index.lookups.load(Ordering::Relaxed), 289);
+        let mut driver = GenDriver::new(cache.clone(), "overworld", None, -64, 384);
+        let target2 = ChunkPos::new(1, 0);
+        for z in -8..=8 {
+            let p = ChunkPos::new(9, z);
+            if z == 0 {
+                publish_starts(
+                    &cache,
+                    p,
+                    starts(vec![(
+                        "test:beta",
+                        valid_start("test:beta", p, BoundingBox::new(18, 64, 2, 22, 66, 4)),
+                    )]),
+                );
+            } else {
+                publish_empty(&cache, p);
+            }
+        }
+        let expected2 = legacy_references(&cache, target2);
+        driver
+            .ensure(target2, ChunkStatus::StructureReferences)
+            .expect("adjacent references step");
+        let actual2 = cache
+            .with_references(target2, |refs| refs.clone())
+            .expect("adjacent non-empty references published");
+        assert_eq!(actual2, expected2);
+
+        assert_eq!(cache.start_index.lookups.load(Ordering::Relaxed), 289 + 17);
+        assert_eq!(cache.with_references(target, |refs| refs.clone()), Some(expected));
+    }
+
+    /// A re-created source must not retain an old shell or a completed bit.
+    #[test]
+    fn eviction_invalidates_pages_and_releases_shells() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        let target = ChunkPos::new(0, 0);
+        let source = ChunkPos::new(2, 0);
+
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let p = ChunkPos::new(target.x + dx, target.z + dz);
+                if p != source {
+                    publish_empty(&cache, p);
+                }
+            }
+        }
+        let shell = Arc::new(GenShell {
+            pos: source,
+            starts: starts(vec![(
+                "test:before",
+                valid_start("test:before", source, BoundingBox::new(0, 0, 0, 5, 5, 5)),
+            )]),
+        });
+        let weak = Arc::downgrade(&shell);
+        let entry = cache.entry(source);
+        assert!(entry.shell.set(shell).is_ok());
+        mark_starts_done(&cache, source);
+        drop(entry);
+
+        let mut driver = GenDriver::new(cache.clone(), "overworld", None, -64, 384);
+        driver
+            .ensure(target, ChunkStatus::StructureReferences)
+            .expect("first references step");
+        cache
+            .with_references(target, |refs| {
+                assert!(refs.contains_key("test:before"));
+            })
+            .expect("before references");
+
+        assert!(cache.evict_outside(|_| false) > 0);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "evicted pages must not retain shell handles"
+        );
+
+        let detect = ChunkPos::new(3, 3);
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let p = ChunkPos::new(target.x + dx, target.z + dz);
+                if p == source || p == detect {
+                    continue;
+                }
+                publish_empty(&cache, p);
+            }
+        }
+        publish_starts(
+            &cache,
+            source,
+            starts(vec![(
+                "test:after",
+                valid_start("test:after", source, BoundingBox::new(1, 0, 1, 4, 8, 4)),
+            )]),
+        );
+        let detect_entry = cache.entry(detect);
+        assert!(!detect_entry.completed_at_least(ChunkStatus::StructureStarts));
+
+        driver
+            .ensure(target, ChunkStatus::StructureReferences)
+            .expect("references after eviction");
+        assert!(
+            detect_entry.completed_at_least(ChunkStatus::StructureStarts),
+            "an evicted entry in the ring must be ensured again, not skipped from a stale summary"
+        );
+        let actual = cache
+            .with_references(target, |refs| refs.clone())
+            .expect("after references");
+        assert!(actual.contains_key("test:after"));
+        assert!(!actual.contains_key("test:before"));
+        assert_eq!(actual, legacy_references(&cache, target));
+    }
+
+    /// A ring source whose STRUCTURE_STARTS is running with its shell not yet
+    /// published must be waited on through the index, then cached
+    /// and referenced once another worker publishes it.
+    #[test]
+    fn ring_waits_for_concurrent_structure_starts_publication() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        let target = ChunkPos::new(0, 0);
+        let late = ChunkPos::new(2, 0);
+
+        for dx in -8..=8 {
+            for dz in -8..=8 {
+                let p = ChunkPos::new(target.x + dx, target.z + dz);
+                if p != late {
+                    publish_empty(&cache, p);
+                }
+            }
+        }
+        let late_entry = cache.entry(late);
+        late_entry.lock.lock().status = EntryStatus::Running(ChunkStatus::StructureStarts);
+
+        let mut driver = GenDriver::new(cache.clone(), "overworld", None, -64, 384);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                tx.send(driver.ensure(target, ChunkStatus::StructureReferences))
+                    .unwrap();
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let shell = Arc::new(GenShell {
+                pos: late,
+                starts: starts(vec![(
+                    "test:late",
+                    valid_start("test:late", late, BoundingBox::new(2, 0, 2, 4, 4, 4)),
+                )]),
+            });
+            let mut st = late_entry.lock.lock();
+            assert!(matches!(st.status, EntryStatus::Running(ChunkStatus::StructureStarts)));
+            assert!(late_entry.shell.set(shell).is_ok());
+            st.status = EntryStatus::Done(ChunkStatus::StructureStarts);
+            late_entry.complete(ChunkStatus::StructureStarts);
+            late_entry.cond.notify_all();
+            drop(st);
+            rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("references step timed out waiting for the published shell")
+                .expect("references step failed");
+            worker.join().unwrap();
+        });
+
+        let actual = cache
+            .with_references(target, |refs| refs.clone())
+            .expect("references published");
+        assert!(actual.contains_key("test:late"));
+        assert_eq!(actual, legacy_references(&cache, target));
+    }
+
+    /// The footprint of a 32×32 tile and its two-chunk terrain halo, striped
+    /// across workers. Compare actual index misses with the former 17² loop.
+    #[test]
+    fn structure_start_dependency_dense_report() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        let width = 36;
+        let workers = 4;
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for worker in 0..workers {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    let mut driver = GenDriver::new(cache, "overworld", None, -64, 384);
+                    for z in (-18 + worker..18).step_by(workers as usize) {
+                        for x in -18..18 {
+                            driver.ensure_complete(ChunkPos::new(x, z), ChunkStatus::StructureReferences).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let actual = cache.start_index.lookups.load(Ordering::Relaxed);
+        let previous = width * width * 289;
+        eprintln!("structure ring: {actual}/{previous} source entry resolutions in {:?}", start.elapsed());
+        assert_eq!(actual, (width + 16) * (width + 16));
+        assert!(actual * 100 <= previous);
+    }
+
+    #[test]
+    fn shared_driver_init_runs_once_across_concurrent_vanilla_workers() {
+        let cache = Arc::new(GenCache::new(20260930, false));
+        std::thread::scope(|scope| {
+            for i in 0..16 {
+                let cache = cache.clone();
+                scope.spawn(move || {
+                    // Mix `None` and freshly allocated `Arc::new(WorldgenData::vanilla())`
+                    // to verify canonical keying shares one `SharedDriverInit`.
+                    let data = if i % 2 == 0 {
+                        None
+                    } else {
+                        Some(Arc::new(WorldgenData::vanilla()))
+                    };
+                    let _driver = GenDriver::new(cache, "overworld", data, -64, 384);
+                });
+            }
+        });
+        assert_eq!(
+            cache.driver_init_builds(),
+            1,
+            "all 16 Vanilla workers must share a single SharedDriverInit build"
+        );
     }
 }

@@ -10,6 +10,7 @@
 pub mod cache;
 pub mod driver;
 pub mod mobs_at;
+mod start_index;
 pub mod status;
 
 pub use cache::{DecoBounds, DecoOrder, GenCache, GenStats, GenEntry, GenShell};

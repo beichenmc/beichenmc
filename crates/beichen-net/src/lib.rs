@@ -4892,7 +4892,7 @@ mod protocol_gate_tests {
         );
         // Newer clients take the same key: vanilla only splits on `< 754`.
         assert_eq!(
-            incompatible_client_reason(779),
+            incompatible_client_reason(780),
             format!(r#"{{"translate":"multiplayer.disconnect.incompatible","with":["{gv}"]}}"#)
         );
         // Anything older than the 1.20.5 protocol gets the "outdated" key.
@@ -4906,10 +4906,10 @@ mod protocol_gate_tests {
     /// that declares anything else is refused before any login frame.
     #[test]
     fn the_gate_only_admits_the_current_protocol() {
-        assert_eq!(mc_data::PROTOCOL_VERSION, 778);
+        assert_eq!(mc_data::PROTOCOL_VERSION, 779);
         // Older clients that used to be admitted are now rejected.
-        assert_eq!(incompatible_client_reason(777).contains("incompatible"), true);
-        assert_ne!(mc_data::PROTOCOL_VERSION, 777);
+        assert_eq!(incompatible_client_reason(778).contains("incompatible"), true);
+        assert_ne!(mc_data::PROTOCOL_VERSION, 778);
     }
 
     /// A refused login encodes exactly one `login_disconnect` whose body is the

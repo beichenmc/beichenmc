@@ -210,9 +210,14 @@ impl JournalSeal {
             // since the last sample, replace the block track atomically rather
             // than guessing offsets from the dimension (which can repeat).
             let written = c.blocks.iter().sum::<usize>();
-            let replace = c.blocks.len() > 1 && written != replay.deltas.len();
+            let overflow = replay.deltas.len() > MAX_DELTAS;
+            let replace = overflow
+                || written > replay.deltas.len()
+                || (c.blocks.len() > 1 && written != replay.deltas.len());
             let deltas = if replace {
-                replay.deltas.clone()
+                // Replace atomically with a bounded prefix so overflow runs keep
+                // this final frame's poses/events/markers/other tracks.
+                replay.deltas[..replay.deltas.len().min(MAX_DELTAS)].to_vec()
             } else {
                 replay.deltas[written..].to_vec()
             };
@@ -365,7 +370,7 @@ fn merge(out: &mut ReplayFile, frame: Frame) -> io::Result<()> {
     if next.header.round_id != out.header.round_id || next.header.started_at_ms != out.header.started_at_ms
         || next.header.duration_ticks < out.header.duration_ticks || next.header.roster.len() > 4096
         || next.embedded_arena.is_some() || next.meta_json.len() > 256 * 1024
-        || (!replace && out.deltas.len() + next.deltas.len() > MAX_DELTAS)
+        || next.deltas.len() > MAX_DELTAS
         || out.poses.len() + next.poses.len() > MAX_POSES
         || out.events.len() + next.events.len() > MAX_EVENTS
         || out.projectiles.len() + next.projectiles.len() > MAX_PROJECTILES
@@ -381,7 +386,13 @@ fn merge(out: &mut ReplayFile, frame: Frame) -> io::Result<()> {
     { return Err(invalid()); }
     out.header = next.header;
     if frame.flags & UPDATE_META != 0 { out.meta_json = next.meta_json; }
-    if replace { out.deltas = next.deltas; } else { out.deltas.extend(next.deltas); }
+    if replace {
+        out.deltas = next.deltas;
+    } else {
+        // Keep recovery bounded while still merging later frames and tracks.
+        let room = MAX_DELTAS.saturating_sub(out.deltas.len());
+        out.deltas.extend(next.deltas.into_iter().take(room));
+    }
     out.poses.extend(next.poses);
     out.events.extend(next.events);
     out.projectiles.extend(next.projectiles);
@@ -502,6 +513,43 @@ mod tests {
         let handle = seal.worker.take().unwrap();
         seal.discard();
         assert!(handle.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn recovery_caps_overflow_deltas_and_keeps_final_tracks() {
+        let mut r = recorder();
+        r.start_journal(&std::env::temp_dir());
+        let count = MAX_DELTAS + 4;
+        let deltas: Vec<BlockDelta> = (0..count)
+            .map(|i| BlockDelta {
+                tick: 1,
+                dim: (i % 2) as u8,
+                x: (i % 1024) as i32,
+                y: (64 + ((i / 1024) % 64)) as i16,
+                z: (i / 65536) as i32,
+                old_state: 1,
+                new_state: 2,
+            })
+            .collect();
+        // Frames written before seal accumulate past MAX_DELTAS without replacement.
+        r.journal_tick(1, [&deltas[..MAX_DELTAS]]);
+        r.journal_tick(21, [&deltas[..count]]);
+        // The final non-delta track must survive the capped replacement frame.
+        r.push_marker(22, "end".into(), "tail".into());
+        let mut seal = r.take_journal().unwrap();
+        let replay = r.finalize(deltas, 22, false);
+        seal.seal(&replay);
+        let path = seal.path.clone().unwrap();
+        let full = recover_journal(&path).unwrap();
+        assert_eq!(full.deltas.len(), MAX_DELTAS);
+        assert_eq!(full.header.duration_ticks, 22);
+        assert!(full.markers.iter().any(|m| m.kind == "end" && m.label == "tail"));
+        assert!(full.markers.iter().any(|m| m.kind == "archive.gap"));
+        assert!(full.markers.is_sorted_by_key(|m| m.tick));
+        let meta: serde_json::Value = serde_json::from_str(&full.meta_json).unwrap();
+        assert_eq!(meta["incomplete"], true);
+        seal.committed();
+        assert!(!path.exists());
     }
 
     #[test]

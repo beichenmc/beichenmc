@@ -505,7 +505,7 @@ pub struct World {
     /// Vanilla's saved `ticksPerPosition` half for resident chunks that have
     /// not started ticking. Removed at promotion, when the live scheduler's
     /// per-chunk set takes over (`LevelChunkTicks`).
-    pending_tick_keys: FxHashMap<ChunkPos, PendingTickKeys>,
+    pub(crate) pending_tick_keys: FxHashMap<ChunkPos, PendingTickKeys>,
     /// Chunks requested from the pool, not yet back.
     pub loading: FxHashSet<ChunkPos>,
     /// Loads originally requested only by a view. Any explicit request
@@ -516,6 +516,9 @@ pub struct World {
     /// `/pregen` probes and generator-backed chunk loads.
     region_presence: crate::chunkio::RegionPresenceIndex,
     pub level_dat: LevelDat,
+    /// Active worldgen profile + decoupled private salt for this level (honored by
+    /// initial spawn, unloaded biome probes, `/locate`, and `/place` even on `region` worlds).
+    pub worldgen_config: mc_worldgen::WorldgenConfig,
     /// `ServerLevel`'s saved `WeatherData` plus the two smoothed levels
     /// (`rainLevel`/`oRainLevel`, `thunderLevel`/`oThunderLevel`).
     pub weather: WeatherData,
@@ -1438,7 +1441,7 @@ impl World {
     pub fn open_at(
         dir: PathBuf,
         load_level_dat: bool,
-        generate: Option<crate::chunkgen::GenerateSpec>,
+        mut generate: Option<crate::chunkgen::GenerateSpec>,
         io_threads: usize,
         range: mc_world::chunk::HeightRange,
         has_skylight: bool,
@@ -1448,17 +1451,23 @@ impl World {
         // `DedicatedServerProperties.worldOptions`, which
         // `Main.createNewWorldData` uses only when it is CREATING a world
         // (`Main`). An existing world keeps the seed its
-        // `world_gen_settings.dat` already carries: `Main.loadOrCreateConfig`
-        // takes the init branch only when `level.dat` has no `Data`, otherwise
-        // `LevelStorageSource.getLevelDataAndDimensions` reads the file
-        // . Letting the configured seed win overwrote the real seed
-        // of every world booted with a `[world] seed` config — the world
-        // regenerated its terrain from the config seed and the next save wrote
-        // that seed into `world_gen_settings.dat`.
-        if let Some(spec) = &generate {
-            // A world that already records a seed keeps it; only a world with
-            // none (a fresh generated world) adopts the configured one.
-            if !world_has_recorded_seed(&dir) {
+        // `world_gen_settings.dat` / `level.dat` already carries:
+        // `Main.loadOrCreateConfig` takes the init branch only when `level.dat`
+        // has no `Data`. Propagating `level_dat.seed` back into `spec.seed`
+        // guarantees the chunk generator NEVER mixes a new config `level-seed`
+        // into an existing world's terrain.
+        if let Some(spec) = &mut generate {
+            if load_level_dat && world_has_recorded_seed(&dir) {
+                if spec.seed != level_dat.seed {
+                    tracing::warn!(
+                        "world {} already records seed {}; overriding configured seed {} to prevent terrain seams",
+                        dir.display(),
+                        level_dat.seed,
+                        spec.seed
+                    );
+                    spec.seed = level_dat.seed;
+                }
+            } else {
                 level_dat.seed = spec.seed;
                 level_dat.seed_hash = obfuscate_seed(spec.seed);
             }
@@ -1469,6 +1478,22 @@ impl World {
             ChunkIo::spawn_lazy(dir.clone(), io_threads.max(1), range)
         };
         let region_presence = crate::chunkio::RegionPresenceIndex::new(io.region_dir.clone());
+        let worldgen_config = generate
+            .as_ref()
+            .map(|spec| spec.worldgen_config)
+            .unwrap_or_default();
+        if load_level_dat {
+            let is_flat = generate.as_ref().is_some_and(|spec| spec.flat.is_some());
+            if !is_flat && generate.is_some() {
+                let effective_public_seed = generate.as_ref().map(|spec| spec.seed);
+                validate_or_record_worldgen_identity_with_seed(
+                    &dir,
+                    worldgen_config,
+                    effective_public_seed,
+                    allow_worldgen_mismatch_from_env(),
+                )?;
+            }
+        }
         let generator = generate.map(crate::chunkgen::ChunkGenerator::spawn);
         // `Level.canHaveWeather` before the world opens (the field is set here and never
         // changes): the folder's dimension key, `dimensions/<ns>/<path>` or the world root.
@@ -1484,6 +1509,7 @@ impl World {
             io,
             region_presence,
             level_dat,
+            worldgen_config,
             // `new ThreadedLevelLightEngine(…, hasSkyLight, …)` (ChunkMap).
             has_skylight,
             weather: WeatherData::new(),
@@ -1670,6 +1696,7 @@ impl World {
             io,
             region_presence,
             level_dat: LevelDat::default(),
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
             has_skylight,
             weather: WeatherData::new(),
             rain_level: 0.0,
@@ -4715,6 +4742,53 @@ impl World {
         self.invalidate_ticking_chunks();
     }
 
+    /// Like [`Self::insert_offline_chunk`], taking pre-built [`PendingTickKeys`]
+    /// (computed in parallel by offline `beichen-pregen`) and skipping the unused
+    /// live-server post-process readiness queue updates.
+    pub(crate) fn insert_offline_chunk_preindexed(
+        &mut self,
+        mut chunk: Chunk,
+        keys: Option<crate::ticks::PendingTickKeys>,
+    ) {
+        let pos = chunk.pos;
+        match keys {
+            Some(k) if !k.is_empty() => {
+                self.pending_tick_keys.insert(pos, k);
+            }
+            _ => {
+                self.pending_tick_keys.remove(&pos);
+            }
+        }
+        self.assign_cache_instance(&mut chunk);
+        self.chunks.insert(
+            pos,
+            LoadedChunk {
+                chunk,
+                unviewed_ticks: 0,
+                status: ChunkStatus::Full,
+                in_halo: self.halo.contains(&pos),
+            },
+        );
+        #[cfg(test)]
+        {
+            self.last_chunks_len_for_test = self.chunks.len();
+        }
+        self.invalidate_ticking_chunks();
+    }
+
+    // The offline flood sees an already generated neighbourhood. Reloaded
+    // chunks must expose the same sky sources as resident protos before
+    // any neighbour is initialized. Do not do this on live chunk installs.
+    fn prepare_offline_sky(chunk: &mut Chunk, has_sky: bool) {
+        if has_sky {
+            chunk.ensure_sky_sources();
+        } else {
+            for layer in chunk.light.iter_mut() {
+                layer.sky = mc_world::light::LightData::Empty;
+            }
+        }
+    }
+
     /// `ThreadedLevelLightEngine.initializeLight` + `lightChunk` over every
     /// resident chunk, for the worldgen diff harness's offline replay
     /// (`worldgen_replay`): vanilla promotes a generated chunk only after the
@@ -4729,14 +4803,11 @@ impl World {
     pub fn initialize_offline_light(&mut self, has_sky: bool) {
         self.light = mc_world::light::LevelLightEngine::new(true, has_sky);
         self.light.set_track_affected(false);
-        if !has_sky {
-            for lc in self.chunks.values_mut() {
-                for layer in lc.chunk.light.iter_mut() {
-                    layer.sky = mc_world::light::LightData::Empty;
-                }
-            }
+        let mut keys = Vec::with_capacity(self.chunks.len());
+        for (&pos, lc) in self.chunks.iter_mut_dense() {
+            Self::prepare_offline_sky(&mut lc.chunk, has_sky);
+            keys.push(pos);
         }
-        let mut keys: Vec<ChunkPos> = self.chunks.keys().copied().collect();
         keys.sort_unstable();
         for pos in keys {
             self.run_light_init(pos, false, None);
@@ -4751,13 +4822,9 @@ impl World {
         self.light = mc_world::light::LevelLightEngine::new(true, has_sky);
         self.light.set_track_affected(false);
         self.light.set_track_dirty(false);
-        if !has_sky {
-            for &pos in positions {
-                if let Some(lc) = self.chunks.get_mut(&pos) {
-                    for layer in lc.chunk.light.iter_mut() {
-                        layer.sky = mc_world::light::LightData::Empty;
-                    }
-                }
+        for &pos in positions {
+            if let Some(lc) = self.chunks.get_mut(&pos) {
+                Self::prepare_offline_sky(&mut lc.chunk, has_sky);
             }
         }
         let EngineWorldBorrow { chunks, light } = self.borrow_engine_world();
@@ -7523,8 +7590,15 @@ impl World {
         }
         let dir = self.dir.clone();
         let dat = self.level_dat.clone();
+        let wg_cfg = self.worldgen_config;
+        let is_flat = self.generator.as_ref().is_some_and(|g| g.is_flat());
         crate::savetrace::record(|| "queued level.dat".to_string());
-        crate::fswriter::submit(move || write_level_dat(&dir, &dat));
+        crate::fswriter::submit(move || {
+            write_level_dat(&dir, &dat);
+            if !is_flat && !dir.join(WORLDGEN_IDENTITY_FILE).exists() {
+                let _ = write_worldgen_identity_with_seed(&dir, wg_cfg, Some(dat.seed));
+            }
+        });
         self.save_world_clocks();
     }
 
@@ -7727,18 +7801,200 @@ fn read_level_dat(dir: &Path) -> LevelDat {
 /// Whether the world already records a seed — either in 26.2's
 /// `world_gen_settings.dat` or in the retired `level.dat` keys. A world with
 /// none is a fresh one and may adopt the configured seed.
-fn world_has_recorded_seed(dir: &Path) -> bool {
-    if read_world_gen_settings_seed(dir).is_some() {
-        return true;
+/// Persisted non-secret worldgen identity file stored in the world root.
+/// Prevents silently reopening an existing world with an incompatible profile or salt.
+pub const WORLDGEN_IDENTITY_FILE: &str = "beichen_worldgen.json";
+
+/// Non-secret worldgen identity recorded alongside `level.dat`.
+/// Stores the profile name, a one-way SHA-256 fingerprint of `seed_salt`
+/// (`"0"` when unsalted), and optionally the recorded public seed — never the
+/// raw private salt secret.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorldgenIdentity {
+    pub version: u32,
+    pub profile: String,
+    pub salted: bool,
+    pub salt_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_seed: Option<i64>,
+}
+
+impl WorldgenIdentity {
+    pub fn from_config(config: mc_worldgen::WorldgenConfig) -> Self {
+        Self::from_config_and_seed(config, None)
     }
-    let Ok(bytes) = std::fs::read(dir.join("level.dat")) else { return false };
-    let Ok(raw) = decompress_gzip(&bytes) else { return false };
-    let Ok((_n, root)) = mc_nbt::read_named(&raw) else { return false };
-    let Some(data) = root.get_compound("Data") else { return false };
+
+    pub fn from_config_and_seed(config: mc_worldgen::WorldgenConfig, public_seed: Option<i64>) -> Self {
+        Self {
+            version: 1,
+            profile: config.profile.as_str().to_string(),
+            salted: config.is_salted(),
+            salt_fingerprint: config.salt_fingerprint(),
+            public_seed,
+        }
+    }
+}
+
+/// True when `BEICHEN_ALLOW_WORLDGEN_MISMATCH=1|true|yes` explicitly opts into
+/// opening an existing world with mismatched worldgen profile, salt, or seed.
+pub fn allow_worldgen_mismatch_from_env() -> bool {
+    std::env::var("BEICHEN_ALLOW_WORLDGEN_MISMATCH")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+/// Read `<world>/beichen_worldgen.json` when present.
+pub fn read_worldgen_identity(dir: &Path) -> anyhow::Result<Option<WorldgenIdentity>> {
+    let path = dir.join(WORLDGEN_IDENTITY_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+    let id: WorldgenIdentity = serde_json::from_str(&raw)
+        .map_err(|e| anyhow::anyhow!("parse {}: {e}", path.display()))?;
+    Ok(Some(id))
+}
+
+/// Atomically write `<world>/beichen_worldgen.json` (never writes the raw salt).
+pub fn write_worldgen_identity(
+    dir: &Path,
+    config: mc_worldgen::WorldgenConfig,
+) -> anyhow::Result<()> {
+    write_worldgen_identity_with_seed(dir, config, None)
+}
+
+/// Like [`write_worldgen_identity`], also recording the public world seed.
+pub fn write_worldgen_identity_with_seed(
+    dir: &Path,
+    config: mc_worldgen::WorldgenConfig,
+    public_seed: Option<i64>,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
+    let id = WorldgenIdentity::from_config_and_seed(config, public_seed);
+    let path = dir.join(WORLDGEN_IDENTITY_FILE);
+    let tmp = dir.join(format!("{WORLDGEN_IDENTITY_FILE}.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(&id)? + "\n";
+    std::fs::write(&tmp, body.as_bytes())
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| anyhow::anyhow!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+fn dir_has_mca(dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.flatten()
+        .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("mca"))
+}
+
+fn world_has_existing_terrain(dir: &Path) -> bool {
+    dir.join("level.dat").exists()
+        || dir.join("data/minecraft/world_gen_settings.dat").exists()
+        || dir_has_mca(&dir.join("region"))
+        || dir_has_mca(&dir.join("dimensions/minecraft/overworld/region"))
+}
+
+/// Guard an existing world against reopening with an incompatible worldgen profile or salt
+/// (which would produce permanent terrain discontinuities at chunk borders).
+pub fn validate_or_record_worldgen_identity(
+    dir: &Path,
+    config: mc_worldgen::WorldgenConfig,
+    allow_mismatch: bool,
+) -> anyhow::Result<()> {
+    validate_or_record_worldgen_identity_with_seed(dir, config, None, allow_mismatch)
+}
+
+/// Like [`validate_or_record_worldgen_identity`], also validating and recording
+/// `public_seed` so a world cannot silently open with a conflicting seed.
+pub fn validate_or_record_worldgen_identity_with_seed(
+    dir: &Path,
+    config: mc_worldgen::WorldgenConfig,
+    public_seed: Option<i64>,
+    allow_mismatch: bool,
+) -> anyhow::Result<()> {
+    let expected = WorldgenIdentity::from_config_and_seed(config, public_seed);
+    if let Some(recorded) = read_worldgen_identity(dir)? {
+        let seed_mismatch = matches!(
+            (recorded.public_seed, expected.public_seed),
+            (Some(a), Some(b)) if a != b
+        );
+        if recorded.profile != expected.profile
+            || recorded.salt_fingerprint != expected.salt_fingerprint
+            || seed_mismatch
+        {
+            let msg = format!(
+                "worldgen identity mismatch in {}: world was created with profile={} salted={} (fp={}) seed={:?}, \
+                 but configured with profile={} salted={} (fp={}) seed={:?}; reopening with incompatible settings \
+                 would cause permanent chunk-border discontinuities (set BEICHEN_ALLOW_WORLDGEN_MISMATCH=1 to override)",
+                dir.display(),
+                recorded.profile,
+                recorded.salted,
+                recorded.salt_fingerprint,
+                recorded.public_seed,
+                expected.profile,
+                expected.salted,
+                expected.salt_fingerprint,
+                expected.public_seed,
+            );
+            if allow_mismatch {
+                tracing::warn!("{msg}");
+                return Ok(());
+            }
+            anyhow::bail!("{msg}");
+        }
+        return Ok(());
+    }
+
+    if world_has_existing_terrain(dir) {
+        let legacy_vanilla = WorldgenIdentity::from_config(mc_worldgen::WorldgenConfig::vanilla());
+        if expected.profile != legacy_vanilla.profile
+            || expected.salt_fingerprint != legacy_vanilla.salt_fingerprint
+        {
+            let msg = format!(
+                "worldgen identity mismatch in {}: existing world has no {} (assumed unsalted Vanilla 26.4), \
+                 but configured with profile={} salted={}; reopening with incompatible settings \
+                 would cause permanent chunk-border discontinuities (set BEICHEN_ALLOW_WORLDGEN_MISMATCH=1 to override)",
+                dir.display(),
+                WORLDGEN_IDENTITY_FILE,
+                expected.profile,
+                expected.salted,
+            );
+            if allow_mismatch {
+                tracing::warn!("{msg}");
+                return Ok(());
+            }
+            anyhow::bail!("{msg}");
+        }
+        return Ok(());
+    }
+
+    if dir.exists() || config != mc_worldgen::WorldgenConfig::vanilla() {
+        write_worldgen_identity_with_seed(dir, config, public_seed)?;
+    }
+    Ok(())
+}
+
+/// The seed recorded in `<world>/data/minecraft/world_gen_settings.dat` or `<world>/level.dat`,
+/// or `None` when the world has not recorded a seed yet.
+pub fn read_recorded_seed(dir: &Path) -> Option<i64> {
+    if let Some(s) = read_world_gen_settings_seed(dir) {
+        return Some(s);
+    }
+    let bytes = std::fs::read(dir.join("level.dat")).ok()?;
+    let raw = decompress_gzip(&bytes).ok()?;
+    let (_n, root) = mc_nbt::read_named(&raw).ok()?;
+    let data = root.get_compound("Data")?;
     data.get_compound("WorldGenSettings")
         .and_then(|w| w.get_long("seed"))
         .or_else(|| data.get_long("RandomSeed"))
-        .is_some()
+}
+
+fn world_has_recorded_seed(dir: &Path) -> bool {
+    read_recorded_seed(dir).is_some()
 }
 
 /// `WorldGenSettings.options().seed()` from
@@ -10783,7 +11039,7 @@ mod level_dat_spawn {
         let (_, root) = mc_nbt::read_named(&raw).unwrap();
         let data = root.get_compound("Data").unwrap();
         assert_eq!(data.get_int("DataVersion"), Some(mc_data::DATA_VERSION), "DataVersion is the build's");
-        assert_eq!(mc_data::DATA_VERSION, 5136, "26.4 world_version");
+        assert_eq!(mc_data::DATA_VERSION, 5141, "26.4.1 world_version");
         let version = data.get_compound("Version").expect("Version tag written");
         assert_eq!(version.get_int("Id"), Some(mc_data::DATA_VERSION));
         assert_eq!(version.get_str("Name"), Some(mc_data::WORLD_VERSION_NAME));

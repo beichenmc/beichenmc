@@ -60,9 +60,27 @@ impl Section {
 
     /// Build a section directly from a flat `((y << 4) | z) << 4 | x` slice of
     /// 4,096 block states and an already-constructed biome container in a single
-    /// pass: palette dedup + per-palette frequency histogram + SIMD bit-packing
-    /// + `O(palette_len)` block/fluid/tick counts & `tickable_palette_mask`.
+    /// pass, matching `PalettedContainer::new(Blocks, 0)` + sequential `set` wire order.
     pub fn from_yzx_slice_fused(states: &[u16; SECTION_SIZE], biomes: PalettedContainer) -> Self {
+        Self::from_yzx_slice_fused_with_initial(states, biomes, 0)
+    }
+
+    /// Like [`Self::from_yzx_slice_fused`], starting the palette at `states[0]` so
+    /// indirect palettes are built directly in exact Anvil first-seen `(y, z, x)`
+    /// order (`compact_first_seen = true`), skipping both the 4,096-entry rotation
+    /// pass and `pack_raw`'s Anvil re-packing while emitting bit-identical `.mca` bytes.
+    pub fn from_yzx_slice_first_seen(
+        states: &[u16; SECTION_SIZE],
+        biomes: PalettedContainer,
+    ) -> Self {
+        Self::from_yzx_slice_fused_with_initial(states, biomes, states[0])
+    }
+
+    fn from_yzx_slice_fused_with_initial(
+        states: &[u16; SECTION_SIZE],
+        biomes: PalettedContainer,
+        initial: u16,
+    ) -> Self {
         let first = states[0];
         if states.iter().all(|&v| v == first) {
             let st = BlockState(first);
@@ -90,7 +108,7 @@ impl Section {
             };
         }
         let (blocks, counts_opt) =
-            PalettedContainer::from_yzx_slice_with_counts(ContainerKind::Blocks, 0, states);
+            PalettedContainer::from_yzx_slice_with_counts(ContainerKind::Blocks, initial, states);
         if let Some(counts) = counts_opt {
             let entries = blocks.indirect_palette_entries();
             let mut non_empty = 0u16;
@@ -268,9 +286,14 @@ impl Section {
 
     /// Drop transient write-side palette reverse maps and excess capacity.
     pub fn compact(&mut self) {
-        self.states.compact();
+        let states_already = self.states.is_compact_first_seen();
+        if !states_already {
+            self.states.compact();
+        }
         self.biomes.compact();
-        self.tickable_palette_mask = Self::compute_tickable_palette_mask(&self.states);
+        if !states_already {
+            self.tickable_palette_mask = Self::compute_tickable_palette_mask(&self.states);
+        }
     }
 
     /// Approximate total RAM bytes occupied by this section (struct + heap).

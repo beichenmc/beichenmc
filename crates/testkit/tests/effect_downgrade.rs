@@ -90,3 +90,53 @@ fn mob_downgrade_keeps_the_hidden_speed_i_and_its_modifier() {
     assert_eq!(amp, Some(0), "the hidden Speed I takes over; the mob keeps the effect");
     assert!((after - base * 1.2).abs() < 1e-6 * base, "Speed I modifier replaces Speed II: {after} vs {}", base * 1.2);
 }
+
+#[test]
+fn mob_effect_clear_resets_absorption_amount() {
+    let (mut srv, _c) = boot();
+    let absorption = MobEffect::from_name("minecraft:absorption").expect("absorption");
+    let villager = srv.summon_eid("minecraft:villager", 3.5, 201.0, 0.5, "{NoAI:1b,Tags:[\"clr_all\"]}");
+    let husk = srv.summon_eid("minecraft:husk", 5.5, 201.0, 0.5, "{NoAI:1b,Tags:[\"clr_one\"]}");
+    let stats_of = |srv: &TestServer, eid: i32| match &srv.server.entity_of(eid).expect("mob").data {
+        EntData::Mob(m) => (m.living.health, m.living.absorption, m.living.effects.contains_key(&absorption.id)),
+        _ => panic!("not a mob"),
+    };
+
+    assert!(mobs::apply_effect_to(
+        &mut srv.server,
+        villager,
+        MobEffectInstance::with_details(absorption, 600, 2, false, true, true)
+    ));
+    assert!(mobs::apply_effect_to(
+        &mut srv.server,
+        husk,
+        MobEffectInstance::with_details(absorption, 600, 2, false, true, true)
+    ));
+    assert!((stats_of(&srv, villager).1 - 12.0).abs() < 1e-3, "villager starts with 12 absorption");
+    assert!((stats_of(&srv, husk).1 - 12.0).abs() < 1e-3, "husk starts with 12 absorption");
+
+    srv.cmd("effect clear @e[tag=clr_all]");
+    srv.cmd("effect clear @e[tag=clr_one] minecraft:absorption");
+    srv.tick_n(1);
+
+    let (_, v_abs, v_has) = stats_of(&srv, villager);
+    let (_, h_abs, h_has) = stats_of(&srv, husk);
+    assert!(!v_has && !h_has, "absorption effect removed from both mobs");
+    assert_eq!(v_abs, 0.0, "blanket effect clear must reset mob AbsorptionAmount");
+    assert_eq!(h_abs, 0.0, "selective absorption clear must reset mob AbsorptionAmount");
+
+    let d1 = srv.cmd("damage @e[tag=clr_all,limit=1] 10 minecraft:generic");
+    let d2 = srv.cmd("damage @e[tag=clr_one,limit=1] 10 minecraft:generic");
+    assert!(d1.contains("Applied") && d2.contains("Applied"), "damage failed: {d1:?} / {d2:?}");
+    srv.tick_n(1);
+    assert!(
+        (stats_of(&srv, villager).0 - 10.0).abs() < 1e-3,
+        "villager health after 10 damage must be 10.0, got {}",
+        stats_of(&srv, villager).0
+    );
+    assert!(
+        (stats_of(&srv, husk).0 - 10.0).abs() < 1e-3,
+        "husk health after 10 damage must be 10.0, got {}",
+        stats_of(&srv, husk).0
+    );
+}

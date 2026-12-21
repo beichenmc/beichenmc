@@ -598,7 +598,7 @@ impl Ord for ContainerHead {
 
 /// `LevelChunkTicks<T>` — priority queue + `ticksPerPosition` dedup set
 /// (UNIQUE_TICK_HASH = (pos, type)).
-struct ChunkTicks<K> {
+pub(crate) struct ChunkTicks<K> {
     // Sparse: ordinary chunks never allocate an extension map or widen heap entries.
     extra: Option<Box<FxHashMap<(BlockPos, K), std::sync::Arc<mc_nbt::Compound>>>>,
     // NB: manual Default impl below (K: Default not required — an empty queue needs no K).
@@ -1102,6 +1102,28 @@ impl<K: Copy + Eq + std::hash::Hash> TickQueues<K> {
     /// The chunks whose container holds a queued tick.
     pub fn chunks_with_ticks(&self) -> Vec<ChunkPos> {
         self.containers.iter().filter(|(_, c)| !c.queue.is_empty()).map(|(cp, _)| *cp).collect()
+    }
+
+    /// Remove and return `cp`'s container (if present) for disjoint parallel offline replay.
+    pub(crate) fn take_chunk_container(&mut self, cp: ChunkPos) -> Option<ChunkTicks<K>> {
+        self.next_tick_for.remove(&cp);
+        self.parked_untickable.remove(&cp);
+        self.containers.remove(&cp)
+    }
+
+    /// Restore a container moved out by [`Self::take_chunk_container`].
+    pub(crate) fn insert_chunk_container(&mut self, cp: ChunkPos, container: ChunkTicks<K>) {
+        if container.queue.is_empty() {
+            self.containers.remove(&cp);
+            self.next_tick_for.remove(&cp);
+            self.parked_untickable.remove(&cp);
+            return;
+        }
+        let next = container.queue.peek().map(|t| t.trigger);
+        self.containers.insert(cp, container);
+        if let Some(trigger) = next {
+            self.record_next_tick(cp, trigger);
+        }
     }
 
     /// `LevelTicks`:

@@ -315,7 +315,7 @@ fn chunk_slot_mut<W: LightWorld + ?Sized>(world: &mut W, layer: LightLayer, node
 // QueueEntry bit packing (LightEngine).
 // ---------------------------------------------------------------------------
 
-mod qentry {
+pub(super) mod qentry {
     /// `withLevel(base, level)`.
     #[inline]
     pub fn with_level(entry: i64, level: i32) -> i64 {
@@ -1132,7 +1132,7 @@ impl LayerEngine {
 /// `repeatFirstLayer` (SkyLightSectionStorage): copy `data`'s first
 /// (bottom, y=0) 128-byte row to all 16 rows — the light a section inherits
 /// from the one above it.
-fn repeat_first_layer(data: &LightData) -> LightData {
+pub(super) fn repeat_first_layer(data: &LightData) -> LightData {
     if data.is_homogeneous() || matches!(data, LightData::DataZero) {
         return data.clone();
     }
@@ -2485,7 +2485,7 @@ impl LayerEngine {
 
 /// `crossedSectionEdge` (SkyLightEngine): the propagation direction
 /// crossed an x/z edge of the destination section.
-fn crossed_section_edge(dir: Dir, lx: i32, lz: i32) -> bool {
+pub(super) fn crossed_section_edge(dir: Dir, lx: i32, lz: i32) -> bool {
     match dir {
         Dir::North => lz == 15,
         Dir::South => lz == 0,

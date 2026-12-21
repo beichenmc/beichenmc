@@ -1,7 +1,11 @@
 //! `Aquifer` (`Aquifer`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use mc_data::block::{Block, BlockState};
 use mc_random::PositionalRandomFactory;
+use rustc_hash::FxHashMap;
 
 use crate::density::FunctionContext;
 use crate::mth;
@@ -320,6 +324,152 @@ const SIMD_AVX2: u8 = 1;
 #[cfg(target_arch = "x86_64")]
 const SIMD_AVX512: u8 = 2;
 
+/// 64-shard bounded lock-free paged cache of pure aquifer grid cell `FluidStatus`
+/// values keyed by `(gx, gy, gz)` + `FluidPicker` tag.
+///
+/// Each chunk's aquifer grid spans `3 × 3` `(gx, gz)` columns (`16`-block spacing),
+/// so every `(gx, gy, gz)` cell is queried by up to **9 neighboring chunks**. Sharing
+/// `FluidStatus` across chunks eliminates ~89% of redundant `compute_fluid` calls
+/// (13 `prelim` lookups + `exclusion` + `floodedness`/`spread`/`lava` 3D noises)
+/// while remaining 100% bit-exact.
+const AQUIFER_SHARDS: usize = 64;
+const AQUIFER_PAGES_PER_SHARD: usize = 4;
+const AQUIFER_PAGE_MIN_GY: i32 = -7;
+const AQUIFER_PAGE_Y: usize = 36;
+const AQUIFER_PAGE_SLOTS: usize = 8 * 8 * AQUIFER_PAGE_Y;
+
+#[inline(always)]
+fn pack_fluid_status(s: FluidStatus) -> u64 {
+    ((s.fluid_level as u32) as u64) | ((s.fluid_type.0 as u64) << 32) | (1u64 << 63)
+}
+
+#[inline(always)]
+fn unpack_fluid_status(v: u64) -> Option<FluidStatus> {
+    if v == 0 {
+        None
+    } else {
+        Some(FluidStatus {
+            fluid_level: (v as u32) as i32,
+            fluid_type: BlockState(((v >> 32) & 0xFFFF) as u16),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct AquiferPage {
+    slots: Box<[AtomicU64]>,
+}
+
+impl AquiferPage {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(AQUIFER_PAGE_SLOTS);
+        for _ in 0..AQUIFER_PAGE_SLOTS {
+            slots.push(AtomicU64::new(0));
+        }
+        Self {
+            slots: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn slot_index(gx: i32, gy: i32, gz: i32) -> usize {
+        let lx = (gx & 7) as usize;
+        let lz = (gz & 7) as usize;
+        let ly = (gy - AQUIFER_PAGE_MIN_GY) as usize;
+        ((lz << 3) | lx) * AQUIFER_PAGE_Y + ly
+    }
+
+    #[inline(always)]
+    fn get(&self, gx: i32, gy: i32, gz: i32) -> Option<FluidStatus> {
+        unpack_fluid_status(self.slots[Self::slot_index(gx, gy, gz)].load(Ordering::Relaxed))
+    }
+
+    #[inline(always)]
+    fn store(&self, gx: i32, gy: i32, gz: i32, status: FluidStatus) {
+        let idx = Self::slot_index(gx, gy, gz);
+        self.slots[idx].store(pack_fluid_status(status), Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub struct SharedAquiferCache {
+    shards: Box<[parking_lot::Mutex<FxHashMap<(i32, i32, u64), Arc<AquiferPage>>>; AQUIFER_SHARDS]>,
+}
+
+impl SharedAquiferCache {
+    pub fn new() -> Self {
+        let v: Vec<_> = (0..AQUIFER_SHARDS)
+            .map(|_| parking_lot::Mutex::new(FxHashMap::default()))
+            .collect();
+        Self {
+            shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+        }
+    }
+
+    #[inline(always)]
+    fn shard_idx(px: i32, pz: i32) -> usize {
+        let h = (px as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (pz as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((h ^ (h >> 32)) as usize) & (AQUIFER_SHARDS - 1)
+    }
+
+    fn get_or_create_page(&self, px: i32, pz: i32, global_tag: u64) -> Arc<AquiferPage> {
+        let key = (px, pz, global_tag);
+        let mut map = self.shards[Self::shard_idx(px, pz)].lock();
+        if let Some(page) = map.get(&key) {
+            return Arc::clone(page);
+        }
+        if map.len() >= AQUIFER_PAGES_PER_SHARD {
+            if let Some(&evict) = map.keys().next() {
+                map.remove(&evict);
+            }
+        }
+        let page = Arc::new(AquiferPage::new());
+        map.insert(key, Arc::clone(&page));
+        page
+    }
+
+    pub fn clear_and_shrink(&self) -> usize {
+        let mut dropped = 0usize;
+        for shard in self.shards.iter() {
+            let mut map = shard.lock();
+            dropped += map.len();
+            map.clear();
+            map.shrink_to_fit();
+        }
+        dropped
+    }
+}
+
+impl Default for SharedAquiferCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum LazyExclusion {
+    Deferred(Option<crate::density::DensityFunction>),
+    Ready(Box<crate::density_sampler::PointDensitySampler>),
+}
+
+impl LazyExclusion {
+    #[inline]
+    fn sample(&mut self, ctx: FunctionContext) -> f32 {
+        match self {
+            LazyExclusion::Ready(sampler) => sampler.sample(ctx),
+            LazyExclusion::Deferred(df) => {
+                let df = df.take().expect("exclusion density function");
+                let mut sampler = Box::new(
+                    crate::density_sampler::PointDensitySampler::for_quart_columns(df),
+                );
+                let v = sampler.sample(ctx);
+                *self = LazyExclusion::Ready(sampler);
+                v
+            }
+        }
+    }
+}
+
 /// `Aquifer.NoiseBasedAquifer` (`Aquifer`).
 pub struct NoiseBasedAquifer {
     pub barrier_fn: (usize, u32),
@@ -332,14 +482,16 @@ pub struct NoiseBasedAquifer {
     /// True iff all four aquifer channels (`barrier`, `floodedness`, `spread`,
     /// `lava`) have no `CacheOnce` or stateful wrapper side effects.
     channels_pure: bool,
-    /// `aquifers.exclusion` (`Aquifer.Config.exclusion`), evaluated at points
-    /// through a `PointDensitySampler` so Y-invariant subtrees (`erosion`,
-    /// `shift_x`, `shift_z`) and quart corners are cached across aquifer cells.
-    exclusion: crate::density_sampler::PointDensitySampler,
+    /// `aquifers.exclusion` (`Aquifer.Config.exclusion`), lazily materialized into
+    /// a `PointDensitySampler` only when an uncached aquifer cell is computed.
+    exclusion: LazyExclusion,
     positional: PositionalRandomFactory,
     aquifer_cache: Vec<Option<FluidStatus>>,
     aquifer_location_cache: Vec<i64>,
     pub global: FluidPicker,
+    global_tag: u64,
+    shared_cache: Option<Arc<SharedAquiferCache>>,
+    pinned_pages: [Option<((i32, i32), Arc<AquiferPage>)>; 4],
     should_schedule: bool,
     skip_sampling_above_y: i32,
     min_grid_x: i32,
@@ -389,6 +541,7 @@ impl NoiseBasedAquifer {
         let total = (grid_size_x * grid_size_y * grid_size_z) as usize;
         let skip_sampling_above_grid_y = grid_y(adjust_surface_level(max_prelim) + 12) - -1;
         let skip_sampling_above_y = from_grid_y(skip_sampling_above_grid_y, 11) - 1;
+        let global_tag = ((global.sea_level as u32) as u64) | ((global.default_fluid.0 as u64) << 32);
         Self {
             barrier_fn: barrier,
             floodedness_fn: floodedness,
@@ -396,11 +549,14 @@ impl NoiseBasedAquifer {
             lava_fn: lava,
             barrier_max_abs,
             channels_pure,
-            exclusion: crate::density_sampler::PointDensitySampler::for_quart_columns(exclusion),
+            exclusion: LazyExclusion::Deferred(Some(exclusion)),
             positional,
             aquifer_cache: vec![None; total],
             aquifer_location_cache: vec![i64::MAX; total],
             global,
+            global_tag,
+            shared_cache: None,
+            pinned_pages: [const { None }; 4],
             should_schedule: false,
             skip_sampling_above_y,
             min_grid_x,
@@ -410,6 +566,44 @@ impl NoiseBasedAquifer {
             grid_size_z,
             anchor_slots: [AnchorSlot::EMPTY; 8],
         }
+    }
+
+    pub fn with_shared_cache(mut self, shared_cache: Option<Arc<SharedAquiferCache>>) -> Self {
+        self.shared_cache = shared_cache;
+        self
+    }
+
+    #[inline(always)]
+    fn grid_coords_of(&self, index: usize) -> (i32, i32, i32) {
+        let idx = index as i32;
+        let sx = self.grid_size_x;
+        let sz = self.grid_size_z;
+        let dx = idx % sx;
+        let t = idx / sx;
+        let dz = t % sz;
+        let dy = t / sz;
+        (self.min_grid_x + dx, self.min_grid_y + dy, self.min_grid_z + dz)
+    }
+
+    #[inline]
+    fn lookup_shared_page(&mut self, px: i32, pz: i32) -> Option<usize> {
+        let key = (px, pz);
+        for (i, slot) in self.pinned_pages.iter().enumerate() {
+            if let Some((k, _)) = slot {
+                if *k == key {
+                    return Some(i);
+                }
+            }
+        }
+        let cache = self.shared_cache.as_deref()?;
+        let page = cache.get_or_create_page(px, pz, self.global_tag);
+        for (i, slot) in self.pinned_pages.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some((key, page));
+                return Some(i);
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -1124,6 +1318,45 @@ impl NoiseBasedAquifer {
     ) -> FluidStatus {
         if let Some(s) = self.aquifer_cache[index] {
             return s;
+        }
+        if self.channels_pure && self.shared_cache.is_some() {
+            let (gx, gy, gz) = self.grid_coords_of(index);
+            let dy = gy - AQUIFER_PAGE_MIN_GY;
+            if dy >= 0
+                && (dy as usize) < AQUIFER_PAGE_Y
+                && in_safe_blockpos_box(from_grid_x(gx, 0), from_grid_y(gy, 0), from_grid_z(gz, 0))
+                && in_safe_blockpos_box(
+                    from_grid_x(gx, X_RANGE - 1),
+                    from_grid_y(gy, Y_RANGE - 1),
+                    from_grid_z(gz, Z_RANGE - 1),
+                )
+            {
+                if let Some(slot_i) = self.lookup_shared_page(gx >> 3, gz >> 3) {
+                    if let Some(status) = self.pinned_pages[slot_i]
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .get(gx, gy, gz)
+                    {
+                        self.aquifer_cache[index] = Some(status);
+                        return status;
+                    }
+                    let location = self.aquifer_location_cache[index];
+                    let status = self.compute_fluid(
+                        block_pos_x(location),
+                        block_pos_y(location),
+                        block_pos_z(location),
+                        sampler,
+                    );
+                    self.pinned_pages[slot_i]
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .store(gx, gy, gz, status);
+                    self.aquifer_cache[index] = Some(status);
+                    return status;
+                }
+            }
         }
         let location = self.aquifer_location_cache[index];
         let status = self.compute_fluid(

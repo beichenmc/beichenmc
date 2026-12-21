@@ -155,3 +155,37 @@ fn golden_apple_complete_flushes_living_flags_in_same_tick() {
     }
     assert!(saw_complete_and_flags_same_tick, "golden apple never completed");
 }
+
+#[test]
+fn eating_food_increments_used_scoreboard_objective() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 8);
+
+    let foods = [
+        ("used_pie", "pumpkin_pie"),
+        ("used_potato", "baked_potato"),
+        ("used_beef", "cooked_beef"),
+    ];
+    for (obj, item) in foods {
+        let add = srv.cmd(&format!("scoreboard objectives add {obj} minecraft.used:minecraft.{item}"));
+        assert!(add.contains("Created") || add.contains("objective"), "add {obj}: {add}");
+        srv.give(N, item, 2);
+        c.until(&mut srv, "food in mirror", 3000, |c| c.inv_count(item) == 2);
+        srv.set_food(N, 0, 0.0);
+        c.sync(&mut srv, 2);
+        c.hold(&mut srv, item);
+        c.consume(&mut srv);
+        c.sync(&mut srv, 4);
+        assert_eq!(srv.count_item(N, item), 1, "eating {item} consumed one");
+        let score = srv.server.players().scoreboard.score(N, obj).map(|s| s.value);
+        assert_eq!(
+            score,
+            Some(1),
+            "eating {item} must increment minecraft.used:minecraft.{item} (obj {obj}, got {score:?})"
+        );
+    }
+}

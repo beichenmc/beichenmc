@@ -235,6 +235,19 @@ pub trait StructureLevel {
 /// so worldgen needs the block shape rules while pieces are being placed —
 /// before the chunk holds a light engine or a tick queue.
 pub trait ShapeUpdater: Send + Sync {
+    /// Returns `true` when `update_shape` is guaranteed to return `state` unchanged
+    /// with no side effects for every face direction (e.g. stone, dirt, logs, planks).
+    fn is_shape_noop(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// Direction-aware fast-path check: returns `true` when `update_shape` is guaranteed
+    /// to return `state` unchanged with no side effects for `direction`.
+    #[inline]
+    fn is_shape_noop_dir(&self, state: BlockState, _direction: crate::feature::Direction) -> bool {
+        self.is_shape_noop(state)
+    }
+
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos,
     /// neighbourState, random)` — one face, `state` is the cell's state
     /// *before* this face (vanilla threads the accumulated state through the
@@ -258,6 +271,9 @@ pub trait ShapeUpdater: Send + Sync {
         pos: BlockPos,
         state: BlockState,
     ) -> BlockState {
+        if self.is_shape_noop(state) {
+            return state;
+        }
         let mut next = state;
         for direction in crate::feature::Direction::UPDATE_SHAPE_ORDER {
             let (dx, dy, dz) = direction.step();

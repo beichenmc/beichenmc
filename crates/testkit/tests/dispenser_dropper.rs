@@ -293,6 +293,75 @@ fn a_dispenser_picks_up_a_water_source_with_an_empty_bucket() {
 }
 
 #[test]
+fn dispenser_collects_powder_snow_like_a_source_bucket() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    srv.cmd("setblock 4 201 5 minecraft:dispenser[facing=east]");
+    srv.cmd("fill 5 201 4 6 201 6 minecraft:stone");
+    let target = BlockPos::new(5, 201, 5);
+    for (block, filled, count) in [
+        ("minecraft:water", "minecraft:water_bucket", 1),
+        ("minecraft:lava", "minecraft:lava_bucket", 1),
+        ("minecraft:powder_snow", "minecraft:powder_snow_bucket", 1),
+        ("minecraft:powder_snow", "minecraft:powder_snow_bucket", 2),
+    ] {
+        srv.cmd(&format!("setblock 5 201 5 {block}"));
+        set_slot0(&mut srv, "minecraft:bucket", count);
+        assert_eq!(block_at(&srv.server, target), block);
+        assert_eq!(slot_of(&srv.server, 0), ("minecraft:bucket".into(), count));
+        srv.cmd("setblock 3 201 5 minecraft:redstone_block");
+        srv.tick_n(5);
+        assert_eq!(block_at(&srv.server, target), "minecraft:air", "pickup of {block}");
+        assert_eq!(slot_of(&srv.server, (count - 1) as usize), (filled.into(), 1));
+        if count == 2 {
+            assert_eq!(slot_of(&srv.server, 0), ("minecraft:bucket".into(), 1));
+        }
+        assert_eq!(ground_named(&srv.server, "minecraft:bucket"), 0);
+        srv.cmd("setblock 3 201 5 minecraft:air");
+    }
+}
+
+#[test]
+fn dispenser_bone_meal_grows_flower_beds_then_drops_one_at_capacity() {
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    srv.cmd("setblock 4 201 5 minecraft:dispenser[facing=east]");
+    srv.cmd("gamerule random_tick_speed 0");
+    srv.cmd("setblock 5 200 5 minecraft:grass_block");
+    let target = BlockPos::new(5, 201, 5);
+    let pulse = |srv: &mut TestServer| {
+        srv.cmd("setblock 3 201 5 minecraft:redstone_block");
+        srv.tick_n(5);
+        srv.cmd("setblock 3 201 5 minecraft:air");
+    };
+    set_slot0(&mut srv, "minecraft:bone_meal", 2);
+    srv.cmd("setblock 5 201 5 minecraft:sweet_berry_bush[age=1]");
+    pulse(&mut srv);
+    assert_eq!(srv.server.overworld().world.block_state(target).property("age"), Some("2"));
+    assert_eq!(slot0_of_dispenser(&srv.server), 1);
+    srv.cmd("setblock 5 201 5 minecraft:leaf_litter[segment_amount=1]");
+    pulse(&mut srv);
+    assert_eq!(srv.server.overworld().world.block_state(target).property("segment_amount"), Some("1"));
+    assert_eq!(slot0_of_dispenser(&srv.server), 1);
+
+    for name in ["minecraft:pink_petals", "minecraft:wildflowers"] {
+        srv.cmd(&format!("setblock 5 201 5 {name}[facing=west,flower_amount=1]"));
+        set_slot0(&mut srv, "minecraft:bone_meal", 4);
+        let start = srv.server.overworld().world.block_state(target);
+        assert_eq!(start.block().name(), name);
+        assert_eq!(start.property("flower_amount"), Some("1"));
+        for (amount, left) in [("2", 3), ("3", 2), ("4", 1), ("4", 0)] {
+            pulse(&mut srv);
+            let state = srv.server.overworld().world.block_state(target);
+            assert_eq!(state.property("flower_amount"), Some(amount), "{name}");
+            assert_eq!(state.property("facing"), Some("west"));
+            assert_eq!(slot0_of_dispenser(&srv.server), left);
+            assert_eq!(ground_named(&srv.server, name), usize::from(left == 0));
+        }
+    }
+}
+
+#[test]
 fn a_dispenser_drops_a_water_bucket_that_has_no_room_to_empty() {
     let mut srv =
         bucket_device("item replace block 4 201 5 container.0 with minecraft:water_bucket 1");

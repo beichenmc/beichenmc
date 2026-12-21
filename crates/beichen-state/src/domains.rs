@@ -40,7 +40,7 @@ use crate::command_storage::CommandStorage;
 use crate::custom_bossbars::CustomBossEvents;
 use crate::entity_sync::EntitySyncIndex;
 use crate::entity_util::{
-    biome_is_world, encode_set_equipment, entity_sound_source_of, fluid_state, hand_slot,
+    biome_is_world, encode_set_equipment, encode_stand_equipment, entity_sound_source_of, fluid_state, hand_slot,
     is_sensitive_to_water_entity, light_at_of, mob_entity_info_of, mob_in_rain_in,
     mob_in_water_or_rain_in, no_collision_in_world, player_entity_info_of,
     player_in_water_or_rain_in, random_teleport_landing_in,
@@ -1111,7 +1111,7 @@ impl ServerState {
         let EntData::ArmorStand { equipment, .. } = &e.data else {
             return;
         };
-        let body = encode_set_equipment(eid, equipment);
+        let body = encode_stand_equipment(eid, equipment);
         self.broadcast_to_trackers(eid, wp::SetEquipment::ID, body, false);
     }
 

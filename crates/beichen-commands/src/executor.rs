@@ -42,6 +42,12 @@ pub struct Dispatcher {
     pub(crate) permission_nodes: Vec<usize>,
     /// The registry ids the parser reads (`ParseRegistries`), replaced by `set_parse_registries` on each reload.
     pub(crate) parse_registries: std::sync::RwLock<std::sync::Arc<ParseRegistries>>,
+    /// Cached parses of plain `.mcfunction` lines (`Dispatcher::cached_parse_line`), cleared on reload.
+    pub(crate) fn_line_cache: std::sync::RwLock<rustc_hash::FxHashMap<String, Parsed>>,
+    /// Cached `execute if items`/`if slots` slot specs (`Dispatcher::cached_slot_spec`), cleared on reload.
+    pub(crate) slot_spec_cache: std::sync::RwLock<rustc_hash::FxHashMap<String, std::sync::Arc<crate::item_slots::SlotSpec>>>,
+    /// Cached `execute if items` predicates (`Dispatcher::cached_item_predicate`), cleared on reload.
+    pub(crate) item_pred_cache: std::sync::RwLock<rustc_hash::FxHashMap<String, std::sync::Arc<crate::item_predicate::ItemPredicate>>>,
 }
 
 /// Per-dispatch context handed to handlers.

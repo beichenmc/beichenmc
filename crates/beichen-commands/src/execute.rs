@@ -71,7 +71,7 @@ impl Dispatcher {
                     crate::clone_cmds::parse_block_predicate(arg(3))?;
                 }
                 "items" | "slots" => {
-                    item_slots::parse_spec(arg(4))?;
+                    self.cached_slot_spec(arg(4))?;
                 }
                 _ => {}
             }
@@ -1188,32 +1188,32 @@ impl Dispatcher {
             // when it is positive; the count is what a tail-less `if` reports.
             "items" => {
                 let form = match path.get(*i).map(|(n, _)| &self.nodes[*n].kind) {
-                    Some(NodeKind::Literal(form)) => form.clone(),
-                    _ => String::new(),
+                    Some(NodeKind::Literal(form)) => form.as_str(),
+                    _ => "",
                 };
                 *i += 1;
-                let source = path.get(*i).map(|(_, c)| c.clone()).unwrap_or_default();
-                let slots = path.get(*i + 1).map(|(_, c)| c.clone()).unwrap_or_default();
-                let predicate = path.get(*i + 2).map(|(_, c)| c.clone()).unwrap_or_default();
+                let source = path.get(*i).map(|(_, c)| c.as_str()).unwrap_or("");
+                let slots = path.get(*i + 1).map(|(_, c)| c.as_str()).unwrap_or("");
+                let predicate = path.get(*i + 2).map(|(_, c)| c.as_str()).unwrap_or("");
                 *i += 3;
-                let spec = item_slots::parse_spec(&slots)?;
-                let predicate = item_predicate::parse(&predicate)?;
-                *count = self.count_items(ctx, exec, &form, &source, &spec, &predicate)?;
+                let spec = self.cached_slot_spec(slots)?;
+                let predicate = self.cached_item_predicate(predicate)?;
+                *count = self.count_items(ctx, exec, form, source, &spec, &predicate)?;
                 Ok(*count > 0)
             }
             // if slots entity <entities> <slots> | block <pos> <slots>
             // (`ExecuteCommand` → `countSlots`, `ExecuteCommand`): the number of slots the source selects.
             "slots" => {
                 let form = match path.get(*i).map(|(n, _)| &self.nodes[*n].kind) {
-                    Some(NodeKind::Literal(form)) => form.clone(),
-                    _ => String::new(),
+                    Some(NodeKind::Literal(form)) => form.as_str(),
+                    _ => "",
                 };
                 *i += 1;
-                let source = path.get(*i).map(|(_, c)| c.clone()).unwrap_or_default();
-                let slots = path.get(*i + 1).map(|(_, c)| c.clone()).unwrap_or_default();
+                let source = path.get(*i).map(|(_, c)| c.as_str()).unwrap_or("");
+                let slots = path.get(*i + 1).map(|(_, c)| c.as_str()).unwrap_or("");
                 *i += 2;
-                let spec = item_slots::parse_spec(&slots)?;
-                *count = self.count_slots(ctx, exec, &form, &source, &spec)?;
+                let spec = self.cached_slot_spec(slots)?;
+                *count = self.count_slots(ctx, exec, form, source, &spec)?;
                 Ok(*count > 0)
             }
             // if block <pos> <predicate> — `<predicate>` is one capture
@@ -1644,7 +1644,7 @@ impl Dispatcher {
     /// (`SuggestionProviders`), used by
     /// `minecraft:score_holder`, `minecraft:resource_location`
     /// and `minecraft:function` arguments.
-    pub(crate) fn ask_server(&mut self, node: usize) {
+    pub fn ask_server(&mut self, node: usize) {
         self.nodes[node].suggestion = Some("minecraft:ask_server".parse().unwrap());
     }
 

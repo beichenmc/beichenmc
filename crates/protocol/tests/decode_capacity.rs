@@ -83,10 +83,10 @@ fn game_rule_entries_cap_initial_reservation_at_vanilla_limit() {
     let count = 65_537usize;
     let mut wire = Vec::new();
     VarInt(count as i32).encode(&mut wire);
-    wire.resize(wire.len() + count * 2, 0); // passes the two-prefix minimum, invalid first id
+    wire.resize(wire.len() + count * 2, 0x80); // passes the two-byte floor, invalid first VarInt
 
     let (decoded, peak) = peak_allocation(|| SetGameRule::decode(&mut wire.as_slice()));
-    assert!(decoded.is_err(), "an empty identifier must be rejected");
+    assert!(decoded.is_err(), "an unterminated VarInt must be rejected");
     let vanilla_cap = 65_536 * size_of::<SetGameRuleEntry>();
     assert!(peak <= vanilla_cap, "initial reservation {peak} B exceeds vanilla cap {vanilla_cap} B");
 }

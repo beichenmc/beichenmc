@@ -986,6 +986,7 @@ pub fn complete_use(server: &mut beichen_state::ServerState, eid: i32) {
             at,
             beichen_world::game_event::GameEventCtx::of_source(Some(eid)),
         );
+        crate::statistics::award_item_used(server, eid, stack.item.name());
     }
     // `stack.consume(1, player)` — survival decrement.
     if !creative && item_def.consumable.is_some() {
@@ -3220,7 +3221,7 @@ fn boat_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: 
     if boat_box_hits_entity(server, level, box_) {
         return false; // entity in the box: FAIL, item not consumed.
     }
-    crate::entities::spawn_entity(
+    let boat_eid = crate::entities::spawn_entity(
         server,
         level,
         beichen_player::entity::store::EntData::Boat(Box::new(boat)),
@@ -3230,6 +3231,12 @@ fn boat_use(server: &mut beichen_state::ServerState, eid: i32, hand: u8, stack: 
         0.0,
         None,
     );
+    if let Some(mc_protocol::item::DataComponent::Component(name)) =
+        stack.patch.get(mc_data::components::CUSTOM_NAME)
+        && let Some(e) = server.entity_of_mut(boat_eid)
+    {
+        e.custom_name = Some(Box::new((**name).clone()));
+    }
     consume_one(server, eid, hand);
     true
 }

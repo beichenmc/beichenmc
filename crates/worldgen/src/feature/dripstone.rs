@@ -176,13 +176,17 @@ impl Column {
     }
 
     /// `Column.scan`.
-    pub(crate) fn scan(
+    pub(crate) fn scan<F, G>(
         level: &dyn FeatureLevel,
         pos: BlockPos,
         search_range: i32,
-        inside_column: &dyn Fn(BlockState) -> bool,
-        valid_edge: &dyn Fn(BlockState) -> bool,
-    ) -> Option<Column> {
+        inside_column: F,
+        valid_edge: G,
+    ) -> Option<Column>
+    where
+        F: Fn(BlockState) -> bool,
+        G: Fn(BlockState) -> bool,
+    {
         if !inside_column(level.get_block_state(pos)) {
             return None;
         }
@@ -190,8 +194,8 @@ impl Column {
         let ceiling = scan_direction(
             level,
             search_range,
-            inside_column,
-            valid_edge,
+            &inside_column,
+            &valid_edge,
             pos,
             nearest_empty_y,
             Direction::Up,
@@ -199,8 +203,8 @@ impl Column {
         let floor = scan_direction(
             level,
             search_range,
-            inside_column,
-            valid_edge,
+            &inside_column,
+            &valid_edge,
             pos,
             nearest_empty_y,
             Direction::Down,
@@ -210,23 +214,29 @@ impl Column {
 }
 
 /// `Column.scanDirection`.
-fn scan_direction(
+#[inline]
+fn scan_direction<F, G>(
     level: &dyn FeatureLevel,
     search_range: i32,
-    inside_column: &dyn Fn(BlockState) -> bool,
-    valid_edge: &dyn Fn(BlockState) -> bool,
+    inside_column: &F,
+    valid_edge: &G,
     start: BlockPos,
     nearest_empty_y: i32,
     direction: Direction,
-) -> Option<i32> {
-    // `mutablePos.setY(nearestEmptyY)`.
+) -> Option<i32>
+where
+    F: Fn(BlockState) -> bool,
+    G: Fn(BlockState) -> bool,
+{
     let mut pos = start.at_y(nearest_empty_y);
     let mut i = 1;
-    while i < search_range && inside_column(level.get_block_state(pos)) {
+    let mut st = level.get_block_state(pos);
+    while i < search_range && inside_column(st) {
         pos = pos.relative(direction);
         i += 1;
+        st = level.get_block_state(pos);
     }
-    if valid_edge(level.get_block_state(pos)) {
+    if valid_edge(st) {
         Some(pos.y)
     } else {
         None
@@ -292,21 +302,71 @@ pub(crate) fn is_circle_mostly_embedded_in_stone(
     true
 }
 
+struct DripstoneLut {
+    water_block: Block,
+    water_default: BlockState,
+    lava_block: Block,
+    pointed_dripstone_block: Block,
+    /// `[dir_idx (0=down,1=up)][thickness (0..5)][waterlogged (0..2)]`
+    pointed_states: [[[BlockState; 2]; 5]; 2],
+    base_stone_overworld: &'static [u64],
+}
+
+static DRIPSTONE_LUT: std::sync::LazyLock<DripstoneLut> = std::sync::LazyLock::new(|| {
+    let water_block = Block::from_name("minecraft:water").unwrap();
+    let lava_block = Block::from_name("minecraft:lava").unwrap();
+    let pointed_dripstone_block = Block::from_name("minecraft:pointed_dripstone").unwrap();
+    let base_default = pointed_dripstone_block.default_state();
+    let mut pointed_states = [[[base_default; 2]; 5]; 2];
+    let dirs = [Direction::Down, Direction::Up];
+    let thicknesses = [
+        SpeleothemThickness::TipMerge,
+        SpeleothemThickness::Tip,
+        SpeleothemThickness::Frustum,
+        SpeleothemThickness::Middle,
+        SpeleothemThickness::Base,
+    ];
+    for (di, &dir) in dirs.iter().enumerate() {
+        for (ti, &th) in thicknesses.iter().enumerate() {
+            let s = blocks::set_props(
+                base_default,
+                &[
+                    ("vertical_direction", dir.name()),
+                    ("thickness", th.name()),
+                ],
+            );
+            pointed_states[di][ti][0] = blocks::set_prop(s, "waterlogged", "false");
+            pointed_states[di][ti][1] = blocks::set_prop(s, "waterlogged", "true");
+        }
+    }
+    DripstoneLut {
+        water_block,
+        water_default: water_block.default_state(),
+        lava_block,
+        pointed_dripstone_block,
+        pointed_states,
+        base_stone_overworld: mc_data::tags::block_bitset("minecraft:base_stone_overworld")
+            .unwrap_or(&[]),
+    }
+});
+
 /// `SpeleothemUtils.isEmptyOrWater(BlockState)`.
+#[inline(always)]
 pub(crate) fn is_empty_or_water(state: BlockState) -> bool {
-    blocks::is_air(state) || blocks::is_block(state, "minecraft:water")
+    state.is_air() || state.block() == DRIPSTONE_LUT.water_block
 }
 
 /// `SpeleothemUtils.isNeitherEmptyNorWater`.
+#[inline(always)]
 pub(crate) fn is_neither_empty_nor_water(state: BlockState) -> bool {
-    !blocks::is_air(state) && !blocks::is_block(state, "minecraft:water")
+    !state.is_air() && state.block() != DRIPSTONE_LUT.water_block
 }
 
 /// `SpeleothemUtils.isEmptyOrWaterOrLava(BlockState)`
+#[inline(always)]
 pub(crate) fn is_empty_or_water_or_lava(state: BlockState) -> bool {
-    blocks::is_air(state)
-        || blocks::is_block(state, "minecraft:water")
-        || blocks::is_block(state, "minecraft:lava")
+    let lut = &*DRIPSTONE_LUT;
+    state.is_air() || state.block() == lut.water_block || state.block() == lut.lava_block
 }
 
 /// `SpeleothemUtils.isEmptyOrWater(LevelAccessor, BlockPos)`
@@ -395,6 +455,34 @@ pub(crate) fn grow_speleothem_with_options(
 
     let mut pos = start_pos;
     let mut first = true;
+    let lut = &*DRIPSTONE_LUT;
+    let fast_pointed = !set_attached_base && pointed_block == lut.pointed_dripstone_block;
+    if fast_pointed {
+        let di = usize::from(tip_direction == Direction::Up);
+        let mut emit = |thickness: SpeleothemThickness| {
+            let waterlogged = usize::from(level.get_fluid_state(pos).is_water());
+            let state = lut.pointed_states[di][thickness as usize][waterlogged];
+            level.set_block(pos, state, 2);
+            pos = pos.relative(tip_direction);
+        };
+        if height >= 3 {
+            emit(SpeleothemThickness::Base);
+            for _ in 0..height - 3 {
+                emit(SpeleothemThickness::Middle);
+            }
+        }
+        if height >= 2 {
+            emit(SpeleothemThickness::Frustum);
+        }
+        if height >= 1 {
+            emit(if merged_tip {
+                SpeleothemThickness::TipMerge
+            } else {
+                SpeleothemThickness::Tip
+            });
+        }
+        return;
+    }
     build_base_to_tip_column(
         tip_direction,
         height,
@@ -463,12 +551,13 @@ fn create_pointed_block(
 }
 
 /// `SpeleothemUtils.isBaseOrLava`.
+#[inline(always)]
 pub(crate) fn is_base_or_lava(
     state: BlockState,
     base_block: Block,
     replaceable_blocks: &BlockSet,
 ) -> bool {
-    is_base(state, base_block, replaceable_blocks) || blocks::is_block(state, "minecraft:lava")
+    is_base(state, base_block, replaceable_blocks) || state.block() == DRIPSTONE_LUT.lava_block
 }
 
 /// `SpeleothemUtils.isBase`.
@@ -773,6 +862,9 @@ pub fn place_speleothem_cluster(
     let x_radius = config.radius.sample(ctx.random);
     let z_radius = config.radius.sample(ctx.random);
 
+    static CLUSTER_OUT: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| std::env::var("BEICHEN_CLUSTER_OUT").ok());
+    let cluster_out = CLUSTER_OUT.as_deref();
     for dx in -x_radius..=x_radius {
         for dz in -z_radius..=z_radius {
             let chance_of_stalagmite_or_stalactite =
@@ -793,9 +885,7 @@ pub fn place_speleothem_cluster(
             // Debug hook (BEICHEN_CLUSTER_OUT): the same `COL` line the
             // patched oracle writes to `<trace-dir>/cluster-debug.txt`, so the
             // per-column draw deltas and the column sequence can be diffed.
-            static CLUSTER_OUT: std::sync::LazyLock<Option<String>> =
-                std::sync::LazyLock::new(|| std::env::var("BEICHEN_CLUSTER_OUT").ok());
-            if let Some(path) = CLUSTER_OUT.as_deref() {
+            if let Some(path) = cluster_out {
                 use std::io::Write;
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
@@ -843,14 +933,14 @@ fn place_column(
         &*level,
         pos,
         config.floor_to_ceiling_search_range,
-        &|s: BlockState| {
+        |s: BlockState| {
             if opts.allow_water_placement {
                 is_empty_or_water(s)
             } else {
                 blocks::is_air(s)
             }
         },
-        &|s: BlockState| {
+        |s: BlockState| {
             if opts.allow_water_placement {
                 is_neither_empty_nor_water(s)
             } else {
@@ -875,7 +965,7 @@ fn place_column(
         let base_floor_y = base_floor.unwrap();
         let column = base_column.with_floor(Some(base_floor_y - 1));
         // `level.setBlock(pos.atY(baseFloorY), Blocks.WATER.defaultBlockState(), 2)`
-        level.set_block(pos.at_y(base_floor_y), blocks::block("minecraft:water"), 2);
+        level.set_block(pos.at_y(base_floor_y), DRIPSTONE_LUT.water_default, 2);
         column
     } else {
         base_column
@@ -990,8 +1080,9 @@ fn place_column(
 }
 
 /// `SpeleothemClusterFeature.isLava`.
+#[inline]
 fn is_lava(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
-    blocks::is_block(level.get_block_state(pos), "minecraft:lava")
+    level.get_block_state(pos).block() == DRIPSTONE_LUT.lava_block
 }
 
 /// `SpeleothemClusterFeature.getSpeleothemHeight`
@@ -1034,7 +1125,7 @@ fn get_column_speleothem_height(
 /// `SpeleothemClusterFeature.canPlacePool`.
 fn can_place_pool(level: &dyn FeatureLevel, pos: BlockPos, config: &SpeleothemClusterConfiguration) -> bool {
     let state = level.get_block_state(pos);
-    if blocks::is_block(state, "minecraft:water")
+    if state.block() == DRIPSTONE_LUT.water_block
         || state.block() == config.base_block
         || state.block() == config.pointed_block
     {
@@ -1056,9 +1147,10 @@ fn can_place_pool(level: &dyn FeatureLevel, pos: BlockPos, config: &SpeleothemCl
 }
 
 /// `SpeleothemClusterFeature.canBeAdjacentToWater`
+#[inline]
 fn can_be_adjacent_to_water(level: &dyn FeatureLevel, pos: BlockPos) -> bool {
     let state = level.get_block_state(pos);
-    blocks::is_in_tag(state, "minecraft:base_stone_overworld")
+    mc_data::tags::bitset_contains(DRIPSTONE_LUT.base_stone_overworld, state.block().0)
         || blocks::fluid_state_of(state).is_water()
 }
 
@@ -1219,8 +1311,8 @@ pub fn place_large_dripstone(
         &*ctx.level,
         origin,
         config.floor_to_ceiling_search_range,
-        &is_empty_or_water,
-        &|state: BlockState| {
+        is_empty_or_water,
+        |state: BlockState| {
             is_base_or_lava(state, base_block, &config.replaceable_blocks)
         },
     ) else {
@@ -1487,9 +1579,9 @@ impl LargeDripstone {
                         };
                         level.set_block(wind_adjusted_pos, block_state, 2);
                     } else if has_been_out_of_stone
-                        && blocks::is_in_tag(
-                            level.get_block_state(wind_adjusted_pos),
-                            "minecraft:base_stone_overworld",
+                        && mc_data::tags::bitset_contains(
+                            DRIPSTONE_LUT.base_stone_overworld,
+                            level.get_block_state(wind_adjusted_pos).block().0,
                         )
                     {
                         break;

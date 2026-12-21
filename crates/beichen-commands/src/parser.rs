@@ -1802,6 +1802,9 @@ impl Dispatcher {
             return_run: None,
             permission_nodes: Vec::new(),
             parse_registries: std::sync::RwLock::new(std::sync::Arc::new(ParseRegistries::vanilla())),
+            fn_line_cache: std::sync::RwLock::default(),
+            slot_spec_cache: std::sync::RwLock::default(),
+            item_pred_cache: std::sync::RwLock::default(),
         };
         d.register_builtins();
         d
@@ -1825,6 +1828,81 @@ impl Dispatcher {
     /// `reload_functions` hands the parser the registries of the datapacks it just loaded.
     pub fn set_parse_registries(&self, registries: ParseRegistries) {
         *self.parse_registries.write().unwrap_or_else(|e| e.into_inner()) = std::sync::Arc::new(registries);
+        self.clear_parse_caches();
+    }
+
+    /// Drop cached function lines, slot specs, and item predicates (called on datapack reload).
+    pub(crate) fn clear_parse_caches(&self) {
+        self.fn_line_cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.slot_spec_cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.item_pred_cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Parse a plain `.mcfunction` line, reusing a bounded per-`Dispatcher` cache
+    /// cleared on datapack reload. Only valid (`p.ok`) parses are cached.
+    pub(crate) fn cached_parse_line(&self, line: &str) -> Option<Parsed> {
+        const CAP: usize = 16_384;
+        if let Some(hit) = self
+            .fn_line_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(line)
+            .cloned()
+        {
+            return Some(hit);
+        }
+        let parsed = self.parse(line).filter(|p| p.ok)?;
+        let mut cache = self.fn_line_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < CAP {
+            cache.insert(line.to_string(), parsed.clone());
+        }
+        Some(parsed)
+    }
+
+    /// Parse a slot selector spec (`execute if items` / `if slots`), reusing a bounded cache.
+    pub(crate) fn cached_slot_spec(
+        &self,
+        raw: &str,
+    ) -> Result<std::sync::Arc<crate::item_slots::SlotSpec>, String> {
+        const CAP: usize = 2_048;
+        if let Some(hit) = self
+            .slot_spec_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(raw)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let spec = std::sync::Arc::new(crate::item_slots::parse_spec(raw)?);
+        let mut cache = self.slot_spec_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < CAP {
+            cache.insert(raw.to_string(), std::sync::Arc::clone(&spec));
+        }
+        Ok(spec)
+    }
+
+    /// Parse an item predicate (`execute if items`), reusing a bounded cache.
+    pub(crate) fn cached_item_predicate(
+        &self,
+        raw: &str,
+    ) -> Result<std::sync::Arc<crate::item_predicate::ItemPredicate>, String> {
+        const CAP: usize = 4_096;
+        if let Some(hit) = self
+            .item_pred_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(raw)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+        let pred = std::sync::Arc::new(crate::item_predicate::parse(raw)?);
+        let mut cache = self.item_pred_cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < CAP {
+            cache.insert(raw.to_string(), std::sync::Arc::clone(&pred));
+        }
+        Ok(pred)
     }
 
     /// `check_arg` plus the registry lookups of [`ParseRegistries`]. A `minecraft:resource` /
@@ -4154,5 +4232,37 @@ mod ft7_parser_tests {
                 20
             )
         );
+    }
+
+    #[test]
+    fn parse_caches_reuse_entries_and_clear_on_registry_reload() {
+        let d = Dispatcher::new();
+
+        let p1 = d.cached_parse_line("say hello").expect("valid line");
+        let p2 = d.cached_parse_line("say hello").expect("cached line");
+        assert_eq!(p1.node, p2.node);
+        assert_eq!(p1.args, p2.args);
+        assert_eq!(d.fn_line_cache.read().unwrap().len(), 1);
+        assert!(d.cached_parse_line("definitely_not_a_command").is_none());
+        assert_eq!(d.fn_line_cache.read().unwrap().len(), 1);
+
+        let s1 = d.cached_slot_spec("hotbar.0").expect("valid slot spec");
+        let s2 = d.cached_slot_spec("hotbar.0").expect("cached slot spec");
+        assert!(std::sync::Arc::ptr_eq(&s1, &s2));
+        assert_eq!(d.slot_spec_cache.read().unwrap().len(), 1);
+
+        let i1 = d
+            .cached_item_predicate("minecraft:cookie[minecraft:custom_data~{a:1b}]")
+            .expect("valid item predicate");
+        let i2 = d
+            .cached_item_predicate("minecraft:cookie[minecraft:custom_data~{a:1b}]")
+            .expect("cached item predicate");
+        assert!(std::sync::Arc::ptr_eq(&i1, &i2));
+        assert_eq!(d.item_pred_cache.read().unwrap().len(), 1);
+
+        d.set_parse_registries(ParseRegistries::vanilla());
+        assert!(d.fn_line_cache.read().unwrap().is_empty());
+        assert!(d.slot_spec_cache.read().unwrap().is_empty());
+        assert!(d.item_pred_cache.read().unwrap().is_empty());
     }
 }

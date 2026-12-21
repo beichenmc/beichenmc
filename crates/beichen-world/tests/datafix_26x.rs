@@ -221,3 +221,31 @@ fn player_file_at_4671_fixes_ender_chest_stacks() {
     assert_eq!(ender.item.name(), "minecraft:woodland_mansion_map");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 26.4.1 schema 5141: a chunk saved at 5136 (26.4) has its stored `Heightmaps` cleared and
+/// recomputed from block sections on load.
+#[test]
+fn chunk_at_5136_clears_and_recomputes_stale_heightmaps() {
+    let mut chunk = Chunk::new(ChunkPos { x: 2, z: -3 }, HeightRange::OVERWORLD);
+    let stone = mc_data::block::Block::from_name("minecraft:stone")
+        .expect("stone block")
+        .default_state();
+    chunk.set_block(mc_data::math::BlockPos { x: 0, y: 70, z: 0 }, stone);
+    let mut tag = chunk_to_nbt(&chunk);
+    tag.put_int("DataVersion", 5136);
+
+    // Corrupt every stored heightmap entry with an obviously bogus column height.
+    let bogus = vec![0i64; 37];
+    let mut bad_hm = Compound::new();
+    for key in ["WORLD_SURFACE", "OCEAN_FLOOR", "MOTION_BLOCKING", "MOTION_BLOCKING_NO_LEAVES"] {
+        bad_hm.put_long_array(key, bogus.clone());
+    }
+    tag.insert("Heightmaps", Tag::Compound(bad_hm));
+
+    let loaded = chunk_from_nbt(&tag, HeightRange::OVERWORLD)
+        .expect("load")
+        .expect("full chunk");
+    let y = loaded.heightmaps[mc_world::heightmap::HeightmapKind::WorldSurface as usize]
+        .first_available(0, 0);
+    assert_eq!(y, 71, "WORLD_SURFACE must be recomputed from stone at y=70");
+}

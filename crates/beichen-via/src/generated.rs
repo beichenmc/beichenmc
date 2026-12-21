@@ -20,10 +20,13 @@ pub enum ProtocolVersion {
     V26_2 = 13,
     V26_3 = 14,
     V26_4 = 15,
+    V26_4_1 = 16,
 }
 
 impl ProtocolVersion {
-    pub const COUNT: usize = 16;
+    /// Number of base protocol versions stored in a `BVIA0002` `mappings.bin.zlib` table (`1.20.1..=26.4`).
+    pub const BASE_TABLE_COUNT: usize = 16;
+    pub const COUNT: usize = 17;
     pub const ALL: [ProtocolVersion; Self::COUNT] = [
         Self::V1_20,
         Self::V1_20_2,
@@ -41,9 +44,10 @@ impl ProtocolVersion {
         Self::V26_2,
         Self::V26_3,
         Self::V26_4,
+        Self::V26_4_1,
     ];
     pub const MIN: ProtocolVersion = Self::V1_20;
-    pub const MAX: ProtocolVersion = Self::V26_4;
+    pub const MAX: ProtocolVersion = Self::V26_4_1;
 
     #[inline]
     pub const fn from_protocol(proto: i32) -> Option<Self> {
@@ -64,6 +68,7 @@ impl ProtocolVersion {
             776 => Some(Self::V26_2),
             777 => Some(Self::V26_3),
             778 => Some(Self::V26_4),
+            779 => Some(Self::V26_4_1),
             _ => None,
         }
     }
@@ -87,6 +92,7 @@ impl ProtocolVersion {
             Self::V26_2 => 776,
             Self::V26_3 => 777,
             Self::V26_4 => 778,
+            Self::V26_4_1 => 779,
         }
     }
 
@@ -117,6 +123,7 @@ impl ProtocolVersion {
             Self::V26_2 => "26.2",
             Self::V26_3 => "26.3",
             Self::V26_4 => "26.4",
+            Self::V26_4_1 => "26.4.1",
         }
     }
 
@@ -139,6 +146,7 @@ impl ProtocolVersion {
             Self::V26_2 => "26.2",
             Self::V26_3 => "26.3",
             Self::V26_4 => "26.4",
+            Self::V26_4_1 => "26.4.1",
         }
     }
 

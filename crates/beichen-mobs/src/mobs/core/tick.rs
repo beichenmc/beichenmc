@@ -425,9 +425,12 @@ pub fn post_travel(server: &mut beichen_state::ServerState, eid: i32) {
         // `Frostbite` submerged in water converts to a zombie through
         // the same drowning tracker (26.4).
         "minecraft:frostbite" => zombie::drowning_tick(server, eid),
-        // `ZombieVillager.tick`'s conversion countdown
-        // (`ZombieVillager`).
-        "minecraft:zombie_villager" => zombie::conversion_tick(server, eid),
+        // `ZombieVillager.tick`'s inherited drowning tracker dry-land reset
+        // plus its villager-curing conversion countdown (`ZombieVillager`).
+        "minecraft:zombie_villager" => {
+            zombie::drowning_tick(server, eid);
+            zombie::conversion_tick(server, eid);
+        }
         // `WanderingTrader.tick` → `maybeDespawn`.
         "minecraft:wandering_trader" => crate::wandering_trader::maybe_despawn(server, eid),
         _ => {}

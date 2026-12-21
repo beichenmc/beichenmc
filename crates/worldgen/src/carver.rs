@@ -31,6 +31,8 @@ use crate::noise_chunk::NoiseChunk;
 use crate::random_state::RandomState;
 use crate::surface_system::SurfaceSystem;
 
+mod index;
+
 // ---------------------------------------------------------------- providers
 // `util/valueproviders/{FloatProvider,IntProvider}` + `heightproviders/HeightProvider`
 // + `levelgen/VerticalAnchor`.  Only the variants the vanilla carver JSONs use
@@ -1544,6 +1546,7 @@ const CARVER_SHARD_GEN: usize = 16;
 /// Each source chunk's cave/canyon geometry is evaluated once and replayed for all
 /// target chunks within `±8` chunks whose chunk-AABB overlaps the tunnel/canyon.
 pub struct CarverCache {
+    pages: index::Pages,
     shards: Box<[parking_lot::Mutex<GenerationalMemo<CarverPlanKey, Arc<CarverPlan>>>; CARVER_CACHE_SHARDS]>,
     id: u64,
     epoch: AtomicU64,
@@ -1562,6 +1565,7 @@ impl CarverCache {
             .collect();
         Self {
             shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+            pages: index::Pages::default(),
             id: crate::random_state::next_shared_cache_id(),
             epoch: AtomicU64::new(0),
         }
@@ -1581,10 +1585,10 @@ impl CarverCache {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    /// Total plans across all shards. Locks every shard; for reports and
-    /// maintenance only, never the hot path.
+    /// Retained replay records (indexed pages and individual fallback plans).
+    /// Locks every shard; for reports and maintenance only, never the hot path.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().len()).sum()
+        self.pages.len() + self.shards.iter().map(|s| s.lock().len()).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1599,7 +1603,7 @@ impl CarverCache {
     /// seed/config/source and are rebuilt identically on the next miss.
     pub fn clear_and_shrink(&self) -> usize {
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        let mut dropped = 0usize;
+        let mut dropped = self.pages.clear();
         for shard in self.shards.iter() {
             let mut guard = shard.lock();
             dropped += guard.len();
@@ -1711,6 +1715,7 @@ struct CarverLocalSlot {
 pub const CARVER_LOCAL_SLOTS: usize = 1024;
 
 pub struct CarverLocalCache {
+    pages: index::LocalPages,
     slots: Box<[Option<CarverLocalSlot>]>,
     hits: u64,
     misses: u64,
@@ -1719,7 +1724,8 @@ pub struct CarverLocalCache {
 impl CarverLocalCache {
     pub fn new() -> Self {
         Self {
-            slots: vec![None; CARVER_LOCAL_SLOTS].into_boxed_slice(),
+            slots: Box::default(),
+            pages: index::LocalPages::default(),
             hits: 0,
             misses: 0,
         }
@@ -1755,7 +1761,7 @@ impl CarverLocalCache {
         epoch: u64,
     ) -> Option<&Arc<CarverPlan>> {
         let timing = crate::chunkgen::cache::timing_enabled();
-        let slot = &self.slots[Self::slot_idx(key)];
+        let slot = self.slots.get(Self::slot_idx(key)).and_then(Option::as_ref);
         match slot {
             Some(s) if s.key == *key && s.cache_id == cache_id && s.epoch == epoch => {
                 self.hits += 1;
@@ -1775,6 +1781,9 @@ impl CarverLocalCache {
     }
 
     fn insert(&mut self, key: CarverPlanKey, cache_id: u64, epoch: u64, plan: Arc<CarverPlan>) {
+        if self.slots.is_empty() {
+            self.slots = vec![None; CARVER_LOCAL_SLOTS].into_boxed_slice();
+        }
         self.slots[Self::slot_idx(&key)] = Some(CarverLocalSlot { key, cache_id, epoch, plan });
     }
 
@@ -1785,6 +1794,7 @@ impl CarverLocalCache {
         for slot in self.slots.iter_mut() {
             *slot = None;
         }
+        self.pages = index::LocalPages::default();
     }
 
     /// `(hits, misses)` since construction.
@@ -1794,7 +1804,7 @@ impl CarverLocalCache {
 
     /// Occupied slots (scans the table; reports/tests only).
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.pages.len() + self.slots.iter().filter(|s| s.is_some()).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1990,7 +2000,6 @@ pub fn apply_carvers_traced(
     trace: Option<&mut Vec<CarveRun>>,
 ) -> CarvingMask {
     let stage_t0 = crate::chunkgen::cache::timing_enabled().then(Instant::now);
-    let mut random = WorldgenRandom::new(RandomSource::create(0));
     let ctx = WorldGenerationContext { min_gen_y: chunk.gen_min_y, gen_depth: chunk.gen_depth, sea_level: system.get_sea_level() };
     // `new CarvingMask(context.getMinGenY() + 1, maxY)` with
     // `maxY = minGenY + genDepth - 1 - protectedBlocksOnTop` and
@@ -1998,13 +2007,52 @@ pub fn apply_carvers_traced(
     // (generated chunks are never upgrading).
     let max_y = ctx.min_gen_y + ctx.gen_depth - 1 - 7;
     let mut mask = CarvingMask::new(ctx.min_gen_y + 1, max_y);
-    let pos_x = chunk.chunk_x;
-    let pos_z = chunk.chunk_z;
-    let mut trace = trace;
-    // One `Arc` clone for the whole 17×17 neighbourhood: the worker-local
-    // front (`rs.carver_local`) is borrowed mutably per lookup, so the
-    // shared cache is taken by value here rather than through `rs`.
-    let carver_cache = Arc::clone(&rs.carver_cache);
+    let pos = (chunk.chunk_x, chunk.chunk_z);
+    if trace.is_none()
+        && let Some((source, row)) = index::uniform_source(biome_source, carvers_by_biome)
+    {
+        let queries = index::prime_biomes(source, sampler, biome_cache, pos);
+        if stage_t0.is_some() {
+            crate::chunkgen::cache::record_indexed_carvers(queries);
+        }
+        rs.carver_local.pages.replay(&rs.carver_cache, seed, row, ctx, pos, &mut mask);
+    } else {
+        scan_sources(rs, seed, ctx, pos, biome_source, sampler, biome_cache, carvers_by_biome, trace, &mut mask);
+    }
+    if !mask.is_empty() {
+        let mut env = CarvingEnv {
+            rs,
+            system,
+            compiled,
+            biome_source,
+            sampler,
+            biome_cache,
+            noise_chunk,
+        };
+        apply_carving_mask(&mut env, chunk, &mask);
+    }
+    if let Some(t0) = stage_t0 {
+        crate::chunkgen::cache::record_carver_stage(t0.elapsed().as_nanos() as u64);
+    }
+    mask
+}
+
+/// Original ordered scan for traces, overlays and biome-dependent lists.
+/// The cached and direct variants also provide independent differential oracles.
+#[allow(clippy::too_many_arguments)]
+fn scan_sources(
+    rs: &mut RandomState,
+    seed: i64,
+    ctx: WorldGenerationContext,
+    (pos_x, pos_z): (i32, i32),
+    biome_source: &BiomeSource,
+    sampler: &Sampler,
+    biome_cache: &mut BiomePaletteCache,
+    carvers_by_biome: &[Vec<ConfiguredCarver>],
+    mut trace: Option<&mut Vec<CarveRun>>,
+    mask: &mut CarvingMask,
+) {
+    let mut random = WorldgenRandom::new(RandomSource::create(0));
 
     for dx in -8..=8 {
         for dz in -8..=8 {
@@ -2029,7 +2077,7 @@ pub fn apply_carvers_traced(
             );
             let carvers = carvers_by_biome.get(biome as usize).map_or(&[][..], Vec::as_slice);
             for (index, carver) in carvers.iter().enumerate() {
-                random.set_large_feature_seed(seed + index as i64, source_x, source_z);
+                random.set_large_feature_seed(seed.wrapping_add(index as i64), source_x, source_z);
                 if carver.is_start_chunk(&mut random) {
                     if trace.is_none() {
                         let key = CarverPlanKey {
@@ -2043,7 +2091,7 @@ pub fn apply_carvers_traced(
                             sea_level: ctx.sea_level as i16,
                         };
                         if let Some(plan) = rs.carver_local.get_or_plan_overlapping(
-                            &carver_cache,
+                            &rs.carver_cache,
                             key,
                             pos_x,
                             pos_z,
@@ -2051,7 +2099,7 @@ pub fn apply_carvers_traced(
                             ctx,
                             &mut random,
                         ) {
-                            plan.replay((pos_x, pos_z), &mut mask);
+                            plan.replay((pos_x, pos_z), mask);
                         }
                         continue;
                     }
@@ -2062,7 +2110,7 @@ pub fn apply_carvers_traced(
                         &mut random,
                         (pos_x, pos_z),
                         (source_x, source_z),
-                        &mut mask,
+                        mask,
                     );
                     if let (Some(t), Some(before)) = (trace.as_mut(), before) {
                         let after = mask.to_array();
@@ -2101,20 +2149,185 @@ pub fn apply_carvers_traced(
             }
         }
     }
+}
 
-    // `if (!mask.isEmpty())`. The blender's
-    // carving filter is null without old chunks, so every masked position applies.
-    if !mask.is_empty() {
-        let mut env = CarvingEnv {
-            rs,
-            system,
-            compiled,
-            biome_source,
-            sampler,
-            biome_cache,
-            noise_chunk,
-        };
-        apply_carving_mask(&mut env, chunk, &mask);
+// --------------------------------------------------------- experimental Turbo ravines-only carver
+
+/// Fast canyon-only carver pass (`minecraft:canyon` ravines, skipping legacy pre-1.18
+/// worm cave carvers) used strictly by [`crate::WorldgenProfile::Turbo`] where 1.18+
+/// cheese/spaghetti/noodle noise caves + aquifers already provide the cavern network.
+///
+/// Shares the exact `CarverCache` / `CarverLocalCache` and `apply_carving_mask` with
+/// Vanilla while allocating [`CarvingMask`] lazily only on ravine-overlapping chunks.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_canyon_carvers(
+    rs: &mut RandomState,
+    seed: i64,
+    chunk: &mut ProtoChunkSections,
+    noise_chunk: &mut NoiseChunk,
+    biome_source: &BiomeSource,
+    sampler: &Sampler,
+    compiled: &mut crate::surface_rules::CompiledSurfaceRule,
+    system: &SurfaceSystem,
+    biome_cache: &mut BiomePaletteCache,
+    carvers_by_biome: &[Vec<ConfiguredCarver>],
+) -> Option<CarvingMask> {
+    let stage_t0 = crate::chunkgen::cache::timing_enabled().then(Instant::now);
+
+    let mut uniform_slot: Option<(usize, f32)> = None;
+    let mut uniform_ok = true;
+    let mut has_any_canyon = false;
+    for row in carvers_by_biome {
+        for (idx, carver) in row.iter().enumerate() {
+            if matches!(carver.kind, CarverKind::Canyon(_)) {
+                has_any_canyon = true;
+                match uniform_slot {
+                    None => uniform_slot = Some((idx, carver.probability)),
+                    Some((u_idx, u_prob))
+                        if u_idx == idx && u_prob.to_bits() == carver.probability.to_bits() => {}
+                    Some(_) => {
+                        uniform_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !uniform_ok {
+            break;
+        }
+    }
+    if !has_any_canyon {
+        if let Some(t0) = stage_t0 {
+            crate::chunkgen::cache::record_carver_stage(t0.elapsed().as_nanos() as u64);
+        }
+        return None;
+    }
+
+    let mut random = WorldgenRandom::new(RandomSource::create(0));
+    let ctx = WorldGenerationContext {
+        min_gen_y: chunk.gen_min_y,
+        gen_depth: chunk.gen_depth,
+        sea_level: system.get_sea_level(),
+    };
+    let max_y = ctx.min_gen_y + ctx.gen_depth - 1 - 7;
+    let mut mask: Option<CarvingMask> = None;
+    let pos_x = chunk.chunk_x;
+    let pos_z = chunk.chunk_z;
+    let carver_cache = Arc::clone(&rs.carver_cache);
+
+    if let (true, Some((slot_idx, slot_prob))) = (uniform_ok, uniform_slot) {
+        let seed_offset = seed.wrapping_add(slot_idx as i64);
+        for dx in -8..=8 {
+            let source_x = pos_x + dx;
+            for dz in -8..=8 {
+                let source_z = pos_z + dz;
+                random.set_large_feature_seed(seed_offset, source_x, source_z);
+                if random.next_float() > slot_prob {
+                    continue;
+                }
+                let biome = biome_cache.source_noise_biome(
+                    biome_source,
+                    sampler,
+                    source_x * 4,
+                    0,
+                    source_z * 4,
+                );
+                let Some(carver) = carvers_by_biome
+                    .get(biome as usize)
+                    .and_then(|v| v.get(slot_idx))
+                else {
+                    continue;
+                };
+                if !matches!(carver.kind, CarverKind::Canyon(_)) {
+                    continue;
+                }
+                let key = CarverPlanKey {
+                    seed,
+                    config_hash: carver.config_hash(),
+                    source_x,
+                    source_z,
+                    index: slot_idx as u16,
+                    min_gen_y: ctx.min_gen_y as i16,
+                    gen_depth: ctx.gen_depth as i16,
+                    sea_level: ctx.sea_level as i16,
+                };
+                if let Some(plan) = rs.carver_local.get_or_plan_overlapping(
+                    &carver_cache,
+                    key,
+                    pos_x,
+                    pos_z,
+                    carver,
+                    ctx,
+                    &mut random,
+                ) {
+                    let m = mask.get_or_insert_with(|| CarvingMask::new(ctx.min_gen_y + 1, max_y));
+                    plan.replay((pos_x, pos_z), m);
+                }
+            }
+        }
+    } else {
+        for dx in -8..=8 {
+            let source_x = pos_x + dx;
+            for dz in -8..=8 {
+                let source_z = pos_z + dz;
+                let biome = biome_cache.source_noise_biome(
+                    biome_source,
+                    sampler,
+                    source_x * 4,
+                    0,
+                    source_z * 4,
+                );
+                let carvers = carvers_by_biome
+                    .get(biome as usize)
+                    .map_or(&[][..], Vec::as_slice);
+                for (index, carver) in carvers.iter().enumerate() {
+                    if !matches!(carver.kind, CarverKind::Canyon(_)) {
+                        continue;
+                    }
+                    random.set_large_feature_seed(seed.wrapping_add(index as i64), source_x, source_z);
+                    if carver.is_start_chunk(&mut random) {
+                        let key = CarverPlanKey {
+                            seed,
+                            config_hash: carver.config_hash(),
+                            source_x,
+                            source_z,
+                            index: index as u16,
+                            min_gen_y: ctx.min_gen_y as i16,
+                            gen_depth: ctx.gen_depth as i16,
+                            sea_level: ctx.sea_level as i16,
+                        };
+                        if let Some(plan) = rs.carver_local.get_or_plan_overlapping(
+                            &carver_cache,
+                            key,
+                            pos_x,
+                            pos_z,
+                            carver,
+                            ctx,
+                            &mut random,
+                        ) {
+                            let m = mask
+                                .get_or_insert_with(|| CarvingMask::new(ctx.min_gen_y + 1, max_y));
+                            plan.replay((pos_x, pos_z), m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(ref m) = mask {
+        if !m.is_empty() {
+            let mut env = CarvingEnv {
+                rs,
+                system,
+                compiled,
+                biome_source,
+                sampler,
+                biome_cache,
+                noise_chunk,
+            };
+            apply_carving_mask(&mut env, chunk, m);
+        }
     }
     if let Some(t0) = stage_t0 {
         crate::chunkgen::cache::record_carver_stage(t0.elapsed().as_nanos() as u64);

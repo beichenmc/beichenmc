@@ -852,6 +852,7 @@ pub fn post_travel_vex(server: &mut beichen_state::ServerState, eid: i32) {
         }
     };
     if let Some(e) = server.entity_of_mut(eid) {
+        e.no_gravity = true;
         if let EntData::Mob(mob) = &mut e.data {
             mob.ai.state.no_gravity = true;
         }

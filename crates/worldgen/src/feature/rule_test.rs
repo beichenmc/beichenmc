@@ -110,6 +110,23 @@ impl RuleTest {
         }
     }
 
+    /// True iff `test_at` does not inspect `pos.y` (no `HeightMatch` inside).
+    pub fn is_y_independent(&self) -> bool {
+        match self {
+            RuleTest::AlwaysTrue
+            | RuleTest::BlockMatch(_)
+            | RuleTest::BlockStateMatch(_)
+            | RuleTest::TagMatch(_)
+            | RuleTest::RandomBlockMatch { .. }
+            | RuleTest::RandomBlockStateMatch { .. } => true,
+            RuleTest::HeightMatch { .. } => false,
+            RuleTest::AnyOf(rules) | RuleTest::AllOf(rules) => {
+                rules.iter().all(RuleTest::is_y_independent)
+            }
+            RuleTest::Not(rule) => rule.is_y_independent(),
+        }
+    }
+
     /// True iff `test_at(BlockState::AIR, pos, random)` is guaranteed to return `false`
     /// for every `pos` without consuming any RNG draws (`EG3` all-air section skip).
     pub fn is_deterministic_false_for_air(&self) -> bool {

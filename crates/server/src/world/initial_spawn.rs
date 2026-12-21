@@ -112,7 +112,14 @@ fn climate_spawn(server: &Server) -> (i32, i32) {
     let level = server.overworld();
     let data = &level.worldgen_data;
     let settings = data.settings_for_preset(crate::server::preset_for(&level.dimension));
-    let rs = mc_worldgen::random_state::RandomState::from_data(data, &settings, level.world.level_dat.seed);
+    let wg_config = level.world.worldgen_config;
+    let eff_seed = wg_config.effective_seed(level.world.level_dat.seed);
+    let rs = mc_worldgen::random_state::RandomState::from_data_with_profile(
+        data,
+        &settings,
+        eff_seed,
+        wg_config.profile,
+    );
     let sampler = mc_worldgen::climate::Sampler::from_router(rs.router());
     mc_worldgen::climate::find_spawn_position(&rs.spawn_target(), &sampler)
 }

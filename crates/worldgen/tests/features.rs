@@ -185,6 +185,12 @@ fn count_and_in_square_match_vanilla_draws() {
         worldgen: &worldgen,
         registry,
         top_feature: None,
+        all_3x3_biomes_match: false,
+        center_chunk: (0, 0),
+        y_sec_possible: u32::MAX,
+        y_sec_all_match: 0,
+        y_sec_min_y: 0,
+        y_sec_count: 0,
     };
     // `count: 3` then `in_square` (`CountPlacement`, `InSquarePlacement`).
     // `Stream.flatMap` chain: `count` emits the origin three times and each
@@ -224,6 +230,12 @@ fn fixed_placement_filters_to_the_origin_chunk() {
         worldgen: &worldgen,
         registry,
         top_feature: None,
+        all_3x3_biomes_match: false,
+        center_chunk: (0, 0),
+        y_sec_possible: u32::MAX,
+        y_sec_all_match: 0,
+        y_sec_min_y: 0,
+        y_sec_count: 0,
     };
     let modifier = PlacementModifier::FixedPlacement(vec![
         BlockPos::new(1, 5, 1),
@@ -254,6 +266,12 @@ fn rarity_filter_draws_once_and_count_is_vanilla_bounded() {
         worldgen: &worldgen,
         registry,
         top_feature: None,
+        all_3x3_biomes_match: false,
+        center_chunk: (0, 0),
+        y_sec_possible: u32::MAX,
+        y_sec_all_match: 0,
+        y_sec_min_y: 0,
+        y_sec_count: 0,
     };
     let mut out = Vec::new();
     PlacementModifier::RarityFilter(4).expand(&mut ctx, &mut rng, BlockPos::ZERO, &mut out);

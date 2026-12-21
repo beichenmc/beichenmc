@@ -54,7 +54,7 @@ fn loads_real_bds_1_26_66_1_mappings_archive_end_to_end() {
     assert!(m.loaded_from_archive);
     assert_eq!(m.bedrock_protocol, 2225);
     assert_eq!(m.bedrock_version, "1.26.66");
-    assert_eq!(m.java_protocol, 778);
+    assert_eq!(m.java_protocol, 779);
 
     // 1. Key Java 26.3 block states + waterlogging + exact FNV-1a hashes
     let air = find_state("minecraft:air", &[]);

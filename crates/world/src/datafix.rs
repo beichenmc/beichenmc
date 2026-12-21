@@ -49,10 +49,11 @@
 
 use mc_nbt::{Compound, Tag};
 
-/// Key of the newest fixer this module runs (26.4 `5123`: Remove flowing fluid types fix).
+/// Key of the newest fixer this module runs (26.4.1 `5141`: clear stale chunk heightmaps).
 /// Data at or above it needs nothing from here.
-const NEWEST_KEY: i32 = 5123;
+const NEWEST_KEY: i32 = 5141;
 const KEY_REMOVE_FLOWING_FLUIDS: i32 = 5123;
+const KEY_CLEAR_LEVEL_CHUNK_HEIGHTMAPS: i32 = 5141;
 
 /// Key of the newest level-key fixer this module runs (`LevelDatDifficultyFix`, 4771,
 /// `DataFixers`; the 4771 `LevelDatToSavedDataPreparationFix` renames are NOT applied —
@@ -512,17 +513,36 @@ pub fn fix_player_data(root: &mut Compound, from: i32) {
     }
 }
 
-/// A chunk compound's fixes that are not chunk status: the block entities (their item data) and
-/// `blending_data.heights` (`BlendingDataNoValueHeightFix`, 5009).
+/// A chunk compound's fixes that are not chunk status: the block entities (their item data),
+/// `blending_data.heights` (`BlendingDataNoValueHeightFix`, 5009), flowing fluid ticks (5123), and
+/// clearing stale heightmaps on pre-26.4.1 chunks (5141) so they are recomputed from sections.
 pub fn fix_chunk(chunk: &mut Compound, from: i32) {
     if from >= NEWEST_KEY {
         return;
     }
     fix_blending_heights(chunk, from);
     fix_fluid_ticks(chunk, from);
+    clear_level_chunk_heightmaps(chunk, from);
     list_compounds(chunk.get_mut("block_entities"), |be| {
         fix_block_entity(be, from)
     });
+}
+
+/// 26.4.1 schema 5141: drop stored `Heightmaps` from pre-26.4.1 full chunks so the loader
+/// recomputes them from block sections (addresses upgraded-world rain-in-caves, missing
+/// hostile spawns, and gray map terrain). Intermediate chunks (`noise`, `carvers`, `terrain`)
+/// are left intact to preserve their existing upgrade behavior.
+fn clear_level_chunk_heightmaps(chunk: &mut Compound, from: i32) {
+    if from >= KEY_CLEAR_LEVEL_CHUNK_HEIGHTMAPS {
+        return;
+    }
+    let status = chunk
+        .get_str("Status")
+        .or_else(|| chunk.get_str("status"))
+        .unwrap_or("");
+    if matches!(status, "full" | "minecraft:full") {
+        chunk.remove("Heightmaps");
+    }
 }
 
 /// 26.4 schema 5123 (`Remove flowing fluid types fix`): rewrites legacy

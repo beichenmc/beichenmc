@@ -1549,9 +1549,15 @@ pub(super) fn splash_potion_hit(
                             consumables::SplashAction::Apply(inst) => {
                                 server.apply_effect_to( v, inst);
                             }
-                            consumables::SplashAction::Instant(out) => {
-                                crate::items::apply_instant(server, v, out, owner);
-                            }
+                            consumables::SplashAction::Instant(out) => match out {
+                                mc_rules::effects::InstantOutcome::DamageIndirect(n) => {
+                                    let src = potion_indirect_magic(server, eid, kind, owner, pos);
+                                    beichen_combat::health::hurt_player_with_attacker(
+                                        server, v, src, n as f32, None, owner,
+                                    );
+                                }
+                                out => crate::items::apply_instant(server, v, out, owner),
+                            },
                         }
                     }
                 }

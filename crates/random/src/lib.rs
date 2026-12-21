@@ -1866,6 +1866,8 @@ pub struct WorldgenRandom {
 
 /// `fn(bits, value, count)` — set by `worldgen::feature::trace`, read in [`WorldgenRandom::next`].
 static MC_RANDOM_DRAW_HOOK: OnceLock<fn(u32, i32, i32)> = OnceLock::new();
+static MC_RANDOM_DRAW_HOOK_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 // The worldgen call site of the next draw, if a `#[track_caller]` caller set it.
 thread_local! {
@@ -1875,11 +1877,15 @@ thread_local! {
 /// Install the `WorldgenRandom.next` draw hook. First call wins.
 pub fn set_draw_hook(hook: fn(u32, i32, i32)) {
     let _ = MC_RANDOM_DRAW_HOOK.set(hook);
+    MC_RANDOM_DRAW_HOOK_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Record the `#[track_caller]` site of the current draw (`file:line`).
+#[inline(always)]
 pub fn note_site(site: &'static Location<'static>) {
-    MC_RANDOM_SITE.with(|cell| cell.set(Some((site.file(), site.line()))));
+    if MC_RANDOM_DRAW_HOOK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        MC_RANDOM_SITE.with(|cell| cell.set(Some((site.file(), site.line()))));
+    }
 }
 
 /// The site recorded by [`note_site`] since the last draw, if any.
@@ -1887,9 +1893,13 @@ pub fn site() -> Option<(&'static str, u32)> {
     MC_RANDOM_SITE.with(|cell| cell.get())
 }
 
-#[inline]
+#[inline(always)]
 fn draw_hook() -> Option<fn(u32, i32, i32)> {
-    MC_RANDOM_DRAW_HOOK.get().copied()
+    if MC_RANDOM_DRAW_HOOK_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        MC_RANDOM_DRAW_HOOK.get().copied()
+    } else {
+        None
+    }
 }
 
 impl WorldgenRandom {

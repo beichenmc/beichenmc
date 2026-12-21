@@ -218,12 +218,14 @@ async fn drive_session(
         return Ok(());
     }
 
-    // Validate protocol version in supported window (1.20..26.4)
+    // Validate protocol version in supported window (1.20..26.4.1)
     let Some(client_ver) = ProtocolVersion::from_protocol(proto_num) else {
         send_login_disconnect(
             client,
             &format!(
-                "Unsupported Minecraft version (protocol {proto_num}). Supported: 1.20 – 26.4 ({min_p}–{max_p})."
+                "Unsupported Minecraft version (protocol {proto_num}). Supported: {} – {} ({min_p}–{max_p}).",
+                ProtocolVersion::MIN.name(),
+                ProtocolVersion::MAX.name(),
             ),
         )
         .await?;
@@ -240,10 +242,10 @@ async fn drive_session(
         .await?;
         return Ok(());
     }
-    if !ViaMappings::has_multi_version() && client_ver != ProtocolVersion::V26_4 {
+    if !ViaMappings::has_multi_version() && client_ver < ProtocolVersion::V26_4 {
         send_login_disconnect(
             client,
-            "This proxy is running in native Minecraft 26.4 mode (optional 1.20–26.3 translation tables not generated). Connect with Minecraft 26.4.",
+            "This proxy is running in native Minecraft 26.4/26.4.1 mode (optional 1.20–26.3 translation tables not generated). Connect with Minecraft 26.4 or 26.4.1.",
         )
         .await?;
         return Ok(());

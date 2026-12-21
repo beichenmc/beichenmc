@@ -209,7 +209,7 @@ pub fn apply_action(server: &mut beichen_state::ServerState, eid: i32, action: &
 /// `Bee.registerGoals` (`Bee`): the attack goal at 0, the hive goals at their vanilla
 /// priorities (enter 1, locate and go-to-hive 5), the flower goals (pollinate 4, known flower 6, grow
 /// crops 7), and the two anger-driven target goals (hurt-by 1, become-angry-at-player 2). `BreedGoal`,
-/// `TemptGoal`, `FollowParentGoal`, `BeeWanderGoal` and `FloatGoal` are not ported.
+/// `TemptGoal`, `FollowParentGoal` and `FloatGoal` are not ported.
 pub fn register_goals(mob: &mut MobData) {
     // `Bee` ctor (`Bee`):
     // `this.moveControl = new FlyingMoveControl<>(this, 20, true)`.
@@ -226,6 +226,7 @@ pub fn register_goals(mob: &mut MobData) {
     mob.ai.goals.add_goal(4, Box::new(crate::mobs::bee_flowers::BeePollinateGoal::default()));
     mob.ai.goals.add_goal(6, Box::new(crate::mobs::bee_flowers::BeeGoToKnownFlowerGoal::default()));
     mob.ai.goals.add_goal(7, Box::new(crate::mobs::bee_flowers::BeeGrowCropGoal));
+    mob.ai.goals.add_goal(8, Box::new(crate::mobs::bee_flowers::BeeWanderGoal));
     // `this.targetSelector.addGoal(1, new Bee.BeeHurtByOtherGoal(this).setAlertOthers())` (`Bee`).
     mob.ai.targets.add_goal(1, Box::new(mc_ai::goals::BeeHurtByOtherGoal::new()));
     // `Bee.BeeBecomeAngryTargetGoal` (`Bee`): a player the bee is angry at.

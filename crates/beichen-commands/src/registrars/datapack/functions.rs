@@ -579,7 +579,7 @@ impl Dispatcher {
     /// is appended to `out`, and a failure is reported to the source unless the
     /// source is silent (`CommandSourceStack.sendFailure`).
     pub fn run_line(&self, server: &mut dyn CommandHost, src: &FnSource, line: &str, out: &mut Vec<String>) -> LineOutcome {
-        let Some(mut parsed) = self.parse(line).filter(|p| p.ok) else {
+        let Some(mut parsed) = self.cached_parse_line(line) else {
             if !src.silent {
                 out.push(self.parse_error(line));
             }

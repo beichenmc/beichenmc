@@ -126,6 +126,16 @@ pub fn register_goals(name: &str, mob: &mut MobData) {
             // `SitWhenOrderedToGoal` (2) and `FollowOwnerGoal(1.0, 10, 5)` (6) (`Cat`).
             goals.add_goal(2, Box::new(SitWhenOrderedToGoal));
             goals.add_goal(4, Box::new(TemptGoal::new(0.6, cat_food, true)));
+            // `Cat.CatAvoidEntityGoal` (priority 4): untamed cats flee nearby non-crouching
+            // survival/adventure players (`NO_CREATIVE_OR_SPECTATOR` is AvoidEntityGoal's default).
+            // Registered after TemptGoal so holding raw fish can still lure an untamed cat.
+            goals.add_goal(
+                4,
+                Box::new(
+                    AvoidEntityGoal::new(type_id("minecraft:player"), 16.0, 0.8, 1.33)
+                        .with_avoid_predicate(cat_avoid_player),
+                ),
+            );
             goals.add_goal(6, Box::new(FollowOwnerGoal::new(1.0, 10.0, 5.0)));
             goals.add_goal(8, Box::new(LeapAtTargetGoal::new(0.3)));
             goals.add_goal(10, Box::new(BreedGoal::new(0.8)));
@@ -1565,6 +1575,12 @@ mod imitation_tests {
 ///
 /// The RNG draw in `avoidLlama` happens once per candidate check, which is what `canUse` does, so the
 /// goal keeps vanilla's sequence: the draw is made before the base `AvoidEntityGoal` work.
+/// `Cat.CatAvoidEntityGoal` predicate: an untamed cat avoids non-crouching players.
+/// Creative/spectator players are already excluded by `AvoidEntityGoal`'s default selector.
+fn cat_avoid_player(e: &mc_ai::world::EntityRef, mob: &mc_ai::world::PathMob) -> bool {
+    !e.discrete && !mob.species.tamable.is_some_and(|t| t.tame)
+}
+
 pub struct WolfAvoidLlamaGoal {
     inner: mc_ai::goals::AvoidEntityGoal,
 }

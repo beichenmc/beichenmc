@@ -1,4 +1,4 @@
-//! Packet protocol ids for every state/direction (Minecraft 26.4, protocol 778).
+//! Packet protocol ids for every state/direction (Minecraft 26.4.1, protocol 779).
 //!
 //! Constants are named after the packet's resource path in upper snake case:
 //! `minecraft:level_chunk_with_light` -> `packets::play::clientbound::LEVEL_CHUNK_WITH_LIGHT`.

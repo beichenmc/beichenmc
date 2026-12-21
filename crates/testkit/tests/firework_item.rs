@@ -173,3 +173,23 @@ fn an_attached_rocket_offsets_by_the_main_arm_only_while_gliding() {
     let standing = rocket_dx(&srv);
     assert!(standing.abs() < 0.01, "a non-gliding player keeps the rocket on him: {standing}");
 }
+
+#[test]
+fn summoned_firework_int_array_colors_damages_nearby_mob() {
+    let (mut srv, mut c) = boot();
+    c.sync(&mut srv, 4);
+    let husk = srv.summon_eid("minecraft:husk", 2.5, 201.0, 0.5, "{NoAI:1b,Health:20.0f}");
+    let out = srv.cmd(
+        r#"summon minecraft:firework_rocket 2.5 201.0 0.5 {LifeTime:2,FireworksItem:{id:"minecraft:firework_rocket",count:1,components:{"minecraft:fireworks":{flight_duration:1,explosions:[{shape:"small_ball",colors:[I;16711680]}]}}}}"#,
+    );
+    assert!(out.contains("Summoned"), "firework summon: {out}");
+    srv.tick_n(10);
+    let hp = match &srv.server.entity_of(husk).expect("husk alive").data {
+        EntData::Mob(m) => m.living.health,
+        _ => panic!("not a mob"),
+    };
+    assert!(
+        hp < 20.0,
+        "summoned firework_rocket with IntArray colors must deal AoE damage on detonation (husk hp={hp})"
+    );
+}

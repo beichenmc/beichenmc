@@ -2428,12 +2428,14 @@ fn command_suggestion(server: &mut Server, eid: i32, id: i32, command: &str) {
     // The owning guest's `on-tab-complete` first (`BasicCommand#tabComplete` →
     // the plugin's own provider, `HostConfigCommands`), then the
     // tree walk, then the manifest root literals.
-    let guest_suggestions = {
+    // Before the first argument separator the replacement span is the
+    // command name itself, not the guest's first argument.
+    let guest_suggestions = line.contains(' ').then(|| {
         let mut game = server.0.services.game.take();
         let res = game.as_mut().and_then(|g| g.suggest_command(server, Some(eid), command));
         server.0.services.game = game;
         res
-    };
+    }).flatten();
     if let Some(mut values) = guest_suggestions {
         let Some(p) = server.0.players.players.get(&eid) else { return };
         let slash_utf16 = i32::from(command.starts_with('/'));

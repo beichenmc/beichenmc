@@ -94,3 +94,51 @@ fn a_player_break_is_not_played_back_to_the_breaker() {
         "the nearby player hears the break exactly once",
     );
 }
+
+#[test]
+fn creative_weapons_do_not_break_blocks() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, BREAKER);
+    srv.tp(BREAKER, 0.5, 201.0, 0.5);
+    srv.player_mut(BREAKER).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    c.sync(&mut srv, 6);
+
+    let denied = [
+        ("diamond_sword", BlockPos::new(2, 201, -1)),
+        ("wooden_sword", BlockPos::new(2, 201, 0)),
+        ("trident", BlockPos::new(2, 201, 1)),
+        ("mace", BlockPos::new(0, 201, 2)),
+    ];
+    for (item, pos) in denied {
+        srv.cmd(&format!("setblock {} {} {} minecraft:stone", pos.x, pos.y, pos.z));
+        srv.give(BREAKER, item, 1);
+        c.hold(&mut srv, item);
+        c.sync(&mut srv, 2);
+        c.dig(&mut srv, pos, 1);
+        c.sync(&mut srv, 2);
+        let state = srv.server.overworld().world.block_state(pos);
+        assert_eq!(
+            state.block().name(),
+            "minecraft:stone",
+            "creative player holding {item} must not break stone at {pos:?}"
+        );
+    }
+
+    let allowed = [
+        ("diamond_pickaxe", BlockPos::new(-2, 201, 0)),
+        ("birch_planks", BlockPos::new(-2, 201, 1)),
+    ];
+    for (item, pos) in allowed {
+        srv.cmd(&format!("setblock {} {} {} minecraft:stone", pos.x, pos.y, pos.z));
+        srv.give(BREAKER, item, 1);
+        c.hold(&mut srv, item);
+        c.sync(&mut srv, 2);
+        c.dig(&mut srv, pos, 1);
+        c.sync(&mut srv, 2);
+        assert!(
+            srv.server.overworld().world.block_state(pos).is_air(),
+            "creative player holding {item} must still break stone at {pos:?}"
+        );
+    }
+}

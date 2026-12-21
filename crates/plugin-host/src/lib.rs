@@ -1486,6 +1486,15 @@ pub mod biome_blocks {
     });
 }
 
+/// Optional capability-gated temporary regional fluid physics overrides.
+pub mod fluid_regions {
+    wasmtime::component::bindgen!({
+        world: "extension",
+        path: "wit-fluid-regions",
+        imports: { default: trappable },
+    });
+}
+
 /// Optional guest export (`beichenmc:tick-batch@0.1.0`) for batched high-frequency
 /// `PlayerMove` + `ClientTickEnd` crossings (one WASM call per tick per opting-in
 /// guest; zero breaking change for legacy guests that omit the export).
@@ -1627,6 +1636,7 @@ use skin_mask::beichenmc::skin_mask::skin_mask as skin_mask_wit;
 use team_nametag::beichenmc::team_nametag::team_nametag as team_nametag_wit;
 use udp::beichenmc::udp::udp as udp_wit;
 use world_nbt::beichenmc::world_nbt::world_nbt as world_nbt_wit;
+use fluid_regions::beichenmc::fluid_regions::fluid_regions as fluid_regions_wit;
 
 pub use fast_host_wit::{ItemSummary, LightPlayerState};
 
@@ -1927,6 +1937,7 @@ pub trait PluginCtx:
     + udp_wit::Host
     + world_nbt_wit::Host
     + biome_blocks_wit::Host
+    + fluid_regions_wit::Host
     + wit::bossbar::Host
     + wit::clock::Host
     + wit::commands::Host
@@ -1968,6 +1979,7 @@ impl<T> PluginCtx for T where
         + udp_wit::Host
         + world_nbt_wit::Host
         + biome_blocks_wit::Host
+        + fluid_regions_wit::Host
         + wit::bossbar::Host
         + wit::clock::Host
         + wit::commands::Host
@@ -2678,6 +2690,7 @@ impl<C: PluginCtx> PluginHost<C> {
         udp_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         world_nbt_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         biome_blocks_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
+        fluid_regions_wit::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::server::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::commands::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
         wit::spectator::add_to_linker::<S<C>, HasSelf<C>>(&mut linker, |d| &mut d.ctx)?;
@@ -3311,7 +3324,10 @@ impl<C: PluginCtx> PluginHost<C> {
             let d = store.data_mut();
             let now = std::time::Instant::now();
             let cpu_now = thread_cpu_now();
-            if !stats::profiling() && stats::has_host_name() {
+            let pending_host = stats::take_pending_host_wall();
+            if !pending_host.is_zero() {
+                d.host_wall = d.host_wall.saturating_add(pending_host);
+            } else if !stats::profiling() && stats::has_host_name() {
                 if let Some((prev_wall, prev_cpu)) = d.last_epoch_check {
                     let wall_delta = now.saturating_duration_since(prev_wall);
                     let cpu_delta = cpu_now.saturating_sub(prev_cpu);
@@ -3693,6 +3709,7 @@ impl<C: PluginCtx> PluginHost<C> {
         };
         store.set_epoch_deadline(initial_deadline);
         stats::clear_host_name();
+        stats::clear_pending_host_wall();
         let eager = stats::profiling() || budget <= Duration::from_millis(2);
         let d = store.data_mut();
         d.call_cpu_start = if eager {
@@ -3849,6 +3866,11 @@ impl<C: PluginCtx> PluginHost<C> {
                     }
                     _ => unreachable!(),
                 }
+            }
+            let pending_host = stats::take_pending_host_wall();
+            if !pending_host.is_zero() {
+                let d = p.store.data_mut();
+                d.host_wall = d.host_wall.saturating_add(pending_host);
             }
             let measured_wall = p.store.data().call_start.map(|t0| t0.elapsed());
             if let Some(wall) = measured_wall {
@@ -4668,6 +4690,11 @@ impl<C: PluginCtx> PluginHost<C> {
         store: &mut Store<StoreData<C>>,
         measured_wall: Option<Duration>,
     ) {
+        let pending_host = stats::take_pending_host_wall();
+        if !pending_host.is_zero() {
+            let d = store.data_mut();
+            d.host_wall = d.host_wall.saturating_add(pending_host);
+        }
         let d = store.data();
         let host_wall = d.host_wall;
         let guest_cpu = match d.call_cpu_start {

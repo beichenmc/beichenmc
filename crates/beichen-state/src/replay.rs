@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use beichen_net::config::ReplayServerConfig;
 use beichen_replay::{
     ArenaChunk, ArenaSection, ArenaSnapshot, BlockDelta, MatchRecorder, PoseSample, ReplayFile,
-    ReplayRegion, SECTION_VOXELS, coalesce_block_deltas, dimension,
+    ReplayMarker, ReplayRegion, SECTION_VOXELS, coalesce_block_deltas, dimension,
 };
 use beichen_world::snapshot::RegionSnapshot;
 use beichen_world::worldgen_shape::HostShapeUpdater;
@@ -788,6 +788,9 @@ pub fn diff_pre_match_capture_against_seed(
 /// long multi-dimension matches can never starve spawn/pre-match world edits to 0.
 pub const MAX_TICK0_DIFFS: usize = 262_144;
 
+/// V8 marker row limit enforced by the replay encoder/decoder.
+const V8_MARKER_LIMIT: usize = 1_048_576;
+
 /// Merge seed-only tick-0 pre-match diffs with match deltas while keeping the
 /// combined delta stream within [`beichen_replay::MAX_DELTAS`].
 ///
@@ -797,18 +800,27 @@ pub const MAX_TICK0_DIFFS: usize = 262_144;
 /// only tail `match_deltas` when the combined coalesced total still exceeds
 /// `MAX_DELTAS`.
 pub fn merge_seed_only_tick0_deltas(
+    tick0_diffs: Vec<BlockDelta>,
+    match_deltas: Vec<BlockDelta>,
+) -> Vec<BlockDelta> {
+    merge_seed_only_tick0_deltas_with_dropped(tick0_diffs, match_deltas).0
+}
+
+fn merge_seed_only_tick0_deltas_with_dropped(
     mut tick0_diffs: Vec<BlockDelta>,
     mut match_deltas: Vec<BlockDelta>,
-) -> Vec<BlockDelta> {
+) -> (Vec<BlockDelta>, usize) {
     if !match_deltas.windows(2).all(|w| w[0].tick <= w[1].tick) {
         match_deltas.sort_by_key(|d| d.tick);
     }
     let mut match_deltas = coalesce_block_deltas(match_deltas);
+    let mut dropped = 0usize;
     if tick0_diffs.is_empty() {
         if match_deltas.len() > beichen_replay::MAX_DELTAS {
+            dropped = match_deltas.len() - beichen_replay::MAX_DELTAS;
             match_deltas.truncate(beichen_replay::MAX_DELTAS);
         }
-        return match_deltas;
+        return (match_deltas, dropped);
     }
     let tick0_cap = beichen_replay::MAX_DELTAS
         .saturating_sub(match_deltas.len())
@@ -820,6 +832,7 @@ pub fn merge_seed_only_tick0_deltas(
             budget = tick0_cap,
             "truncating tick-0 pre-match diffs to MAX_DELTAS budget"
         );
+        dropped += tick0_diffs.len() - tick0_cap;
         tick0_diffs.truncate(tick0_cap);
     }
     let match_budget = beichen_replay::MAX_DELTAS.saturating_sub(tick0_diffs.len());
@@ -830,10 +843,24 @@ pub fn merge_seed_only_tick0_deltas(
             tick0_diffs = tick0_diffs.len(),
             "trimming tail match deltas to preserve tick-0 pre-match diffs within MAX_DELTAS"
         );
+        dropped += match_deltas.len() - match_budget;
         match_deltas.truncate(match_budget);
     }
     tick0_diffs.append(&mut match_deltas);
-    coalesce_block_deltas(tick0_diffs)
+    (coalesce_block_deltas(tick0_diffs), dropped)
+}
+
+fn signal_block_delta_gap(replay: &mut ReplayFile, dropped: usize) {
+    let marker = ReplayMarker {
+        tick: replay.header.duration_ticks,
+        kind: "archive.gap".into(),
+        label: format!("truncated {dropped} block deltas"),
+    };
+    if replay.markers.len() < V8_MARKER_LIMIT {
+        replay.markers.push(marker);
+    } else if let Some(last) = replay.markers.last_mut() {
+        *last = marker;
+    }
 }
 
 pub fn write_and_upload_run(
@@ -847,12 +874,15 @@ pub fn write_and_upload_run(
     }
     // Ensure multi-level deltas are tick-ordered off-thread, then coalesce
     // same-tick A->B->C block cascades and drop A->B->A transient no-ops
-    // before arena rewind, tick-0 merging, and gzip compression.
+    // before arena rewind, tick-0 merging, and gzip compression. The wire
+    // cap is applied only after LiveWorld arena construction so captures still
+    // rewind every pre-capture edit in the dropped tail.
     if !job.replay.deltas.windows(2).all(|w| w[0].tick <= w[1].tick) {
         job.replay.deltas.sort_by_key(|d| d.tick);
     }
     job.replay.deltas = coalesce_block_deltas(std::mem::take(&mut job.replay.deltas));
 
+    let mut dropped_deltas = 0usize;
     let arena_bundle: Option<([u8; 32], Vec<u8>, usize)> = match job.arena_source {
         ArenaBuildSource::Snapshot { snapshot_id, snapshot } => {
             let (sha, gz, count) = match arena_cache.get(&snapshot_id) {
@@ -889,7 +919,9 @@ pub fn write_and_upload_run(
             let tick0_count = tick0_diffs.len();
             if !tick0_diffs.is_empty() {
                 let match_deltas = std::mem::take(&mut job.replay.deltas);
-                job.replay.deltas = merge_seed_only_tick0_deltas(tick0_diffs, match_deltas);
+                let (merged, dropped) = merge_seed_only_tick0_deltas_with_dropped(tick0_diffs, match_deltas);
+                dropped_deltas += dropped;
+                job.replay.deltas = merged;
             }
             tracing::info!(
                 pre_chunks,
@@ -900,6 +932,21 @@ pub fn write_and_upload_run(
             None
         }
     };
+
+    if job.replay.deltas.len() > beichen_replay::MAX_DELTAS {
+        let excess = job.replay.deltas.len() - beichen_replay::MAX_DELTAS;
+        tracing::warn!(
+            deltas = job.replay.deltas.len(),
+            dropped = excess,
+            limit = beichen_replay::MAX_DELTAS,
+            "truncating combined replay block deltas to MAX_DELTAS budget"
+        );
+        job.replay.deltas.truncate(beichen_replay::MAX_DELTAS);
+        dropped_deltas += excess;
+    }
+    if dropped_deltas > 0 {
+        signal_block_delta_gap(&mut job.replay, dropped_deltas);
+    }
 
     let (arena_sha, arena_bytes, chunk_count) = match &arena_bundle {
         Some((sha, gz, count)) => (*sha, gz.len(), *count),
@@ -1187,5 +1234,113 @@ mod delete_tests {
         assert_eq!(merged[1].old_state, 1);
         assert_eq!(merged[1].new_state, 5);
         assert_eq!(merged[2].tick, 10);
+    }
+
+    #[test]
+    fn write_and_upload_run_caps_combined_v8_deltas_to_max_deltas() {
+        let dir = std::env::temp_dir().join(format!(
+            "beichen-replay-cap-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let count = beichen_replay::MAX_DELTAS + 16;
+        let deltas = (0..count)
+            .map(|i| mk_delta(1, (i % 2) as u8, (i % 1024) as i32, (64 + ((i / 1024) % 64)) as i16, (i / 65536) as i32, 1, 2))
+            .collect();
+        // The tail edit at i = MAX_DELTAS lands in chunk (0, 0, 1) at (0, 64, 16)
+        // with old_state = 1; the captured section holds its post-edit state (2).
+        let mut states = mc_world::PalettedContainer::new(mc_world::ContainerKind::Blocks, 0);
+        states.set(0, 0, 0, 2);
+        let section = Section {
+            non_empty_block_count: 1,
+            fluid_count: 0,
+            ticking_block_count: 0,
+            ticking_fluid_count: 0,
+            tickable_palette_mask: u64::MAX,
+            states,
+            biomes: mc_world::PalettedContainer::new(mc_world::ContainerKind::Biomes, 0),
+        };
+        let mut capture = LiveWorldCapture::default();
+        capture.chunks.insert(
+            (0, 0, 1),
+            CapturedLiveChunk {
+                dim: 0,
+                cx: 0,
+                cz: 1,
+                min_y: 64,
+                captured_at_tick: 5,
+                sections: vec![Some(Arc::new(section))],
+            },
+        );
+        let replay = ReplayFile {
+            header: beichen_replay::ReplayHeader {
+                mc_data_version: 0,
+                round_id: "cap_test_run".into(),
+                mode: "uhc".into(),
+                started_at_ms: 1,
+                duration_ticks: 20,
+                origin_x: 0,
+                origin_z: 0,
+                half_size: 1024,
+                arena_sha256: [0; 32],
+                roster: Vec::new(),
+                seeds: [0; 3],
+            },
+            meta_json: "{}".into(),
+            embedded_arena: None,
+            deltas,
+            events: Vec::new(),
+            poses: Vec::new(),
+            projectiles: Vec::new(),
+            mobs: Vec::new(),
+            markers: Vec::new(),
+            item_meta: Vec::new(),
+            inv_deltas: Vec::new(),
+            hud_deltas: Vec::new(),
+        };
+        let mut cache = FxHashMap::default();
+        let mut uploaded = FxHashSet::default();
+        let last_written = Arc::new(Mutex::new(None));
+        let res = write_and_upload_run(
+            WriteRunJob {
+                v8: true,
+                journal: None,
+                out_dir: dir.clone(),
+                upload_url: None,
+                upload_secret: None,
+                uploader: None,
+                arena_source: ArenaBuildSource::LiveWorld {
+                    mc_data_version: 0,
+                    capture,
+                },
+                replay,
+            },
+            &mut cache,
+            &mut uploaded,
+            &last_written,
+        );
+        assert!(
+            res.is_ok(),
+            "multi-level delta overflow must be truncated to MAX_DELTAS before encode_v8: {res:?}"
+        );
+        let bytes = std::fs::read(dir.join("uhc").join("cap_test_run.bcreplay"))
+            .expect("saved replay");
+        let decoded = ReplayFile::decode_raw(&bytes).expect("saved v8 replay decodes");
+        assert_eq!(decoded.deltas.len(), beichen_replay::MAX_DELTAS);
+        let gap = decoded.markers.iter().find(|m| m.kind == "archive.gap")
+            .expect("overflow must emit an archive.gap marker");
+        assert_eq!(gap.tick, decoded.header.duration_ticks);
+        assert!(decoded.markers.is_sorted_by_key(|m| m.tick));
+        let arena_path = dir.join("arenas")
+            .join(format!("{}.bcarena", hex_sha256(&decoded.header.arena_sha256)));
+        let arena = ArenaSnapshot::decode_gzip(&std::fs::read(&arena_path).expect("saved arena"))
+            .expect("saved arena decodes");
+        let chunk = arena.chunks.iter().find(|c| c.dim == 0 && c.cx == 0 && c.cz == 1)
+            .expect("captured chunk present");
+        let voxels = chunk.sections.iter().find(|s| s.sy == 4)
+            .expect("rewound section present").to_voxels();
+        assert_eq!(voxels[0], 1, "tail edit at capture tick must be rewound out of the initial arena");
+        assert_eq!(voxels[2], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

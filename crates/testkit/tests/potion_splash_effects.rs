@@ -48,3 +48,45 @@ fn splash_timed_effect_icon_follows_visibility_and_drops_the_hidden_chain() {
         assert_eq!(inst.amplifier, 1);
     }
 }
+
+#[test]
+fn splash_potion_of_harming_knocks_player_away_from_impact() {
+    use beichen_testkit::{repo_profiles_dir, FakeClient, TestServer};
+
+    for (label, px, pz, expect_dx_neg, expect_dz_neg) in [
+        ("east", 1.5, 0.5, true, false),
+        ("south", 0.5, 1.5, false, true),
+    ] {
+        let mut srv = TestServer::with_profile_empty_world("vanilla", repo_profiles_dir())
+            .expect("boot empty");
+        srv.ensure_chunks(mc_data::math::BlockPos::new(0, 200, 0), 1);
+        srv.cmd("fill -4 200 -4 4 200 4 minecraft:stone");
+        let name = "SplashKb";
+        let mut c = FakeClient::connect(&mut srv, name);
+        srv.player_mut(name).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+        srv.tp(name, 0.5, 201.0, 0.5);
+        c.sync(&mut srv, 4);
+        c.motions.remove(&c.eid);
+
+        srv.cmd(&format!(
+            "summon minecraft:splash_potion {px} 201.1 {pz} {{Motion:[0.0,-0.2,0.0],Item:{{id:\"minecraft:splash_potion\",count:1,components:{{\"minecraft:potion_contents\":{{potion:\"minecraft:strong_harming\"}}}}}}}}"
+        ));
+        c.sync(&mut srv, 12);
+
+        let hp = srv.health(name);
+        assert!(hp < 20.0, "{label}: strong_harming splash must damage player, got {hp}");
+        let vel = c.motions.get(&c.eid).copied().unwrap_or_default();
+        if expect_dx_neg {
+            assert!(
+                vel.x < -0.05,
+                "{label}: harming splash 1 block east must knock player west (vx < -0.05), got {vel:?}"
+            );
+        }
+        if expect_dz_neg {
+            assert!(
+                vel.z < -0.05,
+                "{label}: harming splash 1 block south must knock player north (vz < -0.05), got {vel:?}"
+            );
+        }
+    }
+}

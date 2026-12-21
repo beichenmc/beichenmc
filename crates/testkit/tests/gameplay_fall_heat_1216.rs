@@ -555,11 +555,11 @@ fn falling_and_bobbing_in_deep_lava_never_accumulates_lethal_fall_damage() {
     );
 }
 
-/// Falling 20 blocks into 1-block-deep lava onto stone halves the fall
-/// distance once on the landing tick (`20 -> 10`), dealing ~7 HP instead of
-/// 17 HP.
+/// Falling 20 blocks into 1-block-deep lava onto stone deals the full
+/// landing fall damage: the banked landing snapshot is not halved again by
+/// the same tick's lava reduction (`20 -> 17` damage, ~3 HP).
 #[test]
-fn falling_20_blocks_into_one_block_lava_halves_fall_distance() {
+fn falling_20_blocks_into_one_block_lava_deals_full_fall_damage() {
     const NAME: &str = "LavaShallow1219";
     let mut srv = TestServer::new().expect("boot");
     srv.setup_platform();
@@ -587,8 +587,8 @@ fn falling_20_blocks_into_one_block_lava_halves_fall_distance() {
     c.sync(&mut srv, 4);
     let hp = srv.health(NAME);
     assert!(
-        hp >= 12.0 && hp <= 14.0,
-        "20-block fall into 1-block lava must halve fall distance (~7 dmg -> ~13 HP), got {hp}"
+        (hp - 3.0).abs() < 0.01,
+        "20-block fall into 1-block lava must deal full fall damage (~17 dmg -> ~3 HP), got {hp}"
     );
 }
 

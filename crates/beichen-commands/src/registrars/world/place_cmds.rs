@@ -95,12 +95,13 @@ fn locator_for(ctx: &CommandCtx, level: beichen_state::level::LevelId) -> beiche
     let lvl = ctx.server.level(level);
     match lvl.world.generator.as_ref() {
         Some(g) => g.locator(),
-        None => beichen_world::chunkgen::LocatorHandle::standalone(
+        None => beichen_world::chunkgen::LocatorHandle::standalone_with_config(
             lvl.worldgen.seed,
             beichen_state::level::preset_for(&lvl.dimension),
             Some(lvl.worldgen_data.clone()),
             lvl.spec.min_y,
             lvl.spec.max_y - lvl.spec.min_y,
+            lvl.world.worldgen_config,
         ),
     }
 }

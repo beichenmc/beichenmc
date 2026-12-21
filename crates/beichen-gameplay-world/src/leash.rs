@@ -477,9 +477,22 @@ pub fn leash_interact(
         return InteractionResult::Success;
     }
 
-    // 3. Holding a lead next to a not-player-held target: tie it
+    // 3. Shears on an unsneaking player cut a non-mob leashable entity's
+    //    leash (e.g., boats) and any leashes attached to it before vehicle
+    //    interaction. Mobs handle shearing (mooshroom/sheep/equipment) first.
+    let stack = server.held_stack(player_id, hand);
+    let is_mob = matches!(
+        server.entity_of(entity_id).map(|e| &e.data),
+        Some(beichen_player::entity::store::EntData::Mob(_))
+    );
+    if !sneaking && !is_mob && stack.item.name() == "minecraft:shears" {
+        if try_shear_leash(server, player_id, entity_id, hand) {
+            return InteractionResult::Success;
+        }
+    }
+
+    // 4. Holding a lead next to a not-player-held target: tie it
     //    (`Entity`).
-    let stack = server.held_stack( player_id, hand);
     if stack.item.name() == "minecraft:lead"
         && !matches!(
             leash_of_id(server, entity_id).and_then(|d| d.holder),
@@ -496,6 +509,38 @@ pub fn leash_interact(
     }
 
     InteractionResult::Pass
+}
+
+/// Cut any leash held by or attached to `entity_id` with shears (unsneaking),
+/// returning `true` when at least one leash was snipped.
+pub fn try_shear_leash(
+    server: &mut beichen_state::ServerState,
+    player_id: i32,
+    entity_id: i32,
+    hand: u8,
+) -> bool {
+    let self_leashed = leash_of_id(server, entity_id).is_some_and(|d| d.is_leashed());
+    let held_leashees = leashable_leashed_to(server, entity_id);
+    if !self_leashed && held_leashees.is_empty() {
+        return false;
+    }
+    let drop_lead = !has_infinite_materials(server, player_id);
+    if self_leashed {
+        drop_leash(server, entity_id, drop_lead);
+    }
+    for child in held_leashees {
+        drop_leash(server, child, drop_lead);
+    }
+    crate::items::hurt_hand(server, player_id, hand, 1);
+    play_sound_at_entity(server, entity_id, "minecraft:item.shears.snip");
+    if let Some((level, feet)) = server.entity_of(entity_id).map(|e| (e.level, e.feet_pos())) {
+        server.level_ctx(level).game_event(
+            beichen_world::game_event::GameEvent::SHEAR,
+            feet,
+            beichen_world::game_event::GameEventCtx::of_source(Some(player_id)),
+        );
+    }
+    true
 }
 
 /// `LeadItem.useOn` (`LeadItem`) → `bindPlayerMobs`: every mob leashed to

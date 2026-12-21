@@ -200,3 +200,56 @@ fn burning_entity_is_extinguished_and_eats_the_block() {
     assert_eq!(srv.player(N).fire_ticks, 0, "EXTINGUISH clears the fire");
     assert_eq!(srv.player(N).fall_distance, 0.0, "makeStuckInBlock resets the fall");
 }
+
+#[test]
+fn leather_horse_armor_prevents_powder_snow_freezing() {
+    use beichen_player::entity::living::SLOT_BODY;
+    use beichen_player::entity::store::EntData;
+
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    srv.ensure_chunks(BlockPos::new(10, 200, 0), 2);
+    let _c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 205.0, 0.5);
+    srv.tick_n(2);
+    // Three isolated 3x3x3 powder snow chambers at y=201..=203 over solid stone at y=200.
+    for cx in [0_i32, 10, 20] {
+        srv.cmd(&format!("fill {} 200 -1 {} 200 1 minecraft:stone", cx - 1, cx + 1));
+        srv.cmd(&format!("fill {} 201 -1 {} 203 1 minecraft:powder_snow", cx - 1, cx + 1));
+    }
+
+    let bare = srv.summon_eid("minecraft:horse", 0.5, 201.0, 0.5, "{NoAI:1b,Health:30f,attributes:[{id:\"minecraft:max_health\",base:30.0}]}");
+    let iron = srv.summon_eid(
+        "minecraft:horse",
+        10.5,
+        201.0,
+        0.5,
+        "{NoAI:1b,Health:30f,attributes:[{id:\"minecraft:max_health\",base:30.0}],equipment:{body:{id:\"minecraft:iron_horse_armor\",count:1}}}",
+    );
+    let leather = srv.summon_eid(
+        "minecraft:horse",
+        20.5,
+        201.0,
+        0.5,
+        "{NoAI:1b,Health:30f,attributes:[{id:\"minecraft:max_health\",base:30.0}],equipment:{body:{id:\"minecraft:leather_horse_armor\",count:1}}}",
+    );
+
+    let horse_state = |srv: &TestServer, eid: i32| {
+        let e = srv.server.entity_of(eid).expect("horse");
+        let EntData::Mob(m) = &e.data else { panic!("not a mob") };
+        (e.ticks_frozen, m.living.health, m.living.equipment[SLOT_BODY].item.name().to_string())
+    };
+    assert_eq!(horse_state(&srv, iron).2, "minecraft:iron_horse_armor");
+    assert_eq!(horse_state(&srv, leather).2, "minecraft:leather_horse_armor");
+
+    srv.tick_n(185);
+
+    let (bare_frozen, bare_hp, _) = horse_state(&srv, bare);
+    let (iron_frozen, iron_hp, _) = horse_state(&srv, iron);
+    let (leather_frozen, leather_hp, _) = horse_state(&srv, leather);
+
+    assert!(bare_frozen > 0 && bare_hp < 30.0, "bare horse should freeze: ticks={bare_frozen} hp={bare_hp}");
+    assert!(iron_frozen > 0 && iron_hp < 30.0, "iron-armored horse should freeze: ticks={iron_frozen} hp={iron_hp}");
+    assert_eq!(leather_frozen, 0, "leather horse armor must prevent freezing buildup");
+    assert_eq!(leather_hp, 30.0, "leather horse armor must prevent freeze damage");
+}

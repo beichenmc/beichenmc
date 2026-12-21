@@ -8,6 +8,7 @@
 //! - [`sources`]: `ChunkSkyLightSources` — per-column lowest-sky-source map.
 pub mod engine;
 pub mod layer;
+pub mod offline;
 pub mod shape;
 pub mod sources;
 #[cfg(test)]

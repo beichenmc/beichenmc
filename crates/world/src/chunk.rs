@@ -535,6 +535,37 @@ impl Chunk {
         }
     }
 
+    /// Lightweight shallow clone for parallel offline relighting: shares `Arc<Section>`
+    /// pointers and copies `sky_sources`, leaving `light` fresh and skipping ticks,
+    /// heightmaps, block entities, NBT extra, and cold metadata that the light engine
+    /// never reads.
+    pub fn light_shell_clone(&self) -> Self {
+        Self {
+            pos: self.pos,
+            replaceable: false,
+            range: self.range,
+            sections: self.sections.clone(),
+            random_tick_section_mask: 0,
+            heightmaps: Heightmaps::new(self.range),
+            block_entities: BlockEntities::new(),
+            cold: None,
+            light: (0..self.range.light_sections())
+                .map(|_| SectionLight::default())
+                .collect::<Box<[SectionLight]>>(),
+            sky_sources: self.sky_sources.clone(),
+            status: ChunkStatusName::Full,
+            light_correct: false,
+            last_update: 0,
+            inhabited_time: 0,
+            extra: Compound::new(),
+            block_ticks: Vec::new(),
+            fluid_ticks: Vec::new(),
+            blending: None,
+            dirty: false,
+            cache_generation: 0,
+        }
+    }
+
     fn prune_cold_if_empty(&mut self) {
         if let Some(c) = self.cold.as_deref()
             && c.block_entity_ids.as_ref().is_none_or(FxHashMap::is_empty)
@@ -1067,6 +1098,13 @@ impl Chunk {
                 Self::get_block_in_sections(sections, range, BlockPos { x, y, z })
             });
         }
+    }
+
+    /// Pack 256 world-Y heights directly into `kind`'s inline heightmap storage
+    /// without allocating intermediate `BitStorage` or `Vec<i64>` buffers.
+    pub fn set_heightmap_values(&mut self, kind: HeightmapKind, values: &[i32; 256]) {
+        let i = HEIGHTMAP_KINDS.iter().position(|&k| k == kind).unwrap();
+        self.heightmaps[i].set_from_world_heights(values);
     }
 
     /// `setHeightmap` from stored data (Heightmap.setRawData); a length

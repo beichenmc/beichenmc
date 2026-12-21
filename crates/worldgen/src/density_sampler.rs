@@ -1291,6 +1291,38 @@ impl PointDensitySampler {
         sampler
     }
 
+    /// Chunk-wide conservative vein check: returns `Some(false)` when guaranteed zero
+    /// veins anywhere in the current 16×16 chunk (after a single SIMD `noise_column` scan
+    /// of the 5×5×8 toggle corner grid), `Some(true)` if at least one cell can have a vein,
+    /// or `None` when not supported.
+    #[inline]
+    pub(crate) fn chunk_has_any_vein(&mut self) -> Option<bool> {
+        #[cfg(feature = "vanilla-aot")]
+        if let Some(aot) = &mut self.aot_ore_vein {
+            return chunk_has_any_vein_aot(&mut aot.sampler, aot.noises.as_ref());
+        }
+        None
+    }
+
+    /// Fused Overworld copper + iron chunk-wide vein scan sharing one 16-level
+    /// `ore_veininess` column evaluation per XZ corner (plus border-column sharing).
+    #[inline]
+    #[allow(unused_variables)]
+    pub(crate) fn chunk_has_copper_and_iron_veins(
+        copper: &mut Self,
+        iron: &mut Self,
+    ) -> Option<(bool, bool)> {
+        #[cfg(feature = "vanilla-aot")]
+        if let (Some(c_aot), Some(i_aot)) = (&mut copper.aot_ore_vein, &mut iron.aot_ore_vein) {
+            return chunk_has_copper_iron_aot(
+                &mut c_aot.sampler,
+                &mut i_aot.sampler,
+                c_aot.noises.as_ref(),
+            );
+        }
+        None
+    }
+
     /// Fast 8-block Y-cell vein presence check (`y0 = y & !7`) for `OverworldUndergroundFast` (`EG6`).
     /// Returns `Some(false)` iff guaranteed negative for all `y in y0..y0+8` at `(x, z)`.
     #[inline]
@@ -2102,4 +2134,107 @@ fn cell_can_have_vein_aot(
     }
     #[allow(unreachable_code)]
     sampler.cell_can_have_vein(noises, x, y0, z)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+unsafe fn chunk_has_any_vein_aot_avx512(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<bool> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx512(noises);
+    sampler.chunk_has_any_vein(&wrapped)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk_has_any_vein_aot_avx2(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<bool> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx2(noises);
+    sampler.chunk_has_any_vein(&wrapped)
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[inline(always)]
+fn chunk_has_any_vein_aot(
+    sampler: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<bool> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            return unsafe { chunk_has_any_vein_aot_avx512(sampler, noises) };
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            return unsafe { chunk_has_any_vein_aot_avx2(sampler, noises) };
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { chunk_has_any_vein_aot_avx2(sampler, noises) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let wrapped = crate::random_state::OverworldAotNoisesNeon(noises);
+        return sampler.chunk_has_any_vein(&wrapped);
+    }
+    #[allow(unreachable_code)]
+    sampler.chunk_has_any_vein(noises)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2")]
+unsafe fn chunk_has_copper_iron_aot_avx512(
+    copper: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    iron: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<(bool, bool)> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx512(noises);
+    worldgen_vanilla_aot::OreVeinAotSampler::scan_chunk_copper_iron_toggles(&wrapped, copper, iron)
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "vanilla-aot"))]
+#[target_feature(enable = "avx2")]
+unsafe fn chunk_has_copper_iron_aot_avx2(
+    copper: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    iron: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<(bool, bool)> {
+    let wrapped = crate::random_state::OverworldAotNoisesAvx2(noises);
+    worldgen_vanilla_aot::OreVeinAotSampler::scan_chunk_copper_iron_toggles(&wrapped, copper, iron)
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[inline(always)]
+fn chunk_has_copper_iron_aot(
+    copper: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    iron: &mut worldgen_vanilla_aot::OreVeinAotSampler,
+    noises: &crate::random_state::OverworldAotNoises,
+) -> Option<(bool, bool)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::has_fast_avx512() {
+            return unsafe { chunk_has_copper_iron_aot_avx512(copper, iron, noises) };
+        }
+        #[cfg(target_feature = "avx2")]
+        {
+            return unsafe { chunk_has_copper_iron_aot_avx2(copper, iron, noises) };
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { chunk_has_copper_iron_aot_avx2(copper, iron, noises) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let wrapped = crate::random_state::OverworldAotNoisesNeon(noises);
+        return worldgen_vanilla_aot::OreVeinAotSampler::scan_chunk_copper_iron_toggles(
+            &wrapped, copper, iron,
+        );
+    }
+    #[allow(unreachable_code)]
+    worldgen_vanilla_aot::OreVeinAotSampler::scan_chunk_copper_iron_toggles(noises, copper, iron)
 }

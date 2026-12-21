@@ -1,4 +1,4 @@
-//! Synched-entity-data accessor and serializer wire IDs (Minecraft 26.4, protocol 778).
+//! Synched-entity-data accessor and serializer wire IDs (Minecraft 26.4.1, protocol 779).
 #![allow(non_snake_case, missing_docs)]
 
 #[allow(non_snake_case)]

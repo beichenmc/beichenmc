@@ -270,9 +270,10 @@ impl ViaMappings {
         }
 
         let n_vers = read_u32(&mut cur) as usize;
-        if n_vers != ProtocolVersion::COUNT {
+        if n_vers != ProtocolVersion::BASE_TABLE_COUNT && n_vers != ProtocolVersion::COUNT {
             return Err(format!(
-                "beichen-via: version count mismatch in `{label}`: got {n_vers}, expected {}",
+                "beichen-via: version count mismatch in `{label}`: got {n_vers}, expected {} or {}",
+                ProtocolVersion::BASE_TABLE_COUNT,
                 ProtocolVersion::COUNT
             ));
         }
@@ -436,6 +437,48 @@ impl ViaMappings {
 
         debug_assert!(cur.is_empty(), "trailing bytes in mappings.bin");
 
+        // Backward-compatibility: `BVIA0002` archives with 16 base versions (`1.20.1..=26.4`)
+        // extend cleanly to `26.4.1` (slot 16) with identical tables and identity hop `15 <-> 16`.
+        if n_vers == ProtocolVersion::BASE_TABLE_COUNT
+            && ProtocolVersion::COUNT == ProtocolVersion::BASE_TABLE_COUNT + 1
+        {
+            let v264 = ProtocolVersion::V26_4.idx();
+            for per_v in &mut pkt_canon_to_raw {
+                let cloned = per_v[v264].clone();
+                per_v.push(cloned);
+            }
+            for per_v in &mut pkt_raw_to_canon {
+                let cloned = per_v[v264].clone();
+                per_v.push(cloned);
+            }
+            let n_states = block_down
+                .get(v264 - 1)
+                .map_or(0, Vec::len);
+            let ident_blocks: Vec<u16> = (0..n_states).map(|i| i as u16).collect();
+            block_up.push(ident_blocks.clone());
+            block_down.push(ident_blocks);
+            for ridx in 0..n_regs {
+                let n_ent = reg_down[ridx]
+                    .get(v264 - 1)
+                    .map_or(0, Vec::len);
+                let ident_reg: Vec<i16> = (0..n_ent).map(|i| i as i16).collect();
+                reg_up[ridx].push(ident_reg.clone());
+                reg_down[ridx].push(ident_reg);
+            }
+            for per_v in named_id_to_name.values_mut() {
+                let cloned = per_v[v264].clone();
+                per_v.push(cloned);
+            }
+            for per_v in named_name_to_id.values_mut() {
+                let cloned = per_v[v264].clone();
+                per_v.push(cloned);
+            }
+            let specs_cloned = synced_by_ver[v264].clone();
+            synced_by_ver.push(specs_cloned);
+            let idx_cloned = synced_index[v264].clone();
+            synced_index.push(idx_cloned);
+        }
+
         Self {
             multi_version: true,
             pkt_canon_to_raw,
@@ -479,6 +522,12 @@ impl ViaMappings {
                 }
             }
             per_v_r2c[v26] = r2c;
+            // Share native 26.4 packet IDs with 26.4.1 (779) in zero-asset fallback mode.
+            let v2641 = ProtocolVersion::V26_4_1.idx();
+            if v2641 < n_vers {
+                per_v_c2r[v2641] = per_v_c2r[v26].clone();
+                per_v_r2c[v2641] = per_v_r2c[v26].clone();
+            }
             (per_v_c2r, per_v_r2c)
         }
 
@@ -973,7 +1022,7 @@ impl ViaMappings {
         {
             return (!s.is_empty()).then_some(s.as_str());
         }
-        let id_native = if ver == ProtocolVersion::V26_4 {
+        let id_native = if ver >= ProtocolVersion::V26_4 {
             Some(id)
         } else {
             self.map_registry(kind, ver, ProtocolVersion::V26_4, id)
@@ -1023,7 +1072,7 @@ impl ViaMappings {
             id_26_3 = v26_3_menu_id_by_name(name);
         }
         let id_native = id_26_3?;
-        if ver == ProtocolVersion::V26_4 {
+        if ver >= ProtocolVersion::V26_4 {
             Some(id_native)
         } else {
             self.map_registry(kind, ProtocolVersion::V26_4, ver, id_native)

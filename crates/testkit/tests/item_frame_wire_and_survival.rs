@@ -163,3 +163,34 @@ fn every_item_kind_goes_into_an_empty_frame() {
     assert_eq!(rotation, 1, "a filled frame rotates by one step");
     assert_eq!(framed_item(&srv, eids[0]).as_deref(), Some("minecraft:oak_planks"));
 }
+
+#[test]
+fn summoned_item_frame_sets_facing_spawn_data_and_yaw() {
+    use mc_protocol::packets::play_clientbound_world as wp;
+    let (mut srv, mut c) = boot();
+    srv.cmd("setblock 4 202 0 minecraft:stone");
+    srv.cmd("setblock -4 202 0 minecraft:stone");
+    srv.tp(N, 0.5, 201.0, 4.5);
+    c.sync(&mut srv, 4);
+
+    let frame = srv.summon_eid("minecraft:item_frame", 3.5, 202.5, 0.5, "{Facing:4b}");
+    let glow = srv.summon_eid("minecraft:glow_item_frame", -2.5, 202.5, 0.5, "{Facing:5b}");
+    c.sync(&mut srv, 4);
+
+    let ef = srv.server.entity_of(frame).expect("item_frame");
+    let eg = srv.server.entity_of(glow).expect("glow_item_frame");
+    assert_eq!(ef.spawn_data, 4, "item_frame AddEntity data must carry Facing=4 (west)");
+    assert_eq!(eg.spawn_data, 5, "glow_item_frame AddEntity data must carry Facing=5 (east)");
+    assert!((ef.y_rot - 90.0).abs() < 1e-3, "west-facing item_frame yaw must be 90, got {}", ef.y_rot);
+    assert!((eg.y_rot - 270.0).abs() < 1e-3, "east-facing glow_item_frame yaw must be 270, got {}", eg.y_rot);
+    assert!((ef.pos.x - 3.96875).abs() < 1e-3 && (ef.pos.y - 202.5).abs() < 1e-3 && (ef.pos.z - 0.5).abs() < 1e-3);
+    assert!((eg.pos.x - -2.96875).abs() < 1e-3 && (eg.pos.y - 202.5).abs() < 1e-3 && (eg.pos.z - 0.5).abs() < 1e-3);
+
+    let adds = c.all::<wp::AddEntity>();
+    let af = adds.iter().find(|p| p.id == frame).expect("AddEntity item_frame");
+    let ag = adds.iter().find(|p| p.id == glow).expect("AddEntity glow_item_frame");
+    assert_eq!(af.data, 4, "wire AddEntity data for west item_frame must be 4");
+    assert_eq!(ag.data, 5, "wire AddEntity data for east glow_item_frame must be 5");
+    assert_eq!(af.y_rot.0, ((90.0f32 * 256.0 / 360.0).floor() as i32) as u8, "wire yaw for west frame");
+    assert_eq!(ag.y_rot.0, ((270.0f32 * 256.0 / 360.0).floor() as i32) as u8, "wire yaw for east glow frame");
+}

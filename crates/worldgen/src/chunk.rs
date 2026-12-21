@@ -121,6 +121,10 @@ pub struct ProtoChunkSections {
     /// `Strategy` index `(y<<2|z)<<2|x` — `Strategy` with 2 bits/axis),
     /// values = synced `minecraft:worldgen/biome` ids.
     biome_sections: Vec<[u16; 64]>,
+    /// Per-section uniform biome ID, or `u16::MAX` when the section has mixed biomes.
+    /// Allows `FeatureRegion::get_biome` to bypass 8-corner Voronoi zoom when all 8
+    /// surrounding quart corners lie in uniform section(s) of the same biome.
+    section_uniform_biome: Vec<u16>,
     /// 256-bit presence mask of biome IDs `< 256` stored in `biome_sections`,
     /// maintained during `fill_biomes_from_noise` / `set_biome_quart` so
     /// decoration skips scanning all `24 × 64 = 1,536` quarts.
@@ -176,7 +180,8 @@ impl ProtoChunkSections {
             sections: vec![None; n],
             allocated_mask: 0,
             biome_sections: vec![[0; 64]; n],
-            present_biomes: [0; 4],
+            section_uniform_biome: vec![0; n],
+            present_biomes: if n > 0 { [1, 0, 0, 0] } else { [0; 4] },
             present_biomes_overflow: Vec::new(),
             world_surface_wg: [min_y; 256],
             ocean_floor_wg: [min_y; 256],
@@ -442,18 +447,32 @@ impl ProtoChunkSections {
         }
     }
 
-    fn rebuild_present_biomes(&mut self) {
+    pub(crate) fn rebuild_present_biomes(&mut self) {
         self.present_biomes = [0; 4];
         self.present_biomes_overflow.clear();
-        for section in &self.biome_sections {
+        self.section_uniform_biome.resize(self.biome_sections.len(), u16::MAX);
+        for (si, section) in self.biome_sections.iter().enumerate() {
+            let first = section[0];
+            let mut uniform = first != u16::MAX;
             for &b in section {
+                if b != first {
+                    uniform = false;
+                }
                 if b < 256 {
                     self.present_biomes[(b >> 6) as usize] |= 1u64 << (b & 63);
                 } else if !self.present_biomes_overflow.contains(&b) {
                     self.present_biomes_overflow.push(b);
                 }
             }
+            self.section_uniform_biome[si] = if uniform { first } else { u16::MAX };
         }
+    }
+
+    /// Returns the single biome ID filling `section_index` if all 64 quarts match,
+    /// or `u16::MAX` when the section contains mixed biomes (or has not been rebuilt).
+    #[inline(always)]
+    pub fn uniform_section_biome(&self, section_index: usize) -> u16 {
+        self.section_uniform_biome.get(section_index).copied().unwrap_or(u16::MAX)
     }
 
     /// Returns the bitmask of biome IDs `< 256` and any overflow IDs `>= 256`
@@ -465,13 +484,22 @@ impl ProtoChunkSections {
 
     /// Publishes this chunk's palette to `shared`, where the neighbour caches of other threads find it.
     pub fn publish_biome_palette(&self, shared: &SharedBiomePalettes) {
-        shared.publish((self.chunk_x, self.chunk_z), Arc::new(self.biome_sections.clone()));
+        shared.publish(
+            (self.chunk_x, self.chunk_z),
+            Arc::new(CachedBiomePalette {
+                sections: self.biome_sections.clone(),
+                section_uniform: self.section_uniform_biome.clone(),
+            }),
+        );
     }
 
     /// Sets one biome quart of a stored chunk's palette: section index, then the quart's local x, y, z (0..4).
     /// Used to build a chunk from its stored content (`SerializableChunkData.parse`, `biome_at` for reads).
     pub fn set_biome_quart(&mut self, section_y_index: usize, x: usize, y: usize, z: usize, biome: u16) {
         self.biome_sections[section_y_index][palette_pack(x, y, z)] = biome;
+        if let Some(slot) = self.section_uniform_biome.get_mut(section_y_index) {
+            *slot = u16::MAX;
+        }
         self.record_present_biome(biome);
     }
 
@@ -673,6 +701,33 @@ impl<K: Copy + Eq + std::hash::Hash, V> Default for GenerationalMemo<K, V> {
     }
 }
 
+/// Shared immutable chunk biome palette plus per-section uniform-biome summary
+/// (`u16::MAX` when a 4×4×4 section holds mixed biomes) for O(1) surface-rule pruning.
+pub(crate) struct CachedBiomePalette {
+    pub(crate) sections: Vec<[u16; 64]>,
+    pub(crate) section_uniform: Vec<u16>,
+}
+
+impl CachedBiomePalette {
+    fn from_sections(sections: Vec<[u16; 64]>) -> Self {
+        let section_uniform = sections
+            .iter()
+            .map(|sec| {
+                let first = sec[0];
+                if first != u16::MAX && sec.iter().all(|&b| b == first) {
+                    first
+                } else {
+                    u16::MAX
+                }
+            })
+            .collect();
+        Self {
+            sections,
+            section_uniform,
+        }
+    }
+}
+
 /// On-demand biome palettes for chunks other than the one being generated — the neighbour palettes
 /// `LevelReader.getNoiseBiome` reads (`LevelReader`). They are filled in vanilla order, so they hold the same
 /// values the chunk's own palette would; cached per chunk because one surface pass touches up to eight neighbours.
@@ -682,7 +737,7 @@ impl<K: Copy + Eq + std::hash::Hash, V> Default for GenerationalMemo<K, V> {
 /// [`GenerationalMemo`] instead of living as long as the driver, which grew by one palette (about 3 KiB) per chunk walked.
 #[derive(Default)]
 pub struct BiomePaletteCache {
-    palettes: GenerationalMemo<(i32, i32), Arc<Vec<[u16; 64]>>>,
+    palettes: GenerationalMemo<(i32, i32), Arc<CachedBiomePalette>>,
     /// The palette source of a neighbour chunk. A neighbour's palette is the one its own BIOMES step produced: a new
     /// neighbour is blended with its own old-generation data (`ChunkStatusTasks`), and an old neighbour is the
     /// stored palette. `None` = unblended neighbours (no old world).
@@ -707,7 +762,7 @@ const SHARED_PALETTE_SHARDS: usize = 32;
 
 #[repr(align(64))]
 struct SharedPaletteShard {
-    palettes: parking_lot::Mutex<GenerationalMemo<(i32, i32), Arc<Vec<[u16; 64]>>>>,
+    palettes: parking_lot::Mutex<GenerationalMemo<(i32, i32), Arc<CachedBiomePalette>>>,
     targets: parking_lot::Mutex<GenerationalMemo<(i32, i32, i32), TargetPoint>>,
 }
 
@@ -756,11 +811,11 @@ impl SharedBiomePalettes {
         &self.shards[((h ^ (h >> 16)) as usize) & (SHARED_PALETTE_SHARDS - 1)]
     }
 
-    fn get(&self, key: (i32, i32)) -> Option<Arc<Vec<[u16; 64]>>> {
+    fn get(&self, key: (i32, i32)) -> Option<Arc<CachedBiomePalette>> {
         self.shard_of(key).palettes.lock().get(&key).cloned()
     }
 
-    fn publish(&self, key: (i32, i32), palette: Arc<Vec<[u16; 64]>>) {
+    fn publish(&self, key: (i32, i32), palette: Arc<CachedBiomePalette>) {
         self.shard_of(key).palettes.lock().insert(key, palette);
     }
 
@@ -803,17 +858,18 @@ impl BiomePaletteCache {
         key: (i32, i32),
         min_y: i32,
         height: i32,
-    ) -> Arc<Vec<[u16; 64]>> {
+    ) -> Arc<CachedBiomePalette> {
         if let Some(palette) = self.shared.as_ref().and_then(|shared| shared.get(key)) {
             return palette;
         }
-        let palette = Arc::new(match self.neighbour_source.as_ref().map(|f| f(key.0, key.1)) {
+        let sections = match self.neighbour_source.as_ref().map(|f| f(key.0, key.1)) {
             Some(NeighbourBiomes::Stored(palette)) => palette,
             Some(NeighbourBiomes::Blended(blender)) => {
                 fill_palette_from_noise(source, sampler, key.0, key.1, min_y, height, Some(&blender))
             }
             None => fill_palette_from_noise(source, sampler, key.0, key.1, min_y, height, None),
-        });
+        };
+        let palette = Arc::new(CachedBiomePalette::from_sections(sections));
         if let Some(shared) = &self.shared {
             shared.publish(key, palette.clone());
         }
@@ -823,7 +879,7 @@ impl BiomePaletteCache {
     /// Return an already-cached chunk biome palette without computing or
     /// mutating any generator state (zero side effects).
     #[inline]
-    pub(crate) fn get_cached_palette(&mut self, key: (i32, i32)) -> Option<Arc<Vec<[u16; 64]>>> {
+    pub(crate) fn get_cached_palette(&mut self, key: (i32, i32)) -> Option<Arc<CachedBiomePalette>> {
         if let Some(p) = self.palettes.get(&key) {
             return Some(p.clone());
         }
@@ -860,7 +916,7 @@ impl BiomePaletteCache {
             self.palettes.insert(key, palette);
         }
         let palette = self.palettes.get(&key).expect("the palette was just inserted or found");
-        palette_get_noise_biome(palette, min_y, height, quart_x, quart_y, quart_z)
+        palette_get_noise_biome(&palette.sections, min_y, height, quart_x, quart_y, quart_z)
     }
 
     /// `BiomeSource.get_noise_biome` at a quart, for the carvers' source-chunk checks (`carver::apply_carvers_traced`).
@@ -875,28 +931,28 @@ impl BiomePaletteCache {
         quart_z: i32,
     ) -> u16 {
         match source {
-            BiomeSource::MultiNoise(multi) => {
-                let key = (quart_x, quart_y, quart_z);
-                let target = match self.quart_targets.get(&key) {
-                    Some(target) => *target,
-                    None => {
-                        let target = if let Some(t) = self.shared.as_ref().and_then(|s| s.get_target(key)) {
-                            t
-                        } else {
-                            let t = sampler.sample(quart_x, quart_y, quart_z);
-                            if let Some(s) = &self.shared {
-                                s.publish_target(key, t);
-                            }
-                            t
-                        };
-                        self.quart_targets.insert(key, target);
-                        target
-                    }
-                };
-                multi.get_noise_biome_target(target)
-            }
+            BiomeSource::MultiNoise(multi) => multi.get_noise_biome_target(
+                self.source_target(sampler, (quart_x, quart_y, quart_z)),
+            ),
             BiomeSource::TheEnd(_) => source.get_noise_biome(quart_x, quart_y, quart_z, sampler),
         }
+    }
+
+    pub(crate) fn source_target(&mut self, sampler: &Sampler, key: (i32, i32, i32)) -> TargetPoint {
+        if let Some(target) = self.quart_targets.get(&key) {
+            return *target;
+        }
+        let target = if let Some(t) = self.shared.as_ref().and_then(|s| s.get_target(key)) {
+            t
+        } else {
+            let t = sampler.sample(key.0, key.1, key.2);
+            if let Some(s) = &self.shared {
+                s.publish_target(key, t);
+            }
+            t
+        };
+        self.quart_targets.insert(key, target);
+        target
     }
 }
 
@@ -1101,7 +1157,7 @@ pub fn fill_from_noise_settings(
 }
 
 /// `NoiseBasedChunkGenerator.doFill` (`NoiseBasedChunkGenerator`).
-fn fill_into(
+pub(crate) fn fill_into(
     noise: &mut NoiseChunk,
     settings: &NoiseGeneratorSettings,
     out: &mut ProtoChunkSections,
@@ -1119,7 +1175,7 @@ fn fill_into(
     let default_blocks_motion = default_block.physics().blocks_motion;
     let default_has_fluid = default_block.physics().has_fluid;
 
-    noise.initialize_for_first_cell_x();
+    noise.initialize_for_first_cell_x_for_fill();
     for cell_x_index in 0..cell_count_x {
         noise.advance_cell_x(cell_x_index);
         let cell_start_x = chunk_start_x + cell_x_index * cell_width;
@@ -1128,7 +1184,7 @@ fn fill_into(
             for cell_y_index in (0..cell_count_y).rev() {
                 noise.select_cell_yz(cell_y_index, cell_z_index);
                 let cell_base_y = (cell_min_y + cell_y_index) * cell_height;
-                if !noise.fill_selected_cell_fast(
+                if noise.fill_selected_cell_fast(
                     out,
                     cell_start_x,
                     cell_base_y,
@@ -1138,33 +1194,34 @@ fn fill_into(
                     default_blocks_motion,
                     default_has_fluid,
                 ) {
-                    let air = BlockState::AIR;
-                    for y_in_cell in (0..cell_height).rev() {
-                        let pos_y = cell_base_y + y_in_cell;
-                        noise.update_for_y(pos_y);
-                        for x_in_cell in 0..cell_width {
-                            let pos_x = cell_start_x + x_in_cell;
-                            let x_in_section = (pos_x & 15) as usize;
-                            noise.update_for_x(pos_x);
-                            for z_in_cell in 0..cell_width {
-                                let pos_z = cell_start_z + z_in_cell;
-                                let z_in_section = (pos_z & 15) as usize;
-                                noise.update_for_z(pos_z);
-                                let state = noise.get_interpolated_state().unwrap_or(default_block);
-                                if state != air {
-                                    out.set(x_in_section, pos_y, z_in_section, state);
-                                    let col = x_in_section + z_in_section * 16;
-                                    let (not_air, blocks_motion, has_fluid) = if state == default_block {
-                                        (default_not_air, default_blocks_motion, default_has_fluid)
-                                    } else {
-                                        let p = state.physics();
-                                        (!state.is_air(), p.blocks_motion, p.has_fluid)
-                                    };
-                                    heightmap_update(&mut out.world_surface_wg[col], out.min_y, pos_y, not_air);
-                                    heightmap_update(&mut out.ocean_floor_wg[col], out.min_y, pos_y, blocks_motion);
-                                    if noise.should_schedule_fluid_update() && has_fluid {
-                                        out.post_processing.push((pos_x, pos_y, pos_z));
-                                    }
+                    continue;
+                }
+                let air = BlockState::AIR;
+                for y_in_cell in (0..cell_height).rev() {
+                    let pos_y = cell_base_y + y_in_cell;
+                    noise.update_for_y(pos_y);
+                    for x_in_cell in 0..cell_width {
+                        let pos_x = cell_start_x + x_in_cell;
+                        let x_in_section = (pos_x & 15) as usize;
+                        noise.update_for_x(pos_x);
+                        for z_in_cell in 0..cell_width {
+                            let pos_z = cell_start_z + z_in_cell;
+                            let z_in_section = (pos_z & 15) as usize;
+                            noise.update_for_z(pos_z);
+                            let state = noise.get_interpolated_state().unwrap_or(default_block);
+                            if state != air {
+                                out.set(x_in_section, pos_y, z_in_section, state);
+                                let col = x_in_section + z_in_section * 16;
+                                let (not_air, blocks_motion, has_fluid) = if state == default_block {
+                                    (default_not_air, default_blocks_motion, default_has_fluid)
+                                } else {
+                                    let p = state.physics();
+                                    (!state.is_air(), p.blocks_motion, p.has_fluid)
+                                };
+                                heightmap_update(&mut out.world_surface_wg[col], out.min_y, pos_y, not_air);
+                                heightmap_update(&mut out.ocean_floor_wg[col], out.min_y, pos_y, blocks_motion);
+                                if noise.should_schedule_fluid_update() && has_fluid {
+                                    out.post_processing.push((pos_x, pos_y, pos_z));
                                 }
                             }
                         }

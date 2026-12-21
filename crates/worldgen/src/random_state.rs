@@ -1,8 +1,12 @@
 //! `RandomState` / `NoiseRouter` wiring (`RandomState`, `NoiseRouter`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, LazyLock};
+
+mod prelim;
+
+pub use prelim::PrelimCache;
+pub(crate) use prelim::PrelimLocalPages;
 
 use rustc_hash::FxHashMap;
 use serde_json::Value;
@@ -34,6 +38,18 @@ pub fn noise_settings_json(id: &str) -> Option<&'static str> {
         .find(|(key, _)| *key == id)
         .map(|(_, body)| *body)
 }
+
+// Assets are immutable once installed. Workers and seed probes have independent RNGs
+// and compiled graphs, but do not need independent parses of the same documents.
+static SETTINGS: LazyLock<FxHashMap<String, Arc<Value>>> = LazyLock::new(|| {
+    NOISE_SETTINGS.iter().map(|&(id, json)| {
+        (id.to_owned(), Arc::new(serde_json::from_str(json).expect("noise settings JSON")))
+    }).collect()
+});
+static DENSITIES: LazyLock<Arc<FxHashMap<String, Value>>> =
+    LazyLock::new(|| Arc::new(load_map(&DENSITY_FUNCTION)));
+static NOISE_PARAMS: LazyLock<Arc<FxHashMap<String, synth263::NoiseParameters>>> =
+    LazyLock::new(|| Arc::new(load_noise_params263()));
 
 fn load_map(entries: &[(&str, &str)]) -> FxHashMap<String, Value> {
     let mut m = FxHashMap::default();
@@ -104,101 +120,6 @@ pub(crate) fn next_shared_cache_id() -> u64 {
     NEXT_SHARED_CACHE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// 64-shard preliminary-surface-level cache shared across worker threads (`EG1` + `FG3`).
-/// Eliminates global `Mutex` contention during `/pregen` and aquifer initialization.
-#[derive(Debug)]
-pub struct PrelimCache {
-    shards: Box<[parking_lot::Mutex<FxHashMap<i64, i32>>; 64]>,
-    id: u64,
-    epoch: AtomicU64,
-}
-
-impl PrelimCache {
-    const SHARD_CAP: usize = 1 << 12; // 4,096 per shard = 262,144 total
-
-    pub fn new() -> Self {
-        let v: Vec<parking_lot::Mutex<FxHashMap<i64, i32>>> = (0..64)
-            .map(|_| parking_lot::Mutex::new(FxHashMap::default()))
-            .collect();
-        Self {
-            shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
-            id: next_shared_cache_id(),
-            epoch: AtomicU64::new(0),
-        }
-    }
-
-    /// Unique, never-reused identity of this cache instance (see
-    /// [`next_shared_cache_id`]).
-    pub fn cache_id(&self) -> u64 {
-        self.id
-    }
-
-    /// Invalidation epoch: bumped by [`Self::clear_and_shrink`] before any
-    /// shard is emptied, so any front entry tagged with an older epoch is
-    /// stale. (Prelim values are pure in seed+column, so a stale entry
-    /// would still be *correct* — the epoch exists so fronts can be
-    /// dropped wholesale together with the shared cache.)
-    pub fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Relaxed)
-    }
-
-    /// Total entries across all shards. Locks every shard; for reports and
-    /// maintenance only, never the hot path.
-    pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.lock().len()).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Empties every shard and returns its bucket capacity to the allocator
-    /// (`shrink_to_fit`), after bumping the epoch. Returns the number of
-    /// entries dropped. Values are recomputed identically on the next miss.
-    pub fn clear_and_shrink(&self) -> usize {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        let mut dropped = 0usize;
-        for shard in self.shards.iter() {
-            let mut map = shard.lock();
-            dropped += map.len();
-            map.clear();
-            map.shrink_to_fit();
-        }
-        dropped
-    }
-
-    #[inline(always)]
-    fn shard_idx(qx: i32, qz: i32) -> usize {
-        (((qx >> 2).wrapping_mul(31) ^ (qz >> 2).wrapping_mul(131)) as usize) & 63
-    }
-
-    #[inline]
-    pub fn get(&self, qx: i32, qz: i32, key: i64) -> Option<i32> {
-        if !crate::chunkgen::cache::timing_enabled() {
-            return self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied();
-        }
-        let t0 = Instant::now();
-        let hit = self.shards[Self::shard_idx(qx, qz)].lock().get(&key).copied();
-        crate::chunkgen::cache::record_prelim(hit.is_some(), t0.elapsed().as_nanos() as u64);
-        hit
-    }
-
-    #[inline]
-    pub fn insert(&self, qx: i32, qz: i32, key: i64, val: i32) {
-        let mut map = self.shards[Self::shard_idx(qx, qz)].lock();
-        if map.len() >= Self::SHARD_CAP {
-            map.clear();
-        }
-        map.insert(key, val);
-    }
-}
-
-impl Default for PrelimCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Vanilla `RandomState` for one `noise_settings` + world seed.
 pub struct RandomState {
     pub positional: PositionalRandomFactory,
@@ -206,11 +127,12 @@ pub struct RandomState {
     pub ore_random: PositionalRandomFactory,
     pub use_legacy: bool,
     pub seed: i64,
+    pub profile: crate::WorldgenProfile,
     /// The 26.3 `worldgen/noise` documents (`NormalNoise.Parameters`), keyed
     /// by id — the 26.3 record is a different shape from the 26.2 one.
     noise_params263: Arc<FxHashMap<String, synth263::NoiseParameters>>,
     density_json: Arc<FxHashMap<String, Value>>,
-    settings_json: Value,
+    settings_json: Arc<Value>,
     /// The 26.3 `Noise` per noise id (`RandomState.getOrCreateNoise`,
     /// `RandomState`). This is what the router samples.
     noise263_cache: FxHashMap<String, synth263::NoiseStack>,
@@ -235,10 +157,17 @@ pub struct RandomState {
     /// categories, so every chunk of this state reuses the first chunk's
     /// build instead of allocating per wrapped function per chunk.
     pub(crate) bulk_plan_cache: std::sync::Arc<crate::noise_chunk::BulkPlanCache>,
+    /// Shared 64-shard Overworld AOT border-column density cache (`gx ∈ {0,4}` or `gz ∈ {0,4}`),
+    /// eliminating ~36% redundant `FinalInterp0` 3D noise work across neighboring chunks.
+    pub border_density_cache: Option<std::sync::Arc<BorderDensityCache>>,
+    /// Shared 64-shard lock-free paged aquifer `FluidStatus` cache across worker `RandomState`s,
+    /// eliminating ~89% redundant `compute_fluid` work across 3×3 chunk neighborhoods.
+    pub aquifer_cache: Option<std::sync::Arc<crate::aquifer::SharedAquiferCache>>,
     /// The router is compiled on first use: `--test noise` only needs the
     /// `Noise` instances, so building the density graph eagerly would make
-    /// every noise check depend on the density parser.
-    router: std::sync::OnceLock<NoiseRouter>,
+    /// every noise check depend on the density parser. `Arc`-wrapped so all
+    /// worker threads of a `GenCache` share one compiled router + L3 footprint.
+    router: std::sync::OnceLock<Arc<NoiseRouter>>,
     #[cfg(feature = "vanilla-aot")]
     is_vanilla_overworld: bool,
     #[cfg(feature = "vanilla-aot")]
@@ -249,12 +178,161 @@ pub struct RandomState {
     aot_nether: std::sync::OnceLock<Arc<NetherAotNoises>>,
 }
 
+/// Bounded 64-shard cross-chunk cache of Overworld AOT `FinalInterp0` border columns
+/// (`(bx & 15) == 0 || (bz & 15) == 0`), avoiding ~36% duplicate 3D density evaluation
+/// across neighboring chunks while preserving 100% bit-exact Vanilla output.
+#[derive(Debug)]
+pub struct BorderDensityCache {
+    #[cfg(feature = "vanilla-aot")]
+    shards: Box<[parking_lot::Mutex<BorderShard>; 64]>,
+}
+
+#[cfg(feature = "vanilla-aot")]
+#[derive(Debug, Default)]
+struct BorderShard {
+    young: FxHashMap<(i32, i32), worldgen_vanilla_aot::CachedBorderCol>,
+    old: FxHashMap<(i32, i32), worldgen_vanilla_aot::CachedBorderCol>,
+    vein_young: FxHashMap<(i32, i32), [f32; 16]>,
+    vein_old: FxHashMap<(i32, i32), [f32; 16]>,
+}
+
+impl BorderDensityCache {
+    pub fn new() -> Self {
+        #[cfg(feature = "vanilla-aot")]
+        {
+            let v: Vec<parking_lot::Mutex<BorderShard>> = (0..64)
+                .map(|_| parking_lot::Mutex::new(BorderShard::default()))
+                .collect();
+            Self {
+                shards: v.into_boxed_slice().try_into().ok().expect("64 shards"),
+            }
+        }
+        #[cfg(not(feature = "vanilla-aot"))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[inline(always)]
+    fn shard_idx(qx: i32, qz: i32) -> usize {
+        let h = (qx as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (qz as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((h ^ (h >> 32)) as usize) & 63
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[inline]
+    pub(crate) fn get(&self, bx: i32, bz: i32) -> Option<worldgen_vanilla_aot::CachedBorderCol> {
+        let key = (bx >> 2, bz >> 2);
+        let shard = self.shards[Self::shard_idx(key.0, key.1)].lock();
+        if let Some(&col) = shard.young.get(&key) {
+            return Some(col);
+        }
+        shard.old.get(&key).copied()
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[inline]
+    pub(crate) fn put(&self, bx: i32, bz: i32, col: &worldgen_vanilla_aot::CachedBorderCol) {
+        const YOUNG_CAP: usize = 128;
+        let key = (bx >> 2, bz >> 2);
+        let mut shard = self.shards[Self::shard_idx(key.0, key.1)].lock();
+        if let Some(existing) = shard.young.get_mut(&key) {
+            let mut new_bits = col.exact_mask & !existing.exact_mask;
+            while new_bits != 0 {
+                let yi = new_bits.trailing_zeros() as usize;
+                new_bits &= new_bits - 1;
+                existing.out0[yi] = col.out0[yi];
+            }
+            existing.exact_mask |= col.exact_mask;
+            return;
+        }
+        if let Some(mut existing) = shard.old.remove(&key) {
+            let mut new_bits = col.exact_mask & !existing.exact_mask;
+            while new_bits != 0 {
+                let yi = new_bits.trailing_zeros() as usize;
+                new_bits &= new_bits - 1;
+                existing.out0[yi] = col.out0[yi];
+            }
+            existing.exact_mask |= col.exact_mask;
+            if shard.young.len() >= YOUNG_CAP {
+                let young = std::mem::take(&mut shard.young);
+                shard.old = young;
+            }
+            shard.young.insert(key, existing);
+            return;
+        }
+        if shard.young.len() >= YOUNG_CAP {
+            let young = std::mem::take(&mut shard.young);
+            shard.old = young;
+        }
+        shard.young.insert(key, *col);
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[inline]
+    pub(crate) fn get_vein(&self, bx: i32, bz: i32) -> Option<[f32; 16]> {
+        let key = (bx >> 2, bz >> 2);
+        let shard = self.shards[Self::shard_idx(key.0, key.1)].lock();
+        if let Some(&col) = shard.vein_young.get(&key) {
+            return Some(col);
+        }
+        shard.vein_old.get(&key).copied()
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    #[inline]
+    pub(crate) fn put_vein(&self, bx: i32, bz: i32, col: &[f32; 16]) {
+        const YOUNG_CAP: usize = 128;
+        let key = (bx >> 2, bz >> 2);
+        let mut shard = self.shards[Self::shard_idx(key.0, key.1)].lock();
+        if shard.vein_young.len() >= YOUNG_CAP {
+            let young = std::mem::take(&mut shard.vein_young);
+            shard.vein_old = young;
+        }
+        shard.vein_young.insert(key, *col);
+    }
+
+    pub fn clear_and_shrink(&self) -> usize {
+        #[cfg(feature = "vanilla-aot")]
+        {
+            let mut dropped = 0usize;
+            for shard in self.shards.iter() {
+                let mut s = shard.lock();
+                dropped += s.young.len() + s.old.len() + s.vein_young.len() + s.vein_old.len();
+                s.young.clear();
+                s.young.shrink_to_fit();
+                s.old.clear();
+                s.old.shrink_to_fit();
+                s.vein_young.clear();
+                s.vein_young.shrink_to_fit();
+                s.vein_old.clear();
+                s.vein_old.shrink_to_fit();
+            }
+            dropped
+        }
+        #[cfg(not(feature = "vanilla-aot"))]
+        {
+            0
+        }
+    }
+}
+
+impl Default for BorderDensityCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Immutable noise table for the vanilla 26.3 Overworld AOT evaluator.
 #[cfg(feature = "vanilla-aot")]
 #[derive(Debug)]
 pub(crate) struct OverworldAotNoises {
     noises: Vec<synth263::NoiseStack>,
     blended: (synth263::BlendedNoise, synth263::FbmSet),
+    border_cache: Option<Arc<BorderDensityCache>>,
 }
 
 #[cfg(feature = "vanilla-aot")]
@@ -292,6 +370,24 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoises {
     }
 
     #[inline(always)]
+    fn noise_column_ys(
+        &self,
+        id: usize,
+        x: f64,
+        z: f64,
+        y_scale: f64,
+        ys: &[i32],
+        out: &mut [f32],
+    ) {
+        self.noises[id].get_column(x, z, |i| ys[i] as f64 * y_scale, out);
+    }
+
+    #[inline(always)]
+    fn noise_xz_batch(&self, id: usize, xs: &[f64], zs: &[f64], out: &mut [f32]) {
+        self.noises[id].get_xz_batch(xs, 0.0, zs, out);
+    }
+
+    #[inline(always)]
     fn prepare_blended_col(&self, x: i32, z: i32) -> Self::BlendedCol {
         self.blended.0.column(&self.blended.1, x, z)
     }
@@ -299,6 +395,35 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoises {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         self.blended.0.compute_in_column(&self.blended.1, col, y)
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        self.blended.0.compute_ys(&self.blended.1, x, z, ys, out);
+    }
+
+    #[inline(always)]
+    fn get_border_col(&self, bx: i32, bz: i32) -> Option<worldgen_vanilla_aot::CachedBorderCol> {
+        self.border_cache.as_deref().and_then(|c| c.get(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_border_col(&self, bx: i32, bz: i32, col: &worldgen_vanilla_aot::CachedBorderCol) {
+        if let Some(c) = self.border_cache.as_deref() {
+            c.put(bx, bz, col);
+        }
+    }
+
+    #[inline(always)]
+    fn get_vein_border_col(&self, bx: i32, bz: i32) -> Option<[f32; 16]> {
+        self.border_cache.as_deref().and_then(|c| c.get_vein(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_vein_border_col(&self, bx: i32, bz: i32, col: &[f32; 16]) {
+        if let Some(c) = self.border_cache.as_deref() {
+            c.put_vein(bx, bz, col);
+        }
     }
 }
 
@@ -321,6 +446,11 @@ impl worldgen_vanilla_aot::NetherNoises for NetherAotNoises {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         self.blended.0.compute_in_column(&self.blended.1, col, y)
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        self.blended.0.compute_ys(&self.blended.1, x, z, ys, out);
     }
 }
 
@@ -371,6 +501,28 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesAvx2<'_> {
     }
 
     #[inline(always)]
+    fn noise_column_ys(
+        &self,
+        id: usize,
+        x: f64,
+        z: f64,
+        y_scale: f64,
+        ys: &[i32],
+        out: &mut [f32],
+    ) {
+        unsafe {
+            self.0.noises[id].get_column_avx2(x, z, |i| ys[i] as f64 * y_scale, out);
+        }
+    }
+
+    #[inline(always)]
+    fn noise_xz_batch(&self, id: usize, xs: &[f64], zs: &[f64], out: &mut [f32]) {
+        unsafe {
+            self.0.noises[id].get_xz_batch_avx2(xs, 0.0, zs, out);
+        }
+    }
+
+    #[inline(always)]
     fn prepare_blended_col(&self, x: i32, z: i32) -> Self::BlendedCol {
         self.0.blended.0.column(&self.0.blended.1, x, z)
     }
@@ -378,6 +530,35 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesAvx2<'_> {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         unsafe { self.0.blended.0.compute_in_column_avx2(&self.0.blended.1, col, y) }
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        unsafe { self.0.blended.0.compute_ys_avx2(&self.0.blended.1, x, z, ys, out) }
+    }
+
+    #[inline(always)]
+    fn get_border_col(&self, bx: i32, bz: i32) -> Option<worldgen_vanilla_aot::CachedBorderCol> {
+        self.0.border_cache.as_deref().and_then(|c| c.get(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_border_col(&self, bx: i32, bz: i32, col: &worldgen_vanilla_aot::CachedBorderCol) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put(bx, bz, col);
+        }
+    }
+
+    #[inline(always)]
+    fn get_vein_border_col(&self, bx: i32, bz: i32) -> Option<[f32; 16]> {
+        self.0.border_cache.as_deref().and_then(|c| c.get_vein(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_vein_border_col(&self, bx: i32, bz: i32, col: &[f32; 16]) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put_vein(bx, bz, col);
+        }
     }
 }
 
@@ -398,6 +579,11 @@ impl worldgen_vanilla_aot::NetherNoises for NetherAotNoisesAvx2<'_> {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         unsafe { self.0.blended.0.compute_in_column_avx2(&self.0.blended.1, col, y) }
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        unsafe { self.0.blended.0.compute_ys_avx2(&self.0.blended.1, x, z, ys, out) }
     }
 }
 
@@ -449,6 +635,28 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesAvx512<'_> {
     }
 
     #[inline(always)]
+    fn noise_column_ys(
+        &self,
+        id: usize,
+        x: f64,
+        z: f64,
+        y_scale: f64,
+        ys: &[i32],
+        out: &mut [f32],
+    ) {
+        unsafe {
+            self.0.noises[id].get_column_avx512(x, z, |i| ys[i] as f64 * y_scale, out);
+        }
+    }
+
+    #[inline(always)]
+    fn noise_xz_batch(&self, id: usize, xs: &[f64], zs: &[f64], out: &mut [f32]) {
+        unsafe {
+            self.0.noises[id].get_xz_batch_avx512(xs, 0.0, zs, out);
+        }
+    }
+
+    #[inline(always)]
     fn prepare_blended_col(&self, x: i32, z: i32) -> Self::BlendedCol {
         self.0.blended.0.column(&self.0.blended.1, x, z)
     }
@@ -456,6 +664,35 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesAvx512<'_> {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         unsafe { self.0.blended.0.compute_in_column_avx512(&self.0.blended.1, col, y) }
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        unsafe { self.0.blended.0.compute_ys_avx512(&self.0.blended.1, x, z, ys, out) }
+    }
+
+    #[inline(always)]
+    fn get_border_col(&self, bx: i32, bz: i32) -> Option<worldgen_vanilla_aot::CachedBorderCol> {
+        self.0.border_cache.as_deref().and_then(|c| c.get(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_border_col(&self, bx: i32, bz: i32, col: &worldgen_vanilla_aot::CachedBorderCol) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put(bx, bz, col);
+        }
+    }
+
+    #[inline(always)]
+    fn get_vein_border_col(&self, bx: i32, bz: i32) -> Option<[f32; 16]> {
+        self.0.border_cache.as_deref().and_then(|c| c.get_vein(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_vein_border_col(&self, bx: i32, bz: i32, col: &[f32; 16]) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put_vein(bx, bz, col);
+        }
     }
 }
 
@@ -475,6 +712,11 @@ impl worldgen_vanilla_aot::NetherNoises for NetherAotNoisesAvx512<'_> {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         unsafe { self.0.blended.0.compute_in_column_avx512(&self.0.blended.1, col, y) }
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        unsafe { self.0.blended.0.compute_ys_avx512(&self.0.blended.1, x, z, ys, out) }
     }
 }
 
@@ -522,6 +764,24 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesNeon<'_> {
     }
 
     #[inline(always)]
+    fn noise_column_ys(
+        &self,
+        id: usize,
+        x: f64,
+        z: f64,
+        y_scale: f64,
+        ys: &[i32],
+        out: &mut [f32],
+    ) {
+        self.0.noises[id].get_column_neon(x, z, |i| ys[i] as f64 * y_scale, out);
+    }
+
+    #[inline(always)]
+    fn noise_xz_batch(&self, id: usize, xs: &[f64], zs: &[f64], out: &mut [f32]) {
+        self.0.noises[id].get_xz_batch(xs, 0.0, zs, out);
+    }
+
+    #[inline(always)]
     fn prepare_blended_col(&self, x: i32, z: i32) -> Self::BlendedCol {
         self.0.blended.0.column(&self.0.blended.1, x, z)
     }
@@ -529,6 +789,35 @@ impl worldgen_vanilla_aot::OverworldNoises for OverworldAotNoisesNeon<'_> {
     #[inline(always)]
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         self.0.blended.0.compute_in_column_neon(&self.0.blended.1, col, y)
+    }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        self.0.blended.0.compute_ys(&self.0.blended.1, x, z, ys, out);
+    }
+
+    #[inline(always)]
+    fn get_border_col(&self, bx: i32, bz: i32) -> Option<worldgen_vanilla_aot::CachedBorderCol> {
+        self.0.border_cache.as_deref().and_then(|c| c.get(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_border_col(&self, bx: i32, bz: i32, col: &worldgen_vanilla_aot::CachedBorderCol) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put(bx, bz, col);
+        }
+    }
+
+    #[inline(always)]
+    fn get_vein_border_col(&self, bx: i32, bz: i32) -> Option<[f32; 16]> {
+        self.0.border_cache.as_deref().and_then(|c| c.get_vein(bx, bz))
+    }
+
+    #[inline(always)]
+    fn put_vein_border_col(&self, bx: i32, bz: i32, col: &[f32; 16]) {
+        if let Some(c) = self.0.border_cache.as_deref() {
+            c.put_vein(bx, bz, col);
+        }
     }
 }
 
@@ -549,6 +838,11 @@ impl worldgen_vanilla_aot::NetherNoises for NetherAotNoisesNeon<'_> {
     fn sample_blended_col(&self, col: &mut Self::BlendedCol, y: i32) -> f32 {
         self.0.blended.0.compute_in_column_neon(&self.0.blended.1, col, y)
     }
+
+    #[inline(always)]
+    fn blended_column(&self, x: i32, z: i32, ys: &[i32], out: &mut [f32]) {
+        self.0.blended.0.compute_ys(&self.0.blended.1, x, z, ys, out);
+    }
 }
 
 /// `NoiseRouter` (`NoiseRouter`) plus the `aquifers` sub-tree
@@ -559,22 +853,37 @@ pub struct NoiseRouter {
     /// `None` when the settings have no aquifers (`aquifers` absent, which is
     /// the case for `caves`, `floating_islands`, `nether` and `end`).
     pub aquifers: Option<FxHashMap<String, DensityFunction>>,
+    /// Merged 6-channel CSE-compiled climate batch graph for `PaletteSampler::new`.
+    pub(crate) climate_batch16: Option<Arc<crate::climate::ClimateBatch16>>,
 }
 
 impl RandomState {
     pub fn create(settings_id: &str, seed: i64) -> Self {
+        Self::create_with_profile(settings_id, seed, crate::WorldgenProfile::Vanilla)
+    }
+
+    pub fn create_with_profile(
+        settings_id: &str,
+        seed: i64,
+        profile: crate::WorldgenProfile,
+    ) -> Self {
         let settings_id = if settings_id.contains(':') {
             settings_id.to_string()
         } else {
             format!("minecraft:{settings_id}")
         };
-        let settings_map = load_map(&NOISE_SETTINGS);
-        let settings_json = settings_map
+        let settings_json = SETTINGS
             .get(&settings_id)
             .unwrap_or_else(|| panic!("unknown noise settings {settings_id}"))
             .clone();
         #[allow(unused_mut)]
-        let mut rs = Self::create_with_settings(settings_json, seed);
+        let mut rs = Self::create_with_maps(
+            settings_json,
+            NOISE_PARAMS.clone(),
+            DENSITIES.clone(),
+            seed,
+            profile,
+        );
         #[cfg(feature = "vanilla-aot")]
         if settings_id == "minecraft:overworld" {
             rs.is_vanilla_overworld = true;
@@ -588,10 +897,11 @@ impl RandomState {
     /// used by `worldgen-diff` to match a datapack-modified reference world.
     pub fn create_with_settings(settings_json: Value, seed: i64) -> Self {
         Self::create_with_maps(
-            settings_json,
-            Arc::new(load_noise_params263()),
-            Arc::new(load_map(&DENSITY_FUNCTION)),
+            Arc::new(settings_json),
+            NOISE_PARAMS.clone(),
+            DENSITIES.clone(),
             seed,
+            crate::WorldgenProfile::Vanilla,
         )
     }
 
@@ -603,18 +913,30 @@ impl RandomState {
         settings_id: &str,
         seed: i64,
     ) -> Self {
+        Self::from_data_with_profile(data, settings_id, seed, crate::WorldgenProfile::Vanilla)
+    }
+
+    pub fn from_data_with_profile(
+        data: &crate::worldgen_data::WorldgenData,
+        settings_id: &str,
+        seed: i64,
+        profile: crate::WorldgenProfile,
+    ) -> Self {
         match data {
-            crate::worldgen_data::WorldgenData::Vanilla => Self::create(settings_id, seed),
+            crate::worldgen_data::WorldgenData::Vanilla => {
+                Self::create_with_profile(settings_id, seed, profile)
+            }
             crate::worldgen_data::WorldgenData::Overlaid(_) => {
                 let settings_json = data
                     .noise_settings_json(settings_id)
                     .unwrap_or_else(|| panic!("unknown noise settings {settings_id}"));
                 let v: Value = serde_json::from_str(&settings_json).expect("noise settings JSON");
                 Self::create_with_maps(
-                    v,
+                    Arc::new(v),
                     data.noise_params().expect("overlaid noise table"),
                     data.density_json().expect("overlaid density table"),
                     seed,
+                    profile,
                 )
             }
         }
@@ -623,10 +945,11 @@ impl RandomState {
     /// The generalized constructor: explicit `noise_settings` document plus
     /// the `noise` and `density_function` tables (embedded or overlaid).
     fn create_with_maps(
-        settings_json: Value,
+        settings_json: Arc<Value>,
         noise_params: Arc<FxHashMap<String, synth263::NoiseParameters>>,
         density_json: Arc<FxHashMap<String, Value>>,
         seed: i64,
+        profile: crate::WorldgenProfile,
     ) -> Self {
         let use_legacy = settings_json["legacy_random_source"]
             .as_bool()
@@ -649,6 +972,7 @@ impl RandomState {
             ore_random,
             use_legacy,
             seed,
+            profile,
             noise_params263: noise_params,
             density_json,
             settings_json,
@@ -658,6 +982,8 @@ impl RandomState {
             carver_cache: std::sync::Arc::new(crate::carver::CarverCache::new()),
             carver_local: crate::carver::CarverLocalCache::new(),
             bulk_plan_cache: std::sync::Arc::new(crate::noise_chunk::BulkPlanCache::new()),
+            border_density_cache: None,
+            aquifer_cache: None,
             router: std::sync::OnceLock::new(),
             #[cfg(feature = "vanilla-aot")]
             is_vanilla_overworld: false,
@@ -672,44 +998,161 @@ impl RandomState {
         this
     }
 
+    fn compile_field(&self, value: &Value) -> DensityFunction {
+        let mut compiler = Compiler::new_with_turbo(
+            &self.density_json,
+            &self.noise_params263,
+            self.seed,
+            self.use_legacy,
+            self.profile.is_turbo(),
+            self.positional,
+        );
+        let root = compiler.compile_value(value);
+        compiler.finish(root)
+    }
+
+    fn compile_climate_batch16(&self, router: &Value) -> Option<Arc<crate::climate::ClimateBatch16>> {
+        let mut compiler = Compiler::new_with_turbo(
+            &self.density_json,
+            &self.noise_params263,
+            self.seed,
+            self.use_legacy,
+            self.profile.is_turbo(),
+            self.positional,
+        );
+        let r_t = compiler.compile_value(&router["temperature"]);
+        let r_h = compiler.compile_value(&router["vegetation"]);
+        let r_c = compiler.compile_value(&router["continents"]);
+        let r_e = compiler.compile_value(&router["erosion"]);
+        let r_d = compiler.compile_value(&router["depth"]);
+        let r_w = compiler.compile_value(&router["ridges"]);
+        let df = compiler.finish(r_w);
+        if !df.is_node_y_independent(r_t)
+            || !df.is_node_y_independent(r_h)
+            || !df.is_node_y_independent(r_c)
+            || !df.is_node_y_independent(r_e)
+            || !df.is_node_y_independent(r_w)
+        {
+            return None;
+        }
+        let (r_d_eff, depth_grad) = if df.is_node_y_independent(r_d) {
+            (r_d, None)
+        } else {
+            let (tiling, from_c, to_c, from_v, to_v, y_inv, grad_is_left) =
+                df.match_y_gradient_plus_yinv_at(r_d)?;
+            (y_inv, Some((tiling, from_c, to_c, from_v, to_v, grad_is_left)))
+        };
+        Some(Arc::new(crate::climate::ClimateBatch16 {
+            df,
+            roots: [r_t, r_h, r_c, r_e, r_d_eff, r_w],
+            depth_grad,
+        }))
+    }
+
+    /// The same fields as `Sampler::from_router`, without compiling terrain or
+    /// aquifers for clients that only need climate (e.g. a biome map).
+    pub fn climate_sampler(&self) -> crate::climate::Sampler {
+        if let Some(router) = self.router.get() {
+            return crate::climate::Sampler::from_router(router.as_ref());
+        }
+        let router = &self.settings_json["noise_router"];
+        let temperature = self.compile_field(&router["temperature"]);
+        let humidity = self.compile_field(&router["vegetation"]);
+        let continentalness = self.compile_field(&router["continents"]);
+        let erosion = self.compile_field(&router["erosion"]);
+        let depth = self.compile_field(&router["depth"]);
+        let weirdness = self.compile_field(&router["ridges"]);
+        let ptrs = [
+            temperature.nodes_ptr(),
+            humidity.nodes_ptr(),
+            continentalness.nodes_ptr(),
+            erosion.nodes_ptr(),
+            depth.nodes_ptr(),
+            weirdness.nodes_ptr(),
+        ];
+        crate::climate::Sampler {
+            temperature,
+            humidity,
+            continentalness,
+            erosion,
+            depth,
+            weirdness,
+            batch16: self.compile_climate_batch16(router).map(|b| (b, ptrs)),
+        }
+    }
+
     fn build_router(&self) -> NoiseRouter {
         let mut fields = FxHashMap::default();
-        let router_json = self.settings_json["noise_router"].clone();
+        let router_json = &self.settings_json["noise_router"];
         for &name in ROUTER_FIELDS {
-            let v = &router_json[name];
-            let mut c = Compiler::new(
-                &self.density_json,
-                &self.noise_params263,
-                self.seed,
-                self.use_legacy,
-                self.positional,
-            );
-            let root = c.compile_value(v);
-            fields.insert(name.to_string(), c.finish(root));
+            fields.insert(name.to_string(), self.compile_field(&router_json[name]));
         }
+        let climate_batch16 = self.compile_climate_batch16(router_json);
         let aquifers = self.settings_json.get("aquifers").and_then(|a| {
             if a.is_null() {
                 return None;
             }
             let mut table = FxHashMap::default();
             for &name in AQUIFER_FIELDS {
-                let mut c = Compiler::new(
-                    &self.density_json,
-                    &self.noise_params263,
-                    self.seed,
-                    self.use_legacy,
-                    self.positional,
-                );
-                let root = c.compile_value(&a[name]);
-                table.insert(name.to_string(), c.finish(root));
+                table.insert(name.to_string(), self.compile_field(&a[name]));
             }
             Some(table)
         });
-        NoiseRouter { fields, aquifers }
+        NoiseRouter {
+            fields,
+            aquifers,
+            climate_batch16,
+        }
     }
 
     pub fn router(&self) -> &NoiseRouter {
-        self.router.get_or_init(|| self.build_router())
+        self.router
+            .get_or_init(|| Arc::new(self.build_router()))
+            .as_ref()
+    }
+
+    pub(crate) fn router_arc(&self) -> Arc<NoiseRouter> {
+        Arc::clone(self.router.get_or_init(|| Arc::new(self.build_router())))
+    }
+
+    pub(crate) fn install_shared_router(&self, router: Arc<NoiseRouter>) {
+        let _ = self.router.set(router);
+    }
+
+    #[cfg(feature = "vanilla-aot")]
+    pub(crate) fn install_shared_aot(
+        &self,
+        overworld: Option<Arc<OverworldAotNoises>>,
+        nether: Option<Arc<NetherAotNoises>>,
+    ) {
+        if let Some(ow) = overworld {
+            let _ = self.aot_overworld.set(ow);
+        }
+        if let Some(ne) = nether {
+            let _ = self.aot_nether.set(ne);
+        }
+    }
+
+    pub(crate) fn export_cached_noises(
+        &self,
+    ) -> (
+        FxHashMap<String, synth263::NoiseStack>,
+        FxHashMap<String, PositionalRandomFactory>,
+    ) {
+        (self.noise263_cache.clone(), self.positional_randoms.clone())
+    }
+
+    pub(crate) fn import_cached_noises(
+        &mut self,
+        noises: &FxHashMap<String, synth263::NoiseStack>,
+        randoms: &FxHashMap<String, PositionalRandomFactory>,
+    ) {
+        for (k, v) in noises {
+            self.noise263_cache.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (k, &v) in randoms {
+            self.positional_randoms.entry(k.clone()).or_insert(v);
+        }
     }
 
     /// `true` when the router compiled, i.e. this build can decode the
@@ -780,7 +1223,11 @@ impl RandomState {
             // here — only `RandomState`'s density `CompileContext
             // .createNoiseSampler` does that (`RandomState`), and
             // `noise-all` observes `getOrCreateNoise`.
-            let noise = normal.create(&mut self.positional.from_hash_of(&id));
+            let noise = if self.profile.is_turbo() {
+                normal.create_turbo(&mut self.positional.from_hash_of(&id))
+            } else {
+                normal.create(&mut self.positional.from_hash_of(&id))
+            };
             self.noise263_cache.insert(id.clone(), noise);
         }
         self.noise263_cache.get(&id).unwrap()
@@ -814,11 +1261,12 @@ impl RandomState {
 
     /// The `Interval` of an inline document (diagnostics).
     pub fn range_of(&self, body: &Value) -> (f32, f32) {
-        let mut c = Compiler::new(
+        let mut c = Compiler::new_with_turbo(
             &self.density_json,
             &self.noise_params263,
             self.seed,
             self.use_legacy,
+            self.profile.is_turbo(),
             self.positional,
         );
         let root = c.compile_value(body);
@@ -829,11 +1277,12 @@ impl RandomState {
     /// Evaluate an inline `worldgen/density_function` document against this
     /// state's noise instances (diagnostics).
     pub fn eval_document(&self, body: &Value, ctx: FunctionContext) -> f32 {
-        let mut c = Compiler::new(
+        let mut c = Compiler::new_with_turbo(
             &self.density_json,
             &self.noise_params263,
             self.seed,
             self.use_legacy,
+            self.profile.is_turbo(),
             self.positional,
         );
         let root = c.compile_value(body);
@@ -847,6 +1296,7 @@ impl RandomState {
             return None;
         }
         Some(Arc::clone(self.aot_overworld.get_or_init(|| {
+            let turbo = self.profile.is_turbo();
             let mut noises = Vec::with_capacity(worldgen_vanilla_aot::OVERWORLD_NOISE_NAMES.len());
             for &id in worldgen_vanilla_aot::OVERWORLD_NOISE_NAMES {
                 let params = self
@@ -854,8 +1304,12 @@ impl RandomState {
                     .get(id)
                     .unwrap_or_else(|| panic!("unknown noise {id}"))
                     .clone();
-                let stack = synth263::NormalNoise::new(params)
-                    .create(&mut self.positional.from_hash_of_id(id));
+                let normal = synth263::NormalNoise::new(params);
+                let stack = if turbo {
+                    normal.create_turbo(&mut self.positional.from_hash_of_id(id))
+                } else {
+                    normal.create(&mut self.positional.from_hash_of_id(id))
+                };
                 noises.push(stack);
             }
             let base_json = self
@@ -868,10 +1322,15 @@ impl RandomState {
             } else {
                 self.positional.from_hash_of_id("minecraft:terrain")
             };
-            let fbm = blended.create_fbm_set(&mut terrain);
+            let fbm = if turbo {
+                blended.create_fbm_set_turbo(&mut terrain)
+            } else {
+                blended.create_fbm_set(&mut terrain)
+            };
             Arc::new(OverworldAotNoises {
                 noises,
                 blended: (blended, fbm),
+                border_cache: self.border_density_cache.clone(),
             })
         })))
     }
@@ -893,7 +1352,11 @@ impl RandomState {
             } else {
                 self.positional.from_hash_of_id("minecraft:terrain")
             };
-            let fbm = blended.create_fbm_set(&mut terrain);
+            let fbm = if self.profile.is_turbo() {
+                blended.create_fbm_set_turbo(&mut terrain)
+            } else {
+                blended.create_fbm_set(&mut terrain)
+            };
             Arc::new(NetherAotNoises {
                 blended: (blended, fbm),
             })
@@ -902,11 +1365,12 @@ impl RandomState {
 
     /// Compile a `worldgen/density_function` document by id.
     pub fn named_density(&self, id: &str) -> Option<DensityFunction> {
-        let mut c = Compiler::new(
+        let mut c = Compiler::new_with_turbo(
             &self.density_json,
             &self.noise_params263,
             self.seed,
             self.use_legacy,
+            self.profile.is_turbo(),
             self.positional,
         );
         let root = c.compile_named(id);

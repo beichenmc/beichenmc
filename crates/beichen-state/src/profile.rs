@@ -30,6 +30,7 @@ const TICKS: usize = 1200;
 /// report rows. Every registered system is listed so the rows add up to the
 /// measured tick.
 const PHASES: &[u8] = &[
+    crate::tick_phase::phase::FUNCTIONS,
     crate::tick_phase::phase::EVENTS,
     crate::tick_phase::phase::CHUNK_IO,
     crate::tick_phase::phase::WORLD_BORDER,
@@ -1267,5 +1268,13 @@ burst_usec 0\n";
         assert_eq!(cgroup_throttle_note(0, 0), "");
         assert_eq!(cgroup_throttle_note(3, 235_200), " cgroup_throttled=235.2ms (+3)");
         assert_eq!(cgroup_throttle_note(1, 0), " cgroup_throttled=0.0ms (+1)");
+    }
+
+    #[test]
+    fn functions_phase_is_tracked_and_skipped_when_frozen() {
+        use crate::tick_phase::phase;
+        assert!(PHASES.contains(&phase::FUNCTIONS), "functions phase must appear in reports");
+        assert_eq!(phase::name(phase::FUNCTIONS), "functions");
+        assert!(crate::tickrate::frozen_skips(phase::FUNCTIONS));
     }
 }

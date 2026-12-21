@@ -145,6 +145,8 @@ pub struct Level {
     /// Paper `chunks.entity-per-chunk-save-limit` map (`short entity id -> cap`,
     /// `< 0` = unlimited). Populated from the level's knobs at boot.
     pub entity_save_limits: std::collections::BTreeMap<String, i32>,
+    /// Temporary, plugin-owned regional fluid physics overrides.
+    pub fluid_regions: beichen_world::fluid_regions::FluidRegionStore,
 }
 
 /// `ServerLevel`: once `emptyTime` reaches this, the level's entity
@@ -259,6 +261,7 @@ impl Level {
             raids: None,
             home_pois: std::collections::HashMap::new(),
             entity_save_limits: std::collections::BTreeMap::new(),
+            fluid_regions: Default::default(),
         }
     }
 
@@ -306,6 +309,7 @@ impl Level {
             raids: None,
             home_pois: std::collections::HashMap::new(),
             entity_save_limits: std::collections::BTreeMap::new(),
+            fluid_regions: Default::default(),
         }
     }
 
@@ -436,12 +440,13 @@ impl Level {
     fn noise_biome_locator(&self) -> &beichen_world::chunkgen::LocatorHandle {
         self.uncached_biomes.get_or_init(|| match self.world.generator.as_ref() {
             Some(generator) => generator.locator(),
-            None => beichen_world::chunkgen::LocatorHandle::standalone(
+            None => beichen_world::chunkgen::LocatorHandle::standalone_with_config(
                 self.worldgen.seed,
                 preset_for(&self.dimension),
                 Some(self.worldgen_data.clone()),
                 self.spec.min_y,
                 self.spec.max_y - self.spec.min_y,
+                self.world.worldgen_config,
             ),
         })
     }

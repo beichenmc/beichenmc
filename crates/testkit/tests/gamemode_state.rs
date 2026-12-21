@@ -16,9 +16,10 @@
 //!   landing (row 22: creative → survival kills a one-block fall).
 //! - `PlayerList.respawn` → `restoreFrom` (`ServerPlayer`):
 //!   the fresh `ServerPlayer` keeps attribute BASE values
-//!   (`assignBaseValues`) and, only with `keepAllPlayerData`, permanent
-//!   modifiers — transient modifiers (equipment, effects, sprint) are gone
-//!   (row 23: dead → spectator → survival leaves effects/flags/modifiers).
+//!   (`assignBaseValues`); vanilla death drops permanent modifiers,
+//!   and every respawn drops transient modifiers (equipment, effects,
+//!   sprint) (row 23: dead → spectator → survival leaves
+//!   effects/flags/modifiers).
 //! - `LivingEntity.onEffectsRemoved` → `onAttributeUpdated`
 //!   (`LivingEntity`): when `MAX_ABSORPTION` drops, the
 //!   absorption amount clamps to the new maximum (row 26: golden-apple
@@ -619,13 +620,11 @@ fn respawn_drops_transient_modifiers_keeps_bases() {
     );
 }
 
-/// Permanent modifiers (`/attribute modifier add`) follow
-/// `keepAllPlayerData`: without keepInventory the fresh player does not get
-/// them (`restoreFrom` only calls `assignPermanentModifiers` under
-/// `restoreAll`), with keepInventory it does.
 #[test]
-fn respawn_drops_permanent_modifiers_without_keep_inventory() {
-    let (mut srv, mut c, _obs) = boot();
+fn respawn_keeps_permanent_modifiers_without_keep_inventory() {
+    let mut srv = TestServer::with_profile("paper").expect("boot Paper");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
     srv.cmd("gamerule keep_inventory false");
     srv.cmd(&format!(
         "attribute {N} minecraft:safe_fall_distance modifier add testtag:perm 4 add_value"
@@ -639,9 +638,26 @@ fn respawn_drops_permanent_modifiers_without_keep_inventory() {
     srv.tick_n(3);
     assert_eq!(
         srv.player(N).attributes.value_now("safe_fall_distance"),
-        3.0,
-        "a permanent modifier does not survive respawn without keepInventory"
+        7.0,
+        "a permanent modifier survives respawn without keepInventory"
     );
+}
+
+#[test]
+fn respawn_drops_permanent_modifiers_in_vanilla_regardless_of_keep_inventory() {
+    let (mut srv, mut c, _obs) = boot();
+    for keep in [false, true] {
+        srv.cmd(&format!("gamerule keep_inventory {keep}"));
+        srv.cmd(&format!("attribute {N} minecraft:safe_fall_distance modifier add testtag:perm 4 add_value"));
+        srv.tick_n(1);
+        assert_eq!(srv.player(N).attributes.value_now("safe_fall_distance"), 7.0);
+        srv.cmd(&format!("kill {N}"));
+        c.sync(&mut srv, 2);
+        c.respawn(&mut srv);
+        c.sync(&mut srv, 3);
+        assert!(!srv.player(N).dead);
+        assert_eq!(srv.player(N).attributes.value_now("safe_fall_distance"), 3.0, "keep_inventory={keep}");
+    }
 }
 
 // ---------------------------------------------------------------------------

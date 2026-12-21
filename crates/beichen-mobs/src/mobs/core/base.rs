@@ -837,6 +837,19 @@ pub(crate) fn is_effect(inst: &mc_rules::effects::MobEffectInstance, name: &str)
 /// `tickEffects` expiry, and the instance a downgrade dropped.
 pub(crate) fn detach_effect_attributes(mob: &mut MobData, inst: &mc_rules::effects::MobEffectInstance) {
     detach_effect_attributes_at(mob, inst.effect, inst.amplifier);
+    if effects::MOB_EFFECTS[inst.effect as usize]
+        .modifiers_for(inst.amplifier)
+        .any(|(attr, _, _, _)| attr == "minecraft:max_absorption")
+    {
+        let max_a = (mob
+            .living
+            .attributes
+            .value_of_now(&mc_rules::attributes::MAX_ABSORPTION) as f32)
+            .max(0.0);
+        if mob.living.absorption > max_a {
+            mob.living.absorption = max_a;
+        }
+    }
 }
 
 /// Remove the attribute entries of `effect` at `amplifier` by modifier id (`MobEffect.removeAttributeModifiers`).
@@ -1371,6 +1384,7 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
     let warden_anger = warden::anger_view(server, eid);
     // The fox's goal view for this brain tick (`None` for other mobs).
     let fox_view = fox::view(server, eid);
+    let mut bat_takeoff_event: Option<(LevelId, BlockPos)> = None;
     let mut drained: Vec<AiAction> = {
         let (core, worlds, players_dom, _) = server.state_split_mut();
         let beichen_state::domains::WorldSet { levels, mob_ai, .. } = worlds;
@@ -1659,8 +1673,54 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
             | "minecraft:ocelot"
             | "minecraft:fox"
             | "minecraft:parrot" => pets::custom_server_ai_step(mob, actions, &mut ai_rng),
-            "minecraft:bat"
-            | "minecraft:axolotl"
+            "minecraft:bat" => {
+                let feet_now = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
+                let player_near_4 = query
+                    .find_player(
+                        (feet_now.x - 4.0, feet_now.z - 4.0),
+                        (feet_now.x + 4.0, feet_now.z + 4.0),
+                        |pid, px, pz| {
+                            let p = players.get(&pid)?;
+                            if p.dead {
+                                return None;
+                            }
+                            let dx = px - feet_now.x;
+                            let dy = p.pos.y - feet_now.y;
+                            let dz = pz - feet_now.z;
+                            (dx * dx + dy * dy + dz * dz <= 16.0).then_some(())
+                        },
+                    )
+                    .is_some();
+                let outcome = misc::bat_custom_server_ai_step(
+                    mob,
+                    feet_now,
+                    &mut e.vel,
+                    &mut e.y_rot,
+                    e.on_ground,
+                    |p| world.block_state(p),
+                    world.range.min_y,
+                    world.range.max_y(),
+                    player_near_4,
+                    &mut ai_rng,
+                );
+                if let Some(resting) = outcome.meta_resting {
+                    e.push_meta(mc_protocol::metadata::EntityDataItem::new(
+                        16,
+                        mc_protocol::metadata::EntityDataValue::Byte(i8::from(resting)),
+                    ));
+                }
+                if outcome.takeoff_event && !e.silent {
+                    bat_takeoff_event = Some((
+                        level_id,
+                        BlockPos::new(
+                            feet_now.x.floor() as i32,
+                            feet_now.y.floor() as i32,
+                            feet_now.z.floor() as i32,
+                        ),
+                    ));
+                }
+            }
+            "minecraft:axolotl"
             | "minecraft:armadillo"
             | "minecraft:turtle"
             | "minecraft:polar_bear"
@@ -1695,6 +1755,9 @@ pub(crate) fn mob_ai_step(server: &mut beichen_state::ServerState, eid: i32) {
 
         std::mem::take(actions)
     };
+    if let Some((lvl, bp)) = bat_takeoff_event {
+        entities::broadcast_level_event(server, lvl, 1025, bp, 0);
+    }
 
     // `RunAroundLikeCrazyGoal.canUse`/`tick`
     // (`RunAroundLikeCrazyGoal`) — the mounted-untamed

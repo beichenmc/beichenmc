@@ -659,16 +659,16 @@ fn conversion_sound(name: &str) -> i32 {
 /// zombie's arguments, run from `Zombie.tick` (`Zombie`) after
 /// `super.tick()`. Every guard is vanilla's: a server level, alive, and not
 /// `NoAI`. `isAfflicted` is `isEyeInFluid(FluidTags.WATER)`; when the eye
-/// leaves the water the affliction counter resets to `-1` and the converting
-/// flag clears (26.2 reset only `inWaterTime`, and only on the zombie arm).
+/// leaves the water the drowning affliction counter resets to `-1` and the
+/// drowning converting flag clears for every zombie-family subclass, while
+/// `convertsInWater` gates only water accumulation and conversion. The 26.4
+/// powder-snow tracker is independent, so powder snow does not defer this
+/// dry-land reset.
 pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
-    let (name, eye_in_water, alive, no_ai, in_powder_snow) = {
+    let (name, eye_in_water, alive, no_ai, converting) = {
         let Some(e) = server.entity_of(eid) else { return };
         let EntData::Mob(mob) = &e.data else { return };
         let name = mob.type_name();
-        if !converts_in_water(name) {
-            return;
-        }
         let (w, h) = mob.dims();
         let feet = Vec3::new(e.pos.x, e.pos.y - h as f64 / 2.0, e.pos.z);
         let eye = Vec3::new(feet.x, feet.y + mob.eye_height() as f64, feet.z);
@@ -692,17 +692,10 @@ pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
             eye_in_water,
             !mob.living.is_dead_or_dying(),
             mob.no_ai,
-            e.is_in_powder_snow,
+            mob.converting,
         )
     };
     if !alive || no_ai {
-        return;
-    }
-    let converting = is_under_water_converting(server, eid);
-    if !eye_in_water && in_powder_snow && matches!(name, "minecraft:zombie" | "minecraft:husk") {
-        // Submerged in powder snow: the frostbite freezing tracker
-        // owns the shared affliction/conversion counters this tick;
-        // resetting them here would starve the conversion.
         return;
     }
     if !eye_in_water {
@@ -721,6 +714,11 @@ pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
         if converting {
             set_under_water_converting(server, eid, false);
         }
+        return;
+    }
+    if !converts_in_water(name) {
+        // The dry-land reset above applies to the whole zombie family; only
+        // the water-converting variants accumulate toward a conversion.
         return;
     }
     if converting {
@@ -760,20 +758,6 @@ pub fn drowning_tick(server: &mut beichen_state::ServerState, eid: i32) {
     if started {
         set_under_water_converting(server, eid, true);
     }
-}
-
-/// `Zombie.isUnderWaterConverting` (`Zombie`, 26.3):
-/// `drowningTracker.isConverting()`, which is the synched
-/// `DATA_DROWNED_CONVERSION_ID` boolean (metadata 18) — the variant's
-/// `conversion >= 0` in the port (`MobVariant::Zombie`).
-fn is_under_water_converting(server: &beichen_state::ServerState, eid: i32) -> bool {
-    server
-        .entity_of(eid)
-        .map(|e| match &e.data {
-            EntData::Mob(mob) => mob.converting,
-            _ => false,
-        })
-        .unwrap_or(false)
 }
 
 /// `ConversionTracker.setConverting(false)` — push the metadata write.

@@ -34,11 +34,14 @@ use super::*;
 /// at the player's chunk, `DistanceManager.addPlayer`) or a `/forceload`ed
 /// chunk; see [`beichen_state::level::Level::keeps_dimension_active`].
 pub fn empty_time_tick(server: &mut beichen_state::ServerState) {
+    let now_tick = server.core().tick_count;
     for li in 0..server.worlds().levels.len() {
         let lid = server.worlds().levels[li].id;
         let has_players = server.players().players.values().any(|p| p.level == lid);
         let keeps = server.worlds().levels[li].keeps_dimension_active(has_players);
-        server.worlds_mut().levels[li].empty_time_tick(keeps);
+        let lvl = &mut server.worlds_mut().levels[li];
+        lvl.empty_time_tick(keeps);
+        lvl.fluid_regions.prune_expired(now_tick);
     }
 }
 
@@ -1566,7 +1569,13 @@ pub(super) fn powder_snow_entity_inside(server: &mut beichen_state::ServerState,
             );
         }
     }
-    let can_freeze = entity_can_freeze(&type_name);
+    let can_freeze = entity_can_freeze(&type_name)
+        && !server.entity_of(eid).is_some_and(|e| match &e.data {
+            EntData::Mob(m) => {
+                beichen_state::entity_util::has_freeze_immune_wearable(&m.living.equipment)
+            }
+            _ => false,
+        });
     // `InsideBlockEffectType.FREEZE` (`InsideBlockEffectType`):
     // `setIsInPowderSnow(true)` plus one tick of buildup while `canFreeze`
     // (`Math.min(getTicksRequiredToFreeze(), … + 1)`).
@@ -1756,8 +1765,15 @@ pub(super) fn freeze_tick_non_player(server: &mut beichen_state::ServerState, ei
     if e.ticks_frozen == 0 && !e.is_in_powder_snow && freezing.is_none() {
         return;
     }
+    let can_freeze = entity_can_freeze(e.kind.type_name())
+        && !match &e.data {
+            EntData::Mob(m) => {
+                beichen_state::entity_util::has_freeze_immune_wearable(&m.living.equipment)
+            }
+            _ => false,
+        };
     let (ticks, hurt) = beichen_state::entity_util::mob_freezing_step(
-        e.ticks_frozen, e.is_in_powder_snow, entity_can_freeze(e.kind.type_name()), e.tick_count(), freezing,
+        e.ticks_frozen, e.is_in_powder_snow, can_freeze, e.tick_count(), freezing,
     );
     let changed = e.ticks_frozen != ticks;
     if let Some(e) = server.entity_of_mut(eid) {

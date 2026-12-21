@@ -401,10 +401,17 @@ pub fn summon_from_nbt(
     // store position to the box centre. The NBT load ran before this, so `block_pos` from the tag is replaced here.
     if matches!(loaded.data, EntData::ItemFrame { .. } | EntData::Painting { .. }) {
         let cell = BlockPos::new(pos.x.floor() as i32, pos.y.floor() as i32, pos.z.floor() as i32);
-        match &mut loaded.data {
-            EntData::ItemFrame { block_pos, .. } | EntData::Painting { block_pos, .. } => *block_pos = cell,
-            _ => {}
-        }
+        let facing = match &mut loaded.data {
+            EntData::ItemFrame { block_pos, facing, .. }
+            | EntData::Painting { block_pos, facing, .. } => {
+                *block_pos = cell;
+                *facing
+            }
+            _ => unreachable!(),
+        };
+        let (y_rot, x_rot) = beichen_gameplay_world::hanging::rotation_of(facing);
+        loaded.y_rot = y_rot;
+        loaded.x_rot = x_rot;
         loaded.pos = beichen_player::entity::hanging::center_of(&beichen_player::entity::hanging::box_of(&loaded.data));
     }
     // `EntityType.create` runs the type constructor → `registerGoals`

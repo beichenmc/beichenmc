@@ -651,6 +651,9 @@ pub enum ShapeRoute {
     /// `ShelfMushroomBlock.updateShape` (`ShelfMushroomBlock`): air
     /// once the FACING support is gone.
     ShelfMushroom,
+    /// `LeafLitterBlock` / `PinkPetalsBlock` / `WildflowersBlock`: pops on any
+    /// neighbour change once `below_survives` fails (direct jump, zero string scans).
+    LeafLitter,
     /// No name-keyed handler: the block's profile-filtered [`Kind`] decides.
     ByKind(Kind),
 }
@@ -683,6 +686,8 @@ fn shape_route_by_name(block: Block) -> Option<ShapeRoute> {
         ShapeRoute::HangingMoss
     } else if name == shelf_mushroom::SHELF_MUSHROOM {
         ShapeRoute::ShelfMushroom
+    } else if matches!(name, "minecraft:leaf_litter" | "minecraft:pink_petals" | "minecraft:wildflowers") {
+        ShapeRoute::LeafLitter
     } else if name == "minecraft:note_block" {
         ShapeRoute::NoteBlock
     } else if name == "minecraft:jukebox" {
@@ -965,6 +970,10 @@ pub struct BlockBehaviors {
     routes: Box<[ShapeRoute]>,
     /// `neighbor_changed` route per block id, built once by [`BlockBehaviors::build`].
     neighbor_routes: Box<[NeighborRoute]>,
+    /// Per-`BlockState` bitmask of active `dir_to_neighbor` directions (bit `d` set
+    /// iff `update_shape` may change state or schedule a tick on direction `d`).
+    /// `0` means provably a no-op for every direction.
+    shape_dir_mask: Box<[u8]>,
     /// `BehaviorGates.fluids` — gates `schedule_fluid_tick` (fluid ticks
     /// schedule by `FluidKind`, not by block kind, so the kinds table
     /// alone can't cover it).
@@ -994,10 +1003,58 @@ impl BlockBehaviors {
             (0..Block::count()).map(|id| shape_route_for(Block(id as u16), kinds[id])).collect();
         let neighbor_routes: Box<[NeighborRoute]> =
             (0..Block::count()).map(|id| neighbor_route_for(Block(id as u16), kinds[id])).collect();
+        let shape_dir_mask: Box<[u8]> = (0..BlockState::count())
+            .map(|sid| {
+                let state = BlockState(sid as u16);
+                let block = state.block();
+                let name = block.name();
+                if block.record().reschedules_water_on_shape && prop(state, "waterlogged") == Some("true") {
+                    return 0x3F;
+                }
+                if name == "minecraft:seagrass"
+                    || diode::is_diode(state)
+                    || observer::is_observer(state)
+                    || name == "minecraft:frogspawn"
+                    || piston::is_piston_head(state)
+                    || matches!(name, "minecraft:campfire" | "minecraft:soul_campfire")
+                    || place::is_bed(block)
+                    || tripwire::is_hook(state)
+                    || tripwire::is_string(state)
+                {
+                    return 0x3F;
+                }
+                match routes[block.0 as usize] {
+                    ShapeRoute::ByKind(
+                        Kind::Plain
+                            | Kind::Cobweb
+                            | Kind::Axis
+                            | Kind::FacingOpposite
+                            | Kind::FacingNearestOpposite
+                            | Kind::FacingPlayer
+                            | Kind::Rail
+                            | Kind::Rot16
+                            | Kind::Tnt
+                            | Kind::Slab
+                            | Kind::Trapdoor,
+                    ) => 0,
+                    ShapeRoute::ByKind(Kind::Soil | Kind::CeilingAttached)
+                    | ShapeRoute::CeilingHangingSign => 1 << dir::UP,
+                    ShapeRoute::NoteBlock => (1 << dir::UP) | (1 << dir::DOWN),
+                    ShapeRoute::Cake | ShapeRoute::CandleCake | ShapeRoute::PressurePlate => {
+                        1 << dir::DOWN
+                    }
+                    ShapeRoute::ByKind(Kind::Stair) => {
+                        (1 << dir::NORTH) | (1 << dir::SOUTH) | (1 << dir::WEST) | (1 << dir::EAST)
+                    }
+                    _ => 0x3F,
+                }
+            })
+            .collect();
         Self {
             kinds,
             routes,
             neighbor_routes,
+            shape_dir_mask,
             fluids: gates.fluids,
             scheduled_ticks: gates.scheduled_ticks,
         }
@@ -1026,6 +1083,19 @@ impl BlockBehaviors {
     #[inline]
     pub fn neighbor_route(&self, block: Block) -> NeighborRoute {
         self.neighbor_routes.get(block.0 as usize).copied().unwrap_or(NeighborRoute::None)
+    }
+
+    /// Whether `update_shape` is provably a no-op for `state` across all directions.
+    #[inline]
+    pub fn is_shape_noop(&self, state: BlockState) -> bool {
+        self.shape_dir_mask.get(state.0 as usize).copied().unwrap_or(0x3F) == 0
+    }
+
+    /// Whether `update_shape` is provably a no-op for `state` along `dir_to_neighbor`.
+    #[inline]
+    pub fn is_shape_noop_dir(&self, state: BlockState, dir_to_neighbor: u8) -> bool {
+        let mask = self.shape_dir_mask.get(state.0 as usize).copied().unwrap_or(0x3F);
+        (mask & (1u8 << dir_to_neighbor)) == 0
     }
 
     /// Whether the profile runs fluid simulation (gates fluid scheduling).
@@ -2494,6 +2564,32 @@ pub fn update_shape(
     update_shape_dyn(server, pos, state, dir_to_neighbor, neighbor_pos, neighbor_state)
 }
 
+/// Precomputed 1-bit-per-`BlockState` LUT for states that satisfy
+/// `state.block().record().reschedules_water_on_shape && prop(state, "waterlogged") == Some("true")`.
+/// Replaces linear property-string scanning on every `update_shape` face call with one bit test.
+static WATERLOGGED_RESCHEDULE_BITS: std::sync::LazyLock<Box<[u64]>> =
+    std::sync::LazyLock::new(|| {
+        let count = BlockState::count();
+        let mut bits = vec![0u64; count.div_ceil(64)].into_boxed_slice();
+        for id in 0..count {
+            let st = BlockState(id as u16);
+            if st.block().record().reschedules_water_on_shape
+                && prop(st, "waterlogged") == Some("true")
+            {
+                bits[id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        bits
+    });
+
+#[inline(always)]
+pub(crate) fn is_waterlogged_reschedule_state(state: BlockState) -> bool {
+    let id = state.0 as usize;
+    let bits = &*WATERLOGGED_RESCHEDULE_BITS;
+    let w = id >> 6;
+    w < bits.len() && (bits[w] & (1u64 << (id & 63))) != 0
+}
+
 /// Non-generic core of [`update_shape`], compiled once inside `libbeichen_world.rlib`.
 #[inline(never)]
 pub fn update_shape_dyn(
@@ -2509,8 +2605,7 @@ pub fn update_shape_dyn(
     // `WATER_RESCHEDULE_CLASSES`: `if (state.getValue(WATERLOGGED)) ticks.scheduleTick(pos, Fluids.WATER, …)` before the
     // super call, e.g. `BaseRailBlock`, `ChestBlock`, `SlabBlock`,
     // `TrapDoorBlock`, `SculkSensorBlock`, `StairBlock`, `FenceBlock`, `IronBarsBlock`, ...).
-    if state.block().record().reschedules_water_on_shape
-        && prop(state, "waterlogged") == Some("true")
+    if is_waterlogged_reschedule_state(state)
         && !pops_before_water_retick(&**server, pos, state, dir_to_neighbor)
     {
         waterlogged_retick(server, pos, state);
@@ -2790,6 +2885,15 @@ fn update_shape_route(
         // `ShelfMushroomBlock.updateShape` (`ShelfMushroomBlock`): losing
         // the FACING support → air.
         ShapeRoute::ShelfMushroom => shelf_mushroom::update_shape(server, state, pos, dir_to_neighbor),
+        // `LeafLitterBlock` / `PinkPetalsBlock` / `WildflowersBlock`: `VegetationBlock`
+        // any-direction pop via `below_survives` (direct jump without string scans).
+        ShapeRoute::LeafLitter => {
+            if grow::below_survives(server, pos) {
+                state
+            } else {
+                BlockState::AIR
+            }
+        }
         // `BambooStalkBlock.updateShape` (`BambooStalkBlock`) —
         // name-keyed: delay-1 support tick + the UP `AGE` cycle.
         ShapeRoute::Bamboo => misc::bamboo_stalk_shape(server, state, pos, dir_to_neighbor, neighbor_state),

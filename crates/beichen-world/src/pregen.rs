@@ -94,7 +94,7 @@ use std::sync::Arc;
 use crate::access::{LevelAccess, PlayerProbe};
 use crate::blocks::{BehaviorGates, BlockBehaviors};
 use crate::chunkgen::{
-    collect_tile_waves, relight_chunk_window, ChunkGenerator, GenResp, GenerateSpec,
+    relight_chunk_window, relight_chunk_window_parallel, ChunkGenerator, GenResp, GenerateSpec,
     DEFAULT_CACHE_BUDGET_MB,
 };
 use crate::game_event::SourceFlags;
@@ -165,6 +165,10 @@ pub struct Args {
     pub threads: usize,
     /// Play-area half-extent per cell (`--pregen-radius`).
     pub pregen_radius: i32,
+    /// Generation profile (`Vanilla` exact default vs `Turbo` experimental) + decoupled `seed_salt`.
+    pub worldgen_config: mc_worldgen::WorldgenConfig,
+    /// Require explicit opt-in (`--overwrite` / `--force`) before deleting an existing `--out` dir.
+    pub overwrite: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -327,6 +331,8 @@ struct Manifest {
     pack_version_data: &'static str,
     level_name: &'static str,
     seed: i64,
+    worldgen_profile: &'static str,
+    salted: bool,
     grid: GridJson,
     pregen_radius_blocks: i32,
     view_margin_chunks: i32,
@@ -442,6 +448,12 @@ struct PregenLevel<'a> {
     neighbor_queue: crate::neighbor::NeighborQueue,
     /// Chunks whose block state changed during replay.
     changed_blocks: FxHashSet<ChunkPos>,
+    /// When `Some(cp)`, `delay == 1, priority == 0` leaf reticks scheduled in `cp`
+    /// bypass `WorldTicks` / `SavedTick` String allocation and go directly to
+    /// `deferred_leaf_settles` (every chunk in `replay_targets` is immediately settled
+    /// by `exact_leaf_distance` and its `delay == 1` leaf ticks pruned).
+    defer_leaf_chunk: Option<ChunkPos>,
+    deferred_leaf_settles: Vec<(BlockPos, mc_data::block::Block)>,
 }
 
 impl<'a> PregenLevel<'a> {
@@ -455,6 +467,8 @@ impl<'a> PregenLevel<'a> {
             range,
             neighbor_queue: Default::default(),
             changed_blocks: FxHashSet::default(),
+            defer_leaf_chunk: None,
+            deferred_leaf_settles: Vec::new(),
         }
     }
 
@@ -462,21 +476,537 @@ impl<'a> PregenLevel<'a> {
     /// and its allocated chunk/hash capacities across tiles.
     fn reset_for_tile(&mut self, seed: i64) {
         debug_assert!(self.world.chunks.is_empty());
+        self.world.pending_tick_keys.clear();
         self.ticks = WorldTicks::seeded(seed as u64, 0);
         self.neighbor_queue = Default::default();
         self.changed_blocks.clear();
+        self.defer_leaf_chunk = None;
+        self.deferred_leaf_settles.clear();
     }
 
     /// Deterministically seed the level RNG from `(world_seed, pos)` before
     /// replaying `pos` so RNG draws do not depend on tile/cell walk order.
     fn reseed_chunk_rng(&mut self, world_seed: i64, pos: ChunkPos) {
+        let (_, _, sub_tick, _, _) = self.ticks.snapshot_scalars();
+        self.reseed_chunk_rng_with_subtick(world_seed, pos, sub_tick);
+    }
+
+    /// Like [`Self::reseed_chunk_rng`], pinning `sub_tick` explicitly so disjoint
+    /// parallel replay waves preserve exact `(z, x)` tie-breaking order per chunk.
+    fn reseed_chunk_rng_with_subtick(&mut self, world_seed: i64, pos: ChunkPos, sub_tick: i64) {
         let chunk_seed = (world_seed as u64)
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ ((pos.x as u32 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
             ^ ((pos.z as u32 as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
-        let (game_time, _, sub_tick, _, _) = self.ticks.snapshot_scalars();
+        let (game_time, _, _, _, _) = self.ticks.snapshot_scalars();
         self.ticks.random = mc_random::LegacyRandomSource::new(chunk_seed as i64);
         self.ticks.restore_scalars(game_time, chunk_seed as i32, sub_tick, chunk_seed, 0);
+    }
+}
+
+/// Read raw compressed chunk streams sequentially from `store` and decompress +
+/// NBT-decode them in parallel on `pool` when `positions.len() >= 4`.
+fn load_chunks_parallel(
+    store: &mut ChunkStore,
+    positions: &[ChunkPos],
+    pool: Option<&rayon::ThreadPool>,
+    context_label: &str,
+) -> Result<Vec<(ChunkPos, Chunk)>> {
+    if positions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(pool) = pool.filter(|_| positions.len() >= 4) else {
+        let mut out = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            if let Some(chunk) = store
+                .load(pos)
+                .with_context(|| format!("{context_label} {pos:?}"))?
+            {
+                out.push((pos, chunk));
+            }
+        }
+        return Ok(out);
+    };
+    let mut raw: Vec<(ChunkPos, u8, Vec<u8>)> = Vec::with_capacity(positions.len());
+    for &pos in positions {
+        if let Some((ver, bytes)) = store
+            .read_compressed(pos)
+            .with_context(|| format!("{context_label} {pos:?}"))?
+        {
+            raw.push((pos, ver, bytes));
+        }
+    }
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    use rayon::prelude::*;
+    let decoded: Vec<Result<(ChunkPos, Chunk)>> = pool.install(|| {
+        raw.into_par_iter()
+            .map(|(pos, ver, bytes)| {
+                let chunk = ChunkStore::decode_compressed(ver, &bytes, HeightRange::OVERWORLD, pos)
+                    .with_context(|| format!("{context_label} {pos:?}"))?;
+                Ok((pos, chunk))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(decoded.len());
+    for res in decoded {
+        out.push(res?);
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct ReplayChunkSlot {
+    chunk: Option<crate::state::LoadedChunk>,
+    pending_tick_keys: Option<crate::ticks::PendingTickKeys>,
+    block_ticks: Option<crate::ticks::ChunkTicks<mc_data::block::Block>>,
+    fluid_ticks: Option<crate::ticks::ChunkTicks<crate::fluid::FluidKind>>,
+}
+
+/// Conservative 9-bit 3×3 chunk-footprint mask (`bit = (dz + 1) * 3 + (dx + 1)`,
+/// center bit 4 always set) covering every chunk in `chunk.pos ⊕ 1` that
+/// `post_process_generation` for `chunk` can read or mutate.
+///
+/// Horizontal fluid reach is `5` blocks (`fluid::get_spread` steps 1 block to
+/// `tp` and recurses `slope_distance` up to `slope_find_distance = 4`, inspecting
+/// blocks up to `1 + 4 = 5` horizontally). If a chunk holds any fluid mark or any
+/// non-dry-leaf mark within 1 block of a chunk edge (which an earlier neighbor
+/// fluid could overwrite before this chunk runs), every non-dry-leaf mark in the
+/// chunk is conservatively expanded by reach `5` so chained intra-chunk water
+/// propagation through initially-air marked cells cannot escape the footprint.
+fn chunk_replay_footprint(chunk: &Chunk, behaviors: &BlockBehaviors) -> u16 {
+    const FLUID_REACH: i32 = 5;
+    let mut mask: u16 = 1 << 4;
+    let add_reach = |mask: &mut u16, lx: i32, lz: i32, r: i32, corners: bool| {
+        let w = lx <= r;
+        let e = lx >= 15 - r;
+        let n = lz <= r;
+        let s = lz >= 15 - r;
+        if w {
+            *mask |= 1 << 3;
+        }
+        if e {
+            *mask |= 1 << 5;
+        }
+        if n {
+            *mask |= 1 << 1;
+        }
+        if s {
+            *mask |= 1 << 7;
+        }
+        if corners {
+            if w && n {
+                *mask |= 1 << 0;
+            }
+            if e && n {
+                *mask |= 1 << 2;
+            }
+            if w && s {
+                *mask |= 1 << 6;
+            }
+            if e && s {
+                *mask |= 1 << 8;
+            }
+        }
+    };
+    let mut fluid_capable = false;
+    let mut non_leaf_fluid_extra: u16 = 0;
+    for section in 0..chunk.range.section_count() {
+        let marks = chunk.post_processing_section(section);
+        if marks.is_empty() {
+            continue;
+        }
+        let sec_opt = chunk.sections[section].as_deref();
+        for &packed in marks {
+            let p = packed as i32;
+            let lx = p & 15;
+            let ly = (p >> 4) & 15;
+            let lz = (p >> 8) & 15;
+            let st = match sec_opt {
+                Some(sec) => sec.get_block(lx as usize, ly as usize, lz as usize),
+                None => BlockState::AIR,
+            };
+            let is_fluid = st.physics().has_fluid || crate::fluid::is_liquid_block(st);
+            if is_fluid {
+                fluid_capable = true;
+                add_reach(&mut mask, lx, lz, FLUID_REACH, true);
+                mask |= non_leaf_fluid_extra;
+                non_leaf_fluid_extra = 0;
+            } else {
+                let is_dry_leaf = !st.is_air()
+                    && !crate::blocks::is_waterlogged_reschedule_state(st)
+                    && behaviors.shape_route(st.block())
+                        == crate::blocks::ShapeRoute::ByKind(crate::blocks::Kind::Leaf);
+                if is_dry_leaf {
+                    // Dry leaves only inspect the 6 orthogonal face neighbors (`±1`),
+                    // cannot be replaced by fluids, and never mutate blocks.
+                    add_reach(&mut mask, lx, lz, 0, false);
+                } else {
+                    let near_edge = lx <= 1 || lx >= 14 || lz <= 1 || lz >= 14;
+                    if near_edge {
+                        fluid_capable = true;
+                        add_reach(&mut mask, lx, lz, FLUID_REACH, true);
+                        mask |= non_leaf_fluid_extra;
+                        non_leaf_fluid_extra = 0;
+                    } else if !st.is_air() && !behaviors.is_shape_noop(st) {
+                        add_reach(&mut mask, lx, lz, 1, true);
+                    }
+                    if fluid_capable {
+                        add_reach(&mut mask, lx, lz, FLUID_REACH, true);
+                    } else {
+                        add_reach(&mut non_leaf_fluid_extra, lx, lz, FLUID_REACH, true);
+                    }
+                }
+            }
+            if mask == 0x1FF {
+                return 0x1FF;
+            }
+        }
+    }
+    mask
+}
+
+/// True iff the 9-bit footprints `(pos_a, mask_a)` and `(pos_b, mask_b)` share at
+/// least one chunk position.
+#[inline(always)]
+fn replay_footprints_overlap(pos_a: ChunkPos, mask_a: u16, pos_b: ChunkPos, mask_b: u16) -> bool {
+    let dx = pos_b.x - pos_a.x;
+    let dz = pos_b.z - pos_a.z;
+    let mut m = mask_a;
+    while m != 0 {
+        let bit = m.trailing_zeros() as i32;
+        m &= m - 1;
+        let ax = (bit % 3) - 1;
+        let az = (bit / 3) - 1;
+        let bx = ax - dx;
+        let bz = az - dz;
+        if (-1..=1).contains(&bx) && (-1..=1).contains(&bz) {
+            let b_bit = (bz + 1) * 3 + (bx + 1);
+            if (mask_b & (1u16 << b_bit)) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+struct ReplayDagCtx<'b, 't> {
+    targets: &'t [ChunkPos],
+    masks: Vec<u16>,
+    in_deg: Vec<std::sync::atomic::AtomicU32>,
+    dependents: Vec<Vec<usize>>,
+    x0: i32,
+    z0: i32,
+    w: usize,
+    h: usize,
+    /// Per-chunk dense 2D slot table indexed by `(pos.x - x0) + (pos.z - z0) * w`.
+    /// The footprint-overlap DAG guarantees strictly disjoint ownership across
+    /// all concurrently executing nodes, eliminating global mutex contention and
+    /// hash-table shuffling during parallel post-process replay.
+    slots: Vec<std::sync::Mutex<ReplayChunkSlot>>,
+    changed_blocks: std::sync::Mutex<FxHashSet<ChunkPos>>,
+    deferred_leaf_settles: std::sync::Mutex<Vec<(BlockPos, mc_data::block::Block)>>,
+    freelist: std::sync::Mutex<Vec<PregenLevel<'b>>>,
+    behaviors: &'b BlockBehaviors,
+    seed: i64,
+}
+
+impl ReplayDagCtx<'_, '_> {
+    #[inline(always)]
+    fn slot(&self, pos: ChunkPos) -> Option<&std::sync::Mutex<ReplayChunkSlot>> {
+        let dx = pos.x.wrapping_sub(self.x0) as u32;
+        let dz = pos.z.wrapping_sub(self.z0) as u32;
+        if (dx as usize) < self.w && (dz as usize) < self.h {
+            Some(&self.slots[dz as usize * self.w + dx as usize])
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn take_replay_slot(local: &mut PregenLevel<'_>, ctx: &ReplayDagCtx<'_, '_>, p: ChunkPos) {
+    if let Some(cell) = ctx.slot(p) {
+        let mut slot = cell.lock().expect("replay slot poisoned");
+        if let Some(lc) = slot.chunk.take() {
+            local.world.chunks.insert(p, lc);
+        }
+        if let Some(keys) = slot.pending_tick_keys.take() {
+            local.world.pending_tick_keys.insert(p, keys);
+        }
+        if let Some(bt) = slot.block_ticks.take() {
+            local.ticks.blocks.insert_chunk_container(p, bt);
+        }
+        if let Some(ft) = slot.fluid_ticks.take() {
+            local.ticks.fluids.insert_chunk_container(p, ft);
+        }
+    }
+}
+
+#[inline]
+fn put_replay_slot(local: &mut PregenLevel<'_>, ctx: &ReplayDagCtx<'_, '_>, p: ChunkPos) {
+    if let Some(cell) = ctx.slot(p) {
+        let mut slot = cell.lock().expect("replay slot poisoned");
+        if let Some(lc) = local.world.chunks.remove(&p) {
+            slot.chunk = Some(lc);
+        }
+        if let Some(keys) = local.world.pending_tick_keys.remove(&p) {
+            slot.pending_tick_keys = Some(keys);
+        }
+        if let Some(bt) = local.ticks.blocks.take_chunk_container(p) {
+            slot.block_ticks = Some(bt);
+        }
+        if let Some(ft) = local.ticks.fluids.take_chunk_container(p) {
+            slot.fluid_ticks = Some(ft);
+        }
+    }
+}
+
+#[inline(always)]
+fn mask_contains_pos(center: ChunkPos, mask: u16, p: ChunkPos) -> bool {
+    let dx = p.x - center.x;
+    let dz = p.z - center.z;
+    (-1..=1).contains(&dx)
+        && (-1..=1).contains(&dz)
+        && (mask & (1u16 << ((dz + 1) * 3 + (dx + 1)))) != 0
+}
+
+fn run_replay_dag_node<'s, 'b: 's, 't: 's>(
+    scope: &rayon::Scope<'s>,
+    mut u: usize,
+    ctx: &'s ReplayDagCtx<'b, 't>,
+) {
+    use std::sync::atomic::Ordering;
+    let mut local = ctx
+        .freelist
+        .lock()
+        .expect("replay freelist poisoned")
+        .pop()
+        .unwrap_or_else(|| PregenLevel::new(ctx.behaviors, ctx.seed, HeightRange::OVERWORLD));
+    let mut held: Option<(ChunkPos, u16)> = None;
+    loop {
+        let pos = ctx.targets[u];
+        let mask = ctx.masks[u];
+        {
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as i32;
+                m &= m - 1;
+                let p = ChunkPos::new(pos.x + (bit % 3) - 1, pos.z + (bit / 3) - 1);
+                if !held.is_some_and(|(hp, hm)| mask_contains_pos(hp, hm, p)) {
+                    take_replay_slot(&mut local, ctx, p);
+                }
+            }
+        }
+        // Pin `sub_tick` by `(u + 1) << 32`: every pair of chunks `u < v` whose
+        // footprints overlap is strictly ordered `u -> v`, yielding bit-identical
+        // blocks and tick ordering.
+        local.reseed_chunk_rng_with_subtick(ctx.seed, pos, ((u as i64) + 1) << 32);
+        local.defer_leaf_chunk = Some(pos);
+        crate::postprocess::post_process_generation(&mut local, pos);
+        local.defer_leaf_chunk = None;
+
+        // Sliding-footprint handoff: if any dependent `v` has `in_deg == 1`, `u` is its
+        // sole remaining predecessor so no other worker can start `v`. Keep `mask(u) ∩ mask(v)`
+        // hot in `local.world.chunks` (saving ~67% of `ChunkMap` moves & mutex ops on row slides),
+        // release only `mask(u) \ mask(v)` BEFORE waking other dependents, then chain to `v`.
+        let mut next_inline: Option<usize> = None;
+        for &v in &ctx.dependents[u] {
+            if ctx.in_deg[v].load(Ordering::Acquire) == 1 {
+                next_inline = Some(v);
+                break;
+            }
+        }
+        let keep_for_next = next_inline.map(|v| (ctx.targets[v], ctx.masks[v]));
+        {
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as i32;
+                m &= m - 1;
+                let p = ChunkPos::new(pos.x + (bit % 3) - 1, pos.z + (bit / 3) - 1);
+                if !keep_for_next.is_some_and(|(np, nm)| mask_contains_pos(np, nm, p)) {
+                    put_replay_slot(&mut local, ctx, p);
+                }
+            }
+        }
+        if let Some(v) = next_inline {
+            let prev = ctx.in_deg[v].fetch_sub(1, Ordering::AcqRel);
+            debug_assert_eq!(prev, 1);
+        }
+        for &v in &ctx.dependents[u] {
+            if Some(v) == next_inline {
+                continue;
+            }
+            if ctx.in_deg[v].fetch_sub(1, Ordering::AcqRel) == 1 {
+                if next_inline.is_none() {
+                    next_inline = Some(v);
+                } else {
+                    scope.spawn(move |s| run_replay_dag_node(s, v, ctx));
+                }
+            }
+        }
+        if let Some(nu) = next_inline {
+            held = if keep_for_next.is_some() { Some((pos, mask)) } else { None };
+            u = nu;
+            continue;
+        }
+        break;
+    }
+    if !local.changed_blocks.is_empty() {
+        let mut out = ctx
+            .changed_blocks
+            .lock()
+            .expect("replay changed_blocks poisoned");
+        for cp in local.changed_blocks.drain() {
+            out.insert(cp);
+        }
+    }
+    if !local.deferred_leaf_settles.is_empty() {
+        let mut out = ctx
+            .deferred_leaf_settles
+            .lock()
+            .expect("replay deferred_leaf_settles poisoned");
+        out.extend(local.deferred_leaf_settles.drain(..));
+    }
+    ctx.freelist
+        .lock()
+        .expect("replay freelist poisoned")
+        .push(local);
+}
+
+/// Exact parallel `post_process_generation` across `replay_targets` (sorted in
+/// deterministic `(z, x)` order) using an exact footprint-overlap dependency DAG.
+///
+/// Any two chunks `u < v` whose conservative 3×3 footprints share a chunk are
+/// strictly ordered `u -> v`. Non-conflicting chunks execute concurrently with
+/// exclusive footprint ownership and deterministic per-chunk RNG + `sub_tick`
+/// partitioning, producing 100% bit-identical blocks and scheduled ticks.
+fn replay_post_process_parallel<'a>(
+    level: &mut PregenLevel<'a>,
+    replay_targets: &[ChunkPos],
+    seed: i64,
+    pool: &rayon::ThreadPool,
+    replay_freelist: &mut Vec<PregenLevel<'a>>,
+) {
+    let n = replay_targets.len();
+    let masks: Vec<u16> = {
+        use rayon::prelude::*;
+        let world_ref = &level.world;
+        let behaviors = level.behaviors;
+        pool.install(|| {
+            replay_targets
+                .par_iter()
+                .map(|&pos| {
+                    world_ref
+                        .chunks
+                        .get(&pos)
+                        .map_or(1 << 4, |lc| chunk_replay_footprint(&lc.chunk, behaviors))
+                })
+                .collect()
+        })
+    };
+    let mut pos_to_idx: FxHashMap<ChunkPos, usize> =
+        FxHashMap::with_capacity_and_hasher(n, Default::default());
+    let (mut x0, mut x1, mut z0, mut z1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for (i, &pos) in replay_targets.iter().enumerate() {
+        pos_to_idx.insert(pos, i);
+        x0 = x0.min(pos.x - 1);
+        x1 = x1.max(pos.x + 1);
+        z0 = z0.min(pos.z - 1);
+        z1 = z1.max(pos.z + 1);
+    }
+    for &pos in level.world.chunks.keys() {
+        x0 = x0.min(pos.x);
+        x1 = x1.max(pos.x);
+        z0 = z0.min(pos.z);
+        z1 = z1.max(pos.z);
+    }
+    let w = (x1 - x0 + 1) as usize;
+    let h = (z1 - z0 + 1) as usize;
+    let mut raw_slots: Vec<ReplayChunkSlot> = Vec::with_capacity(w * h);
+    raw_slots.resize_with(w * h, ReplayChunkSlot::default);
+    for (pos, lc) in level.world.chunks.drain_dense() {
+        let idx = (pos.z - z0) as usize * w + (pos.x - x0) as usize;
+        raw_slots[idx].chunk = Some(lc);
+    }
+    for (pos, keys) in level.world.pending_tick_keys.drain() {
+        let idx = (pos.z - z0) as usize * w + (pos.x - x0) as usize;
+        raw_slots[idx].pending_tick_keys = Some(keys);
+    }
+    let slots: Vec<std::sync::Mutex<ReplayChunkSlot>> =
+        raw_slots.into_iter().map(std::sync::Mutex::new).collect();
+
+    let mut in_deg_raw = vec![0u32; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, &pos_u) in replay_targets.iter().enumerate() {
+        let mask_u = masks[u];
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let nb = ChunkPos::new(pos_u.x + dx, pos_u.z + dz);
+                if let Some(&v) = pos_to_idx.get(&nb)
+                    && v > u
+                    && replay_footprints_overlap(pos_u, mask_u, nb, masks[v])
+                {
+                    dependents[u].push(v);
+                    in_deg_raw[v] += 1;
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..n).filter(|&i| in_deg_raw[i] == 0).collect();
+    let ctx = ReplayDagCtx {
+        targets: replay_targets,
+        masks,
+        in_deg: in_deg_raw
+            .into_iter()
+            .map(std::sync::atomic::AtomicU32::new)
+            .collect(),
+        dependents,
+        x0,
+        z0,
+        w,
+        h,
+        slots,
+        changed_blocks: std::sync::Mutex::new(FxHashSet::default()),
+        deferred_leaf_settles: std::sync::Mutex::new(Vec::new()),
+        freelist: std::sync::Mutex::new(std::mem::take(replay_freelist)),
+        behaviors: level.behaviors,
+        seed,
+    };
+    pool.scope(|s| {
+        for root in roots {
+            let ctx_ref = &ctx;
+            s.spawn(move |s| run_replay_dag_node(s, root, ctx_ref));
+        }
+    });
+    *replay_freelist = ctx.freelist.into_inner().expect("replay freelist poisoned");
+    level.changed_blocks = ctx
+        .changed_blocks
+        .into_inner()
+        .expect("replay changed_blocks poisoned");
+    level.deferred_leaf_settles = ctx
+        .deferred_leaf_settles
+        .into_inner()
+        .expect("replay deferred_leaf_settles poisoned");
+    for (idx, cell) in ctx.slots.into_iter().enumerate() {
+        let slot = cell.into_inner().expect("replay slot poisoned");
+        let pos = ChunkPos::new(x0 + (idx % w) as i32, z0 + (idx / w) as i32);
+        if let Some(lc) = slot.chunk {
+            level.world.chunks.insert(pos, lc);
+        }
+        if let Some(keys) = slot.pending_tick_keys {
+            level.world.pending_tick_keys.insert(pos, keys);
+        }
+        if let Some(bt) = slot.block_ticks {
+            level.ticks.blocks.insert_chunk_container(pos, bt);
+        }
+        if let Some(ft) = slot.fluid_ticks {
+            level.ticks.fluids.insert_chunk_container(pos, ft);
+        }
     }
 }
 
@@ -503,6 +1033,41 @@ impl LevelAccess for PregenLevel<'_> {
 
     fn world_ticks_mut(&mut self) -> &mut WorldTicks {
         &mut self.ticks
+    }
+
+    fn schedule_block_tick(
+        &mut self,
+        pos: BlockPos,
+        block: mc_data::block::Block,
+        delay: i32,
+        priority: i32,
+    ) {
+        if !self.behaviors.scheduled_ticks() {
+            return;
+        }
+        let cp = ChunkPos::new(pos.x >> 4, pos.z >> 4);
+        if delay == 1
+            && priority == 0
+            && self.defer_leaf_chunk == Some(cp)
+            && leaf_tag_lut()[block.default_state().0 as usize] == 2
+        {
+            if self.world.pending_tick_keys.is_empty()
+                || (self.world.chunk(cp).is_some() && !self.world.has_saved_block_tick(pos, block))
+            {
+                self.deferred_leaf_settles.push((pos, block));
+            }
+            return;
+        }
+        let chunk = self.world.chunk(cp);
+        if chunk.is_some() && self.world.has_saved_block_tick(pos, block) {
+            return;
+        }
+        let loaded = chunk.is_some();
+        if self.ticks.schedule_block(pos, block, delay, priority, loaded)
+            && let Some(lc) = self.world.chunks.get_mut(&cp)
+        {
+            lc.chunk.set_dirty(true);
+        }
     }
 
     fn get_block(&self, pos: BlockPos) -> BlockState {
@@ -637,10 +1202,23 @@ fn has_full_3x3(resident: &FxHashMap<ChunkPos, Chunk>, pos: ChunkPos) -> bool {
     true
 }
 
+/// Pre-resolved block IDs for `minecraft:brown_mushroom` and `minecraft:red_mushroom`.
+fn mushroom_block_ids() -> (u16, u16) {
+    static IDS: std::sync::LazyLock<(u16, u16)> = std::sync::LazyLock::new(|| {
+        let brown = mc_data::block::Block::from_name("minecraft:brown_mushroom")
+            .map_or(u16::MAX, |b| b.0);
+        let red = mc_data::block::Block::from_name("minecraft:red_mushroom")
+            .map_or(u16::MAX, |b| b.0);
+        (brown, red)
+    });
+    *IDS
+}
+
 /// Only mushroom survival checks read light during `update_shape`. Pre-initializing
 /// light on the offline world only when a mushroom carries a post-processing mark
 /// keeps cave-mushroom survival exact without doubling light work on every tile.
 fn has_marked_mushroom(chunk: &Chunk) -> bool {
+    let (brown_id, red_id) = mushroom_block_ids();
     let min_section = chunk.range.min_section();
     for section in 0..chunk.range.section_count() {
         let marks = chunk.post_processing_section(section);
@@ -655,8 +1233,8 @@ fn has_marked_mushroom(chunk: &Chunk) -> bool {
                 section_y * 16 + ((p >> 4) & 15),
                 chunk.pos.z * 16 + ((p >> 8) & 15),
             );
-            let name = chunk.get_block(bp).block().name();
-            if name == "minecraft:brown_mushroom" || name == "minecraft:red_mushroom" {
+            let bid = chunk.get_block(bp).block().0;
+            if bid == brown_id || bid == red_id {
                 return true;
             }
         }
@@ -722,10 +1300,10 @@ fn exact_leaf_distance(cached: &crate::state::CachedWorld4x4<'_>, tags: &[u8], o
         (0, 0, 1),
         (0, 0, -1),
     ];
-    // Fast path (depth 1): check the 6 immediate face neighbors with zero allocation.
-    let mut frontier: [(BlockPos, u8); 256] = [(BlockPos::new(0, 0, 0), 0); 256];
-    let mut head = 0usize;
-    let mut tail = 0usize;
+    // Fast path (depth 1): check the 6 immediate face neighbors before touching any
+    // BFS frontier or visited bitset (over half of tree leaves sit at distance 1).
+    let mut d1_buf = [(0u8, 0u8, 0u8); 6];
+    let mut d1_len = 0usize;
     for (dx, dy, dz) in FACE_OFFSETS {
         let nb = BlockPos::new(origin.x + dx, origin.y + dy, origin.z + dz);
         let tag = tags[cached.block_state(nb).0 as usize];
@@ -733,23 +1311,21 @@ fn exact_leaf_distance(cached: &crate::state::CachedWorld4x4<'_>, tags: &[u8], o
             return 1;
         }
         if tag == 2 {
-            frontier[tail] = (nb, 1);
-            tail += 1;
+            d1_buf[d1_len] = ((dx + 6) as u8, (dy + 6) as u8, (dz + 6) as u8);
+            d1_len += 1;
         }
     }
-    if tail == 0 {
+    if d1_len == 0 {
         return 7;
     }
-    // Packed local offset visited bitset over [-6..=6]^3 (13×13×13 = 2197 bits = 35 u64s).
+    // Compact 4-byte packed relative `(dx+6, dy+6, dz+6, dist)` frontier (1 KiB vs 4 KiB)
+    // plus 2197-bit visited bitset over `[-6..=6]^3`.
     let mut visited = [0u64; 35];
-    let mark_visited = |visited: &mut [u64; 35], p: BlockPos| -> bool {
-        let dx = p.x - origin.x + 6;
-        let dy = p.y - origin.y + 6;
-        let dz = p.z - origin.z + 6;
-        if !(0..=12).contains(&dx) || !(0..=12).contains(&dy) || !(0..=12).contains(&dz) {
+    let mark_visited = |visited: &mut [u64; 35], rx: i32, ry: i32, rz: i32| -> bool {
+        if (rx as u32) > 12 || (ry as u32) > 12 || (rz as u32) > 12 {
             return false;
         }
-        let idx = ((dy * 13 + dz) * 13 + dx) as usize;
+        let idx = ((ry * 13 + rz) * 13 + rx) as usize;
         let word = &mut visited[idx >> 6];
         let mask = 1u64 << (idx & 63);
         if (*word & mask) != 0 {
@@ -758,14 +1334,22 @@ fn exact_leaf_distance(cached: &crate::state::CachedWorld4x4<'_>, tags: &[u8], o
         *word |= mask;
         true
     };
-    mark_visited(&mut visited, origin);
-    for i in 0..tail {
-        mark_visited(&mut visited, frontier[i].0);
+    mark_visited(&mut visited, 6, 6, 6);
+    let mut frontier = [[0u8; 4]; 256];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    for &(rx, ry, rz) in &d1_buf[..d1_len] {
+        mark_visited(&mut visited, rx as i32, ry as i32, rz as i32);
+        frontier[tail] = [rx, ry, rz, 1];
+        tail += 1;
     }
-    let mut overflow: Vec<(BlockPos, u8)> = Vec::new();
+    let ox = origin.x - 6;
+    let oy = origin.y - 6;
+    let oz = origin.z - 6;
+    let mut overflow: Vec<[u8; 4]> = Vec::new();
     let mut ov_head = 0usize;
     while head < tail || ov_head < overflow.len() {
-        let (cur, dist) = if head < tail {
+        let [rx, ry, rz, dist] = if head < tail {
             let item = frontier[head];
             head += 1;
             item
@@ -775,21 +1359,28 @@ fn exact_leaf_distance(cached: &crate::state::CachedWorld4x4<'_>, tags: &[u8], o
             item
         };
         let next_dist = dist + 1;
+        let rxi = rx as i32;
+        let ryi = ry as i32;
+        let rzi = rz as i32;
         for (dx, dy, dz) in FACE_OFFSETS {
-            let nb = BlockPos::new(cur.x + dx, cur.y + dy, cur.z + dz);
-            if !mark_visited(&mut visited, nb) {
+            let nx = rxi + dx;
+            let ny = ryi + dy;
+            let nz = rzi + dz;
+            if !mark_visited(&mut visited, nx, ny, nz) {
                 continue;
             }
+            let nb = BlockPos::new(ox + nx, oy + ny, oz + nz);
             let tag = tags[cached.block_state(nb).0 as usize];
             if tag == 1 {
                 return u32::from(next_dist);
             }
             if next_dist < 6 && tag == 2 {
+                let item = [nx as u8, ny as u8, nz as u8, next_dist];
                 if tail < frontier.len() {
-                    frontier[tail] = (nb, next_dist);
+                    frontier[tail] = item;
                     tail += 1;
                 } else {
-                    overflow.push((nb, next_dist));
+                    overflow.push(item);
                 }
             }
         }
@@ -819,12 +1410,17 @@ fn has_delay1_leaf_tick(chunk: &Chunk) -> bool {
 /// agrees with the stored state (`leaf_distance == state`). Executing such a tick
 /// on the live server mutates zero blocks, schedules zero neighbor ticks, consumes
 /// zero RNG, and emits zero packets.
-fn is_noop_leaf_tick(level: &PregenLevel<'_>, tags: &[u8], tick: &mc_world::chunk::SavedTick) -> bool {
+fn is_noop_leaf_tick_cached(
+    world: &World,
+    cached: &crate::state::CachedWorld4x4<'_>,
+    tags: &[u8],
+    tick: &mc_world::chunk::SavedTick,
+) -> bool {
     if tick.delay != 1 {
         return false;
     }
     let pos = tick.pos;
-    let state = level.get_block(pos);
+    let state = cached.block_state(pos);
     if tags[state.0 as usize] != 2 || state.block().name() != tick.name {
         return false;
     }
@@ -832,19 +1428,19 @@ fn is_noop_leaf_tick(level: &PregenLevel<'_>, tags: &[u8], tick: &mc_world::chun
     let cz = pos.z >> 4;
     let lx = pos.x & 15;
     let lz = pos.z & 15;
-    if lx == 0 && !level.world.chunks.contains_key(&ChunkPos::new(cx - 1, cz)) {
+    if lx == 0 && !world.chunks.contains_key(&ChunkPos::new(cx - 1, cz)) {
         return false;
     }
-    if lx == 15 && !level.world.chunks.contains_key(&ChunkPos::new(cx + 1, cz)) {
+    if lx == 15 && !world.chunks.contains_key(&ChunkPos::new(cx + 1, cz)) {
         return false;
     }
-    if lz == 0 && !level.world.chunks.contains_key(&ChunkPos::new(cx, cz - 1)) {
+    if lz == 0 && !world.chunks.contains_key(&ChunkPos::new(cx, cz - 1)) {
         return false;
     }
-    if lz == 15 && !level.world.chunks.contains_key(&ChunkPos::new(cx, cz + 1)) {
+    if lz == 15 && !world.chunks.contains_key(&ChunkPos::new(cx, cz + 1)) {
         return false;
     }
-    crate::blocks::leaves::leaf_distance(level, state, pos) == state
+    crate::blocks::leaves::leaf_distance_cached(cached, state, pos) == state
 }
 
 struct SettleOutcome {
@@ -863,6 +1459,10 @@ struct SettleOutcome {
     /// scheduled ticks (no block change in their 3×3, so stored light is already exact)
     /// and can be re-encoded and saved directly without reloading 3×3 or relighting.
     rim_ticks_only_save_positions: Vec<ChunkPos>,
+    /// Subset of `rim_ticks_only_save_positions` whose in-memory light was modified
+    /// (by `pre_light` or sequential `relight_chunk_window`) and therefore must reload
+    /// exact stored light from disk before persisting.
+    rim_ticks_need_disk_light: FxHashSet<ChunkPos>,
     /// Number of chunks that replayed `post_process_generation`.
     replayed: usize,
 }
@@ -873,6 +1473,19 @@ struct SettleOutcome {
 ///
 /// Chunks on the outer edge of the full pregen rect (missing a 3×3 neighbor) keep
 /// their marks until a neighbor is later generated or live-loaded.
+#[derive(Default)]
+struct SettleProfile {
+    enabled: bool,
+    reload_s: f64,
+    pre_light_s: f64,
+    replay_s: f64,
+    ticks_scan_s: f64,
+    leaf_bfs_s: f64,
+    ticks_retain_s: f64,
+    compact_s: f64,
+    relight_s: f64,
+}
+
 #[cfg(test)]
 fn settle_and_relight(
     resident: &mut FxHashMap<ChunkPos, Chunk>,
@@ -883,28 +1496,50 @@ fn settle_and_relight(
     behaviors: &BlockBehaviors,
 ) -> Result<SettleOutcome> {
     let mut level = PregenLevel::new(behaviors, seed, HeightRange::OVERWORLD);
-    settle_and_relight_with_level(resident, store, requested, fresh, seed, &mut level)
+    let mut replay_freelist = Vec::new();
+    let mut prof = SettleProfile::default();
+    settle_and_relight_with_level(
+        resident,
+        store,
+        requested,
+        fresh,
+        seed,
+        &mut level,
+        &mut replay_freelist,
+        1,
+        None,
+        &mut prof,
+    )
 }
 
-fn settle_and_relight_with_level(
+#[allow(clippy::too_many_arguments)]
+fn settle_and_relight_with_level<'a>(
     resident: &mut FxHashMap<ChunkPos, Chunk>,
     store: &mut ChunkStore,
     requested: &FxHashSet<ChunkPos>,
     fresh: Rect,
     seed: i64,
-    level: &mut PregenLevel<'_>,
+    level: &mut PregenLevel<'a>,
+    replay_freelist: &mut Vec<PregenLevel<'a>>,
+    threads: usize,
+    finalize_pool: Option<&rayon::ThreadPool>,
+    prof: &mut SettleProfile,
 ) -> Result<SettleOutcome> {
+    let t_step = prof.enabled.then(Instant::now);
     let save = fresh.grow(LIGHT_SAVE_MARGIN);
     let context = save.grow(LIGHT_SAVE_MARGIN);
     resident.retain(|p, _| context.contains(*p));
     let order: Vec<ChunkPos> = context.positions().collect();
-    for &pos in &order {
-        if let std::collections::hash_map::Entry::Vacant(entry) = resident.entry(pos)
-            && requested.contains(&pos)
-            && let Some(chunk) = store.load(pos).with_context(|| format!("reload light context {pos:?}"))?
-        {
-            entry.insert(chunk);
-        }
+    let missing_reload: Vec<ChunkPos> = order
+        .iter()
+        .copied()
+        .filter(|pos| !resident.contains_key(pos) && requested.contains(pos))
+        .collect();
+    for (pos, chunk) in load_chunks_parallel(store, &missing_reload, finalize_pool, "reload light context")? {
+        resident.insert(pos, chunk);
+    }
+    if let Some(t) = t_step {
+        prof.reload_s += t.elapsed().as_secs_f64();
     }
 
     let replay_targets: Vec<ChunkPos> = save
@@ -927,6 +1562,7 @@ fn settle_and_relight_with_level(
     let mut rim_dirty_set: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut rim_relight_save_set: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut rim_ticks_only_set: FxHashSet<ChunkPos> = FxHashSet::default();
+    let mut pre_light_set: FxHashSet<ChunkPos> = FxHashSet::default();
     let replayed = replay_targets.len();
 
     if !replay_targets.is_empty() || !leaf_settle_targets.is_empty() {
@@ -934,13 +1570,29 @@ fn settle_and_relight_with_level(
         // `post_process_generation`. Light attenuates >= 1/block (max 15 < 16),
         // so lighting ONLY the deduplicated 3×3 neighborhood of mushroom chunks
         // yields 100% exact brightness without double-lighting all 400 tile chunks.
-        let mut pre_light_set: FxHashSet<ChunkPos> = FxHashSet::default();
-        for &pos in &replay_targets {
-            if resident.get(&pos).is_some_and(has_marked_mushroom) {
-                for n in Rect::at(pos).grow(LIGHT_SAVE_MARGIN).positions() {
-                    if resident.contains_key(&n) {
-                        pre_light_set.insert(n);
-                    }
+        let mushroom_chunks: Vec<ChunkPos> = if let Some(pool) =
+            finalize_pool.filter(|_| threads > 1 && replay_targets.len() >= 32)
+        {
+            use rayon::prelude::*;
+            let res_ref = &*resident;
+            pool.install(|| {
+                replay_targets
+                    .par_iter()
+                    .copied()
+                    .filter(|pos| res_ref.get(pos).is_some_and(has_marked_mushroom))
+                    .collect()
+            })
+        } else {
+            replay_targets
+                .iter()
+                .copied()
+                .filter(|pos| resident.get(pos).is_some_and(has_marked_mushroom))
+                .collect()
+        };
+        for pos in mushroom_chunks {
+            for n in Rect::at(pos).grow(LIGHT_SAVE_MARGIN).positions() {
+                if resident.contains_key(&n) {
+                    pre_light_set.insert(n);
                 }
             }
         }
@@ -953,22 +1605,65 @@ fn settle_and_relight_with_level(
             .copied()
             .filter(|pos| resident.contains_key(pos))
             .collect();
+        let mut moved_chunks: Vec<(Chunk, Option<crate::ticks::PendingTickKeys>)> =
+            Vec::with_capacity(moved.len());
         for &pos in &moved {
             if let Some(mut chunk) = resident.remove(&pos) {
                 if pre_light_set.contains(&pos) && chunk.light_correct {
                     chunk.light.fill_with(Default::default);
                 }
-                level.world.insert_offline_chunk(chunk);
+                moved_chunks.push((chunk, None));
             }
         }
+        if let Some(pool) = finalize_pool.filter(|_| threads > 1 && moved_chunks.len() >= 32) {
+            use rayon::prelude::*;
+            pool.install(|| {
+                moved_chunks.par_iter_mut().for_each(|(chunk, keys)| {
+                    if !chunk.block_ticks.is_empty() || !chunk.fluid_ticks.is_empty() {
+                        *keys = Some(crate::ticks::PendingTickKeys::from_saved(
+                            &chunk.block_ticks,
+                            &chunk.fluid_ticks,
+                        ));
+                    }
+                });
+            });
+        } else {
+            for (chunk, keys) in &mut moved_chunks {
+                if !chunk.block_ticks.is_empty() || !chunk.fluid_ticks.is_empty() {
+                    *keys = Some(crate::ticks::PendingTickKeys::from_saved(
+                        &chunk.block_ticks,
+                        &chunk.fluid_ticks,
+                    ));
+                }
+            }
+        }
+        for (chunk, keys) in moved_chunks {
+            level.world.insert_offline_chunk_preindexed(chunk, keys);
+        }
+        let t_pl = prof.enabled.then(Instant::now);
         if !pre_light_positions.is_empty() {
             level.world.initialize_offline_light_subset(&pre_light_positions, true);
         }
-        for &pos in &replay_targets {
-            level.reseed_chunk_rng(seed, pos);
-            crate::postprocess::post_process_generation(level, pos);
+        if let Some(t) = t_pl {
+            prof.pre_light_s += t.elapsed().as_secs_f64();
+        }
+        let t_rp = prof.enabled.then(Instant::now);
+        if let Some(pool) = finalize_pool.filter(|_| threads > 1 && replay_targets.len() >= 8) {
+            replay_post_process_parallel(level, &replay_targets, seed, pool, replay_freelist);
+        } else {
+            for &pos in &replay_targets {
+                level.reseed_chunk_rng(seed, pos);
+                level.defer_leaf_chunk = Some(pos);
+                crate::postprocess::post_process_generation(level, pos);
+                level.defer_leaf_chunk = None;
+            }
         }
         let changed_blocks = std::mem::take(&mut level.changed_blocks);
+        let deferred_leaf_settles = std::mem::take(&mut level.deferred_leaf_settles);
+        if let Some(t) = t_rp {
+            prof.replay_s += t.elapsed().as_secs_f64();
+        }
+        let t_ts = prof.enabled.then(Instant::now);
 
         // Settle `delay == 1` leaf-distance ticks in place for all chunks in `save`
         // whose full 3×3 neighborhood is resident using `exact_leaf_distance` (pure
@@ -977,61 +1672,162 @@ fn settle_and_relight_with_level(
         let leaf_tags = leaf_tag_lut();
         let leaf_dist_lut = leaf_dist_state_lut();
         let leaf_settle_set: FxHashSet<ChunkPos> = leaf_settle_targets.iter().copied().collect();
-        let mut leaf_positions: Vec<(BlockPos, BlockState)> = Vec::new();
-        let mut leaf_seen: FxHashSet<BlockPos> = FxHashSet::default();
+        let mut leaf_positions: Vec<(BlockPos, BlockState)> =
+            Vec::with_capacity(deferred_leaf_settles.len());
         let mut leaf_mutated_chunks: FxHashSet<ChunkPos> = FxHashSet::default();
-        let mut ticks_per_chunk: FxHashMap<
+        // Rare fallback: if a later fluid/block edit overwrote a deferred leaf during replay,
+        // restore its exact `SavedTick` into `level.ticks.blocks` before scanning.
+        let mut deferred_seen: FxHashSet<BlockPos> =
+            FxHashSet::with_capacity_and_hasher(deferred_leaf_settles.len(), Default::default());
+        for (bp, orig_block) in deferred_leaf_settles {
+            if !deferred_seen.insert(bp) {
+                continue;
+            }
+            let cp = ChunkPos::new(bp.x >> 4, bp.z >> 4);
+            if let Some(lc) = level.world.chunks.get(&cp) {
+                let st = lc.chunk.get_block(bp);
+                if leaf_tags[st.0 as usize] == 2 && st.block() == orig_block {
+                    leaf_positions.push((bp, st));
+                } else {
+                    let _ = level.ticks.schedule_block(bp, orig_block, 1, 0, true);
+                }
+            }
+        }
+        type ChunkTickEntry = (
             ChunkPos,
-            (Vec<mc_world::chunk::SavedTick>, Vec<mc_world::chunk::SavedTick>),
-        > = FxHashMap::default();
-        let mut initial_tick_lens: FxHashMap<ChunkPos, (usize, usize)> = FxHashMap::default();
-        for &pos in &moved {
-            let Some(lc) = level.world.chunks.get(&pos) else { continue };
+            usize,
+            usize,
+            Vec<mc_world::chunk::SavedTick>,
+            Vec<mc_world::chunk::SavedTick>,
+        );
+        let scan_one = |pos: ChunkPos| -> Option<(Option<ChunkTickEntry>, Vec<(BlockPos, BlockState)>)> {
+            let lc = level.world.chunks.get(&pos)?;
             let before_bt = lc.chunk.block_ticks.len();
             let before_ft = lc.chunk.fluid_ticks.len();
-            let has_live = !level.ticks.blocks.is_empty() || !level.ticks.fluids.is_empty();
+            let has_live_here = level.ticks.has_chunk_ticks(pos);
             let check_leaves = leaf_settle_set.contains(&pos);
-            if !check_leaves && !has_live {
-                continue;
+            if !(check_leaves && before_bt > 0) && !has_live_here {
+                return None;
             }
             let mut bt = lc.chunk.block_ticks.clone();
             let mut ft = lc.chunk.fluid_ticks.clone();
-            if has_live {
+            if has_live_here {
                 level.ticks.append_saved_ticks_into(pos, &mut bt, &mut ft);
             }
+            let mut leaves_here: Vec<(BlockPos, BlockState)> = Vec::new();
             if check_leaves {
+                let mut seen_here: FxHashSet<BlockPos> = FxHashSet::default();
                 for t in &bt {
                     if t.delay == 1 {
                         let st = lc.chunk.get_block(t.pos);
                         if leaf_tags[st.0 as usize] == 2
                             && st.block().name() == t.name
-                            && leaf_seen.insert(t.pos)
+                            && !deferred_seen.contains(&t.pos)
+                            && seen_here.insert(t.pos)
                         {
-                            leaf_positions.push((t.pos, st));
+                            leaves_here.push((t.pos, st));
                         }
                     }
                 }
             }
-            if check_leaves || bt.len() > before_bt || ft.len() > before_ft {
-                initial_tick_lens.insert(pos, (before_bt, before_ft));
-                ticks_per_chunk.insert(pos, (bt, ft));
+            let tick_entry = if check_leaves || bt.len() > before_bt || ft.len() > before_ft {
+                Some((pos, before_bt, before_ft, bt, ft))
+            } else {
+                None
+            };
+            Some((tick_entry, leaves_here))
+        };
+        let mut ticks_entries: Vec<ChunkTickEntry> = Vec::new();
+        if let Some(pool) = finalize_pool.filter(|_| threads > 1 && moved.len() >= 32) {
+            use rayon::prelude::*;
+            let scanned: Vec<Option<(Option<ChunkTickEntry>, Vec<(BlockPos, BlockState)>)>> =
+                pool.install(|| moved.par_iter().copied().map(scan_one).collect());
+            for item in scanned.into_iter().flatten() {
+                if let Some(entry) = item.0 {
+                    ticks_entries.push(entry);
+                }
+                leaf_positions.extend(item.1);
+            }
+        } else {
+            for &pos in &moved {
+                if let Some((entry, leaves_here)) = scan_one(pos) {
+                    if let Some(entry) = entry {
+                        ticks_entries.push(entry);
+                    }
+                    leaf_positions.extend(leaves_here);
+                }
             }
         }
+        if let Some(t) = t_ts {
+            prof.ticks_scan_s += t.elapsed().as_secs_f64();
+        }
+        let t_lb = prof.enabled.then(Instant::now);
         // Compute exact shortest-path leaf distances via CachedWorld4x4 + 1-byte tag LUT
-        // (zero writes while scanning so CachedWorld4x4 stays valid), then apply only the
-        // changed states directly to the owning chunks (no light updates needed since leaf
-        // distance never affects opacity or luminance).
-        let mut leaf_updates: Vec<(BlockPos, BlockState)> = Vec::new();
-        {
+        // (zero writes while scanning so CachedWorld4x4 stays valid and `&level.world` is
+        // safely readable across threads), then apply only the changed states directly to
+        // the owning chunks (no light updates needed since leaf distance never affects
+        // opacity or luminance).
+        let leaf_updates: Vec<(BlockPos, BlockState)> = if threads <= 1 || leaf_positions.len() < 128 {
+            let mut updates = Vec::new();
             let cached = crate::state::CachedWorld4x4::new(&level.world);
             for (bp, state) in leaf_positions {
                 let dist = exact_leaf_distance(&cached, leaf_tags, bp);
                 let next = leaf_state_with_distance(leaf_dist_lut, state, dist);
                 if next != state {
-                    leaf_updates.push((bp, next));
+                    updates.push((bp, next));
                 }
             }
-        }
+            updates
+        } else if let Some(pool) = finalize_pool {
+            use rayon::prelude::*;
+            let chunk_sz = leaf_positions.len().div_ceil(threads.min(leaf_positions.len() / 64).max(1));
+            let world_ref = &level.world;
+            pool.install(|| {
+                leaf_positions
+                    .par_chunks(chunk_sz)
+                    .flat_map(|slice| {
+                        let cached = crate::state::CachedWorld4x4::new(world_ref);
+                        let mut local = Vec::new();
+                        for &(bp, state) in slice {
+                            let dist = exact_leaf_distance(&cached, leaf_tags, bp);
+                            let next = leaf_state_with_distance(leaf_dist_lut, state, dist);
+                            if next != state {
+                                local.push((bp, next));
+                            }
+                        }
+                        local
+                    })
+                    .collect()
+            })
+        } else {
+            let n_workers = threads.min(leaf_positions.len() / 64).max(1);
+            let chunk_sz = leaf_positions.len().div_ceil(n_workers);
+            let world_ref = &level.world;
+            std::thread::scope(|s| {
+                let handles: Vec<_> = leaf_positions
+                    .chunks(chunk_sz)
+                    .map(|slice| {
+                        s.spawn(move || {
+                            let cached = crate::state::CachedWorld4x4::new(world_ref);
+                            let mut local = Vec::new();
+                            for &(bp, state) in slice {
+                                let dist = exact_leaf_distance(&cached, leaf_tags, bp);
+                                let next = leaf_state_with_distance(leaf_dist_lut, state, dist);
+                                if next != state {
+                                    local.push((bp, next));
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                let mut updates = Vec::new();
+                for h in handles {
+                    updates.extend(h.join().expect("leaf settle worker panicked"));
+                }
+                updates
+            })
+        };
         for (bp, next) in leaf_updates {
             let cp = ChunkPos::new(bp.x >> 4, bp.z >> 4);
             if let Some(lc) = level.world.chunks.get_mut(&cp)
@@ -1041,30 +1837,67 @@ fn settle_and_relight_with_level(
             }
         }
 
+        if let Some(t) = t_lb {
+            prof.leaf_bfs_s += t.elapsed().as_secs_f64();
+        }
+        let t_tr = prof.enabled.then(Instant::now);
         // Drop all settled `delay == 1` real leaf ticks inside `leaf_settle_set`,
         // and prune any provably no-op `delay == 1` leaf ticks elsewhere.
-        for (&pos, (bt, ft)) in ticks_per_chunk.iter_mut() {
-            let settled_here = leaf_settle_set.contains(&pos);
-            bt.retain(|t| {
-                if t.delay != 1 {
-                    return true;
-                }
-                if settled_here {
-                    let st = level.get_block(t.pos);
-                    if leaf_tags[st.0 as usize] == 2 && st.block().name() == t.name {
-                        return false;
-                    }
-                }
-                !is_noop_leaf_tick(level, leaf_tags, t)
+        if let Some(pool) = finalize_pool.filter(|_| threads > 1 && ticks_entries.len() >= 16) {
+            use rayon::prelude::*;
+            let world_ref = &level.world;
+            let settle_ref = &leaf_settle_set;
+            pool.install(|| {
+                ticks_entries.par_iter_mut().for_each_init(
+                    || crate::state::CachedWorld4x4::new(world_ref),
+                    |cached, (pos, _, _, bt, _)| {
+                        let settled_here = settle_ref.contains(pos);
+                        bt.retain(|t| {
+                            if t.delay != 1 {
+                                return true;
+                            }
+                            if settled_here {
+                                let st = cached.block_state(t.pos);
+                                if leaf_tags[st.0 as usize] == 2 && st.block().name() == t.name {
+                                    return false;
+                                }
+                            }
+                            !is_noop_leaf_tick_cached(world_ref, cached, leaf_tags, t)
+                        });
+                    },
+                );
             });
-            if let Some(&(before_bt, before_ft)) = initial_tick_lens.get(&pos)
-                && !save.contains(pos)
+        } else {
+            let cached = crate::state::CachedWorld4x4::new(&level.world);
+            for (pos, _, _, bt, _) in &mut ticks_entries {
+                let settled_here = leaf_settle_set.contains(pos);
+                bt.retain(|t| {
+                    if t.delay != 1 {
+                        return true;
+                    }
+                    if settled_here {
+                        let st = cached.block_state(t.pos);
+                        if leaf_tags[st.0 as usize] == 2 && st.block().name() == t.name {
+                            return false;
+                        }
+                    }
+                    !is_noop_leaf_tick_cached(&level.world, &cached, leaf_tags, t)
+                });
+            }
+        }
+        let mut ticks_per_chunk: FxHashMap<
+            ChunkPos,
+            (Vec<mc_world::chunk::SavedTick>, Vec<mc_world::chunk::SavedTick>),
+        > = FxHashMap::with_capacity_and_hasher(ticks_entries.len(), Default::default());
+        for (pos, before_bt, before_ft, bt, ft) in ticks_entries {
+            if !save.contains(pos)
                 && requested.contains(&pos)
                 && (bt.len() > before_bt || ft.len() > before_ft)
             {
                 rim_dirty_set.insert(pos);
                 rim_ticks_only_set.insert(pos);
             }
+            ticks_per_chunk.insert(pos, (bt, ft));
         }
 
         for &cp in &changed_blocks {
@@ -1084,7 +1917,12 @@ fn settle_and_relight_with_level(
             rim_ticks_only_set.remove(&cp);
         }
 
+        if let Some(t) = t_tr {
+            prof.ticks_retain_s += t.elapsed().as_secs_f64();
+        }
+        let t_cp = prof.enabled.then(Instant::now);
         let replayed_set: FxHashSet<ChunkPos> = replay_targets.iter().copied().collect();
+        let mut to_finish: Vec<(ChunkPos, Chunk, bool, bool)> = Vec::with_capacity(moved.len());
         for &pos in &moved {
             if let Some(mut lc) = level.world.chunks.remove(&pos) {
                 if let Some((bt, ft)) = ticks_per_chunk.remove(&pos) {
@@ -1094,29 +1932,109 @@ fn settle_and_relight_with_level(
                 if pre_light_set.contains(&pos) {
                     lc.chunk.light.fill_with(Default::default);
                 }
-                if replayed_set.contains(&pos)
-                    || changed_blocks.contains(&pos)
-                    || leaf_mutated_chunks.contains(&pos)
-                {
-                    if changed_blocks.contains(&pos) {
-                        lc.chunk.sky_sources = mc_world::light::SkyLightSources::fill_from_new(&lc.chunk);
-                    }
-                    lc.chunk.compact();
-                }
-                resident.insert(pos, lc.chunk);
+                let changed_here = changed_blocks.contains(&pos);
+                let compact_here = replayed_set.contains(&pos)
+                    || changed_here
+                    || leaf_mutated_chunks.contains(&pos);
+                to_finish.push((pos, lc.chunk, changed_here, compact_here));
             }
+        }
+        if threads <= 1 || to_finish.len() < 32 {
+            for (pos, mut chunk, changed_here, compact_here) in to_finish {
+                if compact_here {
+                    if changed_here {
+                        chunk.sky_sources = mc_world::light::SkyLightSources::fill_from_new(&chunk);
+                    }
+                    chunk.compact();
+                }
+                resident.insert(pos, chunk);
+            }
+        } else if let Some(pool) = finalize_pool {
+            use rayon::prelude::*;
+            pool.install(|| {
+                to_finish.par_iter_mut().for_each(|(_, chunk, changed_here, compact_here)| {
+                    if *compact_here {
+                        if *changed_here {
+                            chunk.sky_sources =
+                                mc_world::light::SkyLightSources::fill_from_new(chunk);
+                        }
+                        chunk.compact();
+                    }
+                });
+            });
+            for (pos, chunk, _, _) in to_finish {
+                resident.insert(pos, chunk);
+            }
+        } else {
+            let n_workers = threads.min(to_finish.len() / 8).max(1);
+            let chunk_sz = to_finish.len().div_ceil(n_workers);
+            std::thread::scope(|s| {
+                for slice in to_finish.chunks_mut(chunk_sz) {
+                    s.spawn(move || {
+                        for (_, chunk, changed_here, compact_here) in slice.iter_mut() {
+                            if *compact_here {
+                                if *changed_here {
+                                    chunk.sky_sources =
+                                        mc_world::light::SkyLightSources::fill_from_new(chunk);
+                                }
+                                chunk.compact();
+                            }
+                        }
+                    });
+                }
+            });
+            for (pos, chunk, _, _) in to_finish {
+                resident.insert(pos, chunk);
+            }
+        }
+        if let Some(t) = t_cp {
+            prof.compact_s += t.elapsed().as_secs_f64();
         }
     }
 
+    let t_rl = prof.enabled.then(Instant::now);
     // (z, x) order is deterministic, independent of the map's hash order.
-    relight_chunk_window(resident, &order, true);
+    let used_parallel_relight = if let Some(pool) = finalize_pool.filter(|_| threads > 1) {
+        pool.install(|| {
+            relight_chunk_window_parallel(
+                resident,
+                save.x0,
+                save.x1,
+                save.z0,
+                save.z1,
+                &order,
+                true,
+                threads,
+            )
+        })
+    } else {
+        relight_chunk_window_parallel(
+            resident,
+            save.x0,
+            save.x1,
+            save.z0,
+            save.z1,
+            &order,
+            true,
+            threads,
+        )
+    };
+    if let Some(t) = t_rl {
+        prof.relight_s += t.elapsed().as_secs_f64();
+    }
 
     // Clone out any mutated `context \ save` chunks (typically 0-4 chunks) so they
-    // survive the post-save `resident` trim without being saved under incomplete light.
+    // are persisted cleanly in the rim pass.
     let mut rim_dirty_chunks: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
     for &cp in &rim_dirty_set {
         if let Some(chunk) = resident.get(&cp) {
             rim_dirty_chunks.insert(cp, chunk.clone());
+        }
+    }
+    let mut rim_ticks_need_disk_light: FxHashSet<ChunkPos> = FxHashSet::default();
+    for &cp in &rim_ticks_only_set {
+        if !used_parallel_relight || pre_light_set.contains(&cp) {
+            rim_ticks_need_disk_light.insert(cp);
         }
     }
     let mut rim_relight_save_positions: Vec<ChunkPos> = rim_relight_save_set.into_iter().collect();
@@ -1129,6 +2047,7 @@ fn settle_and_relight_with_level(
         rim_dirty_chunks,
         rim_relight_save_positions,
         rim_ticks_only_save_positions,
+        rim_ticks_need_disk_light,
         replayed,
     })
 }
@@ -1137,6 +2056,10 @@ fn settle_and_relight_with_level(
 /// post-processing or border a block-mutated chunk outside `fresh`. Chunks in
 /// `rim_ticks_only_save` (no block change in their 3×3) skip 3×3 reload and
 /// relighting and persist their updated tick lists directly.
+///
+/// Called BEFORE trimming `resident` to `keep_resident` so every `context` chunk
+/// needed as a lighting neighbor is reused directly via `light_shell_clone()`
+/// without redundant disk reloads.
 fn relight_and_save_rim_neighbors(
     resident: &mut FxHashMap<ChunkPos, Chunk>,
     store: &mut ChunkStore,
@@ -1144,34 +2067,67 @@ fn relight_and_save_rim_neighbors(
     mut rim_dirty_chunks: FxHashMap<ChunkPos, Chunk>,
     rim_relight_save: &[ChunkPos],
     rim_ticks_only_save: &[ChunkPos],
+    rim_ticks_need_disk_light: &FxHashSet<ChunkPos>,
     keep_resident: Option<Rect>,
+    finalize_pool: Option<&rayon::ThreadPool>,
 ) -> Result<()> {
     // Fast path for chunks that only received new scheduled ticks (no block/light change):
-    // persist them directly with their already-exact stored light from disk.
+    // persist them directly with their already-exact stored light.
     if !rim_ticks_only_save.is_empty() {
-        let mut encoded: Vec<(ChunkPos, Vec<u8>)> = Vec::with_capacity(rim_ticks_only_save.len());
-        let mut to_keep: Vec<(ChunkPos, Chunk)> = Vec::new();
+        let mut to_reload_light: Vec<ChunkPos> = Vec::new();
+        let mut tick_chunks: Vec<(ChunkPos, Chunk)> = Vec::with_capacity(rim_ticks_only_save.len());
         for &pos in rim_ticks_only_save {
-            let chunk_opt = rim_dirty_chunks.remove(&pos);
-            if let Some(mut chunk) = chunk_opt {
-                // Reload exact stored light from disk because `relight_chunk_window`
-                // on `context` did not have `pos`'s outer 3×3 neighbors.
-                if let Some(disk_chunk) = store
-                    .load(pos)
-                    .with_context(|| format!("reload rim tick-only light {pos:?}"))?
-                {
+            if let Some(chunk) = rim_dirty_chunks.remove(&pos) {
+                if rim_ticks_need_disk_light.contains(&pos) || !chunk.light_correct {
+                    to_reload_light.push(pos);
+                }
+                tick_chunks.push((pos, chunk));
+            }
+        }
+        if !to_reload_light.is_empty() {
+            let mut reloaded: FxHashMap<ChunkPos, Chunk> = load_chunks_parallel(
+                store,
+                &to_reload_light,
+                finalize_pool,
+                "reload rim tick-only light",
+            )?
+            .into_iter()
+            .collect();
+            for (pos, chunk) in &mut tick_chunks {
+                if let Some(disk_chunk) = reloaded.remove(pos) {
                     chunk.light = disk_chunk.light;
                     chunk.light_correct = disk_chunk.light_correct;
                 }
-                let bytes = ChunkStore::encode_chunk_compressed(&chunk)
-                    .with_context(|| format!("encode rim tick-only chunk {pos:?}"))?;
-                chunk.set_dirty(false);
-                encoded.push((pos, bytes));
-                if keep_resident.is_some_and(|r| r.contains(pos)) {
-                    to_keep.push((pos, chunk));
-                }
             }
         }
+        let encoded: Vec<(ChunkPos, Vec<u8>)> = if let Some(pool) =
+            finalize_pool.filter(|_| tick_chunks.len() >= 4)
+        {
+            use rayon::prelude::*;
+            let res: Vec<Result<(ChunkPos, Vec<u8>)>> = pool.install(|| {
+                tick_chunks
+                    .par_iter()
+                    .map(|(pos, chunk)| {
+                        let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                            .with_context(|| format!("encode rim tick-only chunk {pos:?}"))?;
+                        Ok((*pos, bytes))
+                    })
+                    .collect()
+            });
+            let mut out = Vec::with_capacity(res.len());
+            for r in res {
+                out.push(r?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(tick_chunks.len());
+            for (pos, chunk) in &tick_chunks {
+                let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                    .with_context(|| format!("encode rim tick-only chunk {pos:?}"))?;
+                out.push((*pos, bytes));
+            }
+            out
+        };
         if !encoded.is_empty() {
             let batch: Vec<(ChunkPos, &[u8])> = encoded
                 .iter()
@@ -1181,14 +2137,18 @@ fn relight_and_save_rim_neighbors(
                 .save_compressed_batch(&batch)
                 .with_context(|| format!("save rim tick-only batch ({} chunks)", batch.len()))?;
         }
-        for (pos, chunk) in to_keep {
-            resident.insert(pos, chunk);
+        for (pos, mut chunk) in tick_chunks {
+            chunk.set_dirty(false);
+            if keep_resident.is_some_and(|r| r.contains(pos)) {
+                resident.insert(pos, chunk);
+            }
         }
     }
 
     if rim_relight_save.is_empty() {
         return Ok(());
     }
+    let rim_save_set: FxHashSet<ChunkPos> = rim_relight_save.iter().copied().collect();
     let mut rim_ctx_set: FxHashSet<ChunkPos> = FxHashSet::default();
     for &pos in rim_relight_save {
         for n in Rect::at(pos).grow(LIGHT_SAVE_MARGIN).positions() {
@@ -1204,33 +2164,154 @@ fn relight_and_save_rim_neighbors(
         rim_order.len(),
         Default::default(),
     );
-    let mut from_resident: Vec<ChunkPos> = Vec::new();
+    let mut missing: Vec<ChunkPos> = Vec::new();
     for &pos in &rim_order {
         if let Some(chunk) = rim_dirty_chunks.remove(&pos) {
-            if resident.remove(&pos).is_some() {
-                from_resident.push(pos);
+            rim_resident.insert(pos, chunk);
+        } else if let Some(chunk) = resident.get(&pos) {
+            // Shallow `Arc<Section>` clone keeps `resident`'s settled light untouched
+            // while avoiding any disk reload for in-memory `context` neighbors.
+            // For `rim_save_set` chunks outside `keep_resident`, reload via parallel
+            // decode to preserve exact `decode_stored_chunk` empty-section normalization.
+            if !rim_save_set.contains(&pos) {
+                rim_resident.insert(pos, chunk.light_shell_clone());
+            } else if keep_resident.is_some_and(|r| r.contains(pos)) {
+                rim_resident.insert(pos, chunk.clone());
+            } else {
+                missing.push(pos);
             }
-            rim_resident.insert(pos, chunk);
-        } else if let Some(chunk) = resident.remove(&pos) {
-            from_resident.push(pos);
-            rim_resident.insert(pos, chunk);
-        } else if let Some(chunk) =
-            store.load(pos).with_context(|| format!("reload rim light context {pos:?}"))?
-        {
-            rim_resident.insert(pos, chunk);
+        } else {
+            missing.push(pos);
         }
     }
-
-    relight_chunk_window(&mut rim_resident, &rim_order, true);
-
-    let mut encoded: Vec<(ChunkPos, Vec<u8>)> = Vec::with_capacity(rim_relight_save.len());
-    for &pos in rim_relight_save {
-        if let Some(chunk) = rim_resident.get(&pos) {
-            let bytes = ChunkStore::encode_chunk_compressed(chunk)
-                .with_context(|| format!("encode rim chunk {pos:?}"))?;
-            encoded.push((pos, bytes));
-        }
+    for (pos, chunk) in load_chunks_parallel(store, &missing, finalize_pool, "reload rim light context")? {
+        rim_resident.insert(pos, chunk);
     }
+
+    for chunk in rim_resident.values_mut() {
+        chunk.ensure_sky_sources();
+    }
+    if let Some(pool) = finalize_pool.filter(|_| rim_relight_save.len() >= 8) {
+        use rayon::prelude::*;
+        // Each rim chunk's settled light depends strictly on its 3×3 neighborhood
+        // (`max light 15 < 16 blocks`). Relight small groups directly via zero-clone
+        // `OfflineLightGrid` without cloning chunk shells or sections.
+        let groups: Vec<&[ChunkPos]> = rim_relight_save.chunks(4).collect();
+        let rim_ref = &rim_resident;
+        let lit_groups: Vec<Vec<(ChunkPos, Box<[mc_world::light::SectionLight]>)>> = pool.install(|| {
+            groups
+                .into_par_iter()
+                .map(|group| {
+                    let mut halo_set: FxHashSet<ChunkPos> = FxHashSet::default();
+                    let (mut hx0, mut hx1, mut hz0, mut hz1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+                    for &p in group {
+                        for n in Rect::at(p).grow(LIGHT_SAVE_MARGIN).positions() {
+                            if rim_ref.contains_key(&n) && halo_set.insert(n) {
+                                hx0 = hx0.min(n.x);
+                                hx1 = hx1.max(n.x);
+                                hz0 = hz0.min(n.z);
+                                hz1 = hz1.max(n.z);
+                            }
+                        }
+                    }
+                    let mut halo_order: Vec<ChunkPos> = halo_set.into_iter().collect();
+                    halo_order.sort_unstable_by_key(|p| (p.z, p.x));
+                    let w = (hx1 - hx0 + 1).max(0) as usize;
+                    let h = (hz1 - hz0 + 1).max(0) as usize;
+                    if w * h <= halo_order.len().saturating_mul(4).max(64)
+                        && let Some(grid) = mc_world::light::offline::OfflineLightGrid::new(
+                            hx0,
+                            hx1,
+                            hz0,
+                            hz1,
+                            &halo_order,
+                            true,
+                            1,
+                            |p| rim_ref.get(&p),
+                        )
+                    {
+                        let mut part = grid.run_sequential();
+                        let mut out = Vec::with_capacity(group.len());
+                        for &p in group {
+                            let mut single = grid.collect_save_lights(
+                                std::slice::from_mut(&mut part),
+                                p.x,
+                                p.x,
+                                p.z,
+                                p.z,
+                            );
+                            out.append(&mut single);
+                        }
+                        return out;
+                    }
+                    let mut local: FxHashMap<ChunkPos, Chunk> = FxHashMap::with_capacity_and_hasher(
+                        halo_order.len(),
+                        Default::default(),
+                    );
+                    for &n in &halo_order {
+                        if let Some(c) = rim_ref.get(&n) {
+                            local.insert(n, c.light_shell_clone());
+                        }
+                    }
+                    relight_chunk_window(&mut local, &halo_order, true);
+                    let mut out = Vec::with_capacity(group.len());
+                    for &p in group {
+                        if let Some(c) = local.remove(&p) {
+                            out.push((p, c.light));
+                        }
+                    }
+                    out
+                })
+                .collect()
+        });
+        for batch in lit_groups {
+            for (pos, light) in batch {
+                if let Some(chunk) = rim_resident.get_mut(&pos) {
+                    chunk.light = light;
+                    chunk.light_correct = true;
+                }
+            }
+        }
+    } else {
+        relight_chunk_window(&mut rim_resident, &rim_order, true);
+    }
+
+    let encoded: Vec<(ChunkPos, Vec<u8>)> = if let Some(pool) =
+        finalize_pool.filter(|_| rim_relight_save.len() >= 4)
+    {
+        use rayon::prelude::*;
+        let rim_ref = &rim_resident;
+        let res: Vec<Result<Option<(ChunkPos, Vec<u8>)>>> = pool.install(|| {
+            rim_relight_save
+                .par_iter()
+                .map(|&pos| {
+                    let Some(chunk) = rim_ref.get(&pos) else {
+                        return Ok(None);
+                    };
+                    let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                        .with_context(|| format!("encode rim chunk {pos:?}"))?;
+                    Ok(Some((pos, bytes)))
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(rim_relight_save.len());
+        for r in res {
+            if let Some(item) = r? {
+                out.push(item);
+            }
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(rim_relight_save.len());
+        for &pos in rim_relight_save {
+            if let Some(chunk) = rim_resident.get(&pos) {
+                let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                    .with_context(|| format!("encode rim chunk {pos:?}"))?;
+                out.push((pos, bytes));
+            }
+        }
+        out
+    };
     let batch: Vec<(ChunkPos, &[u8])> = encoded
         .iter()
         .map(|(pos, bytes)| (*pos, bytes.as_slice()))
@@ -1239,16 +2320,11 @@ fn relight_and_save_rim_neighbors(
         .save_compressed_batch(&batch)
         .with_context(|| format!("save rim batch ({} chunks)", batch.len()))?;
     for &(pos, _) in &encoded {
-        if let Some(chunk) = rim_resident.get_mut(&pos) {
+        if let Some(mut chunk) = rim_resident.remove(&pos) {
             chunk.set_dirty(false);
-        }
-    }
-
-    // Return chunks needed by the next tile to `resident`.
-    let from_set: FxHashSet<ChunkPos> = from_resident.into_iter().collect();
-    for (pos, chunk) in rim_resident {
-        if from_set.contains(&pos) || keep_resident.is_some_and(|r| r.contains(pos)) {
-            resident.insert(pos, chunk);
+            if keep_resident.is_some_and(|r| r.contains(pos)) {
+                resident.insert(pos, chunk);
+            }
         }
     }
     Ok(())
@@ -1314,6 +2390,7 @@ fn export_generate_spec(
     threads: usize,
     data: Option<Arc<mc_worldgen::worldgen_data::WorldgenData>>,
     bounds: DecoBounds,
+    worldgen_config: mc_worldgen::WorldgenConfig,
 ) -> GenerateSpec {
     GenerateSpec::overworld(
         seed,
@@ -1324,6 +2401,7 @@ fn export_generate_spec(
         DEFAULT_CACHE_BUDGET_MB * 1024 * 1024,
         None,
     )
+    .with_worldgen_config(worldgen_config)
 }
 
 /// The pack paths a `--datapack` argument resolves to: the path itself when it
@@ -1431,6 +2509,7 @@ struct PreparedTile {
 
 fn prepare_tile(
     tile: &WorkTile,
+    bounds: DecoBounds,
     seen_req: &mut FxHashSet<ChunkPos>,
     seen_carvers: &mut FxHashSet<ChunkPos>,
     seen_deco: &mut FxHashSet<ChunkPos>,
@@ -1439,15 +2518,66 @@ fn prepare_tile(
         .into_iter()
         .filter(|p| seen_req.insert(*p))
         .collect();
-    let (carvers_raw, deco_raw) = collect_tile_waves(&fresh);
-    let carvers = carvers_raw
-        .into_iter()
-        .filter(|q| seen_carvers.insert(*q))
-        .collect();
-    let deco = deco_raw
-        .into_iter()
-        .filter(|c| seen_deco.insert(*c))
-        .collect();
+    // Seed `deco` with `fresh ⊕ 1` and expand to the exact transitive
+    // `PhaseOrdered` predecessor closure inside `bounds` (excluding centres
+    // already decorated by earlier tiles). Without this closure, boundary
+    // passes recursively run future tiles' predecessors and their `Carvers`
+    // terrain serially on one worker while the rest of the pool sits idle.
+    let mut deco: Vec<ChunkPos> = Vec::with_capacity(fresh.len() * 3);
+    let mut queue: Vec<ChunkPos> = Vec::with_capacity(fresh.len() * 3);
+    for &p in &fresh {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let c = ChunkPos::new(p.x + dx, p.z + dz);
+                if bounds.contains(c) && seen_deco.insert(c) {
+                    deco.push(c);
+                    queue.push(c);
+                }
+            }
+        }
+    }
+    let r = mc_worldgen::chunkgen::DECO_CONFLICT_RADIUS;
+    while let Some(v) = queue.pop() {
+        let phase_v = mc_worldgen::chunkgen::deco_phase(v);
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx == 0 && dz == 0 {
+                    continue;
+                }
+                let u = ChunkPos::new(v.x + dx, v.z + dz);
+                if bounds.contains(u)
+                    && mc_worldgen::chunkgen::deco_phase(u) < phase_v
+                    && seen_deco.insert(u)
+                {
+                    deco.push(u);
+                    queue.push(u);
+                }
+            }
+        }
+    }
+    // Every decoration pass in `deco` requires its 3×3 neighbourhood at `Carvers`.
+    let mut carvers: Vec<ChunkPos> = Vec::with_capacity(deco.len() * 2);
+    for &c in &deco {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let q = ChunkPos::new(c.x + dx, c.z + dz);
+                if seen_carvers.insert(q) {
+                    carvers.push(q);
+                }
+            }
+        }
+    }
+    for &p in &fresh {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                let q = ChunkPos::new(p.x + dx, p.z + dz);
+                if seen_carvers.insert(q) {
+                    carvers.push(q);
+                }
+            }
+        }
+    }
+    carvers.sort_unstable_by_key(|p| (mc_worldgen::chunkgen::deco_phase(*p), p.z, p.x));
     PreparedTile { fresh, carvers, deco }
 }
 
@@ -1497,12 +2627,29 @@ fn export_cells_with_tile_dims(
 
     let t_all = Instant::now();
     // Output layout: `<out>/dimensions/minecraft/overworld/{region,entities}`
-    // — the 26.1 dimension layout `World::open`/`ChunkIo` read. `arena_bank.py`
-    // removes a previous export the same way.
+    // — the 26.1 dimension layout `World::open`/`ChunkIo` read. Refuse to wipe
+    // an existing non-empty output directory unless `--overwrite` / `--force` is set.
     if args.out.exists() {
-        log(&format!("removing previous output {}", args.out.display()));
-        std::fs::remove_dir_all(&args.out)
-            .with_context(|| format!("remove {}", args.out.display()))?;
+        let is_empty_dir = args.out.is_dir()
+            && std::fs::read_dir(&args.out)
+                .map(|mut rd| rd.next().is_none())
+                .unwrap_or(false);
+        if !is_empty_dir {
+            if !args.overwrite {
+                bail!(
+                    "output path {} already exists; pass --overwrite (or --force) to replace it",
+                    args.out.display()
+                );
+            }
+            log(&format!("removing previous output {}", args.out.display()));
+            if args.out.is_dir() {
+                std::fs::remove_dir_all(&args.out)
+                    .with_context(|| format!("remove {}", args.out.display()))?;
+            } else {
+                std::fs::remove_file(&args.out)
+                    .with_context(|| format!("remove {}", args.out.display()))?;
+            }
+        }
     }
     let overworld = args.out.join("dimensions").join("minecraft").join("overworld");
     let region_dir = overworld.join("region");
@@ -1526,12 +2673,31 @@ fn export_cells_with_tile_dims(
     let bounds = full_bounds.grow(1);
     let bounds = DecoBounds { x0: bounds.x0, x1: bounds.x1, z0: bounds.z0, z1: bounds.z1 };
     let t_boot = Instant::now();
-    let pool = ChunkGenerator::spawn_for_pregen(export_generate_spec(args.seed, args.threads, data.clone(), bounds));
+    let pool = ChunkGenerator::spawn_for_pregen(export_generate_spec(
+        args.seed,
+        args.threads,
+        data.clone(),
+        bounds,
+        args.worldgen_config,
+    ));
     let boot_s = t_boot.elapsed().as_secs_f64();
     let encode_threads = pool.threads().max(1);
+    let finalize_pool = if encode_threads > 1 {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(encode_threads)
+                .thread_name(|i| format!("beichen-pregen-fin-{i}"))
+                .build()
+                .context("build pregen finalize thread pool")?,
+        )
+    } else {
+        None
+    };
     log(&format!(
-        "seed {} cells {} pregen-radius {} threads {} → {}",
+        "seed {} profile {} salted {} cells {} pregen-radius {} threads {} → {}",
         args.seed,
+        args.worldgen_config.profile.as_str(),
+        args.worldgen_config.is_salted(),
         args.cells,
         args.pregen_radius,
         args.threads,
@@ -1550,6 +2716,7 @@ fn export_cells_with_tile_dims(
 
     let behaviors = pregen_behaviors();
     let mut pregen_level = PregenLevel::new(&behaviors, args.seed, HeightRange::OVERWORLD);
+    let mut replay_freelist: Vec<PregenLevel<'_>> = Vec::new();
     let mut requested: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut resident: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
     // Structure entities delivered by the pool, waiting for their save pass.
@@ -1587,7 +2754,7 @@ fn export_cells_with_tile_dims(
     let mut seen_deco: FxHashSet<ChunkPos> = FxHashSet::default();
     let mut current_prepared = tiles
         .first()
-        .map(|tile| prepare_tile(tile, &mut seen_req, &mut seen_carvers, &mut seen_deco));
+        .map(|tile| prepare_tile(tile, bounds, &mut seen_req, &mut seen_carvers, &mut seen_deco));
     let mut next_carvers_latch = current_prepared
         .as_ref()
         .filter(|p| !p.carvers.is_empty())
@@ -1600,6 +2767,10 @@ fn export_cells_with_tile_dims(
     let mut cell_delivered = 0usize;
     let mut cell_batches = 0i64;
     let mut cell_had_writes = false;
+    let prof_on = std::env::var_os("BEICHEN_PREGEN_PROFILE").is_some();
+    let mut settle_prof = SettleProfile { enabled: prof_on, ..Default::default() };
+    let (mut p_carvers, mut p_deco, mut p_deliver, mut p_evict, mut p_settle, mut p_encode, mut p_disk, mut p_rim) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
 
     for ui in 0..tiles.len() {
         let tile = &tiles[ui];
@@ -1611,24 +2782,49 @@ fn export_cells_with_tile_dims(
         }
         let t_gen = Instant::now();
         // 1. Wait for this tile's parallel `Carvers` wave (already started ahead of relight/save).
+        let t0 = Instant::now();
         if let Some(latch) = next_carvers_latch.take() {
             latch.wait();
         }
+        p_carvers += t0.elapsed().as_secs_f64();
         // 2. Run this tile's `PhaseOrdered` decoration centres through the barrier-free
         // dependency-counter DAG (zero inter-wave stalls, 100% bit-exact phase ordering).
+        let t0 = Instant::now();
         if !prepared.deco.is_empty() {
             pool.dispatch_decorate_dag(&prepared.deco).wait();
         }
-        // Bound finished-but-unconsumed chunk memory. Refill from the same
-        // deterministic order as deliveries arrive. Terrain and decoration
-        // dependencies are already complete, so they cannot starve this window.
-        let mut delivery = fresh.iter();
-        for &pos in delivery.by_ref().take(encode_threads.saturating_mul(2)) {
-            pool.request(pos);
-        }
-        let mut remaining = fresh.len();
+        p_deco += t0.elapsed().as_secs_f64();
+        // Convert already-decorated chunks directly from `pool.cache` in parallel on
+        // `finalize_pool` (skipping `PregenDispatch`/channel chatter and unused
+        // `spawn_biome` climate noise), falling back to `request_batch` for any flat or
+        // unready positions.
+        let t0 = Instant::now();
         let mut delivered_here = 0usize;
         let mut changed: Option<Rect> = None;
+        let (direct_ready, fallback) = pool.deliver_pregen_ready(fresh, finalize_pool.as_ref());
+        for res in direct_ready {
+            match res {
+                Ok((chunk, entities)) => {
+                    let pos = chunk.pos;
+                    if !entities.is_empty() {
+                        pending_entities.insert(pos, entities);
+                    }
+                    resident.insert(pos, chunk);
+                    let here = Rect::at(pos);
+                    changed = Some(changed.map_or(here, |rect| rect.union(here)));
+                    delivered_here += 1;
+                }
+                Err((pos, error)) => {
+                    failures.push(format!("chunk {pos:?}: {error}"));
+                }
+            }
+        }
+        let initial_window = encode_threads.saturating_mul(4).min(fallback.len());
+        if initial_window > 0 {
+            pool.request_batch(&fallback[..initial_window]);
+        }
+        let mut next_req = initial_window;
+        let mut remaining = fallback.len();
         let mut last_progress = Instant::now();
         while remaining > 0 {
             let batch = {
@@ -1639,11 +2835,13 @@ fn export_cells_with_tile_dims(
                     pool.drain_blocking(Duration::from_millis(50))
                 }
             };
+            if next_req < fallback.len() && !batch.is_empty() {
+                let end = (next_req + batch.len()).min(fallback.len());
+                pool.request_batch(&fallback[next_req..end]);
+                next_req = end;
+            }
             for resp in batch {
                 remaining -= 1;
-                if let Some(&next) = delivery.next() {
-                    pool.request(next);
-                }
                 match resp {
                     GenResp::Generated { chunk, entities, .. } => {
                         let pos = chunk.pos;
@@ -1667,20 +2865,21 @@ fn export_cells_with_tile_dims(
                         cell.index,
                         tile.tile_in_cell + 1,
                         tile.tiles_in_cell,
-                        fresh.len() - remaining,
-                        fresh.len()
+                        fallback.len() - remaining,
+                        fallback.len()
                     ));
                 } else {
                     log(&format!(
                         "cell {}: {}/{} chunks",
                         cell.index,
-                        fresh.len() - remaining,
-                        fresh.len()
+                        fallback.len() - remaining,
+                        fallback.len()
                     ));
                 }
                 last_progress = Instant::now();
             }
         }
+        p_deliver += t0.elapsed().as_secs_f64();
         let wait_s = t_gen.elapsed().as_secs_f64();
         gen_s += wait_s;
         generated_total += delivered_here;
@@ -1691,6 +2890,7 @@ fn export_cells_with_tile_dims(
         }
         metrics.peak_cache_entries = metrics.peak_cache_entries.max(pool.cache.entry_count());
         metrics.peak_hot_cores = metrics.peak_hot_cores.max(pool.cache.memory_report().hot_cores);
+        let t_ev = Instant::now();
 
         // Every request for `tile` has answered (zero generation in flight).
         // Evict proto data outside the exact remaining L-shaped frontier of this cell
@@ -1727,13 +2927,19 @@ fn export_cells_with_tile_dims(
                 let next_rect = tiles.get(ui + 1).map(|t| t.rect);
                 let hot_delivered = next_rect.map(|r| r.grow(2));
                 let hot_undelivered = next_rect.map(|r| r.grow(tile_dim));
-                pool.cache.evict_and_pack_outside(keep_entry, keep_deco, |pos, delivered| {
-                    if delivered {
-                        hot_delivered.is_some_and(|r| r.contains(pos))
-                    } else {
-                        hot_undelivered.is_some_and(|r| r.contains(pos))
-                    }
-                });
+                pool.cache.evict_and_pack_outside_budgeted(
+                    keep_entry,
+                    keep_deco,
+                    |pos, delivered| {
+                        if delivered {
+                            hot_delivered.is_some_and(|r| r.contains(pos))
+                        } else {
+                            hot_undelivered.is_some_and(|r| r.contains(pos))
+                        }
+                    },
+                    900,
+                    encode_threads,
+                );
             } else {
                 pool.cache.evict_outside_split(keep_entry, keep_deco);
             }
@@ -1742,13 +2948,17 @@ fn export_cells_with_tile_dims(
             pool.cache.evict_outside(|_| false);
             pool.cache.release_shared_caches();
         }
+        p_evict += t_ev.elapsed().as_secs_f64();
 
-        let next_prepared = tiles
-            .get(ui + 1)
-            .map(|next_tile| prepare_tile(next_tile, &mut seen_req, &mut seen_carvers, &mut seen_deco));
-        // When finishing lags generation, reserve the pool for region
-        // compression instead of competing with the next terrain wave.
-        let overlap = encode_threads > 1 && (ui == 0 || finalize_s <= gen_s);
+        let next_prepared = tiles.get(ui + 1).map(|next_tile| {
+            prepare_tile(next_tile, bounds, &mut seen_req, &mut seen_carvers, &mut seen_deco)
+        });
+        // When `finalize_pool` saturates all cores with parallel reload/replay/relight/encode,
+        // overlapping `next.carvers` on `pool` causes 2× CPU oversubscription and slows both stages.
+        // Only overlap when explicitly enabled or on low thread counts (`<= 2`).
+        let overlap = encode_threads == 2
+            && std::env::var_os("BEICHEN_PREGEN_NO_OVERLAP").is_none()
+            && (ui == 0 || finalize_s <= gen_s);
         if overlap
             && let Some(ref next) = next_prepared
             && !next.carvers.is_empty()
@@ -1759,6 +2969,11 @@ fn export_cells_with_tile_dims(
         // Replay post-processing on chunks with a complete 3×3 neighborhood, then
         // light the fresh coverage plus its neighbours before persisting it.
         let t_light = Instant::now();
+        let finalize_threads = if next_carvers_latch.as_ref().is_some_and(|l| !l.is_done()) {
+            (encode_threads / 2).max(1)
+        } else {
+            encode_threads
+        };
         let outcome = match changed {
             Some(rect) => settle_and_relight_with_level(
                 &mut resident,
@@ -1767,12 +2982,17 @@ fn export_cells_with_tile_dims(
                 rect,
                 args.seed,
                 &mut pregen_level,
+                &mut replay_freelist,
+                finalize_threads,
+                finalize_pool.as_ref(),
+                &mut settle_prof,
             )?,
             None => SettleOutcome {
                 save_positions: Vec::new(),
                 rim_dirty_chunks: FxHashMap::default(),
                 rim_relight_save_positions: Vec::new(),
                 rim_ticks_only_save_positions: Vec::new(),
+                rim_ticks_need_disk_light: FxHashSet::default(),
                 replayed: 0,
             },
         };
@@ -1780,14 +3000,17 @@ fn export_cells_with_tile_dims(
         let rim_dirty_chunks = outcome.rim_dirty_chunks;
         let rim_relight_save_positions = outcome.rim_relight_save_positions;
         let rim_ticks_only_save_positions = outcome.rim_ticks_only_save_positions;
+        let rim_ticks_need_disk_light = outcome.rim_ticks_need_disk_light;
         replayed_total += outcome.replayed;
         let light_s = t_light.elapsed().as_secs_f64();
+        p_settle += light_s;
         metrics.peak_resident_chunks = metrics.peak_resident_chunks.max(resident.len());
 
         // Persist only the fresh coverage and the band that post-processing/light can change.
-        // Encode + zlib-compress chunks in parallel, then write region sectors in
-        // exact deterministic `(z, x)` order so `.mca` bytes stay bit-identical.
+        // Encode + zlib-compress chunks in parallel on the persistent finalize pool, then write
+        // region sectors in exact deterministic `(z, x)` order so `.mca` bytes stay bit-identical.
         let t_save = Instant::now();
+        let t_enc = Instant::now();
         let had_writes = !save_positions.is_empty();
         let to_encode: Vec<(usize, &Chunk)> = save_positions
             .iter()
@@ -1801,45 +3024,31 @@ fn export_cells_with_tile_dims(
                     .with_context(|| format!("encode chunk {:?}", chunk.pos))?;
                 encoded[idx] = Some(bytes);
             }
-        } else {
-            let next_job = std::sync::atomic::AtomicUsize::new(0);
-            // Avoid 2× CPU oversubscription while `next_carvers` is running on the generator pool.
-            let max_encode = if next_carvers_latch.is_some() {
-                (encode_threads / 2).max(1)
-            } else {
-                encode_threads
-            };
-            let n_workers = max_encode.min(to_encode.len());
-            let mut results: Vec<Result<Vec<(usize, Vec<u8>)>>> = Vec::with_capacity(n_workers);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = (0..n_workers)
-                    .map(|_| {
-                        s.spawn(|| -> Result<Vec<(usize, Vec<u8>)>> {
-                            let mut local = Vec::new();
-                            loop {
-                                let k = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if k >= to_encode.len() {
-                                    break;
-                                }
-                                let (idx, chunk) = to_encode[k];
-                                let bytes = ChunkStore::encode_chunk_compressed(chunk)
-                                    .with_context(|| format!("encode chunk {:?}", chunk.pos))?;
-                                local.push((idx, bytes));
-                            }
-                            Ok(local)
-                        })
+        } else if let Some(ref fpool) = finalize_pool {
+            use rayon::prelude::*;
+            let results: Vec<Result<(usize, Vec<u8>)>> = fpool.install(|| {
+                to_encode
+                    .par_iter()
+                    .map(|&(idx, chunk)| {
+                        let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                            .with_context(|| format!("encode chunk {:?}", chunk.pos))?;
+                        Ok((idx, bytes))
                     })
-                    .collect();
-                for h in handles {
-                    results.push(h.join().expect("encode worker panicked"));
-                }
+                    .collect()
             });
             for res in results {
-                for (idx, bytes) in res? {
-                    encoded[idx] = Some(bytes);
-                }
+                let (idx, bytes) = res?;
+                encoded[idx] = Some(bytes);
+            }
+        } else {
+            for &(idx, chunk) in &to_encode {
+                let bytes = ChunkStore::encode_chunk_compressed(chunk)
+                    .with_context(|| format!("encode chunk {:?}", chunk.pos))?;
+                encoded[idx] = Some(bytes);
             }
         }
+        p_encode += t_enc.elapsed().as_secs_f64();
+        let t_dsk = Instant::now();
         let chunk_batch: Vec<(ChunkPos, &[u8])> = save_positions
             .iter()
             .enumerate()
@@ -1870,19 +3079,14 @@ fn export_cells_with_tile_dims(
         }
         drop(chunk_batch);
         drop(encoded);
+        p_disk += t_dsk.elapsed().as_secs_f64();
         if had_writes {
             cell_had_writes = true;
         }
-        // Evict completed chunks from `resident`, retaining only the 2-chunk light context
-        // needed by the next tile so resident memory drops immediately between tiles.
         let keep_resident = tiles
             .get(ui + 1)
             .map(|next_tile| next_tile.rect.grow(LIGHT_SAVE_MARGIN * 2));
-        if let Some(keep) = keep_resident {
-            resident.retain(|p, _| keep.contains(*p));
-        } else {
-            resident.clear();
-        }
+        let t_rm = Instant::now();
         if !rim_relight_save_positions.is_empty() || !rim_ticks_only_save_positions.is_empty() {
             relight_and_save_rim_neighbors(
                 &mut resident,
@@ -1891,13 +3095,25 @@ fn export_cells_with_tile_dims(
                 rim_dirty_chunks,
                 &rim_relight_save_positions,
                 &rim_ticks_only_save_positions,
+                &rim_ticks_need_disk_light,
                 keep_resident,
+                finalize_pool.as_ref(),
             )?;
+        }
+        p_rim += t_rm.elapsed().as_secs_f64();
+        // Evict completed chunks from `resident` AFTER rim relight so rim reuses
+        // in-memory `context` neighbors without reloading them from disk.
+        if let Some(keep) = keep_resident {
+            resident.retain(|p, _| keep.contains(*p));
+        } else {
+            resident.clear();
         }
         if tile.is_last_in_cell && cell_had_writes {
             store.flush().map_err(|e| anyhow!("flush regions: {e}"))?;
         }
-        if tile.tiles_in_cell > 1 {
+        if tile.tiles_in_cell > 1
+            && ((tile.tile_in_cell + 1) % 4 == 0 || tile.is_last_in_cell)
+        {
             crate::trim_thread_allocator();
         }
         let save_s = t_save.elapsed().as_secs_f64();
@@ -1957,6 +3173,22 @@ fn export_cells_with_tile_dims(
         }
     }
 
+    if prof_on {
+        log(&format!(
+            "profile_wall: carvers={p_carvers:.3}s deco_dag={p_deco:.3}s deliver={p_deliver:.3}s evict={p_evict:.3}s settle_relight={p_settle:.3}s encode={p_encode:.3}s disk={p_disk:.3}s rim={p_rim:.3}s"
+        ));
+        log(&format!(
+            "profile_settle: reload={:.3}s pre_light={:.3}s replay={:.3}s ticks_scan={:.3}s leaf_bfs={:.3}s ticks_retain={:.3}s compact={:.3}s relight={:.3}s",
+            settle_prof.reload_s,
+            settle_prof.pre_light_s,
+            settle_prof.replay_s,
+            settle_prof.ticks_scan_s,
+            settle_prof.leaf_bfs_s,
+            settle_prof.ticks_retain_s,
+            settle_prof.compact_s,
+            settle_prof.relight_s,
+        ));
+    }
     // Generator stats before the pool is dropped.
     let stats = &pool.cache.stats;
     let entries = metrics.peak_cache_entries.max(pool.cache.entry_count());
@@ -1985,7 +3217,8 @@ fn export_cells_with_tile_dims(
     // `arena_bank.py cmd_generate`'s `scan_cells` — every rect chunk is read
     // back from the region files and its `Status` checked.
     let t_verify = Instant::now();
-    let (cells_json, expected_distinct, full_distinct) = verify_bank(&overworld, cells, encode_threads)?;
+    let (cells_json, expected_distinct, full_distinct) =
+        verify_bank(&overworld, cells, encode_threads, finalize_pool.as_ref())?;
     finalize_s += t_verify.elapsed().as_secs_f64();
 
     let manifest = Manifest {
@@ -1996,6 +3229,8 @@ fn export_cells_with_tile_dims(
         pack_version_data: mc_data::PACK_VERSION_DATA,
         level_name: LEVEL_NAME,
         seed: args.seed,
+        worldgen_profile: args.worldgen_config.profile.as_str(),
+        salted: args.worldgen_config.is_salted(),
         grid: GridJson { step_blocks: STEP_BLOCKS, columns: COLUMNS },
         pregen_radius_blocks: args.pregen_radius,
         view_margin_chunks: VIEW_MARGIN_CHUNKS,
@@ -2022,6 +3257,7 @@ fn export_cells_with_tile_dims(
     };
     let manifest_path = args.out.join("arena_bank.json");
     write_atomic(&manifest_path, (serde_json::to_string_pretty(&manifest)? + "\n").as_bytes())?;
+    crate::state::write_worldgen_identity_with_seed(&args.out, args.worldgen_config, Some(args.seed))?;
 
     // The cell rects, so `worldgen-diff --build-mask`/`--ref` pick them up
     // (`xtask/src/worldgen_diff.rs::reference_manifest_rects`).
@@ -2155,11 +3391,16 @@ fn write_level_dat(out: &Path, seed: i64) -> Result<()> {
 /// `present` = a region entry exists, `full` = its `Status` is
 /// `minecraft:full`. Returns the manifest cells (with `verified` filled) plus
 /// the distinct rect counts.
-fn verify_bank(overworld: &Path, cells: &[Cell], threads: usize) -> Result<(Vec<CellJson>, i64, i64)> {
+fn verify_bank(
+    overworld: &Path,
+    cells: &[Cell],
+    threads: usize,
+    finalize_pool: Option<&rayon::ThreadPool>,
+) -> Result<(Vec<CellJson>, i64, i64)> {
     let region_dir = overworld.join("region");
     // Deduplicate chunk reads across overlapping play/generation rects and cells,
-    // then verify each distinct chunk (full zlib inflate + NBT decode) in parallel
-    // grouped by region file.
+    // then read raw compressed streams per region file and run full zlib inflate +
+    // NBT framing validation across all `threads` on `finalize_pool`.
     let mut distinct: FxHashSet<ChunkPos> = FxHashSet::default();
     for cell in cells {
         for pos in cell.play.positions() {
@@ -2173,54 +3414,79 @@ fn verify_bank(overworld: &Path, cells: &[Cell], threads: usize) -> Result<(Vec<
     for pos in distinct {
         by_region.entry((pos.x >> 5, pos.z >> 5)).or_default().push(pos);
     }
-    let batches: Vec<Vec<ChunkPos>> = by_region.into_values().collect();
-    let n_workers = threads.max(1).min(batches.len().max(1));
+    let mut region_keys: Vec<(i32, i32)> = by_region.keys().copied().collect();
+    region_keys.sort_unstable();
+    let batches: Vec<Vec<ChunkPos>> = region_keys
+        .into_iter()
+        .map(|k| by_region.remove(&k).unwrap_or_default())
+        .collect();
     let mut status_map: FxHashMap<ChunkPos, Option<String>> = FxHashMap::default();
-    if n_workers <= 1 {
+    if let Some(pool) = finalize_pool.filter(|_| threads > 1) {
+        use rayon::prelude::*;
+        // Process region files in bounded windows so peak compressed-stream memory stays
+        // independent of total world size on large multi-region streamed banks.
+        const VERIFY_REGION_WINDOW: usize = 8;
+        status_map.reserve(batches.iter().map(Vec::len).sum());
+        for window in batches.chunks(VERIFY_REGION_WINDOW) {
+            // Phase 1: read raw compressed streams for this bounded region window in parallel.
+            let raw_batches: Vec<Result<Vec<(ChunkPos, Option<(u8, Vec<u8>)>)>>> = pool.install(|| {
+                window
+                    .par_iter()
+                    .map(|batch| -> Result<Vec<(ChunkPos, Option<(u8, Vec<u8>)>)>> {
+                        let mut files = RegionCache::new(&region_dir);
+                        let mut scratch = ReadScratch::new();
+                        let mut out = Vec::with_capacity(batch.len());
+                        for &pos in batch {
+                            let key = (pos.x >> 5, pos.z >> 5);
+                            let raw = match files
+                                .get_or_open(key, false)
+                                .map_err(|e| anyhow!("open {key:?}: {e}"))?
+                            {
+                                Some(rf) => rf
+                                    .read_raw_chunk_stream(pos, &mut scratch)
+                                    .map_err(|e| anyhow!("read {pos:?}: {e}"))?,
+                                None => None,
+                            };
+                            out.push((pos, raw));
+                        }
+                        Ok(out)
+                    })
+                    .collect()
+            });
+            let mut window_raw: Vec<(ChunkPos, Option<(u8, Vec<u8>)>)> = Vec::new();
+            for res in raw_batches {
+                window_raw.extend(res?);
+            }
+            // Phase 2: inflate + validate NBT root framing across all `threads` in parallel,
+            // freeing raw streams before advancing to the next region window.
+            let decoded: Vec<Result<(ChunkPos, Option<String>)>> = pool.install(|| {
+                window_raw
+                    .into_par_iter()
+                    .map_init(mc_world::anvil::StreamDecompressor::new, |decomp, (pos, raw)| {
+                        let Some((version, bytes)) = raw else {
+                            return Ok((pos, None));
+                        };
+                        let inflated = decomp
+                            .decompress(&bytes, version)
+                            .map_err(|e| anyhow!("read {pos:?}: {e}"))?;
+                        let status = read_nbt_root_status(inflated)
+                            .map_err(|e| anyhow!("nbt {pos:?}: {e}"))?;
+                        Ok((pos, status))
+                    })
+                    .collect()
+            });
+            for res in decoded {
+                let (pos, status) = res?;
+                status_map.insert(pos, status);
+            }
+        }
+    } else {
         let mut files = RegionCache::new(&region_dir);
         let mut scratch = ReadScratch::new();
         for batch in &batches {
             for &pos in batch {
                 let status = read_status(&mut files, pos, &mut scratch)
                     .with_context(|| format!("read {pos:?}"))?;
-                status_map.insert(pos, status);
-            }
-        }
-    } else {
-        let next_batch = std::sync::atomic::AtomicUsize::new(0);
-        let mut worker_results: Vec<Result<Vec<(ChunkPos, Option<String>)>>> =
-            Vec::with_capacity(n_workers);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n_workers)
-                .map(|_| {
-                    let region_dir = &region_dir;
-                    let batches = &batches;
-                    let next_batch = &next_batch;
-                    s.spawn(move || -> Result<Vec<(ChunkPos, Option<String>)>> {
-                        let mut files = RegionCache::new(region_dir);
-                        let mut scratch = ReadScratch::new();
-                        let mut local = Vec::new();
-                        loop {
-                            let idx = next_batch.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= batches.len() {
-                                break;
-                            }
-                            for &pos in &batches[idx] {
-                                let status = read_status(&mut files, pos, &mut scratch)
-                                    .with_context(|| format!("read {pos:?}"))?;
-                                local.push((pos, status));
-                            }
-                        }
-                        Ok(local)
-                    })
-                })
-                .collect();
-            for h in handles {
-                worker_results.push(h.join().expect("verify worker panicked"));
-            }
-        });
-        for res in worker_results {
-            for (pos, status) in res? {
                 status_map.insert(pos, status);
             }
         }
@@ -2265,6 +3531,11 @@ fn verify_bank(overworld: &Path, cells: &[Cell], threads: usize) -> Result<(Vec<
 }
 
 /// One chunk's stored `Status`, `None` when the region entry is absent.
+///
+/// Streams the decompressed NBT root compound in-place to extract the top-level
+/// `"status"` / `"Status"` string tag while still validating full zlib inflate
+/// and complete NBT tag framing, avoiding materializing full chunk NBT trees
+/// during `verify_bank`.
 fn read_status(
     files: &mut RegionCache,
     pos: ChunkPos,
@@ -2277,8 +3548,137 @@ fn read_status(
     let Some(bytes) = rf.read_chunk(pos, scratch).map_err(|e| anyhow!("read {pos:?}: {e}"))? else {
         return Ok(None);
     };
-    let (_name, tag) = mc_nbt::read_named(bytes).map_err(|e| anyhow!("nbt {pos:?}: {e}"))?;
-    Ok(tag.get_str("status").or_else(|| tag.get_str("Status")).map(str::to_string))
+    read_nbt_root_status(bytes).map_err(|e| anyhow!("nbt {pos:?}: {e}"))
+}
+
+fn read_nbt_root_status(bytes: &[u8]) -> Result<Option<String>> {
+    struct Cursor<'a> {
+        buf: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Cursor<'a> {
+        #[inline]
+        fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+            let end = self.pos.checked_add(n).ok_or_else(|| anyhow!("nbt offset overflow"))?;
+            if end > self.buf.len() {
+                bail!("unexpected EOF in NBT at {} (need {})", self.pos, n);
+            }
+            let out = &self.buf[self.pos..end];
+            self.pos = end;
+            Ok(out)
+        }
+        #[inline]
+        fn u8(&mut self) -> Result<u8> {
+            Ok(self.take(1)?[0])
+        }
+        #[inline]
+        fn u16(&mut self) -> Result<u16> {
+            let b = self.take(2)?;
+            Ok(u16::from_be_bytes([b[0], b[1]]))
+        }
+        #[inline]
+        fn i32(&mut self) -> Result<i32> {
+            let b = self.take(4)?;
+            Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        }
+        #[inline]
+        fn str_bytes(&mut self) -> Result<&'a [u8]> {
+            let len = self.u16()? as usize;
+            self.take(len)
+        }
+        fn skip_payload(&mut self, tag_id: u8, depth: usize) -> Result<()> {
+            if depth > 512 {
+                bail!("NBT nesting depth exceeded");
+            }
+            match tag_id {
+                mc_nbt::tag_id::END => Ok(()),
+                mc_nbt::tag_id::BYTE => { self.take(1)?; Ok(()) }
+                mc_nbt::tag_id::SHORT => { self.take(2)?; Ok(()) }
+                mc_nbt::tag_id::INT | mc_nbt::tag_id::FLOAT => { self.take(4)?; Ok(()) }
+                mc_nbt::tag_id::LONG | mc_nbt::tag_id::DOUBLE => { self.take(8)?; Ok(()) }
+                mc_nbt::tag_id::BYTE_ARRAY => {
+                    let n = self.i32()?;
+                    if n < 0 { bail!("negative byte array len {n}"); }
+                    self.take(n as usize)?;
+                    Ok(())
+                }
+                mc_nbt::tag_id::STRING => { self.str_bytes()?; Ok(()) }
+                mc_nbt::tag_id::LIST => {
+                    let elem = self.u8()?;
+                    let n = self.i32()?;
+                    if n <= 0 {
+                        return Ok(());
+                    }
+                    let count = n as usize;
+                    match elem {
+                        mc_nbt::tag_id::END => Ok(()),
+                        mc_nbt::tag_id::BYTE => { self.take(count)?; Ok(()) }
+                        mc_nbt::tag_id::SHORT => { self.take(count.checked_mul(2).ok_or_else(|| anyhow!("len overflow"))?)?; Ok(()) }
+                        mc_nbt::tag_id::INT | mc_nbt::tag_id::FLOAT => { self.take(count.checked_mul(4).ok_or_else(|| anyhow!("len overflow"))?)?; Ok(()) }
+                        mc_nbt::tag_id::LONG | mc_nbt::tag_id::DOUBLE => { self.take(count.checked_mul(8).ok_or_else(|| anyhow!("len overflow"))?)?; Ok(()) }
+                        _ => {
+                            for _ in 0..count {
+                                self.skip_payload(elem, depth + 1)?;
+                            }
+                            Ok(())
+                        }
+                    }
+                }
+                mc_nbt::tag_id::COMPOUND => {
+                    loop {
+                        let id = self.u8()?;
+                        if id == mc_nbt::tag_id::END {
+                            return Ok(());
+                        }
+                        self.str_bytes()?;
+                        self.skip_payload(id, depth + 1)?;
+                    }
+                }
+                mc_nbt::tag_id::INT_ARRAY => {
+                    let n = self.i32()?;
+                    if n < 0 { bail!("negative int array len {n}"); }
+                    self.take((n as usize).checked_mul(4).ok_or_else(|| anyhow!("len overflow"))?)?;
+                    Ok(())
+                }
+                mc_nbt::tag_id::LONG_ARRAY => {
+                    let n = self.i32()?;
+                    if n < 0 { bail!("negative long array len {n}"); }
+                    self.take((n as usize).checked_mul(8).ok_or_else(|| anyhow!("len overflow"))?)?;
+                    Ok(())
+                }
+                other => bail!("unknown NBT tag id {other}"),
+            }
+        }
+    }
+
+    let mut c = Cursor { buf: bytes, pos: 0 };
+    let root_id = c.u8()?;
+    if root_id != mc_nbt::tag_id::COMPOUND {
+        bail!("expected root compound tag, got {root_id}");
+    }
+    c.str_bytes()?; // root name
+    let mut lower_status: Option<String> = None;
+    let mut upper_status: Option<String> = None;
+    loop {
+        let id = c.u8()?;
+        if id == mc_nbt::tag_id::END {
+            break;
+        }
+        let name = c.str_bytes()?;
+        if id == mc_nbt::tag_id::STRING && (name == b"status" || name == b"Status") {
+            let val = std::str::from_utf8(c.str_bytes()?)
+                .map_err(|e| anyhow!("invalid UTF-8 in Status: {e}"))?
+                .to_string();
+            if name == b"status" {
+                lower_status = Some(val);
+            } else {
+                upper_status = Some(val);
+            }
+        } else {
+            c.skip_payload(id, 1)?;
+        }
+    }
+    Ok(lower_status.or(upper_status))
 }
 
 #[cfg(test)]
@@ -2379,7 +3779,16 @@ mod tests {
         let run = |name, cells: &[Cell]| {
             let out = tmp.0.join(name);
             export_cells(
-                Args { seed: 20_260_930, cells: cells.len(), out, datapack: vec![], threads: 1, pregen_radius: 96 },
+                Args {
+                    seed: 20_260_930,
+                    cells: cells.len(),
+                    out,
+                    datapack: vec![],
+                    threads: 1,
+                    pregen_radius: 96,
+                    worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+                    overwrite: false,
+                },
                 cells,
             )
             .unwrap();
@@ -2409,7 +3818,13 @@ mod tests {
     fn export_and_live_overworld_specs_differ_only_in_deco_order() {
         let bounds = DecoBounds { x0: -40, x1: 40, z0: -40, z1: 40 };
         let cache = DEFAULT_CACHE_BUDGET_MB * 1024 * 1024;
-        let export = export_generate_spec(332_303_982, 2, None, bounds);
+        let export = export_generate_spec(
+            332_303_982,
+            2,
+            None,
+            bounds,
+            mc_worldgen::WorldgenConfig::vanilla(),
+        );
         let live = GenerateSpec::overworld(332_303_982, 2, None, None, DecoOrder::ClaimOrWait, cache, None);
         assert_eq!(export.seed, live.seed);
         assert_eq!(export.threads, live.threads);
@@ -2529,6 +3944,8 @@ mod tests {
                     datapack: vec![],
                     threads,
                     pregen_radius: 96,
+                    worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+                    overwrite: false,
                 },
                 std::slice::from_ref(&cell),
                 threshold_dim,
@@ -2621,6 +4038,8 @@ mod tests {
                     datapack: vec![],
                     threads: 4,
                     pregen_radius: 400,
+                    worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+                    overwrite: false,
                 },
                 &cells,
                 STREAM_THRESHOLD_MAX_DIM,
@@ -2722,6 +4141,8 @@ mod tests {
                 datapack: vec![],
                 threads: 2,
                 pregen_radius: 16,
+                worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+                overwrite: false,
             },
             std::slice::from_ref(&cell),
         )
@@ -2844,5 +4265,336 @@ mod tests {
         );
         // Water source at (8, 64, 8) should have spread to at least one horizontal neighbor.
         assert_eq!(center.get_block(BlockPos::new(9, 64, 8)).block().name(), "minecraft:water");
+    }
+
+    #[test]
+    fn parallel_relight_matches_sequential_bit_for_bit() {
+        let stone = state_from_name_and_props("minecraft:stone", &[]).unwrap();
+        let glow = state_from_name_and_props("minecraft:glowstone", &[]).unwrap();
+        let save = Rect { x0: 0, x1: 7, z0: 0, z1: 7 };
+        let context = save.grow(1);
+        let order: Vec<ChunkPos> = context.positions().collect();
+
+        let mut seq_map: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
+        for &pos in &order {
+            let mut c = Chunk::new(pos, HeightRange::OVERWORLD);
+            // Put terrain shelves + scattered glowstone crossing sub-tile borders.
+            for x in 0..16 {
+                for z in 0..16 {
+                    c.set_block(BlockPos::new(pos.x * 16 + x, 64, pos.z * 16 + z), stone);
+                }
+            }
+            if (pos.x + pos.z).rem_euclid(3) == 0 {
+                c.set_block(BlockPos::new(pos.x * 16 + 15, 63, pos.z * 16 + 8), glow);
+                c.set_block(BlockPos::new(pos.x * 16 + 2, 120, pos.z * 16 + 15), stone);
+            }
+            seq_map.insert(pos, c);
+        }
+        let mut par_map = seq_map.clone();
+
+        relight_chunk_window(&mut seq_map, &order, true);
+        relight_chunk_window_parallel(
+            &mut par_map,
+            save.x0,
+            save.x1,
+            save.z0,
+            save.z1,
+            &order,
+            true,
+            4,
+        );
+
+        for pos in save.positions() {
+            let a = &seq_map[&pos];
+            let b = &par_map[&pos];
+            assert_eq!(a.light_correct, b.light_correct, "{pos:?}");
+            assert_eq!(a.light.len(), b.light.len(), "{pos:?}");
+            for (si, (la, lb)) in a.light.iter().zip(b.light.iter()).enumerate() {
+                let bytes_a_sky = ChunkStore::encode_chunk_compressed(a).unwrap();
+                let bytes_b_sky = ChunkStore::encode_chunk_compressed(b).unwrap();
+                assert_eq!(bytes_a_sky, bytes_b_sky, "chunk {pos:?} sec {si} ({la:?} vs {lb:?})");
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_status_reader_matches_full_nbt_decode() {
+        let mut root = mc_nbt::Compound::default();
+        root.put_int("DataVersion", mc_data::DATA_VERSION);
+        root.put_int("xPos", -3);
+        root.put_int("zPos", 7);
+        root.insert("nested", mc_nbt::Tag::Compound({
+            let mut inner = mc_nbt::Compound::default();
+            inner.put_str("Status", "minecraft:empty");
+            inner.insert("arr", mc_nbt::Tag::LongArray(vec![1, 2, 3]));
+            inner
+        }));
+        root.put_str("Status", "minecraft:full");
+        let mut bytes = Vec::new();
+        mc_nbt::write_named("", &root, &mut bytes).unwrap();
+        let (_, decoded) = mc_nbt::read_named(&bytes).unwrap();
+        let expected = decoded.get_str("status").or_else(|| decoded.get_str("Status")).map(str::to_string);
+        assert_eq!(read_nbt_root_status(&bytes).unwrap(), expected);
+        assert_eq!(expected.as_deref(), Some("minecraft:full"));
+    }
+
+    #[test]
+    fn export_refuses_non_empty_output_without_overwrite_and_preserves_files() {
+        let tmp = TempBank::new("overwrite-guard");
+        let out = tmp.0.join("existing");
+        std::fs::create_dir_all(&out).unwrap();
+        let sentinel = out.join("keep.txt");
+        std::fs::write(&sentinel, b"important").unwrap();
+        let err = export_bank(Args {
+            seed: 42,
+            cells: 1,
+            out: out.clone(),
+            datapack: vec![],
+            threads: 1,
+            pregen_radius: 16,
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+            overwrite: false,
+        })
+        .expect_err("non-empty output dir without --overwrite must fail");
+        assert!(err.to_string().contains("--overwrite"), "err: {err}");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"important");
+    }
+
+    #[test]
+    fn worldgen_identity_guard_blocks_incompatible_reopen_and_hides_raw_salt() {
+        let tmp = TempBank::new("identity-guard");
+        let salt_a = mc_worldgen::WorldgenConfig::parse_salt("super-secret-salt-a");
+        let salt_b = mc_worldgen::WorldgenConfig::parse_salt("super-secret-salt-b");
+        let cfg_a = mc_worldgen::WorldgenConfig::new(mc_worldgen::WorldgenProfile::Vanilla, salt_a);
+        let cfg_b = mc_worldgen::WorldgenConfig::new(mc_worldgen::WorldgenProfile::Vanilla, salt_b);
+        let cfg_turbo = mc_worldgen::WorldgenConfig::new(mc_worldgen::WorldgenProfile::Turbo, salt_a);
+
+        // Fresh salted world records non-secret fingerprint.
+        let salted_dir = tmp.0.join("salted");
+        crate::state::validate_or_record_worldgen_identity(&salted_dir, cfg_a, false).unwrap();
+        let raw = std::fs::read_to_string(salted_dir.join(crate::state::WORLDGEN_IDENTITY_FILE)).unwrap();
+        assert!(!raw.contains("super-secret-salt-a"), "must never persist raw salt");
+        assert!(!raw.contains(&format!("{salt_a:016x}")), "must never persist raw hex salt");
+
+        // Matching reopen succeeds; mismatched salt or profile fails closed; explicit override passes.
+        crate::state::validate_or_record_worldgen_identity(&salted_dir, cfg_a, false).unwrap();
+        assert!(crate::state::validate_or_record_worldgen_identity(&salted_dir, cfg_b, false).is_err());
+        assert!(crate::state::validate_or_record_worldgen_identity(&salted_dir, cfg_turbo, false).is_err());
+        assert!(crate::state::validate_or_record_worldgen_identity(
+            &salted_dir,
+            mc_worldgen::WorldgenConfig::vanilla(),
+            false
+        ).is_err());
+        crate::state::validate_or_record_worldgen_identity(&salted_dir, cfg_turbo, true).unwrap();
+
+        // Pre-existing legacy Vanilla world (level.dat present, no identity file) accepts Vanilla
+        // and rejects Turbo/Salted.
+        let legacy_dir = tmp.0.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("level.dat"), b"dummy").unwrap();
+        crate::state::validate_or_record_worldgen_identity(
+            &legacy_dir,
+            mc_worldgen::WorldgenConfig::vanilla(),
+            false,
+        )
+        .unwrap();
+        assert!(crate::state::validate_or_record_worldgen_identity(&legacy_dir, cfg_a, false).is_err());
+        assert!(crate::state::validate_or_record_worldgen_identity(&legacy_dir, cfg_turbo, false).is_err());
+    }
+
+    #[test]
+    fn reopening_existing_world_keeps_recorded_seed_authoritative_for_generator() {
+        let tmp = TempBank::new("seed-authority");
+        let dir = tmp.0.join("world");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_level_dat(&dir, 42).unwrap();
+        crate::state::write_worldgen_identity_with_seed(
+            &dir,
+            mc_worldgen::WorldgenConfig::vanilla(),
+            Some(42),
+        )
+        .unwrap();
+
+        // Reopen with a conflicting configured seed (`123`): `World::open_at` must make
+        // the recorded seed (`42`) authoritative for both `level_dat` and `ChunkGenerator`.
+        let spec = crate::chunkgen::GenerateSpec {
+            seed: 123,
+            threads: 1,
+            preset: "overworld",
+            level_min_y: -64,
+            level_height: 384,
+            data: None,
+            deco_order: mc_worldgen::chunkgen::DecoOrder::ClaimOrWait,
+            old_chunks: None,
+            cache_budget_bytes: 32 * 1024 * 1024,
+            spill_dir: None,
+            flat: None,
+            worldgen_config: mc_worldgen::WorldgenConfig::vanilla(),
+        };
+        let world = World::open_at(
+            dir.clone(),
+            true,
+            Some(spec),
+            1,
+            HeightRange::OVERWORLD,
+            true,
+        )
+        .expect("reopen with recorded seed should succeed");
+        assert_eq!(world.level_dat.seed, 42);
+        let generator = world.generator.as_ref().expect("generator spawned");
+        assert_eq!(
+            generator.cache.public_seed, 42,
+            "generator must use authoritative recorded seed, not conflicting config seed"
+        );
+        drop(world);
+
+        // If `beichen_worldgen.json` records a different `public_seed` than `level.dat`,
+        // fail closed unless override is explicitly enabled.
+        crate::state::write_worldgen_identity_with_seed(
+            &dir,
+            mc_worldgen::WorldgenConfig::vanilla(),
+            Some(999),
+        )
+        .unwrap();
+        let err = crate::state::validate_or_record_worldgen_identity_with_seed(
+            &dir,
+            mc_worldgen::WorldgenConfig::vanilla(),
+            Some(42),
+            false,
+        );
+        assert!(err.is_err(), "conflicting public_seed in beichen_worldgen.json must fail closed");
+    }
+
+    #[test]
+    fn parallel_replay_matches_sequential_on_distance5_border_slope_and_chained_air_water() {
+        let behaviors = pregen_behaviors();
+        let stone = mc_data::block::Block::from_name("minecraft:stone")
+            .unwrap()
+            .default_state();
+        let water = mc_data::block::state_from_name_and_props("minecraft:water", &[("level", "0")])
+            .unwrap();
+        let sand = mc_data::block::Block::from_name("minecraft:sand")
+            .unwrap()
+            .default_state();
+
+        let build_fixture = || -> (FxHashMap<ChunkPos, Chunk>, Vec<ChunkPos>) {
+            let mut chunks: FxHashMap<ChunkPos, Chunk> = FxHashMap::default();
+            for cz in -1..=1 {
+                for cx in -1..=3 {
+                    let cp = ChunkPos::new(cx, cz);
+                    let mut c = Chunk::new(cp, HeightRange::OVERWORLD);
+                    // Flat stone platform at y=63 with stone rim at y=64 on z!=0 so water channels along z=0.
+                    for lz in 0..16 {
+                        for lx in 0..16 {
+                            let wx = cx * 16 + lx;
+                            let wz = cz * 16 + lz;
+                            c.set_block(BlockPos::new(wx, 63, wz), stone);
+                            if wz != 0 {
+                                c.set_block(BlockPos::new(wx, 64, wz), stone);
+                            }
+                        }
+                    }
+                    chunks.insert(cp, c);
+                }
+            }
+            // Case A (distance-5 horizontal slope search across chunk border):
+            // Water source at (11, 64, 0) in chunk (0,0) is 5 blocks west of (16, 63, 0) in chunk (1,0).
+            // Chunk (1,0) also has a sand block at (16, 63, 0) over air at (16, 62, 0) marked for
+            // post-processing — if (1,0) ran out of order with (0,0), the drop at x=16 would differ!
+            // Here we carve a drop at (16, 63, 0) directly and mark (11, 64, 0) + chained air cells.
+            let c0 = chunks.get_mut(&ChunkPos::new(0, 0)).unwrap();
+            c0.set_block(BlockPos::new(11, 64, 0), water);
+            c0.mark_post_processing(BlockPos::new(11, 64, 0));
+            // Also place a border water source at (15, 64, 2) on a channel along z=2 into chunk (1,0).
+            c0.set_block(BlockPos::new(15, 64, 2), water);
+            c0.set_block(BlockPos::new(14, 64, 2), stone);
+            c0.mark_post_processing(BlockPos::new(15, 64, 2));
+            for lx in 0..16 {
+                c0.set_block(BlockPos::new(lx, 64, 1), stone);
+                c0.set_block(BlockPos::new(lx, 64, 3), stone);
+            }
+
+            // Case B (chained water propagation through initially-air marked cells across chunk (1,0)):
+            // Chunk (1,0) starts with AIR at x=16..=27, y=64, z=2, every cell marked in post_processing,
+            // and a slope drop at (32, 63, 2) in chunk (2,0) (5 blocks east of x=27!).
+            let c1 = chunks.get_mut(&ChunkPos::new(1, 0)).unwrap();
+            c1.set_block(BlockPos::new(16, 63, 0), BlockState::AIR);
+            c1.set_block(BlockPos::new(16, 64, 0), sand);
+            c1.mark_post_processing(BlockPos::new(16, 64, 0));
+            for lx in 0..16 {
+                c1.set_block(BlockPos::new(16 + lx, 64, 2), BlockState::AIR);
+                c1.set_block(BlockPos::new(16 + lx, 64, 1), stone);
+                c1.set_block(BlockPos::new(16 + lx, 64, 3), stone);
+            }
+            for wx in 16..=27 {
+                c1.mark_post_processing(BlockPos::new(wx, 64, 2));
+            }
+            let c2 = chunks.get_mut(&ChunkPos::new(2, 0)).unwrap();
+            c2.set_block(BlockPos::new(32, 63, 2), BlockState::AIR);
+            c2.set_block(BlockPos::new(32, 64, 2), BlockState::AIR);
+            c2.mark_post_processing(BlockPos::new(32, 64, 2));
+
+            // Verify footprint masks cover both E (distance-5) on (0,0) and W+E (chained) on (1,0).
+            let m0 = chunk_replay_footprint(chunks.get(&ChunkPos::new(0, 0)).unwrap(), &behaviors);
+            let m1 = chunk_replay_footprint(chunks.get(&ChunkPos::new(1, 0)).unwrap(), &behaviors);
+            assert_ne!(m0 & (1 << 5), 0, "distance-5 fluid at lx=11 must include East neighbor");
+            assert_ne!(m1 & (1 << 3), 0, "border air mark at lx=0 must include West neighbor");
+            assert_ne!(m1 & (1 << 5), 0, "chained mark at lx=11 (x=27) must include East neighbor");
+
+            let targets = vec![ChunkPos::new(0, 0), ChunkPos::new(1, 0), ChunkPos::new(2, 0)];
+            (chunks, targets)
+        };
+
+        let seed = 20260930i64;
+        // Sequential reference replay in `(z, x)` order.
+        let (seq_chunks, targets) = build_fixture();
+        let mut seq_level = PregenLevel::new(&behaviors, seed, HeightRange::OVERWORLD);
+        for (_, c) in seq_chunks {
+            seq_level.world.insert_offline_chunk(c);
+        }
+        for &pos in &targets {
+            seq_level.reseed_chunk_rng(seed, pos);
+            crate::postprocess::post_process_generation(&mut seq_level, pos);
+        }
+
+        // Parallel DAG replay on a 4-thread pool.
+        let (par_chunks, targets) = build_fixture();
+        let mut par_level = PregenLevel::new(&behaviors, seed, HeightRange::OVERWORLD);
+        for (_, c) in par_chunks {
+            par_level.world.insert_offline_chunk(c);
+        }
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let mut freelist = Vec::new();
+        replay_post_process_parallel(&mut par_level, &targets, seed, &pool, &mut freelist);
+
+        // Compare every block in y=62..=65 and every scheduled block/fluid tick across all chunks.
+        for cz in -1..=1 {
+            for cx in -1..=3 {
+                let cp = ChunkPos::new(cx, cz);
+                let sc = &seq_level.world.chunks.get(&cp).unwrap().chunk;
+                let pc = &par_level.world.chunks.get(&cp).unwrap().chunk;
+                for y in 62..=65 {
+                    for lz in 0..16 {
+                        for lx in 0..16 {
+                            let bp = BlockPos::new(cx * 16 + lx, y, cz * 16 + lz);
+                            assert_eq!(
+                                sc.get_block(bp),
+                                pc.get_block(bp),
+                                "block mismatch at {bp:?}"
+                            );
+                        }
+                    }
+                }
+                let mut sbt = Vec::new();
+                let mut sft = Vec::new();
+                seq_level.ticks.append_saved_ticks_into(cp, &mut sbt, &mut sft);
+                let mut pbt = Vec::new();
+                let mut pft = Vec::new();
+                par_level.ticks.append_saved_ticks_into(cp, &mut pbt, &mut pft);
+                assert_eq!(sbt, pbt, "block_ticks mismatch in {cp:?}");
+                assert_eq!(sft, pft, "fluid_ticks mismatch in {cp:?}");
+            }
+        }
     }
 }

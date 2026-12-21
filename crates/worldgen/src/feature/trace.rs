@@ -35,6 +35,13 @@ use std::sync::{LazyLock, OnceLock};
 
 use mc_data::math::BlockPos;
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Fast path state for `enabled()`: 0 = uninitialized, 1 = disabled, 2 = enabled.
+static ENABLED_FAST: AtomicU8 = AtomicU8::new(0);
+/// Fast path state for `deep_armed()`: 0 = uninitialized, 1 = disabled, 2 = enabled.
+static DEEP_FAST: AtomicU8 = AtomicU8::new(0);
+
 /// Trace directory from `BEICHEN_WG_TRACE_DIR`; `None` = tracing off.
 static ENV_DIR: LazyLock<Option<PathBuf>> =
     LazyLock::new(|| std::env::var_os("BEICHEN_WG_TRACE_DIR").map(PathBuf::from));
@@ -52,12 +59,27 @@ fn dir() -> Option<&'static PathBuf> {
 /// (`D`/`W`) plumbing so `BEICHEN_WG_TRACE_FEATURE`/`_CHUNKS` apply there.
 pub fn set_dir(path: impl Into<PathBuf>) {
     let _ = SET_DIR.set(path.into());
+    ENABLED_FAST.store(2, Ordering::Release);
     arm();
 }
 
 /// Whether a trace directory is configured.
+#[inline(always)]
 pub fn enabled() -> bool {
-    dir().is_some()
+    match ENABLED_FAST.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = dir().is_some();
+            let _ = ENABLED_FAST.compare_exchange(
+                0,
+                if on { 2 } else { 1 },
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            on
+        }
+    }
 }
 
 struct ChunkTrace {
@@ -132,15 +154,35 @@ fn env_pairs(key: &str) -> Vec<(i32, i32)> {
 }
 
 /// Whether the deep (`D`/`W`) trace is armed at all.
+#[inline(always)]
 fn deep_armed() -> bool {
-    *ENV_DEEP || SET_DEEP.get().is_some()
+    match DEEP_FAST.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = *ENV_DEEP || SET_DEEP.get().is_some();
+            let _ = DEEP_FAST.compare_exchange(
+                0,
+                if on { 2 } else { 1 },
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            on
+        }
+    }
 }
 
 /// Whether the deep trace should log for the running feature of this chunk.
+#[inline(always)]
 pub(crate) fn deep() -> bool {
     if !deep_armed() {
         return false;
     }
+    deep_slow()
+}
+
+#[cold]
+fn deep_slow() -> bool {
     CURRENT.with(|c| {
         let c = c.borrow();
         let Some(t) = c.as_ref() else { return false };
@@ -187,6 +229,7 @@ fn on_draw(bits: u32, value: i32, count: i32) {
 /// Install the `D`/`W` plumbing: the `mc_random` draw hook and the deep flag.
 pub fn arm() {
     let _ = SET_DEEP.set(());
+    DEEP_FAST.store(2, Ordering::Release);
     mc_random::set_draw_hook(on_draw);
 }
 

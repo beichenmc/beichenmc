@@ -91,3 +91,50 @@ fn a_held_sword_is_refused_while_the_arms_are_hidden() {
     assert_eq!(piece(&srv, stand, SLOT_MAINHAND), None, "a hidden-arms stand takes no sword");
     assert_eq!(held(&srv).as_deref(), Some("minecraft:iron_sword"), "the sword stays in the hand");
 }
+
+#[test]
+fn armor_stand_equip_set_equipment_excludes_body_and_saddle() {
+    use mc_protocol::item::EquipmentSlot;
+    use mc_protocol::packets::play_clientbound_world as wp;
+    use mc_protocol::Decode;
+
+    let mut srv = TestServer::with_profile_empty_world("vanilla", beichen_testkit::repo_profiles_dir()).expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, N);
+    srv.tp(N, 0.5, 201.0, 0.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.cmd(&format!("clear {N}"));
+    let stand = summon_stand(&mut srv, "{}");
+    srv.give(N, "iron_chestplate", 1);
+    c.sync(&mut srv, 4);
+    c.hold(&mut srv, "iron_chestplate");
+    c.sync(&mut srv, 2);
+    c.clear_journal();
+
+    c.interact_entity_at(&mut srv, stand, 0, Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    c.sync(&mut srv, 2);
+
+    let eq_packets: Vec<wp::SetEquipment> = c
+        .packets()
+        .into_iter()
+        .filter(|(id, _)| *id == wp::SetEquipment::ID)
+        .filter_map(|(_, body)| wp::SetEquipment::decode(&mut &body[..]).ok())
+        .filter(|p| p.entity == stand)
+        .collect();
+    assert!(!eq_packets.is_empty(), "equipping armor stand must send SetEquipment");
+    for pkt in &eq_packets {
+        assert!(
+            pkt.slots.iter().all(|entry| !matches!(entry.slot, EquipmentSlot::Body | EquipmentSlot::Saddle)),
+            "armor stand SetEquipment must not contain Body or Saddle slots: {:?}",
+            pkt.slots.iter().map(|e| e.slot).collect::<Vec<_>>()
+        );
+    }
+    let last = eq_packets.last().unwrap();
+    assert!(
+        last.slots.iter().any(|entry| {
+            entry.slot == EquipmentSlot::Chest
+                && entry.stack.0.as_ref().is_some_and(|s| s.item.name() == "minecraft:iron_chestplate")
+        }),
+        "armor stand SetEquipment must carry the equipped iron chestplate"
+    );
+}

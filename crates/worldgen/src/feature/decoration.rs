@@ -108,6 +108,41 @@ pub fn apply_biome_decoration_staged(
     data: Option<std::sync::Arc<crate::worldgen_data::WorldgenData>>,
     decorated_before: Option<u16>,
 ) -> Result<(), crate::feature::region::DecorationError> {
+    apply_biome_decoration_staged_with_turbo(
+        chunks,
+        center,
+        preset,
+        worldgen,
+        biome_source,
+        sampler,
+        registry,
+        structures,
+        generator,
+        outer,
+        shape_updater,
+        data,
+        decorated_before,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_biome_decoration_staged_with_turbo(
+    chunks: &mut dyn RegionChunks,
+    center: (i32, i32),
+    preset: &str,
+    worldgen: WorldgenContext,
+    biome_source: &BiomeSource,
+    sampler: &Sampler,
+    registry: &crate::feature::registry::FeatureRegistry,
+    structures: Option<&StructurePlacement>,
+    generator: Option<&dyn ChunkGeneratorAccess>,
+    outer: Option<&dyn OuterReads>,
+    shape_updater: Option<std::sync::Arc<dyn crate::structure::world::ShapeUpdater>>,
+    data: Option<std::sync::Arc<crate::worldgen_data::WorldgenData>>,
+    decorated_before: Option<u16>,
+    turbo_mode: bool,
+) -> Result<(), crate::feature::region::DecorationError> {
     let step_data = registry.step_features(preset);
     // The decorated chunk's level height accessor: `getWritableArea` and the
     // origin take the *level* range (`ChunkAccess.getHeightAccessorForGeneration`
@@ -135,6 +170,12 @@ pub fn apply_biome_decoration_staged(
     // Uses the precomputed per-chunk `[u64; 4]` biome bitmask (9 bit-ORs instead of 13,824 iters).
     let mut biome_mask = [0u64; 4];
     let mut biome_overflow: Vec<u16> = Vec::new();
+    let (center_biome_mask, center_biome_overflow_nonempty) = {
+        let c = chunks.chunk(center.0, center.1);
+        let (m, ov) = c.sections.present_biomes_mask();
+        (*m, !ov.is_empty())
+    };
+    let mut near_rim_biomes: Option<([u64; 4], bool)> = None;
     for dz in -1..=1 {
         for dx in -1..=1 {
             let (cx, cz) = (center.0 + dx, center.1 + dz);
@@ -211,10 +252,109 @@ pub fn apply_biome_decoration_staged(
         }
     }
 
+    let trace_on = crate::feature::trace::enabled();
+    // Precompute the 1-quart Voronoi rim around `center` lazily only if needed.
+    // Every `Biome` test at `x ∈ [cx*16..cx*16+15], z ∈ [cz*16..cz*16+15]` can
+    // only sample quarts in `qx ∈ [cx*4-1..cx*4+4], qz ∈ [cz*4-1..cz*4+4]`.
+    if !trace_on && !center_biome_overflow_nonempty && biome_overflow.is_empty() {
+        let mut rim_needed = false;
+        for wi in 0..4 {
+            if (biome_mask[wi] & !center_biome_mask[wi]) != 0 {
+                rim_needed = true;
+                break;
+            }
+        }
+        if rim_needed {
+            let mut near_mask = center_biome_mask;
+            let mut near_overflow = false;
+            let mut add_biome = |b: u16| {
+                if b < 256 {
+                    near_mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+                } else {
+                    near_overflow = true;
+                }
+            };
+            // 4 cardinal neighbors (1-quart strips) + 4 diagonal corners (1 quart each)
+            let rim_specs: [(i32, i32, std::ops::Range<usize>, std::ops::Range<usize>); 8] = [
+                (-1, 0, 3..4, 0..4),
+                (1, 0, 0..1, 0..4),
+                (0, -1, 0..4, 3..4),
+                (0, 1, 0..4, 0..1),
+                (-1, -1, 3..4, 3..4),
+                (1, -1, 0..1, 3..4),
+                (-1, 1, 3..4, 0..1),
+                (1, 1, 0..1, 0..1),
+            ];
+            for (dx, dz, xr, zr) in rim_specs {
+                let nb = chunks.chunk(center.0 + dx, center.1 + dz);
+                let nsec = nb.sections.section_count();
+                for si in 0..nsec {
+                    let ub = nb.sections.uniform_section_biome(si);
+                    if ub != u16::MAX {
+                        add_biome(ub);
+                    } else {
+                        for qy in 0..4 {
+                            for qz in zr.clone() {
+                                for qx in xr.clone() {
+                                    add_biome(nb.sections.biome_at(si, qx, qy, qz));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            near_rim_biomes = Some((near_mask, near_overflow));
+        } else {
+            near_rim_biomes = Some((center_biome_mask, false));
+        }
+    }
+
+    // Precompute per-section-Y biome unions across the 3×3 chunks whenever there are
+    // multiple biomes in the 3×3 and no overflow biome IDs (>= 256). Lets `PlacementModifier::Biome`
+    // accept or reject positions in 2 instructions by Y section without Voronoi zoom hashing.
+    let sec_count = (level_height >> 4).max(0) as usize;
+    let mut y_sec_biomes = [[0u64; 4]; 32];
+    let has_y_sec_biomes = if !biome_overflow.is_empty() || sec_count == 0 || sec_count > 32 {
+        false
+    } else {
+        let mut distinct_biomes = 0u32;
+        for w in biome_mask {
+            distinct_biomes += w.count_ones();
+        }
+        if distinct_biomes > 1 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let nb = chunks.chunk(center.0 + dx, center.1 + dz);
+                    for si in 0..sec_count {
+                        let ub = nb.sections.uniform_section_biome(si);
+                        if ub != u16::MAX {
+                            y_sec_biomes[si][(ub >> 6) as usize] |= 1u64 << (ub & 63);
+                        } else {
+                            for qy in 0..4 {
+                                for qz in 0..4 {
+                                    for qx in 0..4 {
+                                        let b = nb.sections.biome_at(si, qx, qy, qz);
+                                        if b < 256 {
+                                            y_sec_biomes[si][(b >> 6) as usize] |= 1u64 << (b & 63);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
+
     let mut region =
         FeatureRegion::new_with_outer(chunks, center, worldgen.clone(), biome_source, sampler, outer, data);
     region.set_shape_updater(shape_updater);
     region.set_decorated_before(decorated_before);
+    region.set_turbo_mode(turbo_mode);
 
     // `ChunkGenerator.getWritableArea(chunk)` (`ChunkGenerator`):
     // the decorated chunk's column, `heightAccessor.getMinY() + 1 ..
@@ -308,6 +448,101 @@ pub fn apply_biome_decoration_staged(
                 random.set_feature_seed(decoration_seed, position as i32, step_index as i32);
                 let feature_index = step.features[position as usize];
                 let feature = registry.placed(feature_index);
+                let all_3x3_biomes_match = possible_biomes
+                    .iter()
+                    .all(|&b| registry.biome_has_feature(b, feature_index));
+                let mut y_sec_possible = u32::MAX;
+                let mut y_sec_all_match = 0u32;
+                let mut y_sec_count = 0u8;
+                if !all_3x3_biomes_match {
+                    if !trace_on
+                        && let Some((min_dx, max_dx, min_dz, max_dz)) =
+                            feature.biome_gated_xz_bounds()
+                    {
+                        if min_dx >= 0
+                            && max_dx <= 15
+                            && min_dz >= 0
+                            && max_dz <= 15
+                            && let Some((near_mask, false)) = near_rim_biomes
+                        {
+                            let mut any_near = false;
+                            for (wi, &word) in near_mask.iter().enumerate() {
+                                let mut bm = word;
+                                while bm != 0 {
+                                    let bbit = bm.trailing_zeros() as usize;
+                                    bm &= bm - 1;
+                                    let b = ((wi << 6) | bbit) as u16;
+                                    if registry.biome_has_feature(b, feature_index) {
+                                        any_near = true;
+                                        break;
+                                    }
+                                }
+                                if any_near {
+                                    break;
+                                }
+                            }
+                            if !any_near {
+                                continue;
+                            }
+                        } else if min_dx >= -13 && max_dx <= 28 && min_dz >= -13 && max_dz <= 28 {
+                            // General bounded XZ offset inside the 3×3 (e.g. `pointed_dripstone` `[-10..25]`):
+                            // check whether any Voronoi quart in the exact reachable XZ footprint has a matching biome.
+                            let qx_lo = (origin.x + min_dx - 2) >> 2;
+                            let qx_hi = ((origin.x + max_dx - 2) >> 2) + 1;
+                            let qz_lo = (origin.z + min_dz - 2) >> 2;
+                            let qz_hi = ((origin.z + max_dz - 2) >> 2) + 1;
+                            if !region.any_quart_in_xz_matches_feature(
+                                qx_lo,
+                                qx_hi,
+                                qz_lo,
+                                qz_hi,
+                                registry,
+                                feature_index,
+                            ) {
+                                continue;
+                            }
+                        }
+                    }
+                    if has_y_sec_biomes {
+                        // Compute exact per-section-Y matching bitmasks in O(sec_count * distinct_biomes_in_sec).
+                        let mut match_biomes = [0u64; 4];
+                        for &b in &possible_biomes {
+                            if b < 256 && registry.biome_has_feature(b, feature_index) {
+                                match_biomes[(b >> 6) as usize] |= 1u64 << (b & 63);
+                            }
+                        }
+                        let mut poss = 0u32;
+                        let mut allm = 0u32;
+                        for (si, sb) in y_sec_biomes[..sec_count].iter().enumerate() {
+                            let mut any = false;
+                            let mut all = true;
+                            for wi in 0..4 {
+                                let present = sb[wi];
+                                if present != 0 {
+                                    let hit = present & match_biomes[wi];
+                                    if hit != 0 {
+                                        any = true;
+                                    }
+                                    if hit != present {
+                                        all = false;
+                                    }
+                                }
+                            }
+                            if any {
+                                poss |= 1u32 << si;
+                            }
+                            if all {
+                                allm |= 1u32 << si;
+                            }
+                        }
+                        if poss == 0 && !trace_on && feature.biome_gated_xz_bounds().is_some_and(|(a, b, c, d)| a >= -13 && b <= 28 && c >= -13 && d <= 28) {
+                            continue;
+                        }
+                        y_sec_possible = poss;
+                        y_sec_all_match = allm;
+                        y_sec_count = sec_count as u8;
+                    }
+                }
                 let id = registry.placed_id(feature_index);
                 region.set_current_feature(Some(id));
                 crate::feature::trace::begin_feature(
@@ -316,12 +551,18 @@ pub fn apply_biome_decoration_staged(
                     id,
                     random.count(),
                 );
-                let placed = feature.place_with_biome_check(
+                let placed = feature.place_with_biome_masks(
                     &mut region,
                     &worldgen,
                     registry,
                     &mut random,
                     origin,
+                    all_3x3_biomes_match,
+                    center,
+                    y_sec_possible,
+                    y_sec_all_match,
+                    level_min_y,
+                    y_sec_count,
                 );
                 region.set_current_feature(None);
                 crate::feature::trace::end_feature(

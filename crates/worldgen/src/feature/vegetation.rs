@@ -184,8 +184,9 @@ pub fn place_simple_block(
         return false;
     }
 
-    let name = blocks::block_name(state_to_place);
-    if is_double_plant(name) {
+    let veg = &*VEG_SURVIVE_TABLE;
+    let kind = veg.kinds[state_to_place.0 as usize];
+    if veg.double_plant_blocks[state_to_place.block().0 as usize] {
         // `SimpleBlockFeature` (26.3): a non-air cell above is allowed only when it has the same fluid state
         // as the placed block and is replaceable (tall seagrass in water). 26.2 required air (`isEmptyBlock`).
         let above = ctx.level.get_block_state(origin.above(1));
@@ -197,7 +198,7 @@ pub fn place_simple_block(
             return false;
         }
         double_plant_place_at(ctx, state_to_place, origin);
-    } else if name == "minecraft:pale_moss_carpet" {
+    } else if matches!(kind, VegSurviveKind::PaleMossBottom | VegSurviveKind::PaleMossTop) {
         // `SimpleBlockFeature`:
         // `MossyCarpetBlock.placeAt(level, origin, level.getRandom(), 2)`.
         mossy_carpet_place_at(ctx, origin);
@@ -579,7 +580,27 @@ fn can_attach_to(
 /// (`Block`) — the union of the collision boxes covers the whole
 /// 16×16 face (`VoxelShape` rasterises at 1/16 resolution; vanilla shapes are
 /// 1/16-aligned).
+#[inline(always)]
 fn collision_face_full(state: BlockState, face: Direction) -> bool {
+    static LUT: std::sync::LazyLock<Box<[u8]>> = std::sync::LazyLock::new(|| {
+        let count = BlockState::count();
+        let mut table = vec![0u8; count];
+        for raw in 0..count {
+            let st = BlockState(raw as u16);
+            let mut bits = 0u8;
+            for (di, &dir) in Direction::VALUES.iter().enumerate() {
+                if collision_face_full_slow(st, dir) {
+                    bits |= 1u8 << di;
+                }
+            }
+            table[raw] = bits;
+        }
+        table.into_boxed_slice()
+    });
+    (LUT[state.0 as usize] & (1u8 << (face as usize))) != 0
+}
+
+fn collision_face_full_slow(state: BlockState, face: Direction) -> bool {
     let mut rects: Vec<[f64; 4]> = Vec::new();
     for box3 in state.collision_shape() {
         let (u0, u1, v0, v1) = match face.axis() {
@@ -935,198 +956,260 @@ const HORIZONTAL_ORDER: [Direction; 4] = [
 /// port's light state (see the README, "Mushroom light term"). Vanilla's answer depends on whether the neighbour
 /// chunk's `initialize_light` ran first, so this is an approximation with a residual (~1.1% of the measured
 /// decisions, the scheduling race).
+#[derive(Clone, Copy)]
+enum VegSurviveKind {
+    AlwaysTrue,
+    SupportsVegetation,
+    SupportsDryVegetation,
+    SupportsAzalea,
+    SupportsCrimsonRoots,
+    SupportsWarpedRoots,
+    SupportsNetherSprouts,
+    SupportsCrimsonFungus,
+    SupportsWarpedFungus,
+    Mushroom,
+    MossCarpet,
+    PaleMossBottom,
+    PaleMossTop,
+    LilyPad,
+    LeafLitter,
+    SporeBlossom,
+    Fire,
+    SoulFire,
+    SupportsCrops,
+    TallSeagrassUpper,
+    TallSeagrassLower,
+    Seagrass,
+    SmallDripleafUpper,
+    SmallDripleafLower,
+}
+
+struct VegSurviveTable {
+    kinds: Box<[VegSurviveKind]>,
+    double_plant_blocks: Box<[bool]>,
+    supports_vegetation: &'static [u64],
+    supports_dry_vegetation: &'static [u64],
+    supports_azalea: &'static [u64],
+    supports_crimson_roots: &'static [u64],
+    supports_warped_roots: &'static [u64],
+    supports_nether_sprouts: &'static [u64],
+    supports_crimson_fungus: &'static [u64],
+    supports_warped_fungus: &'static [u64],
+    overrides_mushroom_light: &'static [u64],
+    supports_lily_pad: &'static [u64],
+    unstable_bottom_center: &'static [u64],
+    soul_fire_base: &'static [u64],
+    supports_crops: &'static [u64],
+    cannot_support_seagrass: &'static [u64],
+    supports_small_dripleaf: &'static [u64],
+}
+
+static VEG_SURVIVE_TABLE: std::sync::LazyLock<VegSurviveTable> = std::sync::LazyLock::new(|| {
+    let n_blocks = mc_data::block::block_count();
+    let mut double_plant_blocks = vec![false; n_blocks];
+    for id in 0..n_blocks {
+        let b = mc_data::block::Block(id as u16);
+        double_plant_blocks[id] = is_double_plant(b.name());
+    }
+    let count = BlockState::count();
+    let mut kinds = vec![VegSurviveKind::AlwaysTrue; count];
+    for id in 0..count {
+        let s = BlockState(id as u16);
+        kinds[id] = match s.block().name() {
+            "minecraft:short_grass"
+            | "minecraft:fern"
+            | "minecraft:bush"
+            | "minecraft:red_shrub"
+            | "minecraft:allium"
+            | "minecraft:azure_bluet"
+            | "minecraft:blue_orchid"
+            | "minecraft:closed_eyeblossom"
+            | "minecraft:open_eyeblossom"
+            | "minecraft:cornflower"
+            | "minecraft:dandelion"
+            | "minecraft:golden_dandelion"
+            | "minecraft:lily_of_the_valley"
+            | "minecraft:orange_tulip"
+            | "minecraft:oxeye_daisy"
+            | "minecraft:pink_tulip"
+            | "minecraft:poppy"
+            | "minecraft:red_tulip"
+            | "minecraft:white_tulip"
+            | "minecraft:torchflower"
+            | "minecraft:wither_rose"
+            | "minecraft:firefly_bush"
+            | "minecraft:sweet_berry_bush"
+            | "minecraft:pink_petals"
+            | "minecraft:wildflowers"
+            | "minecraft:tall_grass"
+            | "minecraft:large_fern"
+            | "minecraft:sunflower"
+            | "minecraft:lilac"
+            | "minecraft:rose_bush"
+            | "minecraft:peony" => VegSurviveKind::SupportsVegetation,
+            "minecraft:dead_bush" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => {
+                VegSurviveKind::SupportsDryVegetation
+            }
+            "minecraft:azalea" | "minecraft:flowering_azalea" => VegSurviveKind::SupportsAzalea,
+            "minecraft:crimson_roots" => VegSurviveKind::SupportsCrimsonRoots,
+            "minecraft:warped_roots" => VegSurviveKind::SupportsWarpedRoots,
+            "minecraft:nether_sprouts" => VegSurviveKind::SupportsNetherSprouts,
+            "minecraft:crimson_fungus" => VegSurviveKind::SupportsCrimsonFungus,
+            "minecraft:warped_fungus" => VegSurviveKind::SupportsWarpedFungus,
+            "minecraft:brown_mushroom" | "minecraft:red_mushroom" => VegSurviveKind::Mushroom,
+            "minecraft:moss_carpet" => VegSurviveKind::MossCarpet,
+            "minecraft:pale_moss_carpet" => {
+                if s.property("bottom") == Some("true") {
+                    VegSurviveKind::PaleMossBottom
+                } else {
+                    VegSurviveKind::PaleMossTop
+                }
+            }
+            "minecraft:lily_pad" => VegSurviveKind::LilyPad,
+            "minecraft:leaf_litter" => VegSurviveKind::LeafLitter,
+            "minecraft:spore_blossom" => VegSurviveKind::SporeBlossom,
+            "minecraft:fire" => VegSurviveKind::Fire,
+            "minecraft:soul_fire" => VegSurviveKind::SoulFire,
+            "minecraft:pitcher_crop" | "minecraft:pitcher_plant" => VegSurviveKind::SupportsCrops,
+            "minecraft:tall_seagrass" => {
+                if s.property("half") == Some("upper") {
+                    VegSurviveKind::TallSeagrassUpper
+                } else {
+                    VegSurviveKind::TallSeagrassLower
+                }
+            }
+            "minecraft:seagrass" => VegSurviveKind::Seagrass,
+            "minecraft:small_dripleaf" => {
+                if s.property("half") == Some("upper") {
+                    VegSurviveKind::SmallDripleafUpper
+                } else {
+                    VegSurviveKind::SmallDripleafLower
+                }
+            }
+            _ => VegSurviveKind::AlwaysTrue,
+        };
+    }
+    let bits = |t: &str| mc_data::tags::block_bitset(t).unwrap_or(&[]);
+    VegSurviveTable {
+        kinds: kinds.into_boxed_slice(),
+        double_plant_blocks: double_plant_blocks.into_boxed_slice(),
+        supports_vegetation: bits("minecraft:supports_vegetation"),
+        supports_dry_vegetation: bits("minecraft:supports_dry_vegetation"),
+        supports_azalea: bits("minecraft:supports_azalea"),
+        supports_crimson_roots: bits("minecraft:supports_crimson_roots"),
+        supports_warped_roots: bits("minecraft:supports_warped_roots"),
+        supports_nether_sprouts: bits("minecraft:supports_nether_sprouts"),
+        supports_crimson_fungus: bits("minecraft:supports_crimson_fungus"),
+        supports_warped_fungus: bits("minecraft:supports_warped_fungus"),
+        overrides_mushroom_light: bits("minecraft:overrides_mushroom_light_requirement"),
+        supports_lily_pad: bits("minecraft:supports_lily_pad"),
+        unstable_bottom_center: bits("minecraft:unstable_bottom_center"),
+        soul_fire_base: bits("minecraft:soul_fire_base_blocks"),
+        supports_crops: bits("minecraft:supports_crops"),
+        cannot_support_seagrass: bits("minecraft:cannot_support_seagrass"),
+        supports_small_dripleaf: bits("minecraft:supports_small_dripleaf"),
+    }
+});
+
+#[inline(always)]
+fn veg_tag(bits: &[u64], state: BlockState) -> bool {
+    mc_data::tags::bitset_contains(bits, state.block().0)
+}
+
 fn state_can_survive(state: BlockState, level: &dyn FeatureLevel, pos: BlockPos) -> bool {
-    let name = blocks::block_name(state);
+    let t = &*VEG_SURVIVE_TABLE;
+    let kind = t.kinds[state.0 as usize];
+    if matches!(kind, VegSurviveKind::AlwaysTrue) {
+        return true;
+    }
     let below_pos = pos.below(1);
-    match name {
-        // `VegetationBlock.canSurvive` -> `mayPlaceOn` = `SUPPORTS_VEGETATION`
-        // (`VegetationBlock`): `TallGrassBlock` (short_grass,
-        // fern), `BushBlock` (bush), `FlowerBlock` (flowers, eyeblossoms),
-        // `FireflyBushBlock` (`FireflyBushBlock`),
-        // `SweetBerryBushBlock` (`SweetBerryBushBlock`),
-        // `FlowerBedBlock` (`FlowerBedBlock`).
-        "minecraft:short_grass" | "minecraft:fern" | "minecraft:bush" | "minecraft:red_shrub" | "minecraft:allium"
-        | "minecraft:azure_bluet" | "minecraft:blue_orchid" | "minecraft:closed_eyeblossom"
-        | "minecraft:open_eyeblossom" | "minecraft:cornflower" | "minecraft:dandelion"
-        | "minecraft:golden_dandelion" | "minecraft:lily_of_the_valley"
-        | "minecraft:orange_tulip" | "minecraft:oxeye_daisy" | "minecraft:pink_tulip"
-        | "minecraft:poppy" | "minecraft:red_tulip" | "minecraft:white_tulip"
-        | "minecraft:torchflower" | "minecraft:wither_rose" | "minecraft:firefly_bush"
-        | "minecraft:sweet_berry_bush" | "minecraft:pink_petals" | "minecraft:wildflowers" => {
-            blocks::is_in_tag(
-                level.get_block_state(below_pos),
-                "minecraft:supports_vegetation",
-            )
+    match kind {
+        VegSurviveKind::AlwaysTrue => true,
+        VegSurviveKind::SupportsVegetation => {
+            veg_tag(t.supports_vegetation, level.get_block_state(below_pos))
         }
-        // `DryVegetationBlock.mayPlaceOn` = `SUPPORTS_DRY_VEGETATION`
-        // (`DryVegetationBlock`): dead_bush, short_dry_grass,
-        // tall_dry_grass (`ShortDryGrassBlock`, `TallDryGrassBlock`).
-        "minecraft:dead_bush" | "minecraft:short_dry_grass" | "minecraft:tall_dry_grass" => {
-            blocks::is_in_tag(
-                level.get_block_state(below_pos),
-                "minecraft:supports_dry_vegetation",
-            )
+        VegSurviveKind::SupportsDryVegetation => {
+            veg_tag(t.supports_dry_vegetation, level.get_block_state(below_pos))
         }
-        // `AzaleaBlock.mayPlaceOn` = `SUPPORTS_AZALEA` (`AzaleaBlock`).
-        "minecraft:azalea" | "minecraft:flowering_azalea" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_azalea",
-        ),
-        // `NetherRootsBlock.mayPlaceOn` = the constructor's tag
-        // (`NetherRootsBlock`; `Blocks`).
-        "minecraft:crimson_roots" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_crimson_roots",
-        ),
-        "minecraft:warped_roots" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_warped_roots",
-        ),
-        // `NetherSproutsBlock.mayPlaceOn` (`NetherSproutsBlock`).
-        "minecraft:nether_sprouts" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_nether_sprouts",
-        ),
-        // `NetherFungusBlock.mayPlaceOn` (`NetherFungusBlock`;
-        // `Blocks`).
-        "minecraft:crimson_fungus" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_crimson_fungus",
-        ),
-        "minecraft:warped_fungus" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_warped_fungus",
-        ),
-        // `MushroomBlock.canSurvive` (`MushroomBlock`): `below.is(OVERRIDES_MUSHROOM_LIGHT_REQUIREMENT)
-        // || getRawBrightness(pos, 0) < 13 && mayPlaceOn(below)`. The brightness is 0 when the column's light is
-        // initialised and 15 before it (`FeatureLevel::light_initialised_at`); `mayPlaceOn` is `isSolidRender`.
-        "minecraft:brown_mushroom" | "minecraft:red_mushroom" => {
+        VegSurviveKind::SupportsAzalea => {
+            veg_tag(t.supports_azalea, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::SupportsCrimsonRoots => {
+            veg_tag(t.supports_crimson_roots, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::SupportsWarpedRoots => {
+            veg_tag(t.supports_warped_roots, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::SupportsNetherSprouts => {
+            veg_tag(t.supports_nether_sprouts, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::SupportsCrimsonFungus => {
+            veg_tag(t.supports_crimson_fungus, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::SupportsWarpedFungus => {
+            veg_tag(t.supports_warped_fungus, level.get_block_state(below_pos))
+        }
+        VegSurviveKind::Mushroom => {
             let below = level.get_block_state(below_pos);
-            blocks::is_in_tag(below, "minecraft:overrides_mushroom_light_requirement")
+            veg_tag(t.overrides_mushroom_light, below)
                 || (level.light_initialised_at(pos) && below.physics().solid_render)
         }
-        // `CarpetBlock.canSurvive` (`CarpetBlock`).
-        "minecraft:moss_carpet" => !level.get_block_state(below_pos).is_air(),
-        // `MossyCarpetBlock.canSurvive` (`MossyCarpetBlock`).
-        "minecraft:pale_moss_carpet" => {
-            let below = level.get_block_state(below_pos);
-            if state.property("bottom") == Some("true") {
-                !below.is_air()
-            } else {
-                blocks::is_block(below, "minecraft:pale_moss_carpet")
-                    && below.property("bottom") == Some("true")
-            }
+        VegSurviveKind::MossCarpet => !level.get_block_state(below_pos).is_air(),
+        VegSurviveKind::PaleMossBottom => !level.get_block_state(below_pos).is_air(),
+        VegSurviveKind::PaleMossTop => {
+            matches!(t.kinds[level.get_block_state(below_pos).0 as usize], VegSurviveKind::PaleMossBottom)
         }
-        // `LilyPadBlock.mayPlaceOn(state, level, pos)` (`LilyPadBlock`), called by `VegetationBlock.canSurvive`
-        // with the BELOW block and position: `(fluid(below) is SUPPORTS_LILY_PAD || below is SUPPORTS_LILY_PAD)`
-        // and `fluid(below.above()) is EMPTY` (the lily pad's own cell must hold no fluid).
-        "minecraft:lily_pad" => {
-            let fluid_below = level.get_fluid_state(below_pos);
+        VegSurviveKind::LilyPad => {
             let block_below = level.get_block_state(below_pos);
+            let fluid_below = blocks::fluid_state_of(block_below);
             let fluid_at_pad = level.get_fluid_state(pos);
-            // `fluidState.is(FluidTags.SUPPORTS_LILY_PAD)`: the fluid tag is `{minecraft:water}`
-            // (`generated/data/minecraft/tags/fluid/supports_lily_pad.json`).
-            (fluid_below.is_water()
-                || blocks::is_in_tag(block_below, "minecraft:supports_lily_pad"))
+            (fluid_below.is_water() || veg_tag(t.supports_lily_pad, block_below))
                 && fluid_at_pad.is_empty()
         }
-        // `LeafLitterBlock.canSurvive` (`LeafLitterBlock`).
-        "minecraft:leaf_litter" => {
+        VegSurviveKind::LeafLitter => {
             blocks::is_face_sturdy(level.get_block_state(below_pos), Direction::Up)
         }
-        // `SporeBlossomBlock.canSurvive` (`SporeBlossomBlock`) with
-        // `Block.canSupportCenter` (`Block`) and
-        // `LevelReader.isWaterAt` (`LevelReader`).
-        "minecraft:spore_blossom" => {
-            let above_pos = pos.above(1);
-            let above = level.get_block_state(above_pos);
-            let can_support_center = !blocks::is_in_tag(above, "minecraft:unstable_bottom_center")
+        VegSurviveKind::SporeBlossom => {
+            let above = level.get_block_state(pos.above(1));
+            let can_support_center = !veg_tag(t.unstable_bottom_center, above)
                 && blocks::is_face_sturdy(above, Direction::Down);
             can_support_center && !level.get_fluid_state(pos).is_water()
         }
-        // `FireBlock.canSurvive` (`FireBlock`) with
-        // `isValidFireLocation` (`FireBlock`).
-        "minecraft:fire" => {
+        VegSurviveKind::Fire => {
             blocks::is_face_sturdy(level.get_block_state(below_pos), Direction::Up)
                 || is_valid_fire_location(level, pos)
         }
-        // `SoulFireBlock.canSurvive` (`SoulFireBlock`).
-        "minecraft:soul_fire" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:soul_fire_base_blocks",
-        ),
-        // `DoublePlantBlock.canSurvive` (`DoublePlantBlock`, lower
-        // half) falls through to `VegetationBlock.canSurvive`
-        // (`VegetationBlock`) → `mayPlaceOn` =
-        // `BlockTags.SUPPORTS_VEGETATION` (`VegetationBlock`);
-        // `TallFlowerBlock` (`TallFlowerBlock`) overrides neither.
-        // Reached with `half=lower` from `minecraft:tall_grass` /
-        // `minecraft:large_fern` / `minecraft:sunflower`.
-        "minecraft:tall_grass" | "minecraft:large_fern" | "minecraft:sunflower"
-        | "minecraft:lilac" | "minecraft:rose_bush" | "minecraft:peony" => {
-            blocks::is_in_tag(
-                level.get_block_state(below_pos),
-                "minecraft:supports_vegetation",
-            )
+        VegSurviveKind::SoulFire => veg_tag(t.soul_fire_base, level.get_block_state(below_pos)),
+        VegSurviveKind::SupportsCrops => {
+            veg_tag(t.supports_crops, level.get_block_state(below_pos))
         }
-        // `PitcherCropBlock.canSurvive` (`PitcherCropBlock`):
-        // `sufficientLight` is satisfied during worldgen (the patch features
-        // only place at the surface, light 15), `mayPlaceOn` =
-        // `BlockTags.SUPPORTS_CROPS` (`PitcherCropBlock`).
-        "minecraft:pitcher_crop" | "minecraft:pitcher_plant" => blocks::is_in_tag(
-            level.get_block_state(below_pos),
-            "minecraft:supports_crops",
-        ),
-        // `TallSeagrassBlock.canSurvive` (`TallSeagrassBlock`): the upper half needs a tall seagrass lower half
-        // below; the lower half needs `mayPlaceOn` below (`TallSeagrassBlock`: `isFaceSturdy(UP)` and not
-        // `#cannot_support_seagrass`) and a full water cell at pos (`fluidState.isFull()`).
-        "minecraft:tall_seagrass" => {
+        VegSurviveKind::TallSeagrassUpper => {
+            matches!(t.kinds[level.get_block_state(below_pos).0 as usize], VegSurviveKind::TallSeagrassLower)
+        }
+        VegSurviveKind::TallSeagrassLower => {
             let below = level.get_block_state(below_pos);
-            if state.property("half") == Some("upper") {
-                blocks::is_block(below, "minecraft:tall_seagrass") && below.property("half") == Some("lower")
-            } else {
-                blocks::is_face_sturdy(below, Direction::Up)
-                    && !blocks::is_in_tag(below, "minecraft:cannot_support_seagrass")
-                    && level.get_fluid_state(pos).is_water()
-                    && blocks::FluidState::amount_of(level.get_block_state(pos)) == 8
+            if !blocks::is_face_sturdy(below, Direction::Up)
+                || veg_tag(t.cannot_support_seagrass, below)
+            {
+                return false;
             }
+            let at = level.get_block_state(pos);
+            blocks::fluid_state_of(at).is_water() && blocks::FluidState::amount_of(at) == 8
         }
-        // `SeagrassBlock` (`SeagrassBlock`) overrides only `mayPlaceOn` and not `canSurvive`, so the inherited
-        // `VegetationBlock.canSurvive` (`VegetationBlock`) applies: sturdy UP face below, not
-        // `#cannot_support_seagrass`. No water term (the placement filter provides water).
-        "minecraft:seagrass" => {
+        VegSurviveKind::Seagrass => {
             let below = level.get_block_state(below_pos);
-            blocks::is_face_sturdy(below, Direction::Up) && !blocks::is_in_tag(below, "minecraft:cannot_support_seagrass")
+            blocks::is_face_sturdy(below, Direction::Up) && !veg_tag(t.cannot_support_seagrass, below)
         }
-        // `minecraft:small_dripleaf` (`dripleaf` feature, `simple_block` weighted states, `dripleaf.json`).
-        // `SmallDripleafBlock.canSurvive` (`SmallDripleafBlock`): the upper half needs its lower
-        // half below; the lower half is `mayPlaceOn(belowState, level, belowPos)`: the below cell is in
-        // `SUPPORTS_SMALL_DRIPLEAF`, or a water source sits at pos (`getFluidState(belowPos.above())`) and the below
-        // cell is `SUPPORTS_VEGETATION` (`VegetationBlock.mayPlaceOn`, `VegetationBlock`).
-        // The fluid term is a water block with `level=0` (a source) at pos.
-        "minecraft:small_dripleaf" => {
-            if state.property("half") == Some("upper") {
-                let below = level.get_block_state(below_pos);
-                blocks::is_block(below, "minecraft:small_dripleaf")
-                    && below.property("half") == Some("lower")
-            } else {
-                let below = level.get_block_state(below_pos);
-                // `level.getFluidState(pos.above()).isSourceOfType(Fluids.WATER)` (SmallDripleafBlock): the
-                // fluid at the dripleaf's own cell, a water source (waterlogged cells count, not only `minecraft:water`).
-                let at = level.get_block_state(pos);
-                let source_at_pos = at.physics().fluid_source && at.physics().waterlogged;
-                blocks::is_in_tag(below, "minecraft:supports_small_dripleaf")
-                    || (source_at_pos && blocks::is_in_tag(below, "minecraft:supports_vegetation"))
-            }
+        VegSurviveKind::SmallDripleafUpper => {
+            matches!(t.kinds[level.get_block_state(below_pos).0 as usize], VegSurviveKind::SmallDripleafLower)
         }
-        // `BlockBehaviour.canSurvive` default (`BlockBehaviour`):
-        // true. Every state a `minecraft:simple_block` provider can emit is
-        // covered above (the providers reach: short_grass/fern/bush/flowers,
-        // the dry grasses, azaleas, the nether roots/fungi/sprouts, the
-        // mushrooms, the moss carpets, lily_pad, leaf_litter, spore_blossom,
-        // fire/soul_fire, the double plants above, and pumpkin/melon which use
-        // the default).
-        _ => true,
+        VegSurviveKind::SmallDripleafLower => {
+            let below = level.get_block_state(below_pos);
+            let at = level.get_block_state(pos);
+            let source_at_pos = at.physics().fluid_source && at.physics().waterlogged;
+            veg_tag(t.supports_small_dripleaf, below)
+                || (source_at_pos && veg_tag(t.supports_vegetation, below))
+        }
     }
 }
 

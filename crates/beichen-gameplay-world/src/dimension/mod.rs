@@ -277,6 +277,19 @@ pub fn detach_player_from_level(server: &mut beichen_state::ServerState, eid: i3
 /// (`ClientboundSetChunkCacheCenterPacket` first).
 pub fn attach_player_to_level(server: &mut beichen_state::ServerState, eid: i32, to: LevelId, center: ChunkPos) {
     let (core, worlds, players, _) = server.state_split_mut();
+    // On respawn (same or cross dimension), ClientboundRespawn clears the
+    // client's entity list. Drop stale viewer->entity pairings so the tracker
+    // re-sends AddEntity for every nearby entity on the next sync tick.
+    if let Some(seeing) = players.entity_sync.viewer_seeing.remove(&eid) {
+        for sub_eid in seeing {
+            if let Some(tr) = players.tracker.tracked.get_mut(&sub_eid)
+                && tr.seen_by.remove(&eid)
+            {
+                players.entity_sync.dec_expected_seen(sub_eid);
+            }
+        }
+    }
+    players.tracker.mark_viewer_dirty(eid);
     let Some(p) = players.players.get_mut(&eid) else { return };
     let vd = p.view.view_distance;
     p.view.center = center;

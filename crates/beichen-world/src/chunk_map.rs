@@ -288,6 +288,14 @@ impl<V> ChunkMap<V> {
     pub fn iter_mut_dense(&mut self) -> impl Iterator<Item = (&ChunkPos, &mut V)> {
         self.keys.iter().zip(self.slots.iter_mut())
     }
+
+    /// Drain all `(position, value)` pairs in dense slot order while retaining
+    /// backing capacities, bumping `generation` once.
+    pub fn drain_dense(&mut self) -> impl Iterator<Item = (ChunkPos, V)> + '_ {
+        self.index.clear();
+        self.bump_generation();
+        self.keys.drain(..).zip(self.slots.drain(..))
+    }
 }
 
 impl<V> Index<&ChunkPos> for ChunkMap<V> {

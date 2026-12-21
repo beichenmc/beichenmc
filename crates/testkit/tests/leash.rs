@@ -514,3 +514,95 @@ fn observer_pairing_after_boat_was_leashed_includes_link() {
         p.source_id == boat && p.dest_id == holder_eid
     }), "late tracker must receive the boat's existing link");
 }
+
+#[test]
+fn shearing_leashed_boat_cuts_leash_and_knot_without_mounting() {
+    let (mut srv, mut c) = boot();
+    let knot_count = |srv: &TestServer| {
+        srv.server
+            .level(LevelId::OVERWORLD)
+            .entities
+            .iter()
+            .filter(|e| !e.removed && matches!(e.data, EntData::LeashKnot { .. }))
+            .count()
+    };
+    srv.cmd("setblock 2 201 0 minecraft:oak_fence");
+    srv.tp(N, 0.5, 201.0, 2.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 4);
+
+    let boat = srv.summon_eid("minecraft:oak_boat", 0.5, 201.0, 0.5, "{}");
+    attach_with_lead(&mut srv, &mut c, boat);
+    srv.give(N, "lead", 1);
+    c.hold(&mut srv, "lead");
+    c.sync(&mut srv, 2);
+    c.place(&mut srv, BlockPos::new(2, 201, 0), 1);
+    srv.tick_n(2);
+    assert!(
+        matches!(leash_of(&srv, boat).and_then(|d| d.holder), Some(LeashHolder::Knot(_))),
+        "boat is tied to fence knot"
+    );
+    assert_eq!(knot_count(&srv), 1, "one fence knot created");
+
+    srv.give(N, "shears", 1);
+    c.hold(&mut srv, "shears");
+    c.sync(&mut srv, 8);
+    let leads_before = leads_in(&srv, LevelId::OVERWORLD);
+
+    c.interact_entity(&mut srv, boat, 0);
+    c.sync(&mut srv, 4);
+
+    assert!(leash_of(&srv, boat).is_none(), "shearing a leashed boat must cut its leash");
+    assert_eq!(knot_count(&srv), 0, "cutting the last leash removes the fence knot");
+    assert!(
+        beichen_server::gameplay::passengers::vehicle_of(&srv.server, srv.eid(N)).is_none(),
+        "shearing a leashed boat must not mount the player"
+    );
+    assert_eq!(leads_in(&srv, LevelId::OVERWORLD), leads_before + 1, "cutting a leash drops the lead");
+}
+
+#[test]
+fn shearing_leashed_horse_cuts_leash_and_knot_without_mounting() {
+    let (mut srv, mut c) = boot();
+    let knot_count = |srv: &TestServer| {
+        srv.server
+            .level(LevelId::OVERWORLD)
+            .entities
+            .iter()
+            .filter(|e| !e.removed && matches!(e.data, EntData::LeashKnot { .. }))
+            .count()
+    };
+    srv.cmd("setblock 2 201 0 minecraft:spruce_fence");
+    srv.tp(N, 0.5, 201.0, 2.5);
+    srv.player_mut(N).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    c.sync(&mut srv, 4);
+
+    let horse = srv.summon_eid("minecraft:horse", 0.5, 201.0, 0.5, "{NoAI:1b,Tame:1b}");
+    attach_with_lead(&mut srv, &mut c, horse);
+    srv.give(N, "lead", 1);
+    c.hold(&mut srv, "lead");
+    c.sync(&mut srv, 2);
+    c.place(&mut srv, BlockPos::new(2, 201, 0), 1);
+    srv.tick_n(2);
+    assert!(
+        matches!(leash_of(&srv, horse).and_then(|d| d.holder), Some(LeashHolder::Knot(_))),
+        "horse is tied to fence knot"
+    );
+    assert_eq!(knot_count(&srv), 1, "one fence knot created");
+
+    srv.give(N, "shears", 1);
+    c.hold(&mut srv, "shears");
+    c.sync(&mut srv, 8);
+    let leads_before = leads_in(&srv, LevelId::OVERWORLD);
+
+    c.interact_entity(&mut srv, horse, 0);
+    c.sync(&mut srv, 4);
+
+    assert!(leash_of(&srv, horse).is_none(), "shearing a leashed horse must cut its leash");
+    assert_eq!(knot_count(&srv), 0, "cutting the last leash removes the fence knot");
+    assert!(
+        beichen_server::gameplay::passengers::vehicle_of(&srv.server, srv.eid(N)).is_none(),
+        "shearing a leashed horse must not mount the player"
+    );
+    assert_eq!(leads_in(&srv, LevelId::OVERWORLD), leads_before + 1, "cutting a leash drops the lead");
+}

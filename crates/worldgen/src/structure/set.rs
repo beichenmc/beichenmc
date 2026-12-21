@@ -90,6 +90,115 @@ pub struct StructureStateEntry {
     pub set: StructureSet,
 }
 
+/// Lazy concentric-ring descriptor: stores the exact conservative `[min_cx..=max_cx, min_cz..=max_cz]`
+/// chunk bounding boxes derived solely from the ring RNG (~2 µs, zero biome sampling) and defers the
+/// full 415k-point biome search into `positions` until a queried chunk actually enters one of the boxes
+/// (or an explicit `/locate` / Eye of Ender caller requests all ring positions).
+pub struct LazyRingSet {
+    placement: ConcentricRingsStructurePlacement,
+    /// Exact conservative chunk bounds `(min_cx, max_cx, min_cz, max_cz)` for each ring candidate.
+    boxes: Vec<(i32, i32, i32, i32)>,
+    /// Minimum possible Chebyshev chunk coordinate (`min(max(|cx|, |cz|))`) across all boxes.
+    min_chebyshev: i32,
+    positions: std::sync::OnceLock<Vec<ChunkPos>>,
+}
+
+impl LazyRingSet {
+    fn new(placement: ConcentricRingsStructurePlacement, concentric_rings_seed: i64) -> Self {
+        let count = placement.count.max(0);
+        let distance = placement.distance;
+        let mut spread = placement.spread;
+        let mut random = RandomSource::create(0);
+        random.set_seed(concentric_rings_seed);
+        let mut angle = random.next_double() * std::f64::consts::PI * 2.0;
+        let mut position_in_circle = 0;
+        let mut circle = 0;
+        let mut boxes = Vec::with_capacity(count as usize);
+        let mut min_chebyshev = i32::MAX;
+        // `find_biome_horizontal` scans `center_quart ± 28`, where `center_quart = initial * 4 + 2`.
+        // Converting `(quart << 2) >> 4 = quart >> 2` gives exact chunk bounds `[initial - 7 ..= initial + 7]`.
+        // Use ±8 for extra safety margin.
+        const BOX_HALF: i32 = 8;
+        let mut i = 0;
+        while i < count {
+            let dist = 4.0 * distance as f64
+                + (distance as f64) * (circle as f64) * 6.0
+                + (random.next_double() - 0.5) * (distance as f64 * 2.5);
+            let initial_x = mth::floor(libm::cos(angle) * dist + 0.5);
+            let initial_z = mth::floor(libm::sin(angle) * dist + 0.5);
+            let _ = random.fork();
+            let min_cx = initial_x - BOX_HALF;
+            let max_cx = initial_x + BOX_HALF;
+            let min_cz = initial_z - BOX_HALF;
+            let max_cz = initial_z + BOX_HALF;
+            let closest_x = if 0 < min_cx { min_cx } else if 0 > max_cx { -max_cx } else { 0 };
+            let closest_z = if 0 < min_cz { min_cz } else if 0 > max_cz { -max_cz } else { 0 };
+            min_chebyshev = min_chebyshev.min(closest_x.max(closest_z));
+            boxes.push((min_cx, max_cx, min_cz, max_cz));
+            angle += std::f64::consts::PI * 2.0 / spread as f64;
+            position_in_circle += 1;
+            if position_in_circle == spread {
+                circle += 1;
+                position_in_circle = 0;
+                spread += 2 * spread / (circle + 1);
+                spread = spread.min(count - i);
+                angle += random.next_double() * std::f64::consts::PI * 2.0;
+            }
+            i += 1;
+        }
+        Self {
+            placement,
+            boxes,
+            min_chebyshev,
+            positions: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn could_contain_chunk(&self, cx: i32, cz: i32) -> bool {
+        if self.boxes.is_empty() {
+            return false;
+        }
+        if cx.abs().max(cz.abs()) < self.min_chebyshev {
+            return false;
+        }
+        self.boxes
+            .iter()
+            .any(|&(x0, x1, z0, z1)| cx >= x0 && cx <= x1 && cz >= z0 && cz <= z1)
+    }
+
+    #[inline]
+    fn could_intersect_rect(&self, min_x: i32, max_x: i32, min_z: i32, max_z: i32) -> bool {
+        if self.boxes.is_empty() {
+            return false;
+        }
+        self.boxes
+            .iter()
+            .any(|&(x0, x1, z0, z1)| x1 >= min_x && x0 <= max_x && z1 >= min_z && z0 <= max_z)
+    }
+
+    fn get_or_compute(
+        &self,
+        set_id: &str,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        concentric_rings_seed: i64,
+    ) -> &[ChunkPos] {
+        self.positions
+            .get_or_init(|| {
+                let fresh = biome_source.clone_fresh_cursor();
+                generate_ring_positions(
+                    set_id,
+                    &self.placement,
+                    &fresh,
+                    sampler,
+                    concentric_rings_seed,
+                )
+            })
+            .as_slice()
+    }
+}
+
 /// `ChunkGeneratorStructureState` (`ChunkGeneratorStructureState`).
 pub struct StructureState {
     pub level_seed: i64,
@@ -103,6 +212,7 @@ pub struct StructureState {
     /// JSON; this state only needs the id sets).
     pub structure_biomes: FxHashMap<String, Vec<u16>>,
     pub ring_positions: RingPositions,
+    pub(crate) lazy_rings: FxHashMap<String, LazyRingSet>,
     pub has_generated_positions: bool,
 }
 
@@ -162,7 +272,52 @@ impl StructureState {
             placements_for_structure: FxHashMap::default(),
             structure_biomes: biome_map,
             ring_positions: RingPositions::default(),
+            lazy_rings: FxHashMap::default(),
             has_generated_positions: false,
+        }
+    }
+
+    /// Populate `placements_for_structure` and conservative per-stronghold bounding boxes
+    /// without running the 415k-point biome search. Queries outside every box return `false`
+    /// in O(1); any query inside a box (or [`Self::ensure_all_rings`]) materializes the exact
+    /// vanilla ring positions via `OnceLock` with a fresh RTree cursor.
+    pub fn prepare_lazy_rings(&mut self, biome_source: &BiomeSource) {
+        if self.has_generated_positions || !self.lazy_rings.is_empty() {
+            return;
+        }
+        let possible = possible_biomes(biome_source);
+        for entry in &self.possible_structure_sets {
+            let set = &entry.set;
+            let mut has_any_placeable_structures = false;
+            for selection in &set.structures {
+                let hit = self
+                    .structure_biomes
+                    .get(&selection.structure)
+                    .is_some_and(|biomes| biomes.iter().any(|b| possible.contains(b)));
+                if hit {
+                    self.placements_for_structure
+                        .entry(selection.structure.clone())
+                        .or_default()
+                        .push(set.placement.clone());
+                    has_any_placeable_structures = true;
+                }
+            }
+            if has_any_placeable_structures {
+                if let StructurePlacement::ConcentricRings(rings_placement) = &set.placement {
+                    self.lazy_rings.insert(
+                        set.id.clone(),
+                        LazyRingSet::new(rings_placement.clone(), self.concentric_rings_seed),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Force-materialize all lazy concentric-ring sets (used by `/locate`, Eye of Ender,
+    /// and live-server startup so `ring_positions_for` is always populated).
+    pub fn ensure_all_rings(&self, biome_source: &BiomeSource, sampler: &Sampler) {
+        for (set_id, lazy) in &self.lazy_rings {
+            let _ = lazy.get_or_compute(set_id, biome_source, sampler, self.concentric_rings_seed);
         }
     }
 
@@ -224,7 +379,12 @@ impl StructureState {
     /// `ChunkGeneratorStructureState.getRingPositionsFor`
     /// (`ChunkGeneratorStructureState`).
     pub fn ring_positions_for(&self, set_id: &str) -> Option<&[ChunkPos]> {
-        self.ring_positions.get(set_id)
+        if let Some(positions) = self.ring_positions.get(set_id) {
+            return Some(positions);
+        }
+        self.lazy_rings
+            .get(set_id)
+            .and_then(|lazy| lazy.positions.get().map(Vec::as_slice))
     }
 
     /// Index of a set by id inside `possible_structure_sets`.
@@ -249,6 +409,163 @@ impl StructureState {
     ) -> bool {
         self.ensure_structures_generated(biome_source, sampler);
         self.is_structure_chunk_at_cached(set_index, source_x, source_z)
+    }
+
+    /// [`Self::is_structure_chunk_at_cached`] with lazy concentric-ring bounding-box
+    /// pruning: chunks outside every ring bounding box skip biome sampling in O(1), while
+    /// chunks inside a box materialize exact vanilla ring positions via `OnceLock`.
+    pub fn is_structure_chunk_at_with(
+        &self,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        set_index: usize,
+        source_x: i32,
+        source_z: i32,
+    ) -> bool {
+        let set_id = &self.possible_structure_sets[set_index].set.id;
+        let placement = &self.possible_structure_sets[set_index].set.placement;
+        let is_placement = match placement {
+            StructurePlacement::ConcentricRings(_) => {
+                if let Some(positions) = self.ring_positions.get(set_id) {
+                    positions.contains(&ChunkPos::new(source_x, source_z))
+                } else if let Some(lazy) = self.lazy_rings.get(set_id) {
+                    if !lazy.could_contain_chunk(source_x, source_z) {
+                        false
+                    } else {
+                        let positions = lazy.get_or_compute(
+                            set_id,
+                            biome_source,
+                            sampler,
+                            self.concentric_rings_seed,
+                        );
+                        positions.contains(&ChunkPos::new(source_x, source_z))
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => placement.is_placement_chunk(
+                &self.ring_positions,
+                set_id,
+                self.level_seed,
+                source_x,
+                source_z,
+            ),
+        };
+        if !is_placement
+            || !placement.apply_additional_chunk_restrictions(source_x, source_z, self.level_seed)
+        {
+            return false;
+        }
+        match placement.base().exclusion_zone.as_ref() {
+            None => true,
+            Some(zone) => !self.has_structure_chunk_in_range_with(
+                biome_source,
+                sampler,
+                &zone.other_set,
+                source_x,
+                source_z,
+                zone.chunk_count,
+            ),
+        }
+    }
+
+    fn has_structure_chunk_in_range_with(
+        &self,
+        biome_source: &BiomeSource,
+        sampler: &Sampler,
+        set_id: &str,
+        source_x: i32,
+        source_z: i32,
+        range: i32,
+    ) -> bool {
+        let Some(set_index) = self.set_index(set_id) else {
+            return false;
+        };
+        let min_x = source_x - range;
+        let max_x = source_x + range;
+        let min_z = source_z - range;
+        let max_z = source_z + range;
+        let placement = &self.possible_structure_sets[set_index].set.placement;
+        match placement {
+            StructurePlacement::RandomSpread(p) => {
+                let gx0 = min_x.div_euclid(p.spacing);
+                let gx1 = max_x.div_euclid(p.spacing);
+                let gz0 = min_z.div_euclid(p.spacing);
+                let gz1 = max_z.div_euclid(p.spacing);
+                for gx in gx0..=gx1 {
+                    for gz in gz0..=gz1 {
+                        let cand = p.potential_chunk_in_grid(self.level_seed, gx, gz);
+                        if cand.x >= min_x
+                            && cand.x <= max_x
+                            && cand.z >= min_z
+                            && cand.z <= max_z
+                            && placement.apply_additional_chunk_restrictions(
+                                cand.x,
+                                cand.z,
+                                self.level_seed,
+                            )
+                        {
+                            let excluded = match placement.base().exclusion_zone.as_ref() {
+                                None => false,
+                                Some(zone) => self.has_structure_chunk_in_range_with(
+                                    biome_source,
+                                    sampler,
+                                    &zone.other_set,
+                                    cand.x,
+                                    cand.z,
+                                    zone.chunk_count,
+                                ),
+                            };
+                            if !excluded {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            StructurePlacement::ConcentricRings(_) => {
+                let positions: &[ChunkPos] = if let Some(p) = self.ring_positions.get(set_id) {
+                    p
+                } else if let Some(lazy) = self.lazy_rings.get(set_id) {
+                    if !lazy.could_intersect_rect(min_x, max_x, min_z, max_z) {
+                        return false;
+                    }
+                    lazy.get_or_compute(set_id, biome_source, sampler, self.concentric_rings_seed)
+                } else {
+                    return false;
+                };
+                for &pos in positions {
+                    if pos.x >= min_x
+                        && pos.x <= max_x
+                        && pos.z >= min_z
+                        && pos.z <= max_z
+                        && placement.apply_additional_chunk_restrictions(
+                            pos.x,
+                            pos.z,
+                            self.level_seed,
+                        )
+                    {
+                        let excluded = match placement.base().exclusion_zone.as_ref() {
+                            None => false,
+                            Some(zone) => self.has_structure_chunk_in_range_with(
+                                biome_source,
+                                sampler,
+                                &zone.other_set,
+                                pos.x,
+                                pos.z,
+                                zone.chunk_count,
+                            ),
+                        };
+                        if !excluded {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+        }
     }
 
     /// [`Self::is_structure_chunk_at`] over already-generated ring positions
@@ -566,13 +883,13 @@ pub fn generate_ring_positions(
 }
 
 /// Hard cap on threads sampling one ring group, caller included, so the
-/// bounded scoped helpers (at most three) never nest into an unbounded pool.
-const MAX_RING_WORKERS: usize = 4;
+/// bounded scoped helpers never nest into an unbounded pool.
+const MAX_RING_WORKERS: usize = 16;
 /// Below this many rings the serial batched scan is cheaper than spawning.
 const MIN_PARALLEL_RINGS: i32 = 16;
 /// Rings sampled as one bounded group; the scratch squares are reused
-/// across groups, so temporary memory is independent of the ring count.
-const RING_GROUP_RINGS: usize = 4;
+/// across groups, so temporary memory stays bounded (~1.2 MiB).
+const RING_GROUP_RINGS: usize = 16;
 /// Points in one ring square: the serial scan starts at the full radius
 /// (112 blocks = 28 quart), so it visits exactly one `[-28, 28]` square.
 const RING_SQUARE_POINTS: usize = 57 * 57;
@@ -1440,6 +1757,7 @@ mod tests {
             placements_for_structure: FxHashMap::default(),
             structure_biomes: FxHashMap::default(),
             ring_positions: RingPositions::default(),
+            lazy_rings: FxHashMap::default(),
             has_generated_positions: true,
         };
 

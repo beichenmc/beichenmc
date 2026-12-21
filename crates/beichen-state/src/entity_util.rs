@@ -202,6 +202,21 @@ pub fn entity_can_freeze(type_name: &str) -> bool {
     !mc_data::tags::contains("minecraft:entity_type", "immune_to_freezing", id)
 }
 
+/// Whether any worn armor or body-armor slot holds a `minecraft:freeze_immune_wearables` item
+/// (e.g. leather armor or leather horse armor in `SLOT_BODY`).
+pub fn has_freeze_immune_wearable(equipment: &[ItemStack; 8]) -> bool {
+    use beichen_player::entity::living::{SLOT_BODY, SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS};
+    for idx in [SLOT_FEET, SLOT_LEGS, SLOT_CHEST, SLOT_HEAD, SLOT_BODY] {
+        let stack = &equipment[idx];
+        if !stack.is_empty()
+            && mc_data::tags::item_contains("minecraft:freeze_immune_wearables", stack.item.0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// On the expiry tick Vanilla still adds one, then thaws by two. Mob
 /// environment ticks precede duration decrement, unlike player ticks.
 #[inline]
@@ -873,6 +888,7 @@ pub fn can_be_hit_by_projectile(e: &NonPlayerEntity) -> bool {
         EntData::Arrow { in_ground, .. } => !in_ground,
         EntData::Trident { in_ground, .. } => !in_ground,
         EntData::LargeFireball { .. } => true,
+        EntData::Painting { .. } | EntData::ItemFrame { .. } => true,
         _ => false,
     }
 }
@@ -1280,6 +1296,38 @@ pub fn encode_set_equipment(eid: i32, equipment: &[ItemStack; 8]) -> Bytes {
         (EquipmentSlot::Head, SLOT_HEAD),
         (EquipmentSlot::Body, SLOT_BODY),
         (EquipmentSlot::Saddle, SLOT_SADDLE),
+    ]
+    .into_iter()
+    .map(|(slot, idx)| {
+        let stack = equipment[idx].clone();
+        wp::EquipmentEntry {
+            slot,
+            stack: if stack.is_empty() { Slot(None) } else { Slot(Some(stack)) },
+        }
+    })
+    .collect();
+    let mut body = Vec::with_capacity(64);
+    wp::SetEquipment { entity: eid, slots }.encode(&mut body);
+    Bytes::from(body)
+}
+
+/// Encode `ClientboundSetEquipmentPacket` for an armor stand's 6 valid slots
+/// (`MainHand..=Head`), omitting `Body` (6) and `Saddle` (7) which armor stands
+/// do not support.
+pub fn encode_stand_equipment(eid: i32, equipment: &[ItemStack; 8]) -> Bytes {
+    use beichen_player::entity::living::{
+        SLOT_CHEST, SLOT_FEET, SLOT_HEAD, SLOT_LEGS, SLOT_MAINHAND, SLOT_OFFHAND,
+    };
+    use mc_protocol::item::{EquipmentSlot, Slot};
+    use mc_protocol::packets::play_clientbound_world as wp;
+
+    let slots = [
+        (EquipmentSlot::MainHand, SLOT_MAINHAND),
+        (EquipmentSlot::OffHand, SLOT_OFFHAND),
+        (EquipmentSlot::Feet, SLOT_FEET),
+        (EquipmentSlot::Legs, SLOT_LEGS),
+        (EquipmentSlot::Chest, SLOT_CHEST),
+        (EquipmentSlot::Head, SLOT_HEAD),
     ]
     .into_iter()
     .map(|(slot, idx)| {

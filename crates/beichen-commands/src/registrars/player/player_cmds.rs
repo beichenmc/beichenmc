@@ -1299,19 +1299,15 @@ fn damage_cmd(ctx: &mut CommandCtx, args: &[String], ty: Option<&str>, route: Da
     // (`argument.entity.toomany` / `argument.entity.notfound.entity`) and a bare token as
     // UUID-then-player-name.
     let target = crate::compute_cmds::one_entity(ctx, &args[0])?;
-    // `DamageCommand.damage` (`DamageCommand`) calls
-    // `Entity.hurtServer`, so a non-player target runs its own hurt path: an
-    // armor stand breaks by `ArmorStand.hurtServer` (`ArmorStand`)
-    // and an end crystal explodes by `EndCrystal.hurtServer`
-    // (`EndCrystal`); every other store entity is a mob
-    // (`LivingEntity.hurtServer`, `mobs::hurt_mob`). Before this, both were
-    // sent to `hurt_mob`, which refuses a non-mob and answered
-    // `commands.damage.invulnerable`.
+    // `DamageCommand` calls the target's own `hurtServer`, not necessarily a living entity's.
     let kind = ctx.server.entity_of(target).map(|e| e.kind);
     let landed = if ctx.server.players().players.contains_key(&target) {
         ctx.server.hurt_player_with_attacker(target, src, amount, None, attacker)
     } else {
         match kind {
+            Some(EntityKind::Boat(_) | EntityKind::Minecart(_) | EntityKind::TntMinecart) => {
+                ctx.server.hurt_vehicle(target, &src, amount, attacker)
+            }
             Some(EntityKind::ArmorStand) => {
                 ctx.server.hurt_armor_stand(target, &src, attacker)
             }

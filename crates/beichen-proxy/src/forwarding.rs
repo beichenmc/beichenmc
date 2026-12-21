@@ -65,7 +65,13 @@ pub fn build_legacy_forwarding_host(
     uuid: Uuid,
     properties: &[ProfileProperty],
 ) -> String {
-    let clean_host = original_host.split('\0').next().unwrap_or(original_host);
+    let clean_host = original_host
+        .split('\0')
+        .next()
+        .unwrap_or(original_host)
+        .split('?')
+        .next()
+        .unwrap_or(original_host);
     let uuid_nodash = uuid.simple().to_string();
     if properties.is_empty() {
         format!("{clean_host}\0{client_ip}\0{uuid_nodash}")

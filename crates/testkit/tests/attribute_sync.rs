@@ -169,8 +169,7 @@ fn respawn_ships_the_materialized_set_after_the_respawn_packet() {
     ];
     want.sort_unstable();
     assert_eq!(got, want, "the respawn pack is the whole materialized set");
-    // Bases survive the respawn (`assignBaseValues`), transient/permanent modifiers do
-    // not without `keepAllPlayerData` (`assignPermanentModifiers`).
+    // A vanilla death copies the bases, not the permanent modifiers.
     let max_health = pack
         .attributes
         .iter()
@@ -182,7 +181,7 @@ fn respawn_ships_the_materialized_set_after_the_respawn_packet() {
         .iter()
         .find(|a| a.attribute == attr_id("armor"))
         .expect("armor in the pack");
-    assert!(armor.modifiers.is_empty(), "the permanent modifier does not survive");
+    assert!(armor.modifiers.is_empty(), "vanilla death must not advertise the old armor bonus");
 }
 
 /// `AttributeMap.onAttributeModified` fires on the `setDirty` edge, not on a value

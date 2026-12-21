@@ -52,6 +52,7 @@ pub mod entityio;
 pub mod fswriter;
 pub mod fire;
 pub mod fluid;
+pub mod fluid_regions;
 pub mod fork_join;
 pub mod chunkgen;
 pub mod pregen;

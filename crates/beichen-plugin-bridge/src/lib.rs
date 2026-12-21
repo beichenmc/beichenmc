@@ -2322,6 +2322,20 @@ fn load_manifest_full(wasm_file: &std::path::Path) -> Manifest {
         ),
         None => {}
     }
+    // `[fluid-regions] allow = true`: grants `beichenmc:fluid-regions@0.1.0` (default refused).
+    match doc
+        .get("fluid-regions")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("allow"))
+    {
+        Some(toml::Value::Boolean(granted)) => caps.fluid_regions = *granted,
+        Some(other) => tracing::warn!(
+            "plugin manifest {}: [fluid-regions] allow must be a boolean, got {}",
+            manifest.display(),
+            other.type_str()
+        ),
+        None => {}
+    }
     // `[server] allow-console-commands = true` (S15): grants
     // `server.run-command-as-console`. Absent or false → the call is refused,
     // so a new guest gets no op-level console access by default.
@@ -2461,6 +2475,7 @@ struct ManifestCaps {
     db_write_connection: Option<String>,
     perms_writer: bool,
     world_nbt: bool,
+    fluid_regions: bool,
 }
 
 impl ManifestCaps {
@@ -2475,6 +2490,7 @@ impl ManifestCaps {
         state.db_write_connection = self.db_write_connection;
         state.perms_writer = self.perms_writer;
         state.world_nbt = self.world_nbt;
+        state.fluid_regions = self.fluid_regions;
     }
 }
 

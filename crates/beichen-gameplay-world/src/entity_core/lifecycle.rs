@@ -951,6 +951,9 @@ pub fn add_loaded_entity_with_goals(
     if let EntData::FallingBlock { state, .. } = &ent.data {
         ent.spawn_data = *state as i32;
     }
+    if let EntData::ItemFrame { facing, .. } | EntData::Painting { facing, .. } = &ent.data {
+        ent.spawn_data = *facing as i32;
+    }
     // `Entity.load` runs the same synched setters a constructor does —
     // `setAirSupply`/`setCustomName`/`setSilent`/`setNoGravity`
     // (`Entity`), then `LivingEntity.readAdditionalSaveData`'s
@@ -2026,33 +2029,39 @@ pub fn debug_summon(
                 owner,
             ))
         }
-        "minecart" => Some(spawn_entity(
-            server,
-            level,
-            EntData::Minecart(Box::new(
-                beichen_player::entity::vehicle::MinecartData::new("minecraft:minecart")
-                    .expect("minecart data"),
-            )),
-            pos,
-            vel,
-            0.0,
-            0.0,
-            owner,
-        )),
-        "minecart_tnt" | "tnt_minecart" => Some(spawn_entity(
-            server,
-            level,
-            EntData::MinecartTnt {
-                cart: Box::new(beichen_player::entity::vehicle::MinecartData::tnt()),
-                fuse: 80,
+        "minecart" => {
+            let half_y = mc_physics::Kinematics::default_half_extents("minecraft:minecart").y;
+            Some(spawn_entity(
+                server,
+                level,
+                EntData::Minecart(Box::new(
+                    beichen_player::entity::vehicle::MinecartData::new("minecraft:minecart")
+                        .expect("minecart data"),
+                )),
+                Vec3::new(pos.x, pos.y + half_y, pos.z),
+                vel,
+                0.0,
+                0.0,
                 owner,
-            },
-            pos,
-            vel,
-            0.0,
-            0.0,
-            owner,
-        )),
+            ))
+        }
+        "minecart_tnt" | "tnt_minecart" => {
+            let half_y = mc_physics::Kinematics::default_half_extents("minecraft:tnt_minecart").y;
+            Some(spawn_entity(
+                server,
+                level,
+                EntData::MinecartTnt {
+                    cart: Box::new(beichen_player::entity::vehicle::MinecartData::tnt()),
+                    fuse: 80,
+                    owner,
+                },
+                Vec3::new(pos.x, pos.y + half_y, pos.z),
+                vel,
+                0.0,
+                0.0,
+                owner,
+            ))
+        }
         // `FishingHook` (debug): vanilla `/summon` yields an ownerless hook
         // that discards on its first tick (`FishingHook`), so
         // the debug arm binds the command source player as the owner — the

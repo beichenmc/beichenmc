@@ -213,10 +213,9 @@ pub fn create_structure_starts(
     let biome_source: &BiomeSource = generator.biome_source();
     let mut claimed = Vec::new();
     for set_index in 0..state.possible_structure_sets.len() {
-        // Ring positions are generated once (`ensure_structures_generated`);
-        // the live generator shares one state across its workers, so the
-        // read-only check is used here.
-        if !state.is_structure_chunk_at_cached(set_index, chunk_pos.x, chunk_pos.z) {
+        // Ring positions are bounded lazily (`prepare_lazy_rings`) and materialized on
+        // demand only when `chunk_pos` enters a stronghold's ±8-chunk search box.
+        if !state.is_structure_chunk_at_with(biome_source, sampler, set_index, chunk_pos.x, chunk_pos.z) {
             continue;
         }
         let structures = &state.possible_structure_sets[set_index].set.structures;

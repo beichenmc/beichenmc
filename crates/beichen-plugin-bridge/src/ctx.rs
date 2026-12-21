@@ -264,6 +264,10 @@ pub struct PluginState {
     pub world_nbt: bool,
     /// One-shot WARN dedup for a refused `world-nbt` call.
     pub world_nbt_warned: bool,
+    /// `[fluid-regions] allow = true`: capability grant for `beichenmc:fluid-regions@0.1.0`.
+    pub fluid_regions: bool,
+    /// One-shot WARN dedup for a refused `fluid-regions` call.
+    pub fluid_regions_warned: bool,
 }
 
 /// 0.2 `world.set-block` write budget per plugin per server tick (spec).
@@ -343,6 +347,8 @@ impl PluginState {
             perms_warned: false,
             world_nbt: false,
             world_nbt_warned: false,
+            fluid_regions: false,
+            fluid_regions_warned: false,
             perm_defaults: HashMap::new(),
             perm_inheritance: Default::default(),
             env_warned: std::collections::HashSet::new(),
