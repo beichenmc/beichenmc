@@ -222,11 +222,7 @@ async fn drive_session(
     let Some(client_ver) = ProtocolVersion::from_protocol(proto_num) else {
         send_login_disconnect(
             client,
-            &format!(
-                "Unsupported Minecraft version (protocol {proto_num}). Supported: {} – {} ({min_p}–{max_p}).",
-                ProtocolVersion::MIN.name(),
-                ProtocolVersion::MAX.name(),
-            ),
+            &format_unsupported_protocol_message(proto_num, min_p, max_p),
         )
         .await?;
         return Ok(());
@@ -5108,13 +5104,28 @@ mod tests {
     #[test]
     fn redacts_sensitive_auth_commands_before_logging() {
         assert_eq!(redact_sensitive_command_for_log("login MySecret123"), "login <redacted>");
+        assert_eq!(redact_sensitive_command_for_log("log MySecret123"), "log <redacted>");
         assert_eq!(redact_sensitive_command_for_log("/register pw1 pw1"), "/register <redacted>");
         assert_eq!(redact_sensitive_command_for_log("changepassword old new"), "changepassword <redacted>");
+        assert_eq!(redact_sensitive_command_for_log("changepass old new"), "changepass <redacted>");
         assert_eq!(redact_sensitive_command_for_log("2fa confirm 123456"), "2fa <redacted>");
         assert_eq!(redact_sensitive_command_for_log("beichenauth password Alice NewPass"), "beichenauth <redacted>");
+        assert_eq!(redact_sensitive_command_for_log("nlogin register Alice Secret"), "nlogin <redacted>");
         assert_eq!(redact_sensitive_command_for_log("authme:login secret"), "authme:login <redacted>");
         assert_eq!(redact_sensitive_command_for_log("server uhc"), "server uhc");
         assert_eq!(redact_sensitive_command_for_log("glist"), "glist");
+    }
+
+    #[test]
+    fn unsupported_protocol_message_uses_configured_bounds() {
+        assert_eq!(
+            format_unsupported_protocol_message(47, 769, 779),
+            "Unsupported Minecraft version (protocol 47). Supported: 1.21.4 – 26.4.1 (769–779)."
+        );
+        assert_eq!(
+            format_unsupported_protocol_message(47, 763, 778),
+            "Unsupported Minecraft version (protocol 47). Supported: 1.20.1 – 26.4 (763–778)."
+        );
     }
 
     #[test]
@@ -5313,6 +5324,17 @@ pub(crate) fn build_edge_client_meta(
     }
 }
 
+/// Format the login disconnect message for an unknown protocol number using the
+/// configured `via.min_protocol..=via.max_protocol` bounds.
+pub(crate) fn format_unsupported_protocol_message(proto_num: i32, min_p: i32, max_p: i32) -> String {
+    let (min_v, max_v) = crate::status::resolve_protocol_bounds(min_p, max_p);
+    format!(
+        "Unsupported Minecraft version (protocol {proto_num}). Supported: {} – {} ({min_p}–{max_p}).",
+        min_v.name(),
+        max_v.name(),
+    )
+}
+
 /// Redact passwords, TOTP codes, and credential arguments from sensitive auth commands before logging.
 pub(crate) fn redact_sensitive_command_for_log(cmd_line: &str) -> String {
     let trimmed = cmd_line.trim();
@@ -5326,9 +5348,11 @@ pub(crate) fn redact_sensitive_command_for_log(cmd_line: &str) -> String {
         root_lc.as_str(),
         "login"
             | "l"
+            | "log"
             | "register"
             | "reg"
             | "changepassword"
+            | "changepass"
             | "cpw"
             | "cp"
             | "unregister"
@@ -5340,6 +5364,7 @@ pub(crate) fn redact_sensitive_command_for_log(cmd_line: &str) -> String {
             | "authme"
             | "limboauth"
             | "fastlogin"
+            | "nlogin"
     ) {
         format!("{first_tok} <redacted>")
     } else {

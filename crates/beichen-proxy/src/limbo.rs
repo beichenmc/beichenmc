@@ -358,23 +358,69 @@ fn overworld_dimension_type_id() -> i32 {
         .unwrap_or(0)
 }
 
-/// Build one 26.4 `LevelChunkWithLight` body for a 24-section empty Overworld void chunk, with all
+/// Build one 26.4 `LevelChunkWithLight` body for a 24-section Overworld void chunk, with all
 /// 26 light sections (`0..=25`) explicitly marked empty-initialized so `LevelLightEngine` marks the
 /// chunk light-ready immediately.
+///
+/// Chunks `(-1..=0, -1..=0)` carry an invisible 3x3 `minecraft:barrier` safety pad at `y = 63`
+/// (section 7, local `y = 15`) beneath spawn `(0.5, 64.0, 0.5)` so clients that ignore or reset
+/// `flying` abilities while typing `/login` cannot fall into the void.
 fn build_void_overworld_chunk_264(cx: i32, cz: i32) -> Vec<u8> {
     const ALL_OW_LIGHT_SECTIONS: u64 = (1u64 << 26) - 1;
-    let mut b = Vec::with_capacity(384);
+    const PAD_SECTION: usize = 7; // y = 48..=63 in Overworld (min_y = -64)
+    const PAD_LOCAL_Y: usize = 15; // world y = 63
+
+    let mut barrier_cells: Vec<(usize, usize)> = Vec::new();
+    if (-1..=0).contains(&cx) && (-1..=0).contains(&cz) {
+        for wz in -1..=1i32 {
+            if wz.div_euclid(16) != cz {
+                continue;
+            }
+            for wx in -1..=1i32 {
+                if wx.div_euclid(16) != cx {
+                    continue;
+                }
+                barrier_cells.push((wx.rem_euclid(16) as usize, wz.rem_euclid(16) as usize));
+            }
+        }
+    }
+
+    let mut b = Vec::with_capacity(if barrier_cells.is_empty() { 384 } else { 2560 });
     cx.encode(&mut b);
     cz.encode(&mut b);
     write_varint(&mut b, 0); // 0 heightmaps
-    let mut sections = Vec::with_capacity(24 * 8);
-    for _ in 0..24 {
-        0i16.encode(&mut sections); // non_empty = 0
-        0i16.encode(&mut sections); // fluid_count = 0 (26.1+)
-        sections.push(0); // bpe = 0 (single-valued air)
-        write_varint(&mut sections, 0);
-        sections.push(0); // bpe = 0 (single-valued biome 0)
-        write_varint(&mut sections, 0);
+    let mut sections = Vec::with_capacity(if barrier_cells.is_empty() { 24 * 8 } else { 24 * 8 + 2080 });
+    for sec in 0..24usize {
+        if sec == PAD_SECTION && !barrier_cells.is_empty() {
+            let palette = [
+                0i32, // 0: minecraft:air
+                block_state_id_or("minecraft:barrier", 1),
+            ];
+            let mut words = [0u64; 256]; // 4096 entries @ 4 bpe = 16 entries/u64 -> 256 u64s
+            for &(lx, lz) in &barrier_cells {
+                let idx = (PAD_LOCAL_Y << 8) | (lz << 4) | lx;
+                words[idx / 16] |= 1u64 << ((idx % 16) * 4);
+            }
+            (barrier_cells.len() as i16).encode(&mut sections); // non_empty_block_count
+            0i16.encode(&mut sections); // fluid_count = 0 (26.1+)
+            sections.push(4u8); // bpe = 4 (indirect palette)
+            write_varint(&mut sections, palette.len() as i32);
+            for state_id in palette {
+                write_varint(&mut sections, state_id);
+            }
+            for w in words {
+                (w as i64).encode(&mut sections);
+            }
+            sections.push(0); // bpe = 0 (single-valued biome 0)
+            write_varint(&mut sections, 0);
+        } else {
+            0i16.encode(&mut sections); // non_empty = 0
+            0i16.encode(&mut sections); // fluid_count = 0 (26.1+)
+            sections.push(0); // bpe = 0 (single-valued air)
+            write_varint(&mut sections, 0);
+            sections.push(0); // bpe = 0 (single-valued biome 0)
+            write_varint(&mut sections, 0);
+        }
     }
     write_byte_array(&mut b, &sections);
     write_varint(&mut b, 0); // 0 block entities
@@ -503,6 +549,24 @@ pub(crate) fn build_limbo_login_body_264(dim_name: &str, dim_id: i32, sea_level:
     write_varint(&mut b, sea_level);
     false.encode(&mut b); // online_mode (26.2+)
     false.encode(&mut b); // enforces_secure_chat
+    b
+}
+
+/// Encode the 26.4 `PlayClientbound::PlayerAbilities` body for Limbo.
+///
+/// Platform worlds keep players grounded and invulnerable; void worlds enable
+/// `invulnerable | flying | allow_flying` with `fly_speed = 0.0` so players stay put above
+/// the invisible barrier safety pad even while entering credentials.
+pub(crate) fn build_limbo_player_abilities_264(use_platform: bool) -> Vec<u8> {
+    let mut b = Vec::with_capacity(9);
+    if use_platform {
+        0x01u8.encode(&mut b); // invulnerable (walkable sanctuary island)
+        0.05f32.encode(&mut b); // fly_speed
+    } else {
+        (0x01u8 | 0x02u8 | 0x04u8).encode(&mut b); // invulnerable | flying | allow_flying
+        0.0f32.encode(&mut b); // fly_speed = 0
+    }
+    0.1f32.encode(&mut b); // walk_speed
     b
 }
 
@@ -686,16 +750,7 @@ async fn enter_limbo_play(
         let id = maps
             .play_s2c(ProtocolVersion::V26_4, PlayClientbound::PlayerAbilities)
             .unwrap();
-        let mut b = Vec::with_capacity(10);
-        if use_platform {
-            0x01u8.encode(&mut b); // invulnerable (walkable sanctuary island)
-            0.05f32.encode(&mut b); // fly_speed
-        } else {
-            (0x01u8 | 0x02u8 | 0x04u8).encode(&mut b); // invulnerable | flying | allow_flying
-            0.0f32.encode(&mut b); // fly_speed = 0
-        }
-        0.1f32.encode(&mut b); // walk_speed
-        pre_chunk_264.push((id, b));
+        pre_chunk_264.push((id, build_limbo_player_abilities_264(use_platform)));
     }
 
     // 5d. SetHeldSlot(0)
@@ -2440,11 +2495,101 @@ mod tests {
                 chunks_slice[center_idx].1.len()
             );
 
-            // Also verify Auth void chunks for all 15 versions
+            // Also verify Auth void chunks for all 15 versions (including barrier safety pad in center chunk)
             let auth_pkts = cached_auth_void_chunks(ver);
-            let expected_auth = if ver >= ProtocolVersion::V1_20_2 { 11 } else { 9 };
-            assert_eq!(auth_pkts.len(), expected_auth, "{ver}: auth void chunk count");
+            let auth_chunks = if ver >= ProtocolVersion::V1_20_2 {
+                assert_eq!(auth_pkts.len(), 11, "{ver}: auth void chunk count");
+                &auth_pkts[1..10]
+            } else {
+                assert_eq!(auth_pkts.len(), 9, "{ver}: auth void chunk count");
+                &auth_pkts[..]
+            };
+            assert!(
+                auth_chunks[center_idx].1.len() > 2_000,
+                "{ver}: center auth void chunk should carry barrier safety pad, got {} B",
+                auth_chunks[center_idx].1.len()
+            );
         }
+    }
+
+    #[test]
+    fn auth_void_limbo_sets_flying_abilities_and_barrier_pad() {
+        let void_ab = build_limbo_player_abilities_264(false);
+        assert_eq!(void_ab.len(), 9);
+        assert_eq!(void_ab[0], 0x01 | 0x02 | 0x04);
+        assert_eq!(f32::from_be_bytes(void_ab[1..5].try_into().unwrap()), 0.0);
+        assert_eq!(f32::from_be_bytes(void_ab[5..9].try_into().unwrap()), 0.1);
+
+        let plat_ab = build_limbo_player_abilities_264(true);
+        assert_eq!(plat_ab.len(), 9);
+        assert_eq!(plat_ab[0], 0x01);
+        assert_eq!(f32::from_be_bytes(plat_ab[1..5].try_into().unwrap()), 0.05);
+        assert_eq!(f32::from_be_bytes(plat_ab[5..9].try_into().unwrap()), 0.1);
+
+        let barrier_state = block_state_id_or("minecraft:barrier", -1);
+        assert!(barrier_state > 0, "minecraft:barrier must exist in mc_data");
+
+        let mut total_barriers = 0usize;
+        for cz in -1..=1 {
+            for cx in -1..=1 {
+                let body = build_void_overworld_chunk_264(cx, cz);
+                let mut r = body.as_slice();
+                assert_eq!(i32::decode(&mut r).unwrap(), cx);
+                assert_eq!(i32::decode(&mut r).unwrap(), cz);
+                assert_eq!(read_varint(&mut r).unwrap(), 0); // heightmaps
+                let sec_len = read_varint(&mut r).unwrap() as usize;
+                let (sec_bytes, _rest) = r.split_at(sec_len);
+                let mut sr = sec_bytes;
+                let expected_non_empty = match (cx, cz) {
+                    (0, 0) => 4,
+                    (-1, 0) | (0, -1) => 2,
+                    (-1, -1) => 1,
+                    _ => 0,
+                };
+                for sec in 0..24usize {
+                    let non_empty = i16::decode(&mut sr).unwrap();
+                    let fluid = i16::decode(&mut sr).unwrap();
+                    assert_eq!(fluid, 0);
+                    let bpe = u8::decode(&mut sr).unwrap();
+                    if sec == 7 && expected_non_empty > 0 {
+                        assert_eq!(non_empty, expected_non_empty, "chunk ({cx},{cz}) sec 7");
+                        assert_eq!(bpe, 4);
+                        let pal_len = read_varint(&mut sr).unwrap();
+                        assert_eq!(pal_len, 2);
+                        assert_eq!(read_varint(&mut sr).unwrap(), 0);
+                        assert_eq!(read_varint(&mut sr).unwrap(), barrier_state);
+                        let mut words = [0u64; 256];
+                        for w in &mut words {
+                            *w = i64::decode(&mut sr).unwrap() as u64;
+                        }
+                        for wz in -1..=1i32 {
+                            for wx in -1..=1i32 {
+                                if wx.div_euclid(16) == cx && wz.div_euclid(16) == cz {
+                                    let lx = wx.rem_euclid(16) as usize;
+                                    let lz = wz.rem_euclid(16) as usize;
+                                    let idx = (15 << 8) | (lz << 4) | lx;
+                                    let pal_idx = (words[idx / 16] >> ((idx % 16) * 4)) & 0xF;
+                                    assert_eq!(
+                                        pal_idx, 1,
+                                        "expected barrier at world ({wx}, 63, {wz}) in chunk ({cx},{cz})"
+                                    );
+                                    total_barriers += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        assert_eq!(non_empty, 0, "chunk ({cx},{cz}) sec {sec} must be empty");
+                        assert_eq!(bpe, 0);
+                        assert_eq!(read_varint(&mut sr).unwrap(), 0);
+                    }
+                    // biome palette (single-valued 0)
+                    assert_eq!(u8::decode(&mut sr).unwrap(), 0);
+                    assert_eq!(read_varint(&mut sr).unwrap(), 0);
+                }
+                assert!(sr.is_empty(), "chunk ({cx},{cz}): trailing section bytes");
+            }
+        }
+        assert_eq!(total_barriers, 9, "3x3 barrier pad must cover exactly 9 blocks");
     }
 
     #[test]

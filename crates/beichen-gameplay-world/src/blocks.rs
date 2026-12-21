@@ -700,6 +700,23 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
         actions::block(server, player_id, pos, state.0, Action::Abort);
         return;
     }
+    // Game-master blocks (`command_block`, `repeating_command_block`,
+    // `chain_command_block`, `structure_block`, `jigsaw`, `test_block`,
+    // `test_instance_block`) may only be broken by Creative operators
+    // (`op_level >= 2`). Non-OP Creative may still break other indestructible
+    // blocks such as `barrier`, `bedrock`, and `end_portal*`.
+    if beichen_world::blocks::place::is_game_master_block(state.block()) {
+        let can_use_gm = server
+            .players()
+            .players
+            .get(&player_id)
+            .is_some_and(|p| p.op_level >= 2 && p.gamemode == beichen_player::GAMEMODE_CREATIVE);
+        if !can_use_gm {
+            sync_block(server, level, pos);
+            actions::block(server, player_id, pos, state.0, Action::Abort);
+            return;
+        }
+    }
     // Masked hook: `listen_mask` skips the borrow dance entirely when the
     // mode doesn't override `on_block_break` (default = allow).
     let allowed = if server.listens(beichen_state::hooks::EventKind::BlockBreak) {

@@ -581,9 +581,7 @@ pub fn translate_play_clientbound(
                             write_str(&mut out, "minecraft:intentionally_empty");
                             write_bool(&mut out, false);
                         } else {
-                            write_varint(&mut out, 0);
-                            write_str(&mut out, "minecraft:intentionally_empty");
-                            write_bool(&mut out, false);
+                            write_dummy_explode_sound_holder(&mut out, dst);
                         }
                     }
                 } else {
@@ -596,9 +594,7 @@ pub fn translate_play_clientbound(
                     impulse[1].encode(&mut out);
                     impulse[2].encode(&mut out);
                     write_varint(&mut out, part_id); // particle
-                    write_varint(&mut out, 0); // inline SoundEvent
-                    write_str(&mut out, "minecraft:intentionally_empty");
-                    write_bool(&mut out, false);
+                    write_dummy_explode_sound_holder(&mut out, dst);
                     if dst >= ProtocolVersion::V1_21_9 {
                         write_varint(&mut out, 0); // block_particles
                     }
@@ -1966,9 +1962,11 @@ pub fn translate_play_clientbound(
                     write_str(&mut sound_out, "minecraft:entity.generic.explode");
                     write_bool(&mut sound_out, false);
                 } else {
-                    write_varint(&mut sound_out, 0);
-                    write_str(&mut sound_out, "minecraft:entity.generic.explode");
-                    write_bool(&mut sound_out, false);
+                    write_sound_holder_named_or_inline(
+                        &mut sound_out,
+                        dst,
+                        "minecraft:entity.generic.explode",
+                    );
                 }
             }
 
@@ -2544,6 +2542,7 @@ pub fn translate_play_clientbound(
 
         PlayClientbound::SetEquipment => {
             let eid = read_varint(&mut r)?;
+            let et_name = play.entity_types.get(&eid).map(String::as_str);
             let max_slot: u8 = if dst <= ProtocolVersion::V1_20_3 {
                 5 // Mainhand..=Head only (`Body` = 6 added in 1.20.5)
             } else if dst <= ProtocolVersion::V1_21_4 {
@@ -2558,7 +2557,14 @@ pub fn translate_play_clientbound(
                 let has_more = (slot_byte & 0x80) != 0;
                 let mut slot_buf = Vec::with_capacity(16);
                 translate_slot_with_cfg(&mut r, &mut slot_buf, src, dst, Some(cfg))?;
-                if slot_id <= max_slot {
+                let is_empty_slot = slot_buf == [0];
+                let drop_unused_empty = is_empty_slot
+                    && et_name.is_some_and(|et| match slot_id {
+                        6 => !entity_supports_body_equipment(et),
+                        7 => !entity_supports_saddle_equipment(et),
+                        _ => false,
+                    });
+                if slot_id <= max_slot && !drop_unused_empty {
                     kept.push((slot_id, slot_buf));
                 }
                 if !has_more {
@@ -4287,6 +4293,60 @@ fn translate_chat_type_bound(
     Ok(())
 }
 
+fn write_dummy_explode_sound_holder(out: &mut Vec<u8>, dst: ProtocolVersion) {
+    let maps = ViaMappings::global();
+    if maps
+        .registry_id_by_name(RegistryKind::SoundEvent, dst, "minecraft:intentionally_empty")
+        .is_some()
+    {
+        write_sound_holder_named_or_inline(out, dst, "minecraft:intentionally_empty");
+    } else if maps
+        .registry_id_by_name(RegistryKind::SoundEvent, dst, "minecraft:entity.generic.explode")
+        .is_some()
+    {
+        write_sound_holder_named_or_inline(out, dst, "minecraft:entity.generic.explode");
+    } else {
+        write_sound_holder_named_or_inline(out, dst, "minecraft:intentionally_empty");
+    }
+}
+
+fn entity_supports_body_equipment(et: &str) -> bool {
+    let short = et.strip_prefix("minecraft:").unwrap_or(et);
+    matches!(
+        short,
+        "wolf"
+            | "horse"
+            | "donkey"
+            | "mule"
+            | "skeleton_horse"
+            | "zombie_horse"
+            | "llama"
+            | "trader_llama"
+            | "happy_ghast"
+            | "nautilus"
+            | "zombie_nautilus"
+    )
+}
+
+fn entity_supports_saddle_equipment(et: &str) -> bool {
+    let short = et.strip_prefix("minecraft:").unwrap_or(et);
+    matches!(
+        short,
+        "pig"
+            | "strider"
+            | "horse"
+            | "donkey"
+            | "mule"
+            | "skeleton_horse"
+            | "zombie_horse"
+            | "camel"
+            | "camel_husk"
+            | "happy_ghast"
+            | "nautilus"
+            | "zombie_nautilus"
+    )
+}
+
 fn translate_opt_number_format(
     r: &mut &[u8],
     out: &mut Vec<u8>,
@@ -5195,5 +5255,558 @@ mod play_translation_tests {
             1,
             "armor stand must keep INTERACT_AT click location"
         );
+    }
+
+    #[test]
+    fn explode_and_add_entity_motion_use_reference_sound_holder() {
+        let maps = ViaMappings::global();
+        let explode_12111 = maps
+            .registry_id_by_name(
+                RegistryKind::SoundEvent,
+                ProtocolVersion::V1_21_11,
+                "minecraft:entity.generic.explode",
+            )
+            .expect("1.21.11 sound registry must contain entity.generic.explode");
+        let wind_burst_12111 = maps
+            .registry_id_by_name(
+                RegistryKind::SoundEvent,
+                ProtocolVersion::V1_21_11,
+                "minecraft:entity.breeze.wind_burst",
+            )
+            .expect("1.21.11 sound registry must contain entity.breeze.wind_burst");
+        let intentionally_empty_12111 = maps.registry_id_by_name(
+            RegistryKind::SoundEvent,
+            ProtocolVersion::V1_21_11,
+            "minecraft:intentionally_empty",
+        );
+        let expected_dummy_sound_wire = intentionally_empty_12111
+            .unwrap_or(explode_12111)
+            .checked_add(1)
+            .unwrap();
+
+        // 1. AddEntityMotion (26.4 -> 1.21.11) emits Explode with Holder::Reference sound at y = -10000.0
+        let aem_id = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::AddEntityMotion)
+            .unwrap();
+        let exp_12111_id = maps
+            .play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::Explode)
+            .unwrap();
+        let mut aem = Vec::new();
+        write_varint(&mut aem, 99);
+        write_lp_vec3(&mut aem, [0.25, 1.2, -0.5]);
+
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState {
+            player_entity_id: 99,
+            ..PlayState::default()
+        };
+        let out = translate_play_clientbound(
+            aem_id,
+            &aem,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("AddEntityMotion -> Explode");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, exp_12111_id);
+        let mut r = out[0].1.as_slice();
+        assert_eq!(read_f64(&mut r).unwrap(), 0.0);
+        assert_eq!(read_f64(&mut r).unwrap(), -10_000.0);
+        assert_eq!(read_f64(&mut r).unwrap(), 0.0);
+        assert_eq!(read_f32(&mut r).unwrap(), 0.0); // radius
+        assert_eq!(read_i32(&mut r).unwrap(), 0); // block_count
+        assert!(read_bool(&mut r).unwrap()); // has_knockback
+        let _kx = read_f64(&mut r).unwrap();
+        let ky = read_f64(&mut r).unwrap();
+        let _kz = read_f64(&mut r).unwrap();
+        assert!(ky > 1.0, "vertical knockback preserved");
+        let _part_id = read_varint(&mut r).unwrap();
+        let sound_wire = read_varint(&mut r).unwrap();
+        assert_eq!(
+            sound_wire, expected_dummy_sound_wire,
+            "AddEntityMotion -> Explode must emit compact Holder::Reference sound"
+        );
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // block_particles
+        assert!(r.is_empty());
+
+        // 2. Explode (26.4 -> 1.21.11) with no particle & no sound uses Holder::Reference fallback.
+        let exp_264_id = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::Explode)
+            .unwrap();
+        let mut exp_empty = Vec::new();
+        1.0f64.encode(&mut exp_empty);
+        64.0f64.encode(&mut exp_empty);
+        2.0f64.encode(&mut exp_empty);
+        2.0f32.encode(&mut exp_empty); // radius
+        0i32.encode(&mut exp_empty); // block_count
+        write_bool(&mut exp_empty, false); // has_part
+        write_bool(&mut exp_empty, false); // has_sound
+        write_varint(&mut exp_empty, 0); // block_particles
+
+        let out_fallback = translate_play_clientbound(
+            exp_264_id,
+            &exp_empty,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("Explode default fallback");
+        assert_eq!(out_fallback.len(), 1);
+        assert_eq!(out_fallback[0].0, exp_12111_id);
+        let mut r = out_fallback[0].1.as_slice();
+        let _ = (
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f32(&mut r).unwrap(),
+            read_i32(&mut r).unwrap(),
+        );
+        assert!(!read_bool(&mut r).unwrap()); // has_knockback
+        let _ = read_varint(&mut r).unwrap(); // particle
+        assert_eq!(read_varint(&mut r).unwrap(), explode_12111 + 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // block_particles
+        assert!(r.is_empty());
+
+        // 3. Inline vanilla sound without fixed_range promotes to Holder::Reference.
+        let mut exp_inline = Vec::new();
+        0.0f64.encode(&mut exp_inline);
+        64.0f64.encode(&mut exp_inline);
+        0.0f64.encode(&mut exp_inline);
+        1.0f32.encode(&mut exp_inline); // radius
+        0i32.encode(&mut exp_inline); // block_count
+        write_bool(&mut exp_inline, false); // has_part
+        write_bool(&mut exp_inline, true); // has_sound
+        write_varint(&mut exp_inline, 0); // inline
+        write_str(&mut exp_inline, "minecraft:entity.breeze.wind_burst");
+        write_bool(&mut exp_inline, false); // no fixed_range
+        write_varint(&mut exp_inline, 0); // block_particles
+
+        let out_inline = translate_play_clientbound(
+            exp_264_id,
+            &exp_inline,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("Explode inline wind_burst");
+        let mut r = out_inline[0].1.as_slice();
+        let _ = (
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f32(&mut r).unwrap(),
+            read_i32(&mut r).unwrap(),
+        );
+        assert!(!read_bool(&mut r).unwrap());
+        let _ = read_varint(&mut r).unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), wind_burst_12111 + 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert!(r.is_empty());
+
+        // 4. Inline vanilla sound WITH fixed_range stays inline; custom namespace stays inline.
+        let mut exp_fixed_range = Vec::new();
+        0.0f64.encode(&mut exp_fixed_range);
+        64.0f64.encode(&mut exp_fixed_range);
+        0.0f64.encode(&mut exp_fixed_range);
+        1.0f32.encode(&mut exp_fixed_range);
+        0i32.encode(&mut exp_fixed_range);
+        write_bool(&mut exp_fixed_range, false);
+        write_bool(&mut exp_fixed_range, true);
+        write_varint(&mut exp_fixed_range, 0);
+        write_str(&mut exp_fixed_range, "minecraft:entity.generic.explode");
+        write_bool(&mut exp_fixed_range, true);
+        32.0f32.encode(&mut exp_fixed_range);
+        write_varint(&mut exp_fixed_range, 0);
+
+        let out_fr = translate_play_clientbound(
+            exp_264_id,
+            &exp_fixed_range,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("Explode inline fixed_range");
+        let mut r = out_fr[0].1.as_slice();
+        let _ = (
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f64(&mut r).unwrap(),
+            read_f32(&mut r).unwrap(),
+            read_i32(&mut r).unwrap(),
+        );
+        assert!(!read_bool(&mut r).unwrap());
+        let _ = read_varint(&mut r).unwrap();
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert_eq!(read_str(&mut r).unwrap(), "minecraft:entity.generic.explode");
+        assert!(read_bool(&mut r).unwrap());
+        assert_eq!(read_f32(&mut r).unwrap(), 32.0);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert!(r.is_empty());
+
+        let mut custom_buf = Vec::new();
+        write_varint(&mut custom_buf, 0);
+        write_str(&mut custom_buf, "custom:boom");
+        write_bool(&mut custom_buf, false);
+        let mut cr = custom_buf.as_slice();
+        let mut cout = Vec::new();
+        assert!(try_translate_sound_holder(
+            &mut cr,
+            &mut cout,
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+        )
+        .unwrap());
+        let mut cor = cout.as_slice();
+        assert_eq!(read_varint(&mut cor).unwrap(), 0);
+        assert_eq!(read_str(&mut cor).unwrap(), "custom:boom");
+        assert!(!read_bool(&mut cor).unwrap());
+        assert!(cor.is_empty());
+    }
+
+    #[test]
+    fn set_equipment_strips_empty_body_and_saddle_for_non_mounts() {
+        let maps = ViaMappings::global();
+        let eq_264_id = maps
+            .play_s2c(ProtocolVersion::V26_4, PlayClientbound::SetEquipment)
+            .unwrap();
+        let eq_12111_id = maps
+            .play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::SetEquipment)
+            .unwrap();
+        let stone_id = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4, "minecraft:stone")
+            .expect("stone item id");
+
+        let encode_empty_slot = |buf: &mut Vec<u8>| buf.push(0);
+        let encode_stone_slot = |buf: &mut Vec<u8>| {
+            write_varint(buf, 1); // count
+            write_varint(buf, stone_id);
+            write_varint(buf, 0); // added components
+            write_varint(buf, 0); // removed components
+        };
+        let encode_packet = |eid: i32, entries: &[(u8, bool)]| {
+            let mut body = Vec::new();
+            write_varint(&mut body, eid);
+            for (i, &(slot, nonempty)) in entries.iter().enumerate() {
+                body.push(if i + 1 < entries.len() { slot | 0x80 } else { slot });
+                if nonempty {
+                    encode_stone_slot(&mut body);
+                } else {
+                    encode_empty_slot(&mut body);
+                }
+            }
+            body
+        };
+        let decode_slot_ids = |mut r: &[u8]| -> (i32, Vec<(u8, bool)>) {
+            let eid = read_varint(&mut r).unwrap();
+            let mut out = Vec::new();
+            loop {
+                let b = read_u8(&mut r).unwrap();
+                let more = (b & 0x80) != 0;
+                let slot = b & 0x7F;
+                let count = read_varint(&mut r).unwrap();
+                if count > 0 {
+                    let _item = read_varint(&mut r).unwrap();
+                    let _add = read_varint(&mut r).unwrap();
+                    let _rem = read_varint(&mut r).unwrap();
+                }
+                out.push((slot, more));
+                if !more {
+                    break;
+                }
+            }
+            assert!(r.is_empty());
+            (eid, out)
+        };
+
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState::default();
+        play.entity_types.insert(1, "minecraft:villager".into());
+        play.entity_types.insert(2, "minecraft:armor_stand".into());
+        play.entity_types.insert(3, "minecraft:wolf".into());
+        play.entity_types.insert(4, "minecraft:pig".into());
+        play.entity_types.insert(5, "minecraft:horse".into());
+
+        // Villager: keep MainHand(0) + Head(5), drop empty Body(6) + Saddle(7), clear 0x80 on Head(5).
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(1, &[(0, false), (5, true), (6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, eq_12111_id);
+        let (eid, slots) = decode_slot_ids(&out[0].1);
+        assert_eq!(eid, 1);
+        assert_eq!(slots, vec![(0, true), (5, false)]);
+
+        // Armor stand with only empty Body + Saddle: packet dropped completely.
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(2, &[(6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+
+        // Wolf: keeps empty Body(6), drops empty Saddle(7).
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(3, &[(6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(decode_slot_ids(&out[0].1).1, vec![(6, false)]);
+
+        // Pig: drops empty Body(6), keeps empty Saddle(7).
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(4, &[(6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(decode_slot_ids(&out[0].1).1, vec![(7, false)]);
+
+        // Horse: keeps both empty Body(6) and Saddle(7).
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(5, &[(6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(decode_slot_ids(&out[0].1).1, vec![(6, true), (7, false)]);
+
+        // Villager with non-empty Body(6) and Saddle(7): preserved.
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(1, &[(6, true), (7, true)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(decode_slot_ids(&out[0].1).1, vec![(6, true), (7, false)]);
+
+        // Untracked entity with empty Body(6) and Saddle(7): preserved.
+        let out = translate_play_clientbound(
+            eq_264_id,
+            &encode_packet(999, &[(6, false), (7, false)]),
+            ProtocolVersion::V26_4,
+            ProtocolVersion::V1_21_11,
+            &mut cfg,
+            &mut play,
+        )
+        .unwrap();
+        assert_eq!(decode_slot_ids(&out[0].1).1, vec![(6, true), (7, false)]);
+    }
+
+    #[test]
+    fn set_objective_number_format_roundtrip_26_4_1_to_1_21_11() {
+        use mc_nbt::Tag;
+        let maps = ViaMappings::global();
+        let obj_src = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::SetObjective)
+            .unwrap();
+        let obj_dst = maps
+            .play_s2c(ProtocolVersion::V1_21_11, PlayClientbound::SetObjective)
+            .unwrap();
+
+        let make_pkt = |nf_bytes: &[u8]| {
+            let mut body = Vec::new();
+            write_str(&mut body, "hp");
+            body.push(0); // mode = CREATE
+            try_write_nbt(&mut body, &Tag::String("HP".into())).unwrap();
+            write_varint(&mut body, 0); // render_type = INTEGER
+            body.extend_from_slice(nf_bytes);
+            body
+        };
+
+        let mut styled_compound = mc_nbt::Compound::new();
+        styled_compound.insert("color", Tag::String("red".into()));
+        let mut styled_nf = vec![1u8, 1u8]; // present=true, kind=1(Styled)
+        try_write_nbt(&mut styled_nf, &Tag::Compound(styled_compound.clone())).unwrap();
+
+        let mut fixed_nf = vec![1u8, 2u8]; // present=true, kind=2(Fixed)
+        try_write_nbt(&mut fixed_nf, &Tag::String("❤".into())).unwrap();
+
+        let cases: Vec<(&str, Vec<u8>, Option<i32>)> = vec![
+            ("none", vec![0u8], None),
+            ("blank", vec![1u8, 0u8], Some(0)),
+            ("styled", styled_nf, Some(1)),
+            ("fixed", fixed_nf, Some(2)),
+        ];
+
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState::default();
+        for (label, nf, expected_kind) in cases {
+            let out = translate_play_clientbound(
+                obj_src,
+                &make_pkt(&nf),
+                ProtocolVersion::V26_4_1,
+                ProtocolVersion::V1_21_11,
+                &mut cfg,
+                &mut play,
+            )
+            .unwrap_or_else(|e| panic!("SetObjective {label}: {e}"));
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].0, obj_dst);
+            let mut r = out[0].1.as_slice();
+            assert_eq!(read_str(&mut r).unwrap(), "hp");
+            assert_eq!(read_u8(&mut r).unwrap(), 0);
+            assert_eq!(read_nbt(&mut r).unwrap(), Tag::String("HP".into()));
+            assert_eq!(read_varint(&mut r).unwrap(), 0);
+            let present = read_bool(&mut r).unwrap();
+            match expected_kind {
+                None => assert!(!present, "{label}: expected absent NumberFormat"),
+                Some(k) => {
+                    assert!(present, "{label}: expected present NumberFormat");
+                    assert_eq!(read_varint(&mut r).unwrap(), k);
+                    if k == 1 {
+                        assert_eq!(
+                            read_nbt(&mut r).unwrap(),
+                            Tag::Compound(styled_compound.clone())
+                        );
+                    } else if k == 2 {
+                        assert_eq!(read_nbt(&mut r).unwrap(), Tag::String("❤".into()));
+                    }
+                }
+            }
+            assert!(r.is_empty(), "{label}: trailing bytes in SetObjective");
+        }
+    }
+
+    #[test]
+    fn set_entity_data_player_and_cushion_26_4_1_to_26_2() {
+        use mc_nbt::Tag;
+        let maps = ViaMappings::global();
+        let data_src = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::SetEntityData)
+            .unwrap();
+        let data_dst = maps
+            .play_s2c(ProtocolVersion::V26_2, PlayClientbound::SetEntityData)
+            .unwrap();
+
+        let mut cfg = ConfigState::default();
+        let mut play = PlayState::default();
+        play.entity_types.insert(10, "minecraft:player".into());
+        play.entity_types.insert(20, "minecraft:cushion".into());
+
+        // Player metadata (26.4.1 SER_777 -> 26.2 SER_775_776)
+        let mut pbody = Vec::new();
+        write_varint(&mut pbody, 10);
+        // index 2: OptionalComponent (ser 6)
+        pbody.push(2);
+        write_varint(&mut pbody, 6);
+        write_bool(&mut pbody, true);
+        try_write_nbt(&mut pbody, &Tag::String("Steve".into())).unwrap();
+        // index 6: Pose (ser 20)
+        pbody.push(6);
+        write_varint(&mut pbody, 20);
+        write_varint(&mut pbody, 0); // STANDING
+        // index 15: HumanoidArm (ser 42)
+        pbody.push(15);
+        write_varint(&mut pbody, 42);
+        write_varint(&mut pbody, 1); // RIGHT
+        // index 16: Byte skin parts (ser 0)
+        pbody.push(16);
+        write_varint(&mut pbody, 0);
+        pbody.push(0x7F);
+        // index 17: Float absorption (ser 3)
+        pbody.push(17);
+        write_varint(&mut pbody, 3);
+        4.0f32.encode(&mut pbody);
+        // index 18: Int score (ser 1)
+        pbody.push(18);
+        write_varint(&mut pbody, 1);
+        write_varint(&mut pbody, 123);
+        pbody.push(0xFF);
+
+        let pout = translate_play_clientbound(
+            data_src,
+            &pbody,
+            ProtocolVersion::V26_4_1,
+            ProtocolVersion::V26_2,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("Player SetEntityData 26.4.1 -> 26.2");
+        assert_eq!(pout.len(), 1);
+        assert_eq!(pout[0].0, data_dst);
+        let mut r = pout[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 10);
+        assert_eq!(read_u8(&mut r).unwrap(), 2);
+        assert_eq!(read_varint(&mut r).unwrap(), 6);
+        assert!(read_bool(&mut r).unwrap());
+        assert_eq!(read_nbt(&mut r).unwrap(), Tag::String("Steve".into()));
+        assert_eq!(read_u8(&mut r).unwrap(), 6);
+        assert_eq!(read_varint(&mut r).unwrap(), 20);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert_eq!(read_u8(&mut r).unwrap(), 15);
+        assert_eq!(read_varint(&mut r).unwrap(), 42);
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_u8(&mut r).unwrap(), 16);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert_eq!(read_u8(&mut r).unwrap(), 0x7F);
+        assert_eq!(read_u8(&mut r).unwrap(), 17);
+        assert_eq!(read_varint(&mut r).unwrap(), 3);
+        assert_eq!(read_f32(&mut r).unwrap(), 4.0);
+        assert_eq!(read_u8(&mut r).unwrap(), 18);
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_varint(&mut r).unwrap(), 123);
+        assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+        assert!(r.is_empty());
+
+        // Cushion metadata: DyeColor (ser 43, index 8) must be dropped for 26.2.
+        let mut cbody = Vec::new();
+        write_varint(&mut cbody, 20);
+        cbody.push(0);
+        write_varint(&mut cbody, 0); // Byte flags
+        cbody.push(0x00);
+        cbody.push(8);
+        write_varint(&mut cbody, 43); // DyeColor (26.3+ only)
+        write_varint(&mut cbody, 14); // red
+        cbody.push(0xFF);
+
+        let cout = translate_play_clientbound(
+            data_src,
+            &cbody,
+            ProtocolVersion::V26_4_1,
+            ProtocolVersion::V26_2,
+            &mut cfg,
+            &mut play,
+        )
+        .expect("cushion SetEntityData 26.4.1 -> 26.2");
+        assert_eq!(cout.len(), 1);
+        assert_eq!(cout[0].0, data_dst);
+        let mut r = cout[0].1.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 20);
+        assert_eq!(read_u8(&mut r).unwrap(), 0);
+        assert_eq!(read_varint(&mut r).unwrap(), 0);
+        assert_eq!(read_u8(&mut r).unwrap(), 0x20); // invisible flag forced on fallback armor_stand
+        assert_eq!(read_u8(&mut r).unwrap(), 15); // ArmorStand.DATA_CLIENT_FLAGS
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // Serializer::Byte
+        assert_eq!(read_u8(&mut r).unwrap(), 0x10); // CLIENT_FLAG_MARKER
+        assert_eq!(read_u8(&mut r).unwrap(), 0xFF);
+        assert!(r.is_empty());
     }
 }

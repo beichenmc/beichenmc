@@ -260,3 +260,97 @@ fn fluid_buckets_cannot_replace_end_portal_or_gateway() {
     }
 }
 
+/// Water spread reaches equilibrium (>=40 wet cells in 36 ticks across both
+/// source and flowing states), symmetric 5-face water bucket aims place at
+/// `y=201`, and the asymmetric negative-coordinate aims used by external
+/// harness scripts (`x=-5`, `z=-5` aimed past the front face from `-3.5`)
+/// legitimately clip the top face and place at `y=202`.
+#[test]
+fn water_spread_equilibrium_and_side_face_buckets() {
+    let mut srv = TestServer::new().expect("boot");
+    srv.setup_platform();
+    let mut c = FakeClient::connect(&mut srv, "FlE");
+    srv.tp("FlE", 0.5, 201.0, 8.5);
+    c.sync(&mut srv, 8);
+
+    // 1. Spread from a single source reaches >=40 wet cells in 36 ticks.
+    srv.cmd("setblock 2 201 0 minecraft:water");
+    srv.tick_n(36);
+    let mut wet = 0usize;
+    let mut flowing = 0usize;
+    for dx in -5..=5 {
+        for dz in -5..=5 {
+            let pos = BlockPos::new(2 + dx, 201, dz);
+            let st = srv.server.overworld().world.block_state(pos);
+            if st.block().name() == "minecraft:water" {
+                wet += 1;
+                if st.property("level").is_some_and(|v| v != "0") {
+                    flowing += 1;
+                }
+            }
+        }
+    }
+    assert!(wet >= 40, "expected >=40 wet cells after 36 ticks, got {wet} (flowing={flowing})");
+    assert!(flowing >= 39, "expected flowing water cells around source, got {flowing}");
+
+    // 2. Symmetric 5-face water bucket placement lands at y=201 on every face.
+    let symmetric_faces = [
+        ("west_face_stone", "5 201 0 minecraft:stone", (3.5, 201.0, 0.5), Vec3::new(5.3, 201.5, 0.5), BlockPos::new(4, 201, 0)),
+        ("east_face_grass", "-5 201 0 minecraft:grass_block", (-2.5, 201.0, 0.5), Vec3::new(-4.3, 201.5, 0.5), BlockPos::new(-4, 201, 0)),
+        ("south_face_sand", "0 201 -5 minecraft:sand", (0.5, 201.0, -2.5), Vec3::new(0.5, 201.5, -4.3), BlockPos::new(0, 201, -4)),
+        ("north_face_stone", "0 201 5 minecraft:stone", (0.5, 201.0, 3.5), Vec3::new(0.5, 201.5, 5.3), BlockPos::new(0, 201, 4)),
+        ("top_face_grass", "0 200 0 minecraft:grass_block", (2.5, 201.0, 0.5), Vec3::new(0.5, 200.6, 0.5), BlockPos::new(0, 201, 0)),
+    ];
+    for (label, wall, (tx, ty, tz), aim, expected) in symmetric_faces {
+        srv.cmd("fill -15 200 -15 15 200 15 minecraft:stone");
+        srv.cmd("fill -15 201 -15 15 205 15 minecraft:air");
+        srv.cmd(&format!("setblock {wall}"));
+        srv.cmd("clear FlE");
+        srv.give("FlE", "water_bucket", 1);
+        c.hold(&mut srv, "water_bucket");
+        srv.tp("FlE", tx, ty, tz);
+        c.sync(&mut srv, 2);
+        c.look_at(&mut srv, aim);
+        c.use_item(&mut srv, 0);
+        c.sync(&mut srv, 2);
+        assert_eq!(srv.count_item("FlE", "bucket"), 1, "{label}: bucket did not empty");
+        assert_eq!(
+            srv.block_name(expected),
+            "minecraft:water",
+            "{label}: expected water at {expected:?}",
+        );
+    }
+
+    // 3. Asymmetric negative-coord aims from 1.5 blocks away clip the top face
+    // of block -5 (front face is at -4.0, only 0.5 blocks from -3.5) and place at y=202.
+    let top_hit_aims = [
+        ("east_face_grass_neg", "-5 201 0 minecraft:grass_block", (-3.5, 201.0, 0.5), Vec3::new(-5.3, 201.5, 0.5), BlockPos::new(-5, 202, 0), BlockPos::new(-4, 201, 0)),
+        ("south_face_sand_neg", "0 201 -5 minecraft:sand", (0.5, 201.0, -3.5), Vec3::new(0.5, 201.5, -5.3), BlockPos::new(0, 202, -5), BlockPos::new(0, 201, -4)),
+    ];
+    for (label, wall, (tx, ty, tz), aim, expected_top, side_y201) in top_hit_aims {
+        srv.cmd("fill -15 200 -15 15 200 15 minecraft:stone");
+        srv.cmd("fill -15 201 -15 15 205 15 minecraft:air");
+        srv.cmd(&format!("setblock {wall}"));
+        srv.cmd("clear FlE");
+        srv.give("FlE", "water_bucket", 1);
+        c.hold(&mut srv, "water_bucket");
+        srv.tp("FlE", tx, ty, tz);
+        c.sync(&mut srv, 2);
+        c.look_at(&mut srv, aim);
+        c.use_item(&mut srv, 0);
+        c.sync(&mut srv, 2);
+        assert_eq!(srv.count_item("FlE", "bucket"), 1, "{label}: bucket did not empty");
+        assert_eq!(
+            srv.block_name(expected_top),
+            "minecraft:water",
+            "{label}: expected top-face water at {expected_top:?}",
+        );
+        assert_eq!(
+            srv.block_name(side_y201),
+            "minecraft:air",
+            "{label}: side cell {side_y201:?} should remain air immediately after top-face hit",
+        );
+    }
+}
+
+

@@ -144,9 +144,10 @@ fn creative_weapons_do_not_break_blocks() {
 }
 
 /// Under Paper knobs with `allow_permanent_block_break_exploits = false`,
-/// a Creative player must still be able to break permanent blocks (`barrier`,
-/// `bedrock`, `command_block`, `structure_block`), while Survival breaks and
-/// TNT explosions remain blocked.
+/// Survival breaks and TNT explosions keep all permanent blocks intact;
+/// non-OP Creative can still break `barrier` and `bedrock` while operator
+/// (game-master) blocks stay protected; OP Creative (`op_level >= 2`) breaks
+/// all operator blocks as well.
 #[test]
 fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_tnt_cannot() {
     let mut srv = TestServer::with_profile("paper").expect("boot paper");
@@ -156,21 +157,28 @@ fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_
     srv.tp(BREAKER, 0.5, 201.0, 0.5);
     c.sync(&mut srv, 4);
 
-    let blocks = [
+    let non_op_permanent = [
         (BlockPos::new(2, 201, 0), "minecraft:barrier"),
         (BlockPos::new(2, 201, 1), "minecraft:bedrock"),
-        (BlockPos::new(2, 201, -1), "minecraft:command_block"),
-        (BlockPos::new(3, 201, 0), "minecraft:structure_block"),
     ];
-    for (pos, name) in blocks {
+    let op_blocks = [
+        (BlockPos::new(2, 201, -1), "minecraft:command_block"),
+        (BlockPos::new(3, 201, 0), "minecraft:repeating_command_block"),
+        (BlockPos::new(3, 201, 1), "minecraft:chain_command_block"),
+        (BlockPos::new(3, 201, -1), "minecraft:structure_block"),
+        (BlockPos::new(2, 202, 0), "minecraft:jigsaw"),
+    ];
+    let all_blocks: Vec<_> = non_op_permanent.into_iter().chain(op_blocks).collect();
+    for &(pos, name) in &all_blocks {
         let st = mc_data::block::Block::from_name(name).expect(name).default_state();
         srv.server.overworld_mut().world.set_block(pos, st);
     }
 
-    // Survival player cannot break any permanent block.
+    // Survival player cannot break any of the 7 blocks.
     srv.player_mut(BREAKER).gamemode = beichen_player::GAMEMODE_SURVIVAL;
+    srv.player_mut(BREAKER).op_level = 0;
     c.sync(&mut srv, 2);
-    for (pos, name) in blocks {
+    for &(pos, name) in &all_blocks {
         c.dig(&mut srv, pos, 1);
         assert_eq!(
             srv.server.overworld().world.block_state(pos).block().name(),
@@ -179,7 +187,7 @@ fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_
         );
     }
 
-    // Explosions cannot break any permanent block.
+    // Explosions cannot break any of the 7 blocks.
     beichen_server::gameplay::entities::explode_at(
         &mut srv.server,
         beichen_server::level::LevelId::OVERWORLD,
@@ -188,7 +196,7 @@ fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_
         "minecraft:explosion",
         mc_rules::explosion::BlockInteraction::Destroy,
     );
-    for (pos, name) in blocks {
+    for &(pos, name) in &all_blocks {
         assert_eq!(
             srv.server.overworld().world.block_state(pos).block().name(),
             name,
@@ -196,14 +204,34 @@ fn creative_player_breaks_permanent_blocks_under_paper_guard_while_survival_and_
         );
     }
 
-    // Creative player CAN break all permanent blocks.
+    // Non-OP Creative CAN break barrier/bedrock, but MUST keep all 5 operator blocks.
     srv.player_mut(BREAKER).gamemode = beichen_player::GAMEMODE_CREATIVE;
+    srv.player_mut(BREAKER).op_level = 0;
     c.sync(&mut srv, 2);
-    for (pos, name) in blocks {
+    for (pos, name) in non_op_permanent {
         c.start_dig(&mut srv, pos, 1);
         assert!(
             srv.server.overworld().world.block_state(pos).is_air(),
-            "creative player must break {name} under allow_permanent_block_break_exploits = false"
+            "non-OP creative player must break {name} under allow_permanent_block_break_exploits = false"
+        );
+    }
+    for (pos, name) in op_blocks {
+        c.start_dig(&mut srv, pos, 1);
+        assert_eq!(
+            srv.server.overworld().world.block_state(pos).block().name(),
+            name,
+            "non-OP creative player must not break operator block {name}"
+        );
+    }
+
+    // OP Creative (op_level >= 2) CAN break all 5 operator blocks.
+    srv.player_mut(BREAKER).op_level = 2;
+    c.sync(&mut srv, 2);
+    for (pos, name) in op_blocks {
+        c.start_dig(&mut srv, pos, 1);
+        assert!(
+            srv.server.overworld().world.block_state(pos).is_air(),
+            "OP creative player must break operator block {name}"
         );
     }
 }

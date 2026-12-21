@@ -430,8 +430,38 @@ pub fn remap_inline_sound_name<'a>(
     std::borrow::Cow::Borrowed(name)
 }
 
+/// Write a `SoundEvent` holder as a compact `Holder::Reference` (`VarInt(id + 1)`) when `name`
+/// exists in `dst`'s `minecraft:sound_event` registry, falling back to an inline `SoundEvent`
+/// (`VarInt(0) + Identifier + has_fixed_range=false`) only if unresolved.
+///
+/// Returns `true` when emitted as a registry reference, `false` when emitted inline.
+pub fn write_sound_holder_named_or_inline(
+    out: &mut Vec<u8>,
+    dst: crate::ProtocolVersion,
+    name: &str,
+) -> bool {
+    let canon = if name.contains(':') {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(format!("minecraft:{name}"))
+    };
+    let maps = crate::ViaMappings::global();
+    if let Some(id) = maps.registry_id_by_name(crate::RegistryKind::SoundEvent, dst, &canon)
+        && let Some(wire) = id.checked_add(1).filter(|&v| v > 0)
+    {
+        write_varint(out, wire);
+        return true;
+    }
+    write_varint(out, 0);
+    write_str(out, name);
+    write_bool(out, false);
+    false
+}
+
 /// Copy a `SoundEvent` holder (`VarInt id_plus_1`; if `0`, inline `Identifier + Option<f32>`),
 /// remapping the registry ID when `id_plus_1 > 0` and remapping vanilla inline identifiers.
+/// Vanilla inline sounds without a `fixed_range` are promoted to `Holder::Reference` when present
+/// in `dst`'s sound registry for compact wire encoding and older client decoder compatibility.
 ///
 /// Returns `Ok(true)` if a sound was written to `out`, or `Ok(false)` if the source sound ID
 /// has no mapping in `dst` (callers for standalone sound packets should drop the packet instead
@@ -444,14 +474,27 @@ pub fn try_translate_sound_holder(
 ) -> WireResult<bool> {
     let raw = read_varint(r)?;
     if raw == 0 {
-        write_varint(out, 0);
         let name = read_str(r)?;
         let mapped = remap_inline_sound_name(&name, src, dst);
-        write_str(out, &mapped);
         let has_range = read_bool(r)?;
-        write_bool(out, has_range);
         if has_range {
+            write_varint(out, 0);
+            write_str(out, &mapped);
+            write_bool(out, true);
             copy_bytes(r, out, 4)?;
+        } else {
+            let canon = if mapped.contains(':') {
+                std::borrow::Cow::Borrowed(mapped.as_ref())
+            } else {
+                std::borrow::Cow::Owned(format!("minecraft:{mapped}"))
+            };
+            if canon.starts_with("minecraft:") {
+                write_sound_holder_named_or_inline(out, dst, &canon);
+            } else {
+                write_varint(out, 0);
+                write_str(out, &mapped);
+                write_bool(out, false);
+            }
         }
         return Ok(true);
     }

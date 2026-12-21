@@ -155,7 +155,7 @@ pub fn load_server_icon(config_dir: Option<&Path>) -> Option<String> {
 }
 
 /// Resolve the configured protocol range onto known [`ProtocolVersion`] endpoints.
-fn resolve_protocol_bounds(min_protocol: i32, max_protocol: i32) -> (ProtocolVersion, ProtocolVersion) {
+pub(crate) fn resolve_protocol_bounds(min_protocol: i32, max_protocol: i32) -> (ProtocolVersion, ProtocolVersion) {
     let min_v = ProtocolVersion::from_protocol(min_protocol)
         .or_else(|| ProtocolVersion::ALL.iter().copied().find(|v| v.protocol() >= min_protocol))
         .unwrap_or(ProtocolVersion::MAX);
