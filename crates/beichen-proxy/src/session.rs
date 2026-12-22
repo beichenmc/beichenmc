@@ -788,9 +788,11 @@ async fn drive_session(
         );
     }
 
-    // Cache client's `minecraft:brand` CustomPayload across Limbo & server switches so backends
-    // always observe the client brand even when Limbo consumes the initial Configuration phase.
+    // Cache client's `minecraft:brand` CustomPayload and `ClientInformation` across Limbo & server
+    // switches so backends always observe the client's real brand, view distance, locale, and skin
+    // parts even when Limbo consumes the initial Configuration phase or a reconnect skips resending it.
     let mut cached_client_brand: Option<Vec<u8>> = None;
+    let mut cached_client_info: Option<(ProtocolVersion, Vec<u8>)> = None;
 
     // 7b. Optional Sonar-style in-process Limbo bot verification challenge (`antibot.verify-bot-challenge`)!
     if state.firewall.needs_bot_verification(peer.ip()) {
@@ -800,6 +802,7 @@ async fn drive_session(
             client_ver,
             peer.ip(),
             &mut cached_client_brand,
+            &mut cached_client_info,
         )
         .await
         {
@@ -871,6 +874,7 @@ async fn drive_session(
             limbo_mode,
             None,
             &mut cached_client_brand,
+            &mut cached_client_info,
         )
         .await?
         {
@@ -1008,6 +1012,7 @@ async fn drive_session(
         initial_routes,
         &mut ctrl_rx,
         &mut cached_client_brand,
+        &mut cached_client_info,
     )
     .await;
 
@@ -1096,6 +1101,7 @@ async fn run_backend_loop(
     mut candidate_servers: Vec<String>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
     cached_client_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<()> {
     // Track whether the current backend pushed any resource packs so we can cleanly pop them
     // before transitioning to Configuration on live backend switches.
@@ -1192,6 +1198,7 @@ async fn run_backend_loop(
                     deadline,
                     ctrl_rx,
                     cached_client_brand,
+                    cached_client_info,
                 )
                 .await?
                 {
@@ -1245,6 +1252,7 @@ async fn run_backend_loop(
             &mut via,
             &mut active_resource_packs,
             cached_client_brand,
+            cached_client_info,
         )
         .await?;
 
@@ -1296,6 +1304,7 @@ async fn run_backend_loop(
                         deadline,
                         ctrl_rx,
                         cached_client_brand,
+                        cached_client_info,
                     )
                     .await?
                     {
@@ -1365,6 +1374,7 @@ async fn run_backend_loop(
             &mut active_resource_packs,
             &mut welcome_sent,
             &mut armed_restart,
+            cached_client_info,
         )
         .await?;
 
@@ -1458,6 +1468,7 @@ async fn run_backend_loop(
                     AuthLimboMode::FullAuth,
                     Some(ctrl_rx),
                     cached_client_brand,
+                    cached_client_info,
                 )
                 .await?
                 {
@@ -1499,6 +1510,7 @@ async fn run_backend_loop(
                         deadline,
                         ctrl_rx,
                         cached_client_brand,
+                        cached_client_info,
                     )
                     .await?
                     {
@@ -1622,6 +1634,7 @@ async fn run_backend_loop(
                         deadline,
                         ctrl_rx,
                         cached_client_brand,
+                        cached_client_info,
                     )
                     .await?
                     {
@@ -1679,6 +1692,21 @@ async fn clear_resource_packs_if_needed(
 /// Bridge Configuration phase between `client` and `backend`, applying `beichen-via` translation
 /// when `client_ver != backend_ver`, until both `ClientboundFinishConfiguration` and
 /// `ServerboundFinishConfiguration` complete!
+fn encode_cached_client_info(
+    cached: &Option<(ProtocolVersion, Vec<u8>)>,
+    target_ver: ProtocolVersion,
+) -> Option<Vec<u8>> {
+    let (src_ver, body) = cached.as_ref()?;
+    if *src_ver == target_ver {
+        return Some(body.clone());
+    }
+    let mut r = body.as_slice();
+    let mut out = Vec::with_capacity(body.len() + 4);
+    beichen_via::config_phase::translate_client_information(&mut r, &mut out, *src_ver, target_ver)
+        .ok()?;
+    Some(out)
+}
+
 async fn bridge_configuration(
     state: &Arc<ProxyState>,
     client: &mut McConn,
@@ -1686,6 +1714,7 @@ async fn bridge_configuration(
     via: &mut ViaSession,
     active_resource_packs: &mut bool,
     cached_client_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<ConfigBridgeOutcome> {
     let maps = ViaMappings::global();
     let client_has_cfg = via.client_ver.has_configuration_phase();
@@ -1704,6 +1733,8 @@ async fn bridge_configuration(
     let client_fin_c2s = maps.config_c2s(via.client_ver, ConfigServerbound::FinishConfiguration);
     let client_cp_c2s = maps.config_c2s(via.client_ver, ConfigServerbound::CustomPayload);
     let backend_cp_c2s = maps.config_c2s(via.backend_ver, ConfigServerbound::CustomPayload);
+    let client_ci_c2s = maps.config_c2s(via.client_ver, ConfigServerbound::ClientInformation);
+    let backend_ci_c2s = maps.config_c2s(via.backend_ver, ConfigServerbound::ClientInformation);
     let passthrough = via.is_passthrough();
     let (accepts_transfers, tcp_info_channel) = {
         let cfg = state.config.read();
@@ -1715,6 +1746,7 @@ async fn bridge_configuration(
     // KeepAlive, Ping, and FinishConfiguration) while caching registries & deferred Play UpdateTags.
     if !client_has_cfg && backend_has_cfg {
         let mut brand_replayed = false;
+        let mut info_replayed = false;
         loop {
             let pkt = match backend.read_packet().await {
                 Ok(Some(p)) => p,
@@ -1749,6 +1781,14 @@ async fn bridge_configuration(
             {
                 let _ = backend.write_packet(b_cp_id, brand_body).await;
                 brand_replayed = true;
+            }
+            if is_finish
+                && !info_replayed
+                && let Some(ci_body) = encode_cached_client_info(cached_client_info, via.backend_ver)
+                && let Some(b_ci_id) = backend_ci_c2s
+            {
+                let _ = backend.write_packet(b_ci_id, &ci_body).await;
+                info_replayed = true;
             }
             state
                 .metrics
@@ -1821,6 +1861,8 @@ async fn bridge_configuration(
                 if crate::limbo::is_minecraft_brand_payload(&pkt.body) {
                     *cached_client_brand = Some(pkt.body.to_vec());
                 }
+            } else if Some(pkt.id) == client_ci_c2s {
+                crate::limbo::cache_client_info(cached_client_info, via.client_ver, &pkt.body);
             }
             if Some(pkt.id) == client_fin_c2s {
                 return Ok(ConfigBridgeOutcome::Completed);
@@ -1832,6 +1874,7 @@ async fn bridge_configuration(
     let mut saw_s2c_finish = false;
     let mut saw_c2s_finish = false;
     let mut client_sent_brand = false;
+    let mut client_sent_info = false;
 
     while !(saw_s2c_finish && saw_c2s_finish) {
         tokio::select! {
@@ -1903,6 +1946,10 @@ async fn bridge_configuration(
                         *cached_client_brand = Some(pkt.body.to_vec());
                     }
                 }
+                if Some(pkt.id) == client_ci_c2s {
+                    client_sent_info = true;
+                    crate::limbo::cache_client_info(cached_client_info, via.client_ver, &pkt.body);
+                }
                 if Some(pkt.id) == client_fin_c2s {
                     if !client_sent_brand
                         && let Some(brand_body) = cached_client_brand.as_ref()
@@ -1910,6 +1957,14 @@ async fn bridge_configuration(
                     {
                         backend.write_packet(b_cp_id, brand_body).await?;
                         client_sent_brand = true;
+                    }
+                    if !client_sent_info
+                        && let Some(ci_body) =
+                            encode_cached_client_info(cached_client_info, via.backend_ver)
+                        && let Some(b_ci_id) = backend_ci_c2s
+                    {
+                        backend.write_packet(b_ci_id, &ci_body).await?;
+                        client_sent_info = true;
                     }
                     saw_c2s_finish = true;
                 }
@@ -2325,6 +2380,7 @@ async fn bridge_play(
     active_resource_packs: &mut bool,
     welcome_sent: &mut bool,
     armed_restart: &mut Option<ArmedRestartLimbo>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<PlayLoopExit> {
     let maps = ViaMappings::global();
     let client_ver = via.client_ver;
@@ -2371,6 +2427,7 @@ async fn bridge_play(
     let c_cmd = maps.play_c2s(client_ver, PlayServerbound::ChatCommand);
     let c_signed_cmd = maps.play_c2s(client_ver, PlayServerbound::ChatCommandSigned);
     let c_tab_complete = maps.play_c2s(client_ver, PlayServerbound::CommandSuggestion);
+    let c_client_info = maps.play_c2s(client_ver, PlayServerbound::ClientInformation);
     let c_custom_payload = maps.play_c2s(client_ver, PlayServerbound::CustomPayload);
     let b_c2s_custom_payload = maps.play_c2s(backend_ver, PlayServerbound::CustomPayload);
     let b_c2s_chat_ack = maps.play_c2s(backend_ver, PlayServerbound::ChatAck);
@@ -2466,6 +2523,7 @@ async fn bridge_play(
             || Some(id) == c_chat
             || Some(id) == c_cmd
             || Some(id) == c_signed_cmd
+            || Some(id) == c_client_info
     };
 
     // Authenticated edge client metadata -> backend (`beichen:client_meta`), once per
@@ -3307,6 +3365,10 @@ async fn bridge_play(
                     dig.action(last_client_rx, &pkt.body, client_ver);
                 }
 
+                if Some(pkt.id) == c_client_info {
+                    crate::limbo::cache_client_info(cached_client_info, client_ver, &pkt.body);
+                }
+
                 // Security: strip client-forged proxy-reserved channels (`beichen:tcp_info`, `bungeecord:main`,
                 // `BungeeCord`, `sr:messagechannel`, `velocity:player_info`, `beichen:restart_limbo`),
                 // malformed channel names, and oversized C2S plugin messages (> 32767 B)!
@@ -4122,6 +4184,7 @@ mod tests {
             let mut active_rp = false;
             let mut welcome_sent = true;
             let mut armed_restart = None;
+            let mut cached_client_info = None;
             bridge_play(
                 &state_task,
                 &mut client_conn,
@@ -4138,6 +4201,7 @@ mod tests {
                 &mut active_rp,
                 &mut welcome_sent,
                 &mut armed_restart,
+                &mut cached_client_info,
             )
             .await
         });
@@ -4372,6 +4436,7 @@ mod tests {
             let mut active_rp = false;
             let mut welcome_sent = true;
             let mut armed_restart = None;
+            let mut cached_client_info = None;
             bridge_play(
                 &state_task,
                 &mut client_conn,
@@ -4388,6 +4453,7 @@ mod tests {
                 &mut active_rp,
                 &mut welcome_sent,
                 &mut armed_restart,
+                &mut cached_client_info,
             )
             .await
         });
@@ -4608,6 +4674,7 @@ mod tests {
             let mut active_rp = false;
             let mut welcome_sent = true;
             let mut armed_restart = None;
+            let mut cached_client_info = None;
             bridge_play(
                 &state_task,
                 &mut client_conn,
@@ -4624,6 +4691,7 @@ mod tests {
                 &mut active_rp,
                 &mut welcome_sent,
                 &mut armed_restart,
+                &mut cached_client_info,
             )
             .await
         });
@@ -4805,6 +4873,7 @@ mod tests {
             let mut active_rp = false;
             let mut welcome_sent = true;
             let mut armed_restart = None;
+            let mut cached_client_info = None;
             bridge_play(
                 &state_task,
                 &mut client_conn,
@@ -4821,6 +4890,7 @@ mod tests {
                 &mut active_rp,
                 &mut welcome_sent,
                 &mut armed_restart,
+                &mut cached_client_info,
             )
             .await
         });
@@ -4908,6 +4978,116 @@ mod tests {
             .expect("bridge_play join")
             .expect("bridge_play ok");
         assert!(matches!(exit, PlayLoopExit::Kicked(_)));
+    }
+
+    #[tokio::test]
+    async fn bridge_configuration_replays_cached_client_info_before_finish() {
+        let maps = ViaMappings::init_native_26_3_fallback();
+        let ver = ProtocolVersion::V26_4;
+        let ci_id = maps
+            .config_c2s(ver, ConfigServerbound::ClientInformation)
+            .expect("config ClientInformation id");
+        let fin_s2c_id = maps
+            .config_s2c(ver, ConfigClientbound::FinishConfiguration)
+            .expect("config s2c FinishConfiguration id");
+        let fin_c2s_id = maps
+            .config_c2s(ver, ConfigServerbound::FinishConfiguration)
+            .expect("config c2s FinishConfiguration id");
+
+        // Build a valid 26.4 ClientInformation body with view_distance = 16, skin_parts = 63.
+        let mut ci_body = Vec::new();
+        mc_protocol::write_utf8(&mut ci_body, "es_es", 16);
+        ci_body.push(16u8); // view_distance = 16
+        VarInt(0).encode(&mut ci_body); // chat_visibility = Full
+        ci_body.push(1u8); // chat_colors = true
+        ci_body.push(63u8); // skin_parts = 63
+        VarInt(1).encode(&mut ci_body); // main_hand = Right
+        ci_body.push(1u8); // text_filtering = true
+        ci_body.push(1u8); // allows_listing = true
+        VarInt(0).encode(&mut ci_body); // particle_status = All
+
+        // Reject oversized payloads in cache helper.
+        let mut cached: Option<(ProtocolVersion, Vec<u8>)> = None;
+        crate::limbo::cache_client_info(&mut cached, ver, &vec![0u8; 300]);
+        assert!(cached.is_none(), "oversized ClientInformation must not be cached");
+        crate::limbo::cache_client_info(&mut cached, ver, &ci_body);
+        assert_eq!(cached.as_ref().map(|(v, b)| (*v, b.as_slice())), Some((ver, ci_body.as_slice())));
+
+        let mut cfg = crate::config::ProxyConfig::default();
+        cfg.player_info_forwarding_mode = crate::config::ForwardingMode::None;
+        cfg.telemetry.tcp_info_enabled = false;
+        let state = ProxyState::new(cfg, None).expect("proxy state");
+        let (client_peer_stream, client_srv_stream, _) = loopback_tcp_pair().await;
+        let (backend_peer_stream, backend_cli_stream, _) = loopback_tcp_pair().await;
+        let mut client_conn = McConn::new(
+            client_srv_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut client_peer = McConn::new(
+            client_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut backend_conn = McConn::new(
+            backend_cli_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+        let mut backend_peer = McConn::new(
+            backend_peer_stream,
+            Duration::from_secs(5),
+            PacketLimiter::unlimited(),
+        );
+
+        let mut via = ViaSession::new(ver, ver);
+        let mut active_rp = false;
+        let mut cached_brand = None;
+        let expected_ci = ci_body.clone();
+        let cfg_task = tokio::spawn(async move {
+            bridge_configuration(
+                &state,
+                &mut client_conn,
+                &mut backend_conn,
+                &mut via,
+                &mut active_rp,
+                &mut cached_brand,
+                &mut cached,
+            )
+            .await
+        });
+
+        // Backend sends FinishConfiguration; client only acks FinishConfiguration (no resent CI).
+        backend_peer.write_packet(fin_s2c_id, &[]).await.unwrap();
+        let got_fin = client_peer.read_packet().await.unwrap().unwrap();
+        assert_eq!(got_fin.id, fin_s2c_id);
+        client_peer.write_packet(fin_c2s_id, &[]).await.unwrap();
+
+        let p1 = backend_peer.read_packet().await.unwrap().unwrap();
+        let p2 = backend_peer.read_packet().await.unwrap().unwrap();
+        assert_eq!(p1.id, ci_id, "cached ClientInformation must arrive before FinishConfiguration");
+        assert_eq!(p1.body.as_ref(), expected_ci.as_slice());
+        assert_eq!(p2.id, fin_c2s_id);
+
+        let outcome = cfg_task.await.unwrap().unwrap();
+        assert!(matches!(outcome, ConfigBridgeOutcome::Completed));
+    }
+
+    #[test]
+    fn encode_cached_client_info_translates_1211_to_2641() {
+        let mut legacy = Vec::new();
+        mc_protocol::write_utf8(&mut legacy, "en_us", 16);
+        legacy.push(18u8); // view_distance = 18
+        VarInt(0).encode(&mut legacy);
+        legacy.push(1u8);
+        legacy.push(63u8);
+        VarInt(1).encode(&mut legacy);
+        legacy.push(0u8);
+        legacy.push(1u8);
+        let cached = Some((ProtocolVersion::V1_21, legacy));
+        let out = encode_cached_client_info(&cached, ProtocolVersion::V26_4_1)
+            .expect("translate 1.21.1 -> 26.4.1");
+        assert_eq!(out.last().copied(), Some(0u8), "trailing particle_status=0 must be appended");
     }
 
     #[test]

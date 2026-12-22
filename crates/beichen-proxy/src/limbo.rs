@@ -570,17 +570,35 @@ pub(crate) fn build_limbo_player_abilities_264(use_platform: bool) -> Vec<u8> {
     b
 }
 
+/// Maximum accepted size of a cached `ClientInformation` body (valid packets are ~20 bytes).
+const MAX_CACHED_CLIENT_INFO_BYTES: usize = 256;
+
+/// Save the client's raw `ClientInformation` payload (tagged with `ver`) so it can be
+/// replayed verbatim or translated across Auth Limbo, Restart-Limbo, and backend switches.
+#[inline]
+pub(crate) fn cache_client_info(
+    cached: &mut Option<(ProtocolVersion, Vec<u8>)>,
+    ver: ProtocolVersion,
+    body: &[u8],
+) {
+    if body.len() <= MAX_CACHED_CLIENT_INFO_BYTES {
+        *cached = Some((ver, body.to_vec()));
+    }
+}
+
 async fn enter_limbo_play(
     client: &mut McConn,
     client_ver: ProtocolVersion,
     brand: &str,
     apply_blindness: bool,
     cached_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
     world: LimboWorldKind,
     initial_teleport_id: i32,
 ) -> Result<ViaSession> {
     let maps = ViaMappings::global();
     let cp_c2s = maps.config_c2s(client_ver, ConfigServerbound::CustomPayload);
+    let ci_c2s = maps.config_c2s(client_ver, ConfigServerbound::ClientInformation);
     let mut via = ViaSession::new(client_ver, ProtocolVersion::V26_4);
     via.config =
         beichen_via::config_phase::build_config_state_between(ProtocolVersion::V26_4, client_ver);
@@ -640,6 +658,8 @@ async fn enter_limbo_play(
                 };
                 if Some(pkt.id) == cp_c2s && is_minecraft_brand_payload(&pkt.body) {
                     *cached_brand = Some(pkt.body.to_vec());
+                } else if Some(pkt.id) == ci_c2s {
+                    cache_client_info(cached_client_info, client_ver, &pkt.body);
                 } else if Some(pkt.id) == skp_c2s {
                     client_accepted_pack =
                         parse_select_known_packs(&pkt.body, client_ver.pack_version())?;
@@ -689,6 +709,8 @@ async fn enter_limbo_play(
             };
             if Some(pkt.id) == cp_c2s && is_minecraft_brand_payload(&pkt.body) {
                 *cached_brand = Some(pkt.body.to_vec());
+            } else if Some(pkt.id) == ci_c2s {
+                cache_client_info(cached_client_info, client_ver, &pkt.body);
             } else if Some(pkt.id) == fin_c2s {
                 break;
             }
@@ -1315,6 +1337,7 @@ pub async fn run_auth_limbo(
     mode: AuthLimboMode,
     mut ctrl_rx: Option<&mut mpsc::UnboundedReceiver<PlayerControl>>,
     cached_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<AuthLimboResult> {
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -1352,6 +1375,7 @@ pub async fn run_auth_limbo(
         &brand,
         auth_cfg.limbo_blindness,
         cached_brand,
+        cached_client_info,
         LimboWorldKind::AuthVoid,
         1,
     )
@@ -1474,6 +1498,7 @@ pub async fn run_auth_limbo(
     let maps = ViaMappings::global();
     let cmd_id = maps.play_c2s(client_ver, PlayServerbound::ChatCommand);
     let signed_cmd_id = maps.play_c2s(client_ver, PlayServerbound::ChatCommandSigned);
+    let ci_play_id = maps.play_c2s(client_ver, PlayServerbound::ClientInformation);
     let keepalive_s2c = maps.play_s2c(client_ver, PlayClientbound::KeepAlive);
 
     let entered_at = Instant::now();
@@ -1605,6 +1630,11 @@ pub async fn run_auth_limbo(
                         ));
                     }
                 };
+
+                if Some(pkt.id) == ci_play_id {
+                    cache_client_info(cached_client_info, client_ver, &pkt.body);
+                    continue;
+                }
 
                 if Some(pkt.id) == cmd_id || Some(pkt.id) == signed_cmd_id {
                     if !quick_delay.is_zero() && Instant::now().duration_since(entered_at) < quick_delay {
@@ -1829,6 +1859,7 @@ pub async fn run_bot_verify_limbo(
     client_ver: ProtocolVersion,
     ip: IpAddr,
     cached_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<bool> {
     let brand = state.config.read().limbo.brand.clone();
     let (expected_tp_id, ka_token): (i32, i64) = {
@@ -1841,6 +1872,7 @@ pub async fn run_bot_verify_limbo(
         &brand,
         false,
         cached_brand,
+        cached_client_info,
         LimboWorldKind::AuthVoid,
         expected_tp_id,
     )
@@ -1938,6 +1970,7 @@ pub async fn run_reconnect_limbo(
     deadline: Instant,
     ctrl_rx: &mut mpsc::UnboundedReceiver<PlayerControl>,
     cached_brand: &mut Option<Vec<u8>>,
+    cached_client_info: &mut Option<(ProtocolVersion, Vec<u8>)>,
 ) -> Result<ReconnectLimboResult> {
     state
         .metrics
@@ -1975,7 +2008,17 @@ pub async fn run_reconnect_limbo(
         LimboWorldStyle::Platform => LimboWorldKind::RestartPlatform,
         LimboWorldStyle::Void => LimboWorldKind::RestartVoid,
     };
-    let mut via = enter_limbo_play(client, client_ver, &brand, false, cached_brand, world_kind, 1).await?;
+    let mut via = enter_limbo_play(
+        client,
+        client_ver,
+        &brand,
+        false,
+        cached_brand,
+        cached_client_info,
+        world_kind,
+        1,
+    )
+    .await?;
 
     let entered_at = Instant::now();
     let total_wait_secs = deadline
@@ -2035,6 +2078,7 @@ pub async fn run_reconnect_limbo(
     let maps = ViaMappings::global();
     let cmd_id = maps.play_c2s(client_ver, PlayServerbound::ChatCommand);
     let signed_cmd_id = maps.play_c2s(client_ver, PlayServerbound::ChatCommandSigned);
+    let ci_play_id = maps.play_c2s(client_ver, PlayServerbound::ClientInformation);
     let move_pos_id = maps.play_c2s(client_ver, PlayServerbound::MovePlayerPos);
     let move_posrot_id = maps.play_c2s(client_ver, PlayServerbound::MovePlayerPosRot);
     let keepalive_s2c = maps.play_s2c(client_ver, PlayClientbound::KeepAlive);
@@ -2092,8 +2136,11 @@ pub async fn run_reconnect_limbo(
                             }
                         }
                         pkt = client.read_packet() => {
-                            if pkt?.is_none() {
+                            let Some(pkt) = pkt? else {
                                 return Ok(ReconnectLimboResult::Disconnected);
+                            };
+                            if Some(pkt.id) == ci_play_id {
+                                cache_client_info(cached_client_info, client_ver, &pkt.body);
                             }
                         }
                     }
@@ -2162,6 +2209,10 @@ pub async fn run_reconnect_limbo(
                     );
                     return Ok(ReconnectLimboResult::Disconnected);
                 };
+                if Some(pkt.id) == ci_play_id {
+                    cache_client_info(cached_client_info, client_ver, &pkt.body);
+                    continue;
+                }
                 if world_kind == LimboWorldKind::RestartPlatform
                     && (Some(pkt.id) == move_pos_id || Some(pkt.id) == move_posrot_id)
                 {
