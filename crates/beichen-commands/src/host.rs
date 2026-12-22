@@ -178,17 +178,23 @@ pub trait CommandHost: HostOps {
     }
 
     fn pregen_fast_mode(&self) -> bool {
-        self.core().knobs.beichen.pregen.fast_when_empty
-            && self.players().players.is_empty()
-            && self.services().pending_spawns.is_empty()
-            && self.services().pending_spawn_conns.is_empty()
-            && !self
-                .services()
-                .shared_net
-                .conns
-                .lock()
-                .values()
-                .any(|conn| conn.uuid.lock().is_some())
+        let pregen = &self.core().knobs.beichen.pregen;
+        let authed_conns = self
+            .services()
+            .shared_net
+            .conns
+            .lock()
+            .values()
+            .filter(|conn| conn.uuid.lock().is_some())
+            .count();
+        beichen_state::pregen::fast_mode_allowed(
+            pregen.fast_when_empty,
+            pregen.fast_max_players,
+            self.players().players.len(),
+            self.services().pending_spawns.len(),
+            self.services().pending_spawn_conns.len(),
+            authed_conns,
+        )
     }
 
     fn take_loot_stream<'k>(&mut self, level: LevelId, sequence: Option<&'k str>) -> LootStream<'k> {

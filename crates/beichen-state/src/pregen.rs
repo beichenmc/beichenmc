@@ -25,6 +25,50 @@ pub const FAST_IN_FLIGHT: usize = 256;
 /// view, ticket or pin holds, so the next sweep unloads it.
 pub const RELEASED_UNVIEWED_TICKS: u32 = 200;
 
+/// Whether `/pregen` may lift request/install/replay limits right now.
+///
+/// Always false when `fast_when_empty` is disabled or any client is still in
+/// login/spawn preparation (`pending_spawns`, `pending_spawn_conns`, or an
+/// authenticated connection that has not finished joining yet). Otherwise runs
+/// at full speed while `online_players <= fast_max_players` (default `1`, so
+/// a lone player on the server does not throttle pregeneration).
+pub fn fast_mode_allowed(
+    fast_when_empty: bool,
+    fast_max_players: u32,
+    online_players: usize,
+    pending_spawns: usize,
+    pending_spawn_conns: usize,
+    authed_conns: usize,
+) -> bool {
+    if !fast_when_empty || pending_spawns > 0 || pending_spawn_conns > 0 {
+        return false;
+    }
+    if authed_conns > online_players {
+        return false;
+    }
+    online_players <= fast_max_players as usize
+}
+
+#[cfg(test)]
+mod fast_mode_tests {
+    use super::fast_mode_allowed;
+
+    #[test]
+    fn allows_lone_player_by_default_and_guards_joins_and_config_gap() {
+        assert!(fast_mode_allowed(true, 1, 0, 0, 0, 0));
+        assert!(fast_mode_allowed(true, 1, 1, 0, 0, 1));
+        assert!(fast_mode_allowed(true, 1, 1, 0, 0, 0));
+        assert!(!fast_mode_allowed(true, 1, 2, 0, 0, 2));
+        assert!(!fast_mode_allowed(true, 1, 0, 0, 0, 1));
+        assert!(!fast_mode_allowed(true, 1, 1, 0, 0, 2));
+        assert!(!fast_mode_allowed(true, 1, 1, 1, 0, 1));
+        assert!(!fast_mode_allowed(true, 1, 1, 0, 1, 1));
+        assert!(!fast_mode_allowed(true, 0, 1, 0, 0, 1));
+        assert!(fast_mode_allowed(true, 0, 0, 0, 0, 0));
+        assert!(!fast_mode_allowed(false, 1, 0, 0, 0, 0));
+    }
+}
+
 /// Time without a completed chunk, with requests in flight, after which [`advance`] logs the stuck requests once
 /// ([`stall_report`]). A healthy walk completes a chunk every few milliseconds, so this fires only on a stall.
 pub const STALL_REPORT_AFTER: Duration = Duration::from_secs(10);

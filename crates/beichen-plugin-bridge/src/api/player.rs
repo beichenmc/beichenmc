@@ -715,7 +715,11 @@ impl Api<'_> {
         let Some(p) = self.server.players_mut().players.get_mut(&eid) else {
             return;
         };
-        p.xp_level = p.xp_level.saturating_add(levels).max(0);
+        let (level, progress, total) =
+            apply_xp_levels_delta(p.xp_level, p.xp_progress, p.xp_total, levels);
+        p.xp_level = level;
+        p.xp_progress = progress;
+        p.xp_total = total;
         p.sync_xp();
     }
 
@@ -2585,5 +2589,30 @@ impl beichen_plugin_host::skin_mask_bypass::beichenmc::skin_mask_bypass::skin_ma
             self.api()?.set_player_skin_mask_bypass(uuid, bypass);
         }
         Ok(())
+    }
+}
+
+/// Apply a level delta matching vanilla `ExperienceBar::give_levels`:
+/// underflowing below 0 resets level, progress bar, and total experience.
+fn apply_xp_levels_delta(level: i32, progress: f32, total: i32, delta: i32) -> (i32, f32, i32) {
+    let next = level.saturating_add(delta);
+    if next < 0 {
+        (0, 0.0, 0)
+    } else {
+        (next, progress, total)
+    }
+}
+
+#[cfg(test)]
+mod xp_tests {
+    use super::apply_xp_levels_delta;
+
+    #[test]
+    fn underflow_resets_level_progress_and_total() {
+        assert_eq!(apply_xp_levels_delta(5, 0.75, 120, -6), (0, 0.0, 0));
+        assert_eq!(apply_xp_levels_delta(0, 0.6, 10, -1), (0, 0.0, 0));
+        assert_eq!(apply_xp_levels_delta(5, 0.75, 120, -5), (0, 0.75, 120));
+        assert_eq!(apply_xp_levels_delta(5, 0.25, 80, 3), (8, 0.25, 80));
+        assert_eq!(apply_xp_levels_delta(i32::MIN, 0.5, 99, -1), (0, 0.0, 0));
     }
 }

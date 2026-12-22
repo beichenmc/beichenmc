@@ -381,6 +381,7 @@ fn pregen_defaults_are_safe_and_every_setting_is_wired() {
     assert!(!p.resume_on_boot);
     assert_eq!(p.pause_at_players, 0);
     assert!(p.fast_when_empty);
+    assert_eq!(p.fast_max_players, 1);
     let path = temp_file("pregen-settings.yml", "base: vanilla
 beichen:
   pregen:
@@ -394,6 +395,7 @@ beichen:
     resume-on-boot: true
     pause-at-players: 50
     fast-when-empty: false
+    fast-max-players: 0
 ");
     let changed = load_settings(None, Some(&path)).unwrap();
     assert!(changed.warnings.is_empty(), "{:?}", changed.warnings);
@@ -404,6 +406,7 @@ beichen:
     assert!(p.resume_on_boot);
     assert_eq!(p.pause_at_players, 50);
     assert!(!p.fast_when_empty);
+    assert_eq!(p.fast_max_players, 0);
     let rendered = render_file(&changed.tree);
     assert!(!rendered.split("  pregen:").nth(1).unwrap().split("  villagers:").next().unwrap().contains("# not wired"));
     fs::write(&path, rendered).unwrap();
@@ -412,7 +415,7 @@ beichen:
 
 #[test]
 fn pregen_invalid_values_are_rejected_instead_of_silently_clamped() {
-    for (key, value) in [("shape", "triangle"), ("center-x", ".nan"), ("center-z", "30000000"), ("radius", "30001"), ("radius", "-1"), ("worker-threads", "0"), ("worker-threads", "257"), ("chunks-per-tick", "0"), ("pause-at-players", "-1")] {
+    for (key, value) in [("shape", "triangle"), ("center-x", ".nan"), ("center-z", "30000000"), ("radius", "30001"), ("radius", "-1"), ("worker-threads", "0"), ("worker-threads", "257"), ("chunks-per-tick", "0"), ("pause-at-players", "-1"), ("fast-max-players", "-1")] {
         let path = temp_file("pregen-invalid.yml", &format!("beichen:
   pregen:
     {key}: {value}

@@ -1373,9 +1373,14 @@ pub struct BeichenPregen {
     /// Pause new requests at this online-player count; 0 disables the rule.
     /// YAML: beichen/pregen/pause-at-players
     pub pause_at_players: u32,
-    /// Lift request/install/replay limits while no player or spawn preparation is present.
+    /// Lift request/install/replay limits while at most `fast_max_players` are online
+    /// and no login/spawn preparation is in flight.
     /// YAML: beichen/pregen/fast-when-empty
     pub fast_when_empty: bool,
+    /// Maximum online players allowed while `fast_when_empty` stays active (0 = empty only,
+    /// 1 = full speed with a lone player online).
+    /// YAML: beichen/pregen/fast-max-players
+    pub fast_max_players: u32,
 }
 
 /// `beichen.profiler`.
@@ -1431,6 +1436,7 @@ impl Beichen {
                 resume_on_boot: false,
                 pause_at_players: 0,
                 fast_when_empty: true,
+                fast_max_players: 1,
             },
             console: BeichenConsole { color: ConsoleColor::Auto },
             profiler: BeichenProfiler {

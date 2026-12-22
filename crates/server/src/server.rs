@@ -5138,16 +5138,28 @@ impl Server {
         }
     }
 
-    /// Empty-server pregeneration is deliberately not tick-safe. Authenticated
-    /// network handles already span configuration through Join: use that state
-    /// rather than a second login set, including the tick after SpawnPrepare
-    /// replies but before the client acknowledges FinishConfiguration.
+    /// Pregeneration may lift request/install/replay budgets while at most
+    /// `fast_max_players` are online (default `1`) and no client is mid-login
+    /// or waiting between `SpawnPrepare` and `FinishConfiguration` ack.
     pub fn pregen_fast_mode(&self) -> bool {
-        self.0.core.knobs.beichen.pregen.fast_when_empty
-            && self.0.players.players.is_empty()
-            && self.0.services.pending_spawns.is_empty()
-            && self.0.services.pending_spawn_conns.is_empty()
-            && !self.0.services.shared_net.conns.lock().values().any(|conn| conn.uuid.lock().is_some())
+        let pregen = &self.0.core.knobs.beichen.pregen;
+        let authed_conns = self
+            .0
+            .services
+            .shared_net
+            .conns
+            .lock()
+            .values()
+            .filter(|conn| conn.uuid.lock().is_some())
+            .count();
+        beichen_state::pregen::fast_mode_allowed(
+            pregen.fast_when_empty,
+            pregen.fast_max_players,
+            self.0.players.players.len(),
+            self.0.services.pending_spawns.len(),
+            self.0.services.pending_spawn_conns.len(),
+            authed_conns,
+        )
     }
 
     /// Chunk-IO phase body — drain region-read completions, mark pending

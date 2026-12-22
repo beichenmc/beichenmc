@@ -466,19 +466,29 @@ fn empty_server_fast_mode_stops_on_spawn_prepare_before_the_first_chunk_send() {
 #[test]
 fn joining_player_returns_pregeneration_to_tick_safe_mode() {
     let (mut lobby, _client) = boot_player();
+    let (mut lobby2, _client2) = boot_player();
     let mut srv = boot_test_generate();
     srv.cmd("pregen radius 48");
     srv.cmd("pregen start");
     assert!(srv.server.pregen_fast_mode());
     srv.server.players.players = std::mem::take(&mut lobby.server.players.players);
-    assert!(!srv.server.pregen_fast_mode(), "online players always use the occupied budgets");
+    assert!(srv.server.pregen_fast_mode(), "default fast_max_players=1 keeps full speed for a lone player");
+    srv.server.core.knobs.beichen.pregen.fast_max_players = 0;
+    assert!(!srv.server.pregen_fast_mode(), "fast_max_players=0 drops to occupied budgets at 1 player");
+    srv.server.core.knobs.beichen.pregen.fast_max_players = 1;
+    let next_eid = srv.server.players.players.keys().max().copied().unwrap_or(0) + 1;
+    let (_, mut second) = lobby2.server.players.players.drain().next().unwrap();
+    second.eid = next_eid;
+    srv.server.players.players.insert(next_eid, second);
+    assert!(!srv.server.pregen_fast_mode(), "2+ online players always use the occupied budgets");
     srv.server.players.players.clear();
-    assert!(srv.server.pregen_fast_mode(), "empty-server operation resumes after the player leaves");
+    assert!(srv.server.pregen_fast_mode(), "empty-server operation resumes after players leave");
 }
 
 #[test]
 fn fast_request_window_is_bounded_and_player_join_stops_refilling_it() {
     let (mut lobby, _client) = boot_player();
+    let (mut lobby2, _client2) = boot_player();
     let mut srv = boot_test_generate();
     srv.server.core.knobs.beichen.pregen.chunks_per_tick = 1;
     srv.cmd("pregen center 10000 10000");
@@ -491,6 +501,12 @@ fn fast_request_window_is_bounded_and_player_join_stops_refilling_it() {
     assert_eq!(srv.server.overworld().world.loading.len(), before + pregen_cmds::FAST_IN_FLIGHT,
         "a second tick must not grow the full window");
     srv.server.players.players = std::mem::take(&mut lobby.server.players.players);
+    pregen_cmds::tick(&mut srv.server);
+    assert!(srv.server.pregen_fast_mode(), "a lone player stays in fast mode by default");
+    let next_eid = srv.server.players.players.keys().max().copied().unwrap_or(0) + 1;
+    let (_, mut second) = lobby2.server.players.players.drain().next().unwrap();
+    second.eid = next_eid;
+    srv.server.players.players.insert(next_eid, second);
     pregen_cmds::tick(&mut srv.server);
     assert!(!srv.server.pregen_fast_mode());
     assert_eq!(srv.server.overworld().world.loading.len(), before + pregen_cmds::FAST_IN_FLIGHT,

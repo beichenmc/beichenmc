@@ -1683,6 +1683,13 @@ pub static WIRED: &[Wired] = &[
         |k| boolean(k.beichen.pregen.fast_when_empty), |k, v| {
             set_bool(v, &mut k.beichen.pregen.fast_when_empty, "beichen.pregen.fast_when_empty")
         }),
+    w("beichen", &["pregen", "fast-max-players"], LeafType::Int,
+        |k| uint(k.beichen.pregen.fast_max_players as u64), |k, v| {
+            let mut value = 0;
+            set_u32(v, &mut value, "beichen.pregen.fast-max-players")?;
+            k.beichen.pregen.fast_max_players = value;
+            Ok(())
+        }),
     w(
         "beichen",
         &["villagers", "job-site-scan-interval-ticks"],
