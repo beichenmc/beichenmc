@@ -95,7 +95,7 @@ fn sticky_matches(level: &crate::level_ctx::LevelCtx<'_>, target: Target, pos: B
     let (on_ground, feet, box_) = match target {
         Target::Player(eid) => {
             let Some(p) = level.players().get(&eid) else { return false };
-            (p.on_ground, p.pos, player_box(p.pos))
+            (p.on_ground, p.pos, p.bounding_box())
         }
         Target::Entity(eid) => {
             let Some(e) = level.level().entities.get(eid) else { return false };
@@ -131,7 +131,7 @@ fn move_by_piston(level: &mut crate::level_ctx::LevelCtx<'_>, target: Target, pi
             let Some(p) = level.players().get(&eid) else { return };
             let spectator = p.gamemode == beichen_player::GAMEMODE_SPECTATOR;
             let feet = p.pos;
-            let aabb = player_box(feet);
+            let aabb = p.bounding_box();
             let (on_ground, descending) = (p.on_ground, p.input_shift);
             let step = advance(level, eid, spectator, now, vec, aabb, on_ground, piston_dir, 0.6, descending);
             if let Some((limited, step, _)) = step {
@@ -234,7 +234,7 @@ fn candidates(level: &crate::level_ctx::LevelCtx<'_>, area: &Aabb) -> Vec<Target
         if p.level != level_id {
             continue;
         }
-        if player_box(p.pos).intersects(area) {
+        if p.bounding_box().intersects(area) {
             out.push(Target::Player(p.eid));
         }
     }
@@ -297,7 +297,7 @@ fn vadd(a: Vec3, b: Vec3) -> Vec3 {
 /// Current bounding box of a target (`Entity.getBoundingBox`).
 fn box_of(level: &crate::level_ctx::LevelCtx<'_>, target: Target) -> Option<Aabb> {
     match target {
-        Target::Player(eid) => level.players().get(&eid).map(|p| player_box(p.pos)),
+        Target::Player(eid) => level.players().get(&eid).map(|p| p.bounding_box()),
         Target::Entity(eid) => level.level().entities.get(eid).map(store_box),
     }
 }

@@ -473,10 +473,10 @@ pub fn no_blocks_around_player(
     pose_id: i32,
     pos: mc_data::math::Vec3,
 ) -> bool {
-    let mut aabb = beichen_player::movement::player_box(pose_id, pos).inflated(0.0625, 0.0625, 0.0625);
-    aabb.min_y -= 0.55;
-    // A player has no store entity, so its level comes from the player table.
     let Some(p) = server.players().players.get(&eid) else { return false };
+    let mut aabb = beichen_player::movement::player_box_scaled(pose_id, pos, p.scale())
+        .inflated(0.0625, 0.0625, 0.0625);
+    aabb.min_y -= 0.55;
     scan_air(server, p.level.0 as usize, aabb)
 }
 

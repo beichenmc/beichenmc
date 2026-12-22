@@ -492,6 +492,7 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
 
         let move_speed = p.attributes.value_now("movement_speed");
         let step_height = p.attributes.value_now("step_height").max(0.6);
+        let scale = p.scale();
         let gravity = p.attributes.value_now("gravity");
         let jump_strength = p.attributes.value_now("jump_strength");
         let jump_boost = p
@@ -522,6 +523,7 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
             using_item,
             move_speed,
             step_height,
+            scale,
             gravity,
             jump_strength + jump_boost,
             slow_falling,
@@ -544,6 +546,7 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
         using_item,
         base_speed,
         step_height,
+        scale,
         grav_attr,
         jump_vel,
         slow_falling,
@@ -664,7 +667,7 @@ pub fn bot_physics_tick(server: &mut Server, eid: i32) {
         }
 
         // Collide AABB against blocks with step-up.
-        let aabb = crate::player::movement::player_box(pose_id, pos);
+        let aabb = crate::player::movement::player_box_scaled(pose_id, pos, scale);
         let mut ctx = mc_physics::EntityCtx::moving(pos.y, sneaking);
         ctx.fall_distance = fall_distance;
         let (actual, _) = mc_physics::collide(
@@ -1169,7 +1172,7 @@ pub fn estimate_explosion_damage(
 
     let world = &server.level(level).world;
     let getter = PhysicsWorld { world };
-    let bb = crate::player::movement::player_box(p.pose, p.pos);
+    let bb = p.bounding_box();
     // Ignore the source cell itself (e.g. a Respawn Anchor removes itself before
     // detonating in vanilla `RespawnAnchorBlock.explode`).
     let src_bp = BlockPos::new(

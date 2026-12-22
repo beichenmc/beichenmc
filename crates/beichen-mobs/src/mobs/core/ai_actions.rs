@@ -2140,7 +2140,11 @@ pub fn do_hurt_target(server: &mut beichen_state::ServerState, eid: i32, target:
             return false;
         };
         Some((
-            mob.living.attributes.value_now("attack_damage") as f32,
+            if mob.type_name() == "minecraft:hoglin" && mob_is_baby(mob) {
+                0.5
+            } else {
+                mob.living.attributes.value_now("attack_damage") as f32
+            },
             mob.living.equipment[beichen_player::entity::living::SLOT_MAINHAND].clone(),
             // `DamageSources.mobAttack(this)`: the attacker is the direct entity, so its feet (`Entity.position()`).
             e.feet_pos(),

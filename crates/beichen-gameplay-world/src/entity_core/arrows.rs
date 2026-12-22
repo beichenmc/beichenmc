@@ -397,7 +397,7 @@ pub(super) fn owner_collision_box(server: &beichen_state::ServerState, owner: Op
         if p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
             return None;
         }
-        return Some(beichen_player::movement::player_box(p.pose, p.pos));
+        return Some(p.bounding_box());
     }
     match server.entity_of(owner) {
         Some(e) => match &e.data {
@@ -510,7 +510,7 @@ pub(super) fn arrow_entity_hits(
         if owner_name.is_some_and(|name| !srv.players().scoreboard.can_harm(name, &p.identity.name)) {
             continue;
         }
-        let bb = beichen_player::movement::player_box(p.pose, p.pos);
+        let bb = p.bounding_box();
         if let Some(loc) = margin_hit_point(bb, margin, from, to, project_surface, &block_clip) {
             hits.push((arrow_dist_sq(from, p.pos), pid, loc));
         }

@@ -905,14 +905,10 @@ fn tag_entries(registry: &str, tag: &str) -> Option<Vec<String>> {
     )
 }
 
+/// The item names of an item tag. Items are not in the synced subset, so names
+/// come from the full registry.
 fn item_tag_entries(tag: &str) -> Option<Vec<String>> {
-    let full = if tag.contains(':') { tag.to_string() } else { format!("minecraft:{tag}") };
-    tag_entries("minecraft:item", &full).or_else(|| {
-        let short = tag.strip_prefix("minecraft:").unwrap_or(tag);
-        let ids = mc_data::tags::get("minecraft:item", short)?;
-        let synced = mc_data::synced::ALL.iter().find(|r| r.name == "minecraft:item")?;
-        Some(ids.iter().filter_map(|id| synced.entries.get(*id as usize).map(|s| (*s).to_string())).collect())
-    })
+    registry_tag_names("minecraft:item", tag)
 }
 
 /// Membership of a plain enchantment registry id in a resolved tag list.
@@ -1293,6 +1289,16 @@ mod tests {
             }
             _ => panic!("expected an exploration_map modifier"),
         }
+    }
+
+    #[test]
+    fn filtered_modifier_resolves_an_item_tag() {
+        let v = serde_json::json!({"type": "filtered", "item_filter": {"items": "#minecraft:planks"}, "modifier": {"type": "discard"}});
+        assert!(parse_modifier(&v).is_ok(), "an item-tag filter must parse: {:?}", parse_modifier(&v).err());
+        let names = item_tag_entries("minecraft:planks").expect("the planks tag exists");
+        assert!(names.iter().any(|n| n == "minecraft:oak_planks"), "planks: {names:?}");
+        assert!(names.iter().all(|n| Item::from_name(n).is_some()), "every entry is an item: {names:?}");
+        assert!(item_tag_entries("minecraft:no_such_tag").is_none());
     }
 
     #[test]

@@ -71,6 +71,16 @@ pub mod pose {
     pub const INHALING: i32 = 17;
 }
 
+/// Vanilla `minecraft:scale` attribute range (`Attributes.SCALE`).
+pub const MIN_SCALE: f64 = 0.0625;
+pub const MAX_SCALE: f64 = 16.0;
+
+/// Scale-adjusted [`pose_eye_height`].
+#[inline]
+pub fn pose_eye_height_scaled(pose: i32, scale: f64) -> f64 {
+    pose_eye_height(pose) * scale
+}
+
 /// `Avatar.POSE_DIMENSIONS` eye heights (`Avatar`) — what
 /// `Entity.getEyeHeight(pose)` reports and therefore the origin of every
 /// `Player.getEyePosition()` ray (`getPlayerPOVHitResult`, reach checks):
@@ -1192,10 +1202,27 @@ impl Player {
         self.pose == pose::CROUCHING
     }
 
-    /// Current pose-dependent eye height above feet (`Entity.getEyeHeight()`).
+    /// Effective `minecraft:scale` attribute clamped to vanilla bounds.
+    #[inline]
+    pub fn scale(&self) -> f64 {
+        let s = self.attributes.value_now("scale");
+        if s.is_finite() && s > 0.0 {
+            s.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            1.0
+        }
+    }
+
+    /// Current pose- and scale-dependent bounding box (`Entity.getBoundingBox()`).
+    #[inline]
+    pub fn bounding_box(&self) -> mc_data::math::Aabb {
+        movement::player_box_scaled(self.pose, self.pos, self.scale())
+    }
+
+    /// Current pose- and scale-dependent eye height above feet (`Entity.getEyeHeight()`).
     #[inline]
     pub fn eye_height(&self) -> f64 {
-        pose_eye_height(self.pose)
+        pose_eye_height_scaled(self.pose, self.scale())
     }
 
     /// Current eye Y coordinate (`Entity.getEyeY()`).

@@ -323,10 +323,16 @@ pub fn on_player_teleport(server: &mut Server, eid: i32, pos: Vec3) {
 
 /// Confirm a server teleport when `ServerboundAcceptTeleportation` arrives.
 pub fn on_player_teleport_ack(server: &mut Server, eid: i32, pos: Vec3) {
-    let Some((level, pose)) = server.0.players.players.get(&eid).map(|p| (p.level, p.pose)) else {
+    let Some((level, pose, scale)) = server
+        .0
+        .players
+        .players
+        .get(&eid)
+        .map(|p| (p.level, p.pose, p.scale()))
+    else {
         return;
     };
-    let half = pose_half_extents(pose);
+    let half = pose_half_extents_scaled(pose, scale);
     let box_at = player_aabb(pos, half);
     let getter = PhysicsWorld {
         world: &server.0.worlds.levels[level.0 as usize].world,
@@ -528,12 +534,12 @@ pub fn check_player_visibility(
     let level = v.level;
     let viewer = ViewerInfo {
         id: PlayerId(viewer_eid as u64),
-        eye: Vec3::new(v.pos.x, v.pos.y + player::pose_eye_height(v.pose), v.pos.z),
+        eye: Vec3::new(v.pos.x, v.pos.y + v.eye_height(), v.pos.z),
         relation,
     };
     let target = TargetInfo {
         id: PlayerId(target_eid as u64),
-        aabb: player_aabb(t.pos, pose_half_extents(t.pose)),
+        aabb: player_aabb(t.pos, pose_half_extents_scaled(t.pose, t.scale())),
     };
     let tick = server.0.core.tick_count;
     let getter = PhysicsWorld {
@@ -594,7 +600,7 @@ pub fn record_tick_poses(server: &mut Server) {
     }
     let tick = server.0.core.tick_count;
     for (&eid, p) in &server.0.players.players {
-        let half = pose_half_extents(p.pose);
+        let half = pose_half_extents_scaled(p.pose, p.scale());
         let aabb = player_aabb(p.pos, half);
         server.0
             .services.anticheat
@@ -843,6 +849,16 @@ fn ac_effect_ids() -> &'static AcEffectIds {
     })
 }
 
+fn pose_half_extents_scaled(pose: i32, scale: f64) -> Vec3 {
+    let base = pose_half_extents(pose);
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(player::MIN_SCALE, player::MAX_SCALE)
+    } else {
+        1.0
+    };
+    Vec3::new(base.x * s, base.y * s, base.z * s)
+}
+
 fn pose_half_extents(pose: i32) -> Vec3 {
     match pose {
         player::pose::CROUCHING => Vec3::new(0.3, 0.75, 0.3),
@@ -976,7 +992,7 @@ fn build_player_context(
         .clamp(0.0, 5.0) as u8;
     let step_height = {
         let sh = p.attributes.value("step_height") as f32;
-        if sh > 0.0 { sh } else { 0.6 }
+        if sh.is_finite() && sh >= 0.0 { sh } else { 0.6 }
     };
     // Only items that actually slow or restrict movement count for NoSlow
     // (excludes 0-duration items like ender_eye, kinetic weapons like spears, items with
@@ -1076,7 +1092,7 @@ fn build_player_context(
         // The trial pose the server validated this move with, not the
         // last synced pose: a crawl/swim transition must predict with
         // the box that actually moved.
-        half_extents: pose_half_extents(pose_id),
+        half_extents: pose_half_extents_scaled(pose_id, p.scale()),
         extra_boxes,
         rtt_ticks,
         declared_input,
@@ -1430,17 +1446,18 @@ pub fn check_attack(server: &mut Server, attacker_eid: i32, target_eid: i32) -> 
         let Some(p) = server.0.players.players.get(&attacker_eid) else {
             return true;
         };
-        let eye_h = player::pose_eye_height(p.pose);
+        let scale = p.scale();
+        let eye_h = player::pose_eye_height_scaled(p.pose, scale);
         let alt_eye = if p.input_shift && p.pose == player::pose::STANDING {
             Some(Vec3::new(
                 p.pos.x,
-                p.pos.y + player::pose_eye_height(player::pose::CROUCHING),
+                p.pos.y + player::pose_eye_height_scaled(player::pose::CROUCHING, scale),
                 p.pos.z,
             ))
         } else if !p.input_shift && p.pose == player::pose::CROUCHING {
             Some(Vec3::new(
                 p.pos.x,
-                p.pos.y + player::pose_eye_height(player::pose::STANDING),
+                p.pos.y + player::pose_eye_height_scaled(player::pose::STANDING, scale),
                 p.pos.z,
             ))
         } else {
@@ -1672,7 +1689,7 @@ pub fn check_block_place(
         let Some(p) = server.0.players.players.get(&eid) else {
             return true;
         };
-        let eye_h = player::pose_eye_height(p.pose);
+        let eye_h = p.eye_height();
         let block_reach = p.attributes.value_now("block_interaction_range");
         let max_reach = if block_reach.is_finite() && block_reach > 0.0 {
             Some(block_reach)
@@ -1735,7 +1752,7 @@ pub fn check_block_break(
         let Some(p) = server.0.players.players.get(&eid) else {
             return true;
         };
-        let eye_h = player::pose_eye_height(p.pose);
+        let eye_h = p.eye_height();
         let block_reach = p.attributes.value_now("block_interaction_range");
         let max_reach = if block_reach.is_finite() && block_reach > 0.0 {
             Some(block_reach)

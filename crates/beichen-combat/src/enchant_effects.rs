@@ -387,7 +387,7 @@ fn block_predicate_matches(
                 if p.level != level || p.dead || p.gamemode == beichen_player::GAMEMODE_SPECTATOR {
                     continue;
                 }
-                let b = beichen_player::movement::player_box(p.pose, p.pos);
+                let b = p.bounding_box();
                 if b.max_x > box_min.x
                     && b.min_x < box_max.x
                     && b.max_y > box_min.y

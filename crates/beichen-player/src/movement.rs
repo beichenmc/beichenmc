@@ -67,16 +67,27 @@ pub fn wrap_degrees(angle: f32) -> f32 {
     a
 }
 
-/// Box for `pose` at feet `pos` (`EntityDimensions.makeBoundingBox`).
+/// Unscaled box for `pose` at feet `pos` (`EntityDimensions.makeBoundingBox`).
+#[inline]
 pub fn player_box(pose_id: i32, pos: Vec3) -> Aabb {
+    player_box_scaled(pose_id, pos, 1.0)
+}
+
+/// Box for `pose` at feet `pos` scaled by `minecraft:scale` (`EntityDimensions.scale`).
+pub fn player_box_scaled(pose_id: i32, pos: Vec3, scale: f64) -> Aabb {
     let (w, h) = match pose_id {
         pose::FALL_FLYING | pose::SWIMMING | pose::SPIN_ATTACK => (LOW_WIDTH, LOW_HEIGHT),
         pose::CROUCHING => (CROUCH_WIDTH, CROUCH_HEIGHT),
         pose::SLEEPING => (SLEEPING_WIDTH, SLEEPING_HEIGHT),
         _ => (PLAYER_WIDTH, PLAYER_HEIGHT),
     };
-    let hw = w / 2.0;
-    Aabb::new(pos.x - hw, pos.y, pos.z - hw, pos.x + hw, pos.y + h, pos.z + hw)
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(crate::MIN_SCALE, crate::MAX_SCALE)
+    } else {
+        1.0
+    };
+    let hw = (w * s) / 2.0;
+    Aabb::new(pos.x - hw, pos.y, pos.z - hw, pos.x + hw, pos.y + h * s, pos.z + hw)
 }
 
 /// Step height for the simulated move: vanilla `LivingEntity.maxUpStep`
@@ -281,6 +292,38 @@ mod tests {
         assert!(!ac_pending_is_stale(&mv, overworld, false));
         assert!(ac_pending_is_stale(&mv, overworld, true), "awaiting a teleport ack");
         assert!(ac_pending_is_stale(&mv, other, false), "level switched since capture");
+    }
+
+    #[test]
+    fn player_box_scaled_matches_vanilla_dimensions_and_clamps_bounds() {
+        let pos = Vec3::new(10.0, 64.0, -5.0);
+        // Lil Bro (0.9): 0.54 x 1.62, half-width 0.27 (0.03 clearance vs unscaled 0.30).
+        let b09 = player_box_scaled(pose::STANDING, pos, 0.9);
+        assert!((b09.min_x - 9.73).abs() < 1e-9);
+        assert!((b09.max_x - 10.27).abs() < 1e-9);
+        assert!((b09.max_y - 65.62).abs() < 1e-9);
+        // Default (1.0) matches player_box exactly.
+        let b10 = player_box_scaled(pose::STANDING, pos, 1.0);
+        let b_plain = player_box(pose::STANDING, pos);
+        assert_eq!(b10, b_plain);
+        // Big Bro (1.1): 0.66 x 1.98, half-width 0.33.
+        let b11 = player_box_scaled(pose::STANDING, pos, 1.1);
+        assert!((b11.max_x - 10.33).abs() < 1e-9);
+        assert!((b11.max_y - 65.98).abs() < 1e-9);
+        // Large scale (1.5): 0.90 x 2.70.
+        let b15 = player_box_scaled(pose::STANDING, pos, 1.5);
+        assert!((b15.max_x - 10.45).abs() < 1e-9);
+        assert!((b15.max_y - 66.70).abs() < 1e-9);
+        // Invalid/non-positive falls back to 1.0; out-of-range clamps to [MIN_SCALE, MAX_SCALE].
+        assert_eq!(player_box_scaled(pose::STANDING, pos, f64::NAN), b_plain);
+        assert_eq!(player_box_scaled(pose::STANDING, pos, 0.0), b_plain);
+        let b_max = player_box_scaled(pose::STANDING, pos, 100.0);
+        assert!((b_max.max_y - (64.0 + PLAYER_HEIGHT * crate::MAX_SCALE)).abs() < 1e-9);
+        let b_min = player_box_scaled(pose::STANDING, pos, 0.001);
+        assert!((b_min.max_y - (64.0 + PLAYER_HEIGHT * crate::MIN_SCALE)).abs() < 1e-9);
+        // Scaled eye height matches pose_eye_height * scale.
+        assert!((crate::pose_eye_height_scaled(pose::STANDING, 0.9) - 1.458).abs() < 1e-9);
+        assert!((crate::pose_eye_height_scaled(pose::CROUCHING, 1.1) - 1.397).abs() < 1e-9);
     }
 
 }

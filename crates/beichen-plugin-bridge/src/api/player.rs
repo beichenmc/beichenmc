@@ -225,11 +225,7 @@ impl ApiR<'_> {
         let max_dist = Self::bounded_reach(max_dist)?;
         let eid = self.eid(player)?;
         let p = self.server.players().players.get(&eid)?;
-        let eye = Vec3::new(
-            p.pos.x,
-            p.pos.y + beichen_player::pose_eye_height(p.pose),
-            p.pos.z,
-        );
+        let eye = p.eye_pos();
         // `Entity.calculateViewVector` (`Entity`).
         let dir = mc_rules::projectile::calculate_view_vector(p.x_rot, p.y_rot);
         let mut d = 0.25;
@@ -835,9 +831,9 @@ impl Api<'_> {
         set_attribute_base(self.server, eid, attribute, value);
     }
 
-    /// `AttributeHelper.resetAttribute(player, attribute)` — the base value goes
-    /// back to the attribute's vanilla default (`Attributes` registry). False for
-    /// an unknown attribute or one the player does not carry.
+    /// `AttributeHelper.resetAttribute(player, attribute)` — resets the base value
+    /// to its supplier default and clears all modifiers (`AttributeInstance.removeModifiers`).
+    /// False for an unknown attribute or one the player does not carry.
     pub fn reset_attribute(&mut self, player: Uuid, attribute: &str) -> bool {
         let Some(def) = mc_rules::attributes::by_name(attribute) else {
             return false;
@@ -845,16 +841,29 @@ impl Api<'_> {
         let Some(eid) = self.eid(player) else {
             return false;
         };
-        let carried = self.server.players().players.get(&eid).is_some_and(|p| {
-            p.attributes
+        let snap = {
+            let Some(p) = self.server.players_mut().players.get_mut(&eid) else {
+                return false;
+            };
+            let Some(pos) = p
+                .attributes
                 .instances()
                 .iter()
-                .any(|i| i.def.name == def.name)
-        });
-        if carried {
-            set_attribute_base(self.server, eid, def.name, def.default);
-        }
-        carried
+                .position(|i| i.def.name == def.name)
+            else {
+                return false;
+            };
+            let inst = &mut p.attributes.instances_mut()[pos];
+            inst.remove_all_modifiers();
+            let base = inst.supplier_base();
+            inst.set_base_value(base);
+            let snap = beichen_state::hooks::attribute_snapshot(inst);
+            p.attributes.mark_dirty_masks(def);
+            snap
+        };
+        clamp_vital_attribute_caps(self.server, eid, def.name);
+        send_attribute_snapshot(self.server, eid, snap);
+        true
     }
 
     /// `teleportAsync` + facing — same path as `teleport` plus yaw/pitch.
@@ -1288,6 +1297,27 @@ fn plugin_fly_speed(value: f32) -> f32 {
     mc_rules::mth::clamp_finite(value, -1.0, 1.0) / 2.0
 }
 
+/// Clamp current health/absorption after modifying `max_health`/`max_absorption`.
+fn clamp_vital_attribute_caps(server: &mut dyn HostOps, eid: i32, name: &str) {
+    let short = name.strip_prefix("minecraft:").unwrap_or(name);
+    if let Some(p) = server.players_mut().players.get_mut(&eid) {
+        if short == "max_health" {
+            let max_h = (p.attributes.value_now("max_health") as f32).max(0.0);
+            if p.health > max_h {
+                p.health = max_h;
+                p.meta_dirty = true;
+                p.sync_health();
+            }
+        } else if short == "max_absorption" {
+            let max_a = (p.attributes.value_now("max_absorption") as f32).max(0.0);
+            if p.absorption > max_a {
+                p.absorption = max_a;
+                p.sync_meta_absorption();
+            }
+        }
+    }
+}
+
 /// `set_attribute_base` + `update_attributes` — durable base-value write
 /// (`refresh_attributes` rebuilds from equipment/effects and would erase a
 /// bare map write).
@@ -1307,9 +1337,15 @@ pub fn set_attribute_base(server: &mut dyn HostOps, eid: i32, name: &str, value:
             .iter_mut()
             .find(|i| i.def.name == name || i.def.name.ends_with(name))
             .map(|inst| {
+                let def = inst.def;
                 inst.set_base_value(value);
-                beichen_state::hooks::attribute_snapshot(inst)
+                let snap = beichen_state::hooks::attribute_snapshot(inst);
+                (def, snap)
             })
+            .inspect(|&(def, _)| {
+                p.attributes.mark_dirty_masks(def);
+            })
+            .map(|(_, snap)| snap)
     };
     // `LivingEntity.onAttributeUpdated` (`LivingEntity`) runs
     // on the same `onAttributeModified` edge a `setBaseValue` produces:
@@ -1318,23 +1354,7 @@ pub fn set_attribute_base(server: &mut dyn HostOps, eid: i32, name: &str, value:
     // lowering `max_health` left health above the cap until the next
     // unrelated attribute rebuild happened to clamp it.
     if changed.is_some() {
-        let short = name.strip_prefix("minecraft:").unwrap_or(name);
-        if let Some(p) = server.players_mut().players.get_mut(&eid) {
-            if short == "max_health" {
-                let max_h = (p.attributes.value_now("max_health") as f32).max(0.0);
-                if p.health > max_h {
-                    p.health = max_h;
-                    p.meta_dirty = true;
-                    p.sync_health();
-                }
-            } else if short == "max_absorption" {
-                let max_a = (p.attributes.value_now("max_absorption") as f32).max(0.0);
-                if p.absorption > max_a {
-                    p.absorption = max_a;
-                    p.sync_meta_absorption();
-                }
-            }
-        }
+        clamp_vital_attribute_caps(server, eid, name);
     }
     if let Some(snap) = changed {
         send_attribute_snapshot(server, eid, snap);

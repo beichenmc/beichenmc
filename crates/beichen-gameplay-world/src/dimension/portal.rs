@@ -31,7 +31,6 @@ use mc_protocol::packets::play_clientbound_world as wp;
 
 use beichen_player::conn::ConnExt;
 use beichen_player::entity::store::EntData;
-use beichen_player::movement;
 use beichen_player::{PortalKind, PortalProcess};
 
 use beichen_world::portal::shape::Axis;
@@ -675,7 +674,7 @@ fn portal_transition_time(server: &beichen_state::ServerState, eid: i32, kind: P
 /// against the block's collision shape.
 fn portal_overlap(server: &beichen_state::ServerState, eid: i32) -> Option<(PortalKind, BlockPos)> {
     let p = server.players().players.get(&eid)?;
-    let box_ = movement::player_box(p.pose, p.pos);
+    let box_ = p.bounding_box();
     portal_cells(server, p.level, &box_)
 }
 
@@ -1106,7 +1105,7 @@ fn end_destination(server: &mut beichen_state::ServerState, actor: &PortalActor)
 fn player_actor(server: &beichen_state::ServerState, eid: i32) -> Option<PortalActor> {
     let p = server.players().players.get(&eid)?;
     let process = p.portal_process?;
-    let box_ = movement::player_box(p.pose, p.pos);
+    let box_ = p.bounding_box();
     Some(PortalActor {
         eid,
         level: p.level,

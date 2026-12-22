@@ -546,7 +546,7 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
         if pid == eid || p.level != level {
             continue;
         }
-        let b = beichen_player::movement::player_box(p.pose, p.pos);
+        let b = p.bounding_box();
         if intersects(&b, &box_) {
             candidates.push(pid);
         }
@@ -583,7 +583,7 @@ fn push_and_board(server: &mut beichen_state::ServerState, eid: i32) {
             None => {
                 let Some(p) = server.players().players.get(&other) else { continue };
                 (
-                    beichen_player::movement::player_box(p.pose, p.pos),
+                    p.bounding_box(),
                     p.vehicle.is_some(),
                     true,
                     None,

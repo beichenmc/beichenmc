@@ -839,6 +839,7 @@ pub(crate) fn travel(server: &mut beichen_state::ServerState, eid: i32) {
 /// and `HoneyBlock.fallOn` play here too, the honey damage sound only when that call hurt.
 pub fn cause_fall_damage_mob(server: &mut beichen_state::ServerState, eid: i32, fall_distance: f64, land_on: mc_data::block::BlockState) {
     use mc_rules::fall::LandingEvent;
+    spawn_mob_landing_particles(server, eid, fall_distance, land_on);
     let mut damaged = false;
     for event in mc_rules::fall::landing_events(land_on, fall_distance, false) {
         match event {
@@ -849,6 +850,57 @@ pub fn cause_fall_damage_mob(server: &mut beichen_state::ServerState, eid: i32, 
             LandingEvent::SoundIfDamaged(sound) if damaged => play_landing_sound(server, eid, sound, 0.5, 0.75),
             LandingEvent::SoundIfDamaged(_) => {}
             LandingEvent::EntityEvent(id) => crate::entities::broadcast_entity_event(server, eid, id),
+        }
+    }
+}
+
+/// `LivingEntity.checkFallDamage` block-landing particle burst for store mobs,
+/// matching the player path in `beichen-combat/src/health/vitals.rs`.
+fn spawn_mob_landing_particles(
+    server: &beichen_state::ServerState,
+    eid: i32,
+    fall: f64,
+    land_on: mc_data::block::BlockState,
+) {
+    if fall <= 0.0 || land_on.0 == 0 {
+        return;
+    }
+    let Some(e) = server.entity_of(eid) else { return };
+    let EntData::Mob(mob) = &e.data else { return };
+    let safe_fall = mob.living.attributes.value_now("safe_fall_distance").max(0.0);
+    if fall <= safe_fall {
+        return;
+    }
+    let count = (150.0 * (0.2 + fall / 15.0).min(2.5)) as i32;
+    if count <= 0 {
+        return;
+    }
+    let level = e.level;
+    let feet = e.feet_pos();
+    use mc_protocol::Encode;
+    use mc_protocol::packets::play_clientbound_world as wp;
+    let mut body = Vec::with_capacity(64);
+    wp::LevelParticles::uniform(
+        mc_protocol::metadata::ParticleOptions::named(
+            "minecraft:block",
+            mc_protocol::metadata::ParticleData::BlockState(land_on.0 as i32),
+        ),
+        feet.x,
+        feet.y,
+        feet.z,
+        (0.0, 0.0, 0.0),
+        0.15,
+        count,
+    )
+    .encode(&mut body);
+    let bytes = bytes::Bytes::from(body);
+    for viewer in server.players().players.values() {
+        if viewer.level != level {
+            continue;
+        }
+        let (dx, dy, dz) = (viewer.pos.x - feet.x, viewer.pos.y - feet.y, viewer.pos.z - feet.z);
+        if dx * dx + dy * dy + dz * dz <= 32.0 * 32.0 {
+            viewer.conn.send_shared(wp::LevelParticles::ID, bytes.clone());
         }
     }
 }

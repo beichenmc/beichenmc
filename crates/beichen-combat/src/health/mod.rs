@@ -108,8 +108,8 @@ pub fn player_in_wall(server: &ServerState, pid: i32) -> bool {
     if p.dead || p.gamemode == beichen_player::GAMEMODE_SPECTATOR || p.sleeping_pos.is_some() {
         return false;
     }
-    let eye = Vec3::new(p.pos.x, p.pos.y + beichen_player::pose_eye_height(p.pose), p.pos.z);
-    let b = beichen_player::movement::player_box(p.pose, p.pos);
+    let eye = p.eye_pos();
+    let b = p.bounding_box();
     is_in_wall(&server.level(p.level).world, eye, b.max_x - b.min_x)
 }
 
@@ -295,5 +295,65 @@ mod component_patch_removal_tests {
             mc_data::components::KINETIC_WEAPON,
         );
         assert!(!crate::spear::is_kinetic_weapon(&no_kinetic));
+    }
+
+    #[test]
+    fn scaled_player_jumping_under_two_block_ceiling_does_not_suffocate() {
+        use mc_data::math::{BlockPos, Vec3};
+        let dir = std::env::temp_dir().join(format!("beichen-inwall-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let mut world = beichen_world::World::open_at(
+            dir.clone(),
+            false,
+            None,
+            1,
+            mc_world::chunk::HeightRange::OVERWORLD,
+            false,
+        )
+        .expect("open temp world");
+        let stone = mc_data::block::Block::from_name("minecraft:stone")
+            .expect("minecraft:stone")
+            .default_state();
+        let mut chunk = mc_world::chunk::Chunk::new(
+            mc_data::math::ChunkPos::new(0, 0),
+            mc_world::chunk::HeightRange::OVERWORLD,
+        );
+        chunk
+            .set_block(BlockPos::new(0, 66, 0), stone)
+            .expect("ceiling block");
+        world.insert_offline_chunk(chunk);
+
+        // Jumping in a 2-block-tall corridor (ceiling at y = 66.0):
+        // feet stop at y = 66.0 - 1.8 * scale.
+        for scale in [0.9_f64, 0.75, 0.5, beichen_player::MIN_SCALE] {
+            let feet_y = 66.0 - beichen_player::movement::PLAYER_HEIGHT * scale;
+            let scaled_eye = Vec3::new(
+                0.5,
+                feet_y
+                    + beichen_player::pose_eye_height_scaled(beichen_player::pose::STANDING, scale),
+                0.5,
+            );
+            let width = beichen_player::movement::PLAYER_WIDTH * scale;
+            assert!(
+                !super::is_in_wall(&world, scaled_eye, width),
+                "scale={scale} should not suffocate when hitting a 2-block ceiling (eye_y={})",
+                scaled_eye.y
+            );
+        }
+
+        // Unscaled eye height at scale=0.9 lands right at y=66.0 and reproduces the bug.
+        let feet_y_09 = 66.0 - beichen_player::movement::PLAYER_HEIGHT * 0.9;
+        let unscaled_eye = Vec3::new(
+            0.5,
+            feet_y_09 + beichen_player::pose_eye_height(beichen_player::pose::STANDING),
+            0.5,
+        );
+        assert!(super::is_in_wall(
+            &world,
+            unscaled_eye,
+            beichen_player::movement::PLAYER_WIDTH
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

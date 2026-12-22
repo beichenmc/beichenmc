@@ -269,20 +269,19 @@ fn all_axe_tiers_disable_a_raised_shield_and_block_reraise() {
     assert_eq!(cooldown[0].duration_ticks, 100);
 }
 
-/// A non-fully-blocked shield hit (`!fully_blocked`) runs `blockedByItem` with
-/// knockback strength `0.5` directed *away* from the attacker on both X and Z axes.
-/// Before the sign fix, `blocked_by_item` passed `(victim - attacker)` instead of
-/// `(attacker - victim)`, reducing/inverting the knockback from `+0.65` to `+0.15`
-/// (or `-0.5` before the follow-up `0.4` hit).
+/// A fully blocked shield hit inside the hurt-cooldown window (`damage_cooldown_time > 10`
+/// and `damage <= last_hurt`) must stay `fully_blocked` and deal zero knockback
+/// (matching vanilla `shield_knockback/melee`). Partial blocks (`!fully_blocked`) are
+/// covered by `mc-rules` `fully_blocked_hit_in_hurt_cooldown_sets_fully_blocked`.
 #[test]
-fn partially_blocked_shield_hit_knocks_defender_away_on_x_and_z() {
+fn fully_blocked_shield_hit_in_hurt_cooldown_gives_no_knockback() {
     let cases = [
-        ((0.5, 201.0, 0.5), (2.5, 201.0, 0.5), 1.0_f64, 0.0_f64),
-        ((2.5, 201.0, 0.5), (0.5, 201.0, 0.5), -1.0_f64, 0.0_f64),
-        ((0.5, 201.0, 0.5), (0.5, 201.0, 2.5), 0.0_f64, 1.0_f64),
-        ((0.5, 201.0, 2.5), (0.5, 201.0, 0.5), 0.0_f64, -1.0_f64),
+        ((0.5, 201.0, 0.5), (2.5, 201.0, 0.5)),
+        ((2.5, 201.0, 0.5), (0.5, 201.0, 0.5)),
+        ((0.5, 201.0, 0.5), (0.5, 201.0, 2.5)),
+        ((0.5, 201.0, 2.5), (0.5, 201.0, 0.5)),
     ];
-    for (att_pos, vic_pos, sx, sz) in cases {
+    for (att_pos, vic_pos) in cases {
         let mut srv = TestServer::new().expect("boot");
         srv.setup_platform();
         let mut a = FakeClient::connect(&mut srv, A);
@@ -301,9 +300,6 @@ fn partially_blocked_shield_hit_knocks_defender_away_on_x_and_z() {
         v.sync(&mut srv, 6);
         assert!(srv.player(V).use_item_stack.is_some(), "shield raised for {att_pos:?}->{vic_pos:?}");
 
-        // Fast-PvP hurt cooldown path: when a hit lands while `damage_cooldown_time > 10`
-        // and `damage <= last_hurt`, `shield_disarmed_check` is true while `fully_blocked`
-        // and `apply_knockback` remain false — isolating the `blocked_by_item` 0.5 KB vector.
         {
             let vp = srv.player_mut(V);
             vp.damage_cooldown_time = 20;
@@ -313,16 +309,9 @@ fn partially_blocked_shield_hit_knocks_defender_away_on_x_and_z() {
         let veid = srv.eid(V);
         a.attack(&mut srv, veid);
         let dv = srv.player(V).delta;
-        if sx != 0.0 {
-            assert!(
-                dv.x * sx > 0.2,
-                "expected away-from-attacker KB on X (sign {sx}) for {att_pos:?}->{vic_pos:?}, got {dv:?}"
-            );
-        } else {
-            assert!(
-                dv.z * sz > 0.2,
-                "expected away-from-attacker KB on Z (sign {sz}) for {att_pos:?}->{vic_pos:?}, got {dv:?}"
-            );
-        }
+        assert!(
+            dv.x == 0.0 && dv.z == 0.0 && dv.y <= 0.0,
+            "full frontal block in hurt cooldown must not knock defender back for {att_pos:?}->{vic_pos:?}, got {dv:?}"
+        );
     }
 }

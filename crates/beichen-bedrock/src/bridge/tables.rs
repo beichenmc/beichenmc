@@ -191,7 +191,6 @@ pub fn java_attribute_to_bedrock(attr_id: i32) -> Option<(&'static str, f32, f32
         "knockback_resistance" => ("minecraft:knockback_resistance", 0.0, 1.0, 0.0),
         "follow_range" => ("minecraft:follow_range", 0.0, 2048.0, 16.0),
         "luck" => ("minecraft:luck", -1024.0, 1024.0, 0.0),
-        "jump_strength" => ("minecraft:horse.jump_strength", 0.0, 2.0, 0.7),
         _ => return None,
     })
 }
@@ -1059,5 +1058,12 @@ mod tests {
         assert_eq!(vehicle_seat_config("minecraft:camel", 1, 2).offset, [0.0, 1.905, -0.5]);
         assert_eq!(vehicle_seat_config("minecraft:nautilus", 0, 1).offset, [0.0, 0.9, 0.0]);
         assert_eq!(vehicle_seat_config("minecraft:minecart", 0, 1).offset, [0.0, -0.2, 0.0]);
+    }
+
+    #[test]
+    fn player_jump_strength_is_not_mapped_to_horse_jump_strength() {
+        let id = mc_data::registry::protocol_id("minecraft:attribute", "minecraft:jump_strength")
+            .expect("minecraft:jump_strength attribute id");
+        assert_eq!(java_attribute_to_bedrock(id), None);
     }
 }

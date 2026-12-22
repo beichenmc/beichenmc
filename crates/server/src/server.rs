@@ -1677,11 +1677,11 @@ impl Server {
         // rewrites the abilities, like vanilla's ordering inside
         // `changeGameModeForPlayer`.
         let in_range_of_ground = {
-            let (pos, level, pose) = {
+            let (pos, level, pose, scale) = {
                 let p = self.0.players.players.get(&id).unwrap();
-                (p.pos, p.level, p.pose)
+                (p.pos, p.level, p.pose, p.scale())
             };
-            let aabb = crate::player::movement::player_box(pose, pos);
+            let aabb = crate::player::movement::player_box_scaled(pose, pos, scale);
             // `collectAllColliders(player, level, aabb)` — the entity
             // colliders are gathered first since that pass needs `&mut
             // Server` (the mob snapshot), then the block half runs against
@@ -6284,7 +6284,7 @@ impl Server {
                 }
                 return;
             }
-            let aabb = crate::player::movement::player_box(p.pose, p.pos);
+            let aabb = p.bounding_box();
             // EE4: fuse `is_in_water`, `is_in_lava`, and lava `fluid_height <= 0.4`
             // into ONE `CachedWorld4x4` scan over `aabb.deflated(0.001)`.
             let (in_water, in_lava, lava_shallow) = {

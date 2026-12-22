@@ -1,7 +1,6 @@
 //! Punching out `minecraft:fire` or `minecraft:soul_fire` (survival or
-//! creative) emits level event `1009` (`SOUND_EXTINGUISH_FIRE`) to nearby
-//! players including the breaker (`BaseFireBlock.playerWillDestroy` passes a
-//! `null` excluded player).
+//! creative) emits level event `2001` (block break, excluding the Java breaker),
+//! not `1009`, matching vanilla 26.4 / 26.4.1.
 
 use beichen_testkit::{FakeClient, TestServer};
 use mc_data::math::BlockPos;
@@ -23,15 +22,15 @@ fn boot() -> (TestServer, FakeClient, FakeClient) {
     (srv, c, o)
 }
 
-fn extinguish_events(c: &FakeClient, pos: BlockPos) -> Vec<wp::LevelEvent> {
+fn events_of(c: &FakeClient, event_type: i32, pos: BlockPos) -> Vec<wp::LevelEvent> {
     c.all::<wp::LevelEvent>()
         .into_iter()
-        .filter(|e| e.event_type == 1009 && e.pos == pos)
+        .filter(|e| e.event_type == event_type && e.pos == pos)
         .collect()
 }
 
 #[test]
-fn punching_fire_and_soul_fire_emits_1009_to_breaker_and_watcher() {
+fn punching_fire_and_soul_fire_emits_2001_to_watcher_without_1009() {
     let (mut srv, mut c, mut o) = boot();
     let fire_pos = BlockPos::new(2, 201, 0);
     let soul_pos = BlockPos::new(3, 201, 0);
@@ -52,6 +51,7 @@ fn punching_fire_and_soul_fire_emits_1009_to_breaker_and_watcher() {
         srv.cmd(&format!("setblock {} {} {} {block}", pos.x, pos.y, pos.z));
         c.sync(&mut srv, 4);
         o.sync(&mut srv, 4);
+        let state_id = srv.server.overworld().world.block_state(pos).0 as i32;
         assert_eq!(
             srv.block_name(pos),
             block,
@@ -72,22 +72,20 @@ fn punching_fire_and_soul_fire_emits_1009_to_breaker_and_watcher() {
             srv.server.overworld().world.block_state(pos).is_air(),
             "{block} at {pos:?} (gm {gamemode}) should be broken"
         );
-        let breaker_evs = extinguish_events(&c, pos);
-        assert_eq!(
-            breaker_evs.len(),
-            1,
-            "breaker must receive one 1009 level event for {block} (gm {gamemode}), got {breaker_evs:?}; all breaker={:?}; all watcher={:?}",
-            c.all::<wp::LevelEvent>(),
-            o.all::<wp::LevelEvent>(),
+        assert!(
+            events_of(&c, 1009, pos).is_empty() && events_of(&o, 1009, pos).is_empty(),
+            "punching {block} (gm {gamemode}) must not emit 1009"
         );
-        assert_eq!(breaker_evs[0].data, 0);
-
-        let watcher_evs = extinguish_events(&o, pos);
+        assert!(
+            events_of(&c, 2001, pos).is_empty(),
+            "Java breaker predicts 2001 locally for {block} (gm {gamemode})"
+        );
+        let watcher_evs = events_of(&o, 2001, pos);
         assert_eq!(
             watcher_evs.len(),
             1,
-            "watcher must receive one 1009 level event for {block} (gm {gamemode}), got {watcher_evs:?}"
+            "watcher must receive one 2001 level event for {block} (gm {gamemode}), got {watcher_evs:?}"
         );
-        assert_eq!(watcher_evs[0].data, 0);
+        assert_eq!(watcher_evs[0].data, state_id);
     }
 }

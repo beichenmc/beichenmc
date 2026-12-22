@@ -1014,7 +1014,7 @@ fn dispense_equipment(server: &mut beichen_state::ServerState, level: LevelId, p
         if p.level != level || !defaults::equippable_allows_entity(item, "minecraft:player") {
             return None;
         }
-        if !crate::piston_entities::player_box(p.pos).intersects(&cell) {
+        if !p.bounding_box().intersects(&cell) {
             return None;
         }
         // `LivingEntity.canEquipWithDispenser` (`LivingEntity`): `isAlive() && !isSpectator()`. Gamemode 3 is spectator.

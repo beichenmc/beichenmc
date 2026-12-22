@@ -181,7 +181,7 @@ pub fn player_attacker(server: &mut ServerState, player_id: i32, hand: u8) -> Op
     let defaults = beichen_menu::defaults::for_item(stack.item);
     let patch = crate::combat::weapon_components(&reg, &stack);
     let comps = spear_rules::SpearComponents::resolve(Some(&defaults.patch), Some(&patch));
-    let eye_h = beichen_player::pose_eye_height(p.pose);
+    let eye_h = p.eye_height();
     let attack_speed = p.attributes.value("attack_speed");
     let strength_scale = mc_rules::attack::attack_strength_scale(p.attack_strength_ticks, attack_speed);
     let using_this_hand = p.use_item_stack.is_some() && p.use_item_hand == hand;
@@ -371,7 +371,7 @@ pub fn ray_hits(server: &mut ServerState, att: &SpearAttacker, reach: spear_rule
         if !can_hit_entity(server, att, *pid, true) {
             continue;
         }
-        let bb = beichen_player::movement::player_box(p.pose, p.pos);
+        let bb = p.bounding_box();
         if !candidate.intersects(&bb) {
             continue;
         }

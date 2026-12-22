@@ -661,6 +661,67 @@ fn fully_blocked_hit_still_commits_invuln_and_disarm() {
     assert!(out.knockback_dir.is_none(), "fully blocked hits emit no knockback_dir");
 }
 
+#[test]
+fn fully_blocked_hit_in_hurt_cooldown_sets_fully_blocked() {
+    let tag = snbt::parse(
+        r##"{block_delay_seconds:0.25f,block_sound:"minecraft:item.shield.block",bypassed_by:"#minecraft:bypasses_shield",disabled_sound:"minecraft:item.shield.break",item_damage:{base:1.0f,factor:1.0f,threshold:3.0f}}"##,
+    )
+    .unwrap();
+    let full_ba = damage::parse_blocks_attacks(&tag).unwrap();
+    let mut partial_ba = full_ba.clone();
+    partial_ba.damage_reductions = vec![damage::DamageReduction {
+        horizontal_blocking_angle: 90.0,
+        type_tag: None,
+        base: 0.0,
+        factor: 0.5,
+    }];
+    let ty = damage::damage_type("player_attack").unwrap();
+    let direct = mc_rules::enchant::EntityQuery {
+        entity_type_id: None,
+        entity_type_name: Some("minecraft:player"),
+        is_fall_flying: false,
+        fall_distance: 0.0,
+        is_player: true,
+        ..Default::default()
+    };
+    let src = damage::DamageSource {
+        ty,
+        causing: Some(direct),
+        direct: Some(direct),
+        source_position: Some((0.0, 64.0, 2.0)),
+        direct_position: None,
+        is_direct: Some(true),
+        weapon_components: None,
+        direct_has_weapon: true,
+        direct_is_piercing_arrow: false,
+        direct_projectile_velocity: None,
+        causing_is_living_non_player: false,
+        causing_is_player: true,
+        direct_eid: Some(2),
+        direct_type_name: Some("minecraft:player"),
+        location: None,
+    };
+    let reg = mc_rules::enchant::registry();
+
+    let mut rand = SeqRand::of(&[0.5]);
+    let mut full_input = blocked_melee_input(&full_ba, &src, reg, &mut rand, (0.0, 64.0, 0.0));
+    full_input.damage = 6.0;
+    full_input.damage_cooldown_time = 20;
+    full_input.last_hurt = 7.0;
+    let full = damage::hurt(&mut full_input);
+    assert!(full.was_blocked && full.fully_blocked, "full block in cooldown must stay fully_blocked");
+    assert!(!full.apply_knockback);
+
+    let mut rand = SeqRand::of(&[0.5]);
+    let mut partial_input = blocked_melee_input(&partial_ba, &src, reg, &mut rand, (0.0, 64.0, 0.0));
+    partial_input.damage = 6.0;
+    partial_input.damage_cooldown_time = 20;
+    partial_input.last_hurt = 7.0;
+    let partial = damage::hurt(&mut partial_input);
+    assert!(partial.was_blocked && !partial.fully_blocked, "partial block in cooldown must not be fully_blocked");
+    assert!(partial.shield_disarmed_check);
+}
+
 /// Paper `LivingEntity` #28 (`applyItemBlocking`): the shield is
 /// only disabled when the direct entity is within `Mth.square(200.0)` —
 /// 200 blocks, i.e. `40000.0` squared — of the victim. Blocking itself is

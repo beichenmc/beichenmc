@@ -119,7 +119,7 @@ impl LevelAccess for LevelCtx<'_> {
         let level_id = self.level.id;
         for p in self.players.values_mut() {
             if p.level == level_id {
-                let b = crate::piston_entities::player_box(p.pos);
+                let b = p.bounding_box();
                 if meets(&b) {
                     p.pos.y += lift(b.min_y);
                 }
@@ -475,7 +475,7 @@ impl LevelAccess for LevelCtx<'_> {
     /// `area`, without the bats, markers, marker armor stands, displays, interactions and ominous item spawners
     /// ([`ignores_block_triggers`]). No spectator filter: `getEntities(null, ..)` has none.
     fn entity_in_trigger_box(&self, area: mc_data::math::Aabb) -> bool {
-        use crate::piston_entities::{player_box, store_box};
+        use crate::piston_entities::store_box;
         self.level
             .entities
             .iter()
@@ -487,7 +487,7 @@ impl LevelAccess for LevelCtx<'_> {
                     p.level == self.level.id
                         && p.gamemode != beichen_player::GAMEMODE_SPECTATOR
                         && !p.hidden_by_default
-                        && player_box(p.pos).intersects(&area)
+                        && p.bounding_box().intersects(&area)
                 })
     }
 
@@ -503,7 +503,7 @@ impl LevelAccess for LevelCtx<'_> {
     /// wooden ones (`BlockSetType`) — and `WeightedPressurePlateBlock.getSignalStrength`
     /// always asks for `Entity.class` (`WeightedPressurePlateBlock`).
     fn plate_entities_in_box(&self, area: mc_data::math::Aabb, living_only: bool) -> usize {
-        use crate::piston_entities::{player_box, store_box};
+        use crate::piston_entities::store_box;
         use beichen_player::entity::store::EntData;
         let stores = self
             .level
@@ -533,7 +533,7 @@ impl LevelAccess for LevelCtx<'_> {
                 p.level == self.level.id
                     && !p.hidden_by_default
                     && p.gamemode != beichen_player::GAMEMODE_SPECTATOR
-                    && player_box(p.pos).intersects(&area)
+                    && p.bounding_box().intersects(&area)
             })
             .count();
         stores + players
@@ -894,10 +894,9 @@ impl LevelCtx<'_> {
         }
         // `Level.destroyBlock` (`Level`) runs `Block.spawnDestroyParticles`, whose default is
         // `levelEvent(2001, pos, getId(state))` (`Block`) and whose `StrawBedBlock` override is
-        // `levelEvent(2014, …)` (`StrawBedBlock`). `#minecraft:fire` blocks suppress 2001 break
-        // particles/sound (matching `end_structures.rs`; `blocks.rs` emits `1009` on player
-        // extinguish).
-        if announce && !state.is_in_tag("minecraft:fire") {
+        // `levelEvent(2014, …)` (`StrawBedBlock`). Vanilla 26.4 announces `#minecraft:fire`
+        // extinguishes (both punched-out and fluid-broken) with `2001`.
+        if announce {
             match particles_except {
                 Some(player) => {
                     self.effects.push_player_level_event(

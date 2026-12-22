@@ -461,6 +461,14 @@ fn entity_interact(server: &mut beichen_state::ServerState, player_id: i32, enti
         // `Strider.mobInteract` (`Strider`) — ride gate,
         // saddle equip, eat sound.
         "minecraft:strider" => crate::mobs::strider::mob_interact(server, player_id, entity_id, hand),
+        // `Creeper.mobInteract` (`Creeper`): flint and steel / fire charge ignition.
+        "minecraft:creeper" => {
+            if crate::mobs::creeper::mob_interact(server, entity_id, player_id, hand as i32) {
+                InteractionResult::Success
+            } else {
+                InteractionResult::Pass
+            }
+        }
         // `SulfurCube.mobInteract` (`SulfurCube`) — baby
         // feeding, shears, swallowable equip; the bucket capture is the
         // `item_interact_living_entity` empty-bucket branch.

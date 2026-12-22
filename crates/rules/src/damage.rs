@@ -834,6 +834,9 @@ pub fn hurt(input: &mut HurtInput) -> HurtResult {
     out.blocked = damage_blocked;
     out.was_blocked = damage_blocked > 0.0;
     out.blocked_sound = out.was_blocked;
+    // Compute before the invulnerability early-return so a fully blocked hit
+    // inside hurt-cooldown still skips `blockedByItem` knockback.
+    out.fully_blocked = out.was_blocked && damage <= 0.0;
     out.shield_disarmed_check = damage_blocked > 0.0
         && !source.is("is_projectile")
         && source.direct.is_some_and(|e| e.entity_type_name.is_some() || e.entity_type_id.is_some())
@@ -881,7 +884,6 @@ pub fn hurt(input: &mut HurtInput) -> HurtResult {
     out.mark_hurt = out.took_full_damage
         && !source.is("no_impact")
         && (!out.was_blocked || damage > 0.0);
-    out.fully_blocked = out.was_blocked && damage <= 0.0;
     out.apply_knockback = out.took_full_damage && !out.no_knockback && !out.fully_blocked;
     // Knockback direction: projectile → `calculateHorizontalHurtKnockbackDirection`,
     // else `source.getSourcePosition() - victim.pos`. For our purposes a

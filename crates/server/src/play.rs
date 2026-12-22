@@ -1299,7 +1299,7 @@ pub(crate) fn move_player(
         // `stuckSpeedMultiplier` (`makeStuckInBlock`,
         // `Entity` — powder snow, cobwebs, sweet berries)
         // scales this move's delta and clears — taken here, at move entry.
-        let (stuck, sneaking, step, fall_dist, walk_powder) = server
+        let (stuck, sneaking, step, scale, fall_dist, walk_powder) = server
             .0
             .players
             .players
@@ -1311,13 +1311,14 @@ pub(crate) fn move_player(
                     m,
                     p.input_shift,
                     movement::step_height_for(p),
+                    p.scale(),
                     p.fall_distance,
                     crate::player::can_walk_on_powder_snow(p),
                 )
             })
-            .unwrap_or((Vec3::ZERO, false, movement::STEP_HEIGHT, 0.0, false));
+            .unwrap_or((Vec3::ZERO, false, movement::STEP_HEIGHT, 1.0, 0.0, false));
         let prof_collide = crate::movement_profile::Guard::new(crate::movement_profile::PHYSICS_COLLIDE);
-        let old_box = movement::player_box(pose_id, cur_pos);
+        let old_box = movement::player_box_scaled(pose_id, cur_pos, scale);
         // `Entity.collide` (`Entity`) and the post-move checks read the entity colliders of the swept box
         // (`EntityGetter.getEntityCollisions`, `EntityGetter`). The sweep is the claimed move, reaching the
         // target too, grown by the step-up reach (`aabb.expandTowards(movement).expandTowards(0, maxUpStep, 0)`).
@@ -1354,7 +1355,7 @@ pub(crate) fn move_player(
         if stuck.x * stuck.x + stuck.y * stuck.y + stuck.z * stuck.z > 1.0e-7 {
             d = Vec3::new(d.x * stuck.x, d.y * stuck.y, d.z * stuck.z);
         }
-        let start_box = movement::player_box(pose_id, cur_pos);
+        let start_box = movement::player_box_scaled(pose_id, cur_pos, scale);
         let (movement, _) = mc_physics::collide(start_box, d, step, cur_on_ground, &getter, &colliders, Some(ctx));
         collided = Some((d, movement));
         prof_collide.stop();
@@ -1374,7 +1375,7 @@ pub(crate) fn move_player(
         // Bedrock transmits `PlayerAuthInput` in `f32`, whose ULP quantization (~1e-4 at large coords)
         // can graze a floor or adjacent wall by a fraction of a millimeter; shrink `new_box` by 1 mm
         // for Bedrock players so legitimate walking/swimming never false-rejects on flat floors or corners.
-        let mut new_box = movement::player_box(pose_id, target);
+        let mut new_box = movement::player_box_scaled(pose_id, target, scale);
         if is_bedrock {
             const EPS: f64 = 1.0e-3;
             new_box = mc_data::math::Aabb::new(

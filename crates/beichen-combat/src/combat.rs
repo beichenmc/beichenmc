@@ -562,7 +562,7 @@ fn attacker_snapshot(server: &mut ServerState, player_id: i32) -> Option<Attacke
         sweep_ratio: p.attributes.value("sweeping_damage_ratio") as f32,
         knockback_attr: p.attributes.value("attack_knockback") as f32,
         range: p.attributes.value("entity_interaction_range") as f64,
-        eye_h: beichen_player::pose_eye_height(p.pose),
+        eye_h: p.eye_height(),
         move_speed: p.attributes.value("movement_speed") as f64,
         weapon,
         blinded: p.effects.contains_key(&health::effect_id("minecraft:blindness")),
@@ -578,7 +578,8 @@ fn attacker_snapshot(server: &mut ServerState, player_id: i32) -> Option<Attacke
 /// store `pos` is the physics CENTER — converted to feet.
 fn target_view(server: &ServerState, target: i32) -> Option<(Vec3, f64, f64, bool)> {
     if let Some(t) = server.players().players.get(&target) {
-        return Some((t.pos, PLAYER_HALF_W, PLAYER_HEIGHT, true));
+        let s = t.scale();
+        return Some((t.pos, PLAYER_HALF_W * s, PLAYER_HEIGHT * s, true));
     }
     let e = server.entity_of(target)?;
     let (w, h) = e.kind.dims();

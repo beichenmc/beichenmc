@@ -1006,17 +1006,18 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
     // death the lava causes, whose `clearFire` puts it out). The extinguish
     // sound is decided against it after the rain clear, at the end of the
     // collector section below.
-    let (level, was_on_fire, hidden, spectator, pose) = match server.players().players.get(&eid) {
+    let (level, was_on_fire, hidden, spectator, pose, scale) = match server.players().players.get(&eid) {
         Some(p) => (
             p.level,
             p.fire_ticks > 0,
             p.hidden_by_default,
             p.gamemode == beichen_player::GAMEMODE_SPECTATOR,
             p.pose,
+            p.scale(),
         ),
         None => return false,
     };
-    let head = Vec3 { x: pos.x, y: pos.y + beichen_player::pose_eye_height(pose), z: pos.z };
+    let head = Vec3 { x: pos.x, y: pos.y + beichen_player::pose_eye_height_scaled(pose, scale), z: pos.z };
     let head_block = block_pos_of(head);
     let feet_block = block_pos_of(pos);
     let above_feet = BlockPos::new(feet_block.x, feet_block.y + 1, feet_block.z);
@@ -1028,7 +1029,7 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
     // Single fused `CachedWorld4x4` scan for feet/above-feet/head AND the deflated
     // player hitbox, using the ~28 KiB L1-resident `ENV_BLOCK_LUT` instead of
     // 11 separate world scans and per-block string comparisons.
-    let hitbox = beichen_player::movement::player_box(pose, pos);
+    let hitbox = beichen_player::movement::player_box_scaled(pose, pos, scale);
     let x0 = (hitbox.min_x + 1.0e-5).floor() as i32;
     let x1 = (hitbox.max_x - 1.0e-5).floor() as i32;
     let y0 = (hitbox.min_y + 1.0e-5).floor() as i32;
@@ -1501,13 +1502,13 @@ fn tick_env(server: &mut ServerState, eid: i32, pos: Vec3, on_ground: bool, crea
     {
         let burning = server.players().players.get(&eid).is_some_and(|p| p.fire_ticks > 0);
         if burning {
-            let half = beichen_player::movement::PLAYER_WIDTH / 2.0;
+            let half = (beichen_player::movement::PLAYER_WIDTH * scale) / 2.0;
             let body = Aabb::new(
                 pos.x - half,
                 pos.y,
                 pos.z - half,
                 pos.x + half,
-                pos.y + beichen_player::movement::PLAYER_HEIGHT,
+                pos.y + beichen_player::movement::PLAYER_HEIGHT * scale,
                 pos.z + half,
             );
             let in_cauldron = server.layered_cauldron_inside(level, body, true);
@@ -1594,7 +1595,7 @@ pub(super) fn player_in_rain(server: &mut ServerState, eid: i32) -> bool {
     );
     let top = BlockPos::new(
         feet.x,
-        (p.pos.y + beichen_player::movement::PLAYER_HEIGHT).floor() as i32,
+        (p.pos.y + beichen_player::movement::PLAYER_HEIGHT * p.scale()).floor() as i32,
         feet.z,
     );
     let (raining, sea) = {
@@ -1736,18 +1737,18 @@ pub(super) fn tick_fall(server: &mut ServerState, eid: i32, _delta_y: f64, on_gr
         let p = server.players_mut().players.get_mut(&eid).unwrap();
         p.last_fall_distance = 0.0;
     }
-    let Some((pos, pose, descending)) = server
+    let Some((pos, pose, scale, descending)) = server
         .players()
         .players
         .get(&eid)
-        .map(|p| (p.pos, p.pose, p.input_shift))
+        .map(|p| (p.pos, p.pose, p.scale(), p.input_shift))
     else {
         return;
     };
     let level = server.player_level(eid);
     let (below, land_on) = {
         let cached = CachedWorld4x4::new(&server.level(level).world);
-        let below = supporting_landing_block(&cached, pos, pose, descending);
+        let below = supporting_landing_block_scaled(&cached, pos, pose, scale, descending);
         let land_on = mc_physics::BlockGetter::block_state(&cached, below);
         (below, land_on)
     };
@@ -1761,13 +1762,24 @@ pub(super) fn tick_fall(server: &mut ServerState, eid: i32, _delta_y: f64, on_gr
 /// `mc_physics::find_supporting_block` (matching `kinematics::check_supporting_block`),
 /// so narrow/offset blocks such as pointed dripstone stalagmite tips are found
 /// even when the player's center X/Z sits outside that block's cell.
+#[cfg(test)]
 fn supporting_landing_block<G: mc_physics::BlockGetter>(
     world: &G,
     pos: Vec3,
     pose: i32,
     descending: bool,
 ) -> BlockPos {
-    let bb = beichen_player::movement::player_box(pose, pos);
+    supporting_landing_block_scaled(world, pos, pose, 1.0, descending)
+}
+
+fn supporting_landing_block_scaled<G: mc_physics::BlockGetter>(
+    world: &G,
+    pos: Vec3,
+    pose: i32,
+    scale: f64,
+    descending: bool,
+) -> BlockPos {
+    let bb = beichen_player::movement::player_box_scaled(pose, pos, scale);
     let search = Aabb::new(bb.min_x, bb.min_y - 0.001, bb.min_z, bb.max_x, bb.min_y, bb.max_z);
     let ctx = Some(mc_physics::EntityCtx::moving(pos.y, descending));
     mc_physics::find_supporting_block(search, pos, world, ctx).unwrap_or_else(|| {

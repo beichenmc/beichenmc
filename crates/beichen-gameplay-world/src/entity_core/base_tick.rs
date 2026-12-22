@@ -1451,7 +1451,7 @@ pub(super) fn push_entities_up_from_farmland(server: &mut beichen_state::ServerS
     let mut players = Vec::new();
     for (&eid, p) in server.players().players.iter() {
         if server.player_level(eid) == level {
-            let b = crate::piston_entities::player_box(p.pos);
+            let b = p.bounding_box();
             if meets(&b) {
                 players.push((eid, lift(b.min_y)));
             }

@@ -208,6 +208,12 @@ pub fn pre_tick(server: &mut beichen_state::ServerState, eid: i32) {
     let Some(level) = allay_level(server, eid) else {
         return;
     };
+    // `Allay.aiStep`: passive self-regeneration heals 1 HP every 10 ticks (2 HP/s).
+    let regen = server.entity_of(eid).is_some_and(|e| e.tick_count % 10 == 0)
+        && mob_mut(server, eid).is_some_and(|m| !m.living.is_dead_or_dying() && m.living.health < m.living.max_health());
+    if regen {
+        crate::mobs::heal_mob(server, eid, 1.0);
+    }
     count_down_cooldowns(server, eid);
     sync_vibration_listener(server, eid);
     deliver_vibrations(server, eid, level);

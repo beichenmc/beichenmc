@@ -1210,6 +1210,16 @@ impl AttributeMap {
         self.get(name).map(|i| i.base_value).unwrap_or(0.0)
     }
 
+    /// Mark an attribute's materialized and dirty-sync bitmasks after mutating
+    /// an instance through [`Self::instances_mut`].
+    #[inline]
+    pub fn mark_dirty_masks(&mut self, def: &AttributeDef) {
+        let bit = 1u64 << def.index;
+        self.materialized_mask |= bit;
+        self.pending_sync_mask |= bit;
+        self.pending_update_mask |= bit;
+    }
+
     /// `AttributeMap.resetBaseValue` (AttributeMap): restores the supplier base of an
     /// attribute the entity type declares. `false` when the type has no such attribute.
     pub fn reset_base_value(&mut self, def: &'static AttributeDef) -> bool {

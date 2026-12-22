@@ -182,10 +182,7 @@ pub fn handle_player_action(server: &mut beichen_state::ServerState, player_id: 
                         .players()
                         .players
                         .get(&player_id)
-                        .map(|p| {
-                            let eye_h = beichen_player::pose_eye_height(p.pose);
-                            (p.game_ticks, mc_data::math::Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z))
-                        })
+                        .map(|p| (p.game_ticks, p.eye_pos()))
                         .unwrap_or((0, mc_data::math::Vec3::ZERO));
                     let old = server.players().players.get(&player_id).and_then(|p| p.destroying).filter(|o| *o != pos);
                     if let Some(p) = server.players_mut().players.get_mut(&player_id) {
@@ -440,7 +437,7 @@ fn with_dig_inputs<R>(server: &beichen_state::ServerState, player_id: i32, f: im
         let level = p.level;
         let eye = mc_data::math::BlockPos::new(
             p.pos.x.floor() as i32,
-            (p.pos.y + beichen_player::pose_eye_height(p.pose)).floor() as i32,
+            (p.pos.y + p.eye_height()).floor() as i32,
             p.pos.z.floor() as i32,
         );
         let phys = server.level(level).world.block_state(eye).physics();
@@ -597,14 +594,7 @@ pub fn tick_destroy(server: &mut beichen_state::ServerState, player_id: i32) {
         .players()
         .players
         .get(&player_id)
-        .map(|p| {
-            let eye_h = beichen_player::pose_eye_height(p.pose);
-            (
-                p.destroy_start_tick,
-                p.game_ticks - p.destroy_start_tick,
-                mc_data::math::Vec3::new(p.pos.x, p.pos.y + eye_h, p.pos.z),
-            )
-        })
+        .map(|p| (p.destroy_start_tick, p.game_ticks - p.destroy_start_tick, p.eye_pos()))
         .unwrap_or((0, 0, mc_data::math::Vec3::ZERO));
     let per_tick = destroy_progress(server, player_id, pos, state);
     let server_tick = server.core().tick_count;
@@ -744,12 +734,9 @@ pub fn break_block(server: &mut beichen_state::ServerState, player_id: i32, pos:
             opened_container: false,
         });
     }
-    // `BaseFireBlock.playerWillDestroy`: fire and soul fire emit level event
-    // `1009` (`SOUND_EXTINGUISH_FIRE`) with a `null` source so every nearby
-    // player, including the breaker, hears the extinguish sound.
-    if state.is_in_tag("minecraft:fire") {
-        server.broadcast_level_event_at(level, 1009, pos, 0);
-    }
+    // `BaseFireBlock.playerWillDestroy`: vanilla 26.4 announces punched-out fire
+    // and soul fire through the block-break level event `2001` (emitted by
+    // `destroy_block_announced` below), not `1009`.
     // `ShulkerBoxBlock`: survival's explicit loot unpack names
     // the player; the creative `isEmpty()` check unpacks without a player.
     // Other containers unpack lazily in the block entity's removal hook.
@@ -3036,7 +3023,7 @@ pub fn is_unobstructed(server: &beichen_state::ServerState, level: beichen_state
         if p.level != level || p.gamemode == beichen_player::GAMEMODE_SPECTATOR || p.dead {
             continue;
         }
-        boxes.push(beichen_player::movement::player_box(p.pose, p.pos));
+        boxes.push(p.bounding_box());
     }
     for e in server.level(level).entities.iter() {
         if e.removed {
