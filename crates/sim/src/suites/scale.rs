@@ -359,7 +359,7 @@ pub fn run_scale_suite(cfg: &SuiteConfig, stack: StackKind) -> Result<SuiteRepor
     }
 
     let plugin_health = check_plugin_traps(&mut srv, &staged.loaded, sc.tick, &mut violations);
-    check_player_state_sanity(&srv, sc.tick, &mut violations);
+    check_player_state_sanity(&mut srv, sc.tick, &mut violations);
     for (name, c) in &bots {
         check_chat_index_sanity(name, c, sc.tick, &mut violations);
     }

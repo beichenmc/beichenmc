@@ -471,7 +471,7 @@ pub fn run_border_suite(cfg: &SuiteConfig) -> Result<SuiteReport> {
     }
 
     let plugin_health = check_plugin_traps(&mut srv, &staged.loaded, sc.tick, &mut violations);
-    check_player_state_sanity(&srv, sc.tick, &mut violations);
+    check_player_state_sanity(&mut srv, sc.tick, &mut violations);
     for (name, c) in [("sim_admin", &admin), ("sim_alice", &alice), ("sim_griefer", &griefer)] {
         check_chat_index_sanity(name, c, sc.tick, &mut violations);
     }

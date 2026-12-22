@@ -146,18 +146,35 @@ pub fn check_vanish_hidden(
 }
 
 /// Inventory sanity invariant: no player slot may have count <= 0 or exceed 99,
-/// and no player health may be NaN or negative beyond 0.
+/// no player health/max_health/scale may be NaN, Inf, or invalid, and no player
+/// position may be non-finite.
 pub fn check_player_state_sanity(
-    srv: &TestServer,
+    srv: &mut TestServer,
     tick: u32,
     violations: &mut Vec<Violation>,
 ) {
-    for p in srv.server.players.players.values() {
+    for p in srv.server.players.players.values_mut() {
         if p.health.is_nan() || p.health.is_infinite() || p.health < 0.0 {
             violations.push(Violation {
                 tick,
                 oracle: "player_health_sanity".into(),
                 detail: format!("player '{}' has invalid health {}", p.identity.name, p.health),
+            });
+        }
+        let max_hp = p.attributes.value("max_health");
+        if !max_hp.is_finite() || max_hp <= 0.0 {
+            violations.push(Violation {
+                tick,
+                oracle: "player_max_health_sanity".into(),
+                detail: format!("player '{}' has invalid max_health {max_hp}", p.identity.name),
+            });
+        }
+        let scale = p.attributes.value("scale");
+        if !scale.is_finite() || scale <= 0.0 {
+            violations.push(Violation {
+                tick,
+                oracle: "player_scale_sanity".into(),
+                detail: format!("player '{}' has invalid scale {scale}", p.identity.name),
             });
         }
         if !p.pos.x.is_finite() || !p.pos.y.is_finite() || !p.pos.z.is_finite() {
@@ -185,6 +202,140 @@ pub fn check_player_state_sanity(
             }
         }
     }
+}
+
+/// Non-panicking server↔client inventory mirror check.
+/// Returns `Some(detail)` on mismatch so callers can pump once and re-verify
+/// before recording a violation (filtering in-flight single-tick updates).
+pub fn inventory_sync_mismatch(client: &FakeClient, srv: &TestServer) -> Option<String> {
+    let Some(eid) = srv.server.find_player(&client.name) else {
+        return None;
+    };
+    let Some(p) = srv.server.players.players.get(&eid) else {
+        return None;
+    };
+    if client.selected_slot != p.inventory.selected {
+        return Some(format!(
+            "selected slot client={} server={}",
+            client.selected_slot, p.inventory.selected
+        ));
+    }
+    if let Some(menu) = p.open_menu.as_ref() {
+        if client.open_id != menu.id {
+            return Some(format!("open menu id client={} server={}", client.open_id, menu.id));
+        }
+        if client.open_state_id != menu.state_id {
+            return Some(format!(
+                "open menu state_id client={} server={}",
+                client.open_state_id, menu.state_id
+            ));
+        }
+        if client.open_items.len() != menu.slots.len() {
+            return Some(format!(
+                "open slot len client={} server={}",
+                client.open_items.len(),
+                menu.slots.len()
+            ));
+        }
+        for (wire, desc) in menu.slots.iter().enumerate() {
+            let actual = match desc.backing {
+                beichen_menu::Backing::Inv(flat) => &p.inventory.slots[flat],
+                beichen_menu::Backing::Local(local) => &menu.locals[local],
+            };
+            if &client.open_items[wire] != actual {
+                return Some(format!(
+                    "open wire slot {wire} client={:?} server={:?}",
+                    client.open_items[wire].0.as_ref().map(|s| (s.item.name(), s.count)),
+                    actual.0.as_ref().map(|s| (s.item.name(), s.count))
+                ));
+            }
+        }
+        if client.carried != menu.carried {
+            return Some(format!(
+                "open cursor client={:?} server={:?}",
+                client.carried.0.as_ref().map(|s| (s.item.name(), s.count)),
+                menu.carried.0.as_ref().map(|s| (s.item.name(), s.count))
+            ));
+        }
+    } else {
+        if client.inv_state_id != p.inventory.state_id {
+            return Some(format!(
+                "inv state_id client={} server={}",
+                client.inv_state_id, p.inventory.state_id
+            ));
+        }
+        if client.inv[0] != p.craft_result {
+            return Some(format!(
+                "craft result client={:?} server={:?}",
+                client.inv[0].0.as_ref().map(|s| (s.item.name(), s.count)),
+                p.craft_result.0.as_ref().map(|s| (s.item.name(), s.count))
+            ));
+        }
+        for (i, actual) in p.craft_grid.iter().enumerate() {
+            if &client.inv[i + 1] != actual {
+                return Some(format!(
+                    "craft cell {i} client={:?} server={:?}",
+                    client.inv[i + 1].0.as_ref().map(|s| (s.item.name(), s.count)),
+                    actual.0.as_ref().map(|s| (s.item.name(), s.count))
+                ));
+            }
+        }
+        for flat in 5..46 {
+            if client.inv[flat] != p.inventory.slots[flat] {
+                return Some(format!(
+                    "inv flat {flat} client={:?} server={:?}",
+                    client.inv[flat].0.as_ref().map(|s| (s.item.name(), s.count)),
+                    p.inventory.slots[flat].0.as_ref().map(|s| (s.item.name(), s.count))
+                ));
+            }
+        }
+        if client.carried != p.inventory.carried {
+            return Some(format!(
+                "inv cursor client={:?} server={:?}",
+                client.carried.0.as_ref().map(|s| (s.item.name(), s.count)),
+                p.inventory.carried.0.as_ref().map(|s| (s.item.name(), s.count))
+            ));
+        }
+    }
+    None
+}
+
+/// Check total count of an item across all inventory slots (5..46) + offhand (45) of a player.
+pub fn player_item_count(srv: &TestServer, player_name: &str, item: &str) -> i32 {
+    let canonical = if item.contains(':') {
+        item.to_string()
+    } else {
+        format!("minecraft:{item}")
+    };
+    let Some(eid) = srv.server.find_player(player_name) else {
+        return 0;
+    };
+    let Some(p) = srv.server.players.players.get(&eid) else {
+        return 0;
+    };
+    p.inventory.slots[5..46]
+        .iter()
+        .filter_map(|s| s.0.as_ref())
+        .filter(|st| st.item.name() == canonical)
+        .map(|st| st.count)
+        .sum()
+}
+
+/// Check whether a player currently holds a named status effect.
+pub fn player_has_effect(srv: &TestServer, player_name: &str, eff_name: &str) -> bool {
+    let canonical = if eff_name.contains(':') {
+        eff_name.to_string()
+    } else {
+        format!("minecraft:{eff_name}")
+    };
+    let Some(eid) = srv.server.find_player(player_name) else {
+        return false;
+    };
+    let Some(p) = srv.server.players.players.get(&eid) else {
+        return false;
+    };
+    mc_data::registry::protocol_id("minecraft:mob_effect", &canonical)
+        .is_some_and(|id| p.effects.contains_key(&(id as u16)))
 }
 
 /// Count live non-drop, non-ambient plugin-relevant entities in the overworld

@@ -18,6 +18,7 @@ pub mod mappings;
 pub mod metadata;
 pub mod particles;
 pub mod play;
+pub mod rfmp;
 pub mod text;
 pub mod wire;
 
@@ -110,6 +111,18 @@ impl ViaSession {
         std::mem::take(&mut self.config.pending_backend_packets)
     }
 
+    /// Drain any synthetic serverbound Play packets generated while translating clientbound Play
+    /// packets (e.g. `ChunkBatchReceived` ACKs synthesized for `<1.20.2` clients).
+    pub fn drain_pending_backend_play_packets(&mut self) -> Vec<(i32, Vec<u8>)> {
+        std::mem::take(&mut self.play.pending_backend_packets)
+    }
+
+    /// Drain any synthetic clientbound Play packets generated while translating serverbound Play
+    /// packets (e.g. `ContainerSetSlot` creative echoes synthesized for `<=1.21.1` clients).
+    pub fn drain_pending_client_play_packets(&mut self) -> Vec<(i32, Vec<u8>)> {
+        std::mem::take(&mut self.play.pending_client_packets)
+    }
+
     /// Translate one packet arriving from the **client** destined for the **backend**.
     ///
     /// Returns zero, one, or multiple `(dst_packet_id, dst_body)` packets in `backend_ver`.
@@ -133,11 +146,12 @@ impl ViaSession {
                 self.backend_ver,
                 &mut self.config,
             ),
-            Phase::Play => play::translate_play_serverbound(
+            Phase::Play => play::translate_play_serverbound_with_cfg(
                 raw_id,
                 body,
                 self.client_ver,
                 self.backend_ver,
+                &self.config,
                 &mut self.play,
             ),
         }
@@ -4901,5 +4915,496 @@ mod security_tests {
         assert_eq!(read_varint(&mut r).unwrap(), 18);
         assert_eq!(read_str(&mut r).unwrap(), "true");
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn update_advancements_1_20_1_roundtrips_criteria_list() {
+        let maps = require_via_mappings!();
+        let adv_2641 = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::UpdateAdvancements)
+            .expect("26.4.1 UpdateAdvancements id");
+        let adv_763 = maps
+            .play_s2c(ProtocolVersion::V1_20, PlayClientbound::UpdateAdvancements)
+            .expect("1.20.1 UpdateAdvancements id");
+
+        // Build minimal 26.4.1 UpdateAdvancements with 1 advancement (no display,
+        // 2 requirement groups referencing 3 distinct criteria: "a", "b", "c").
+        let mut s2c_779 = Vec::new();
+        write_bool(&mut s2c_779, true); // reset
+        write_varint(&mut s2c_779, 1); // 1 added advancement
+        write_str(&mut s2c_779, "minecraft:story/root");
+        write_bool(&mut s2c_779, false); // no parent
+        write_bool(&mut s2c_779, false); // no display
+        // requirements (26.4.1 has no criteria list)
+        write_varint(&mut s2c_779, 2); // 2 OR-groups
+        write_varint(&mut s2c_779, 2);
+        write_str(&mut s2c_779, "a");
+        write_str(&mut s2c_779, "b");
+        write_varint(&mut s2c_779, 2);
+        write_str(&mut s2c_779, "b"); // duplicate across groups
+        write_str(&mut s2c_779, "c");
+        write_bool(&mut s2c_779, true); // sends_telemetry
+        // 26.3+ moved display x/y after sends_telemetry (always present)
+        0.0f32.encode(&mut s2c_779);
+        0.0f32.encode(&mut s2c_779);
+        write_varint(&mut s2c_779, 0); // removed
+        write_varint(&mut s2c_779, 0); // progress
+        write_bool(&mut s2c_779, false); // show_advancements (1.21.5+)
+
+        let mut dn = ViaSession::new(ProtocolVersion::V1_20, ProtocolVersion::V26_4_1);
+        let out_763 = dn
+            .translate_clientbound(Phase::Play, adv_2641, &s2c_779)
+            .expect("26.4.1 -> 1.20.1 UpdateAdvancements");
+        assert_eq!(out_763.len(), 1);
+        assert_eq!(out_763[0].0, adv_763);
+
+        // Verify 763 wire layout includes deduplicated criteria ["a", "b", "c"] before requirements
+        // and preserves sends_telemetry (present since 1.20 / 763).
+        let mut r = out_763[0].1.as_slice();
+        assert!(read_bool(&mut r).unwrap()); // reset
+        assert_eq!(read_varint(&mut r).unwrap(), 1);
+        assert_eq!(read_str(&mut r).unwrap(), "minecraft:story/root");
+        assert!(!read_bool(&mut r).unwrap()); // no parent
+        assert!(!read_bool(&mut r).unwrap()); // no display
+        assert_eq!(read_varint(&mut r).unwrap(), 3); // criteria count
+        assert_eq!(read_str(&mut r).unwrap(), "a");
+        assert_eq!(read_str(&mut r).unwrap(), "b");
+        assert_eq!(read_str(&mut r).unwrap(), "c");
+        assert_eq!(read_varint(&mut r).unwrap(), 2); // requirements count
+        assert_eq!(read_varint(&mut r).unwrap(), 2);
+        assert_eq!(read_str(&mut r).unwrap(), "a");
+        assert_eq!(read_str(&mut r).unwrap(), "b");
+        assert_eq!(read_varint(&mut r).unwrap(), 2);
+        assert_eq!(read_str(&mut r).unwrap(), "b");
+        assert_eq!(read_str(&mut r).unwrap(), "c");
+        assert!(read_bool(&mut r).unwrap()); // sends_telemetry (1.20 / 763+)
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // removed
+        assert_eq!(read_varint(&mut r).unwrap(), 0); // progress
+        assert!(r.is_empty(), "trailing bytes in 763 UpdateAdvancements");
+
+        // Roundtrip back up: 1.20.1 -> 26.4.1 must consume and strip `criteria` (and defaults show_advancements=true).
+        let mut up = ViaSession::new(ProtocolVersion::V26_4_1, ProtocolVersion::V1_20);
+        let out_779 = up
+            .translate_clientbound(Phase::Play, adv_763, &out_763[0].1)
+            .expect("1.20.1 -> 26.4.1 UpdateAdvancements");
+        assert_eq!(out_779.len(), 1);
+        assert_eq!(out_779[0].0, adv_2641);
+        let mut expected_779 = s2c_779.clone();
+        *expected_779.last_mut().unwrap() = 1;
+        assert_eq!(out_779[0].1, expected_779);
+    }
+
+    #[test]
+    fn synthetic_player_loaded_emitted_once_for_pre_1_21_4_after_login_and_respawn() {
+        let maps = require_via_mappings!();
+        let pl_id = maps
+            .play_c2s(ProtocolVersion::V26_4_1, PlayServerbound::PlayerLoaded)
+            .expect("26.4.1 PlayerLoaded id");
+        let tp_767 = maps
+            .play_c2s(ProtocolVersion::V1_21, PlayServerbound::AcceptTeleportation)
+            .expect("1.21.1 AcceptTeleportation id");
+        let tp_779 = maps
+            .play_c2s(ProtocolVersion::V26_4_1, PlayServerbound::AcceptTeleportation)
+            .expect("26.4.1 AcceptTeleportation id");
+        let dig_767 = maps
+            .play_c2s(ProtocolVersion::V1_21, PlayServerbound::PlayerAction)
+            .expect("1.21.1 PlayerAction id");
+
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21, ProtocolVersion::V26_4_1);
+        // Armed as Login/Respawn translation does for <=1.21.3 clients on >=1.21.4 backends.
+        sess.play.needs_synthetic_player_loaded = true;
+        let mut tp_body = Vec::new();
+        write_varint(&mut tp_body, 1);
+        let first = sess
+            .translate_serverbound(Phase::Play, tp_767, &tp_body)
+            .expect("first post-login AcceptTeleportation");
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0], (pl_id, Vec::new()));
+        assert_eq!(first[1].0, tp_779);
+
+        // Subsequent packets do not emit duplicate PlayerLoaded until next Login/Respawn.
+        let second = sess
+            .translate_serverbound(Phase::Play, tp_767, &tp_body)
+            .expect("second AcceptTeleportation");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].0, tp_779);
+
+        // If a client sends PlayerAction before AcceptTeleportation after Respawn, it still fires once.
+        sess.play.needs_synthetic_player_loaded = true;
+        let mut dig_body = Vec::new();
+        write_varint(&mut dig_body, 0); // START_DESTROY_BLOCK
+        0i64.encode(&mut dig_body);
+        1i8.encode(&mut dig_body);
+        write_varint(&mut dig_body, 1);
+        let after_respawn = sess
+            .translate_serverbound(Phase::Play, dig_767, &dig_body)
+            .expect("first post-respawn PlayerAction");
+        assert_eq!(after_respawn.len(), 2);
+        assert_eq!(after_respawn[0], (pl_id, Vec::new()));
+    }
+
+    #[test]
+    fn set_game_rule_26_4_1_splits_past_256_caps_value_utf16_and_skips_empty() {
+        let maps = ViaMappings::init_native_26_3_fallback();
+        let set_gr_id = maps
+            .play_c2s(ProtocolVersion::V26_4, PlayServerbound::SetGameRule)
+            .expect("SetGameRule id");
+        let mut dn = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V26_4_1);
+
+        // 260 valid entries (using `:keep_inventory` empty namespace) + 1 overlong value + 1 unknown key
+        let mut body = Vec::new();
+        write_varint(&mut body, 262);
+        for _ in 0..260 {
+            write_str(&mut body, ":keep_inventory");
+            write_str(&mut body, "true");
+        }
+        write_str(&mut body, "minecraft:keep_inventory");
+        write_str(&mut body, &"x".repeat(65)); // >64 UTF-16 code units -> dropped
+        write_str(&mut body, "other:keep_inventory"); // non-minecraft namespace -> dropped
+        write_str(&mut body, "true");
+
+        let out = dn
+            .translate_serverbound(Phase::Play, set_gr_id, &body)
+            .expect("split SetGameRule");
+        assert_eq!(out.len(), 2);
+        let mut r0 = out[0].1.as_slice();
+        assert_eq!(read_varint(&mut r0).unwrap(), 256);
+        let mut r1 = out[1].1.as_slice();
+        assert_eq!(read_varint(&mut r1).unwrap(), 4);
+        assert_eq!(read_varint(&mut r1).unwrap(), 18); // keep_inventory
+        assert_eq!(read_str(&mut r1).unwrap(), "true");
+
+        // All-dropped payload emits no packet instead of an empty count=0 packet.
+        let mut empty = Vec::new();
+        write_varint(&mut empty, 1);
+        write_str(&mut empty, "minecraft:not_a_real_rule");
+        write_str(&mut empty, "true");
+        assert!(
+            dn.translate_serverbound(Phase::Play, set_gr_id, &empty)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mod_list_26_4_1_drops_overlong_identifiers_in_config_and_play() {
+        let maps = ViaMappings::init_native_26_3_fallback();
+        let cfg_cp_id = maps
+            .config_c2s(ProtocolVersion::V26_4, ConfigServerbound::CustomPayload)
+            .expect("Config CustomPayload id");
+        let play_cp_id = maps
+            .play_c2s(ProtocolVersion::V26_4, PlayServerbound::CustomPayload)
+            .expect("Play CustomPayload id");
+
+        let build = |channel: &str, mod_id: &str, prop_id: &str| {
+            let mut b = Vec::new();
+            write_str(&mut b, channel);
+            write_varint(&mut b, 1);
+            write_str(&mut b, mod_id);
+            write_varint(&mut b, 1);
+            write_str(&mut b, prop_id);
+            write_str(&mut b, "1.0");
+            b
+        };
+
+        let mut dn = ViaSession::new(ProtocolVersion::V26_4, ProtocolVersion::V26_4_1);
+        let bad_mod = build("minecraft:mod_list", &"a".repeat(257), "ver");
+        let bad_prop = build(":mod_list", "demo", &"p".repeat(65));
+        let ok_mod = build("mod_list", &"a".repeat(256), &"p".repeat(64));
+        let other = build("minecraft:brand", &"a".repeat(300), "ver");
+
+        assert!(dn.translate_serverbound(Phase::Configuration, cfg_cp_id, &bad_mod).unwrap().is_empty());
+        assert!(dn.translate_serverbound(Phase::Play, play_cp_id, &bad_prop).unwrap().is_empty());
+        assert_eq!(dn.translate_serverbound(Phase::Configuration, cfg_cp_id, &ok_mod).unwrap().len(), 1);
+        assert_eq!(dn.translate_serverbound(Phase::Play, play_cp_id, &other).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn chunk_batch_finished_synthesizes_ack_for_1_20_1() {
+        let maps = require_via_mappings!();
+        let start_779 = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::ChunkBatchStart)
+            .expect("26.4.1 ChunkBatchStart id");
+        let fin_779 = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::ChunkBatchFinished)
+            .expect("26.4.1 ChunkBatchFinished id");
+        let ack_779 = maps
+            .play_c2s(ProtocolVersion::V26_4_1, PlayServerbound::ChunkBatchReceived)
+            .expect("26.4.1 ChunkBatchReceived id");
+
+        let mut sess = ViaSession::new(ProtocolVersion::V1_20, ProtocolVersion::V26_4_1);
+        assert!(sess.translate_clientbound(Phase::Play, start_779, &[]).unwrap().is_empty());
+        assert!(sess.drain_pending_backend_play_packets().is_empty());
+
+        let mut fin_body = Vec::new();
+        write_varint(&mut fin_body, 9);
+        assert!(sess.translate_clientbound(Phase::Play, fin_779, &fin_body).unwrap().is_empty());
+        let pending = sess.drain_pending_backend_play_packets();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, ack_779);
+        assert_eq!(pending[0].1, 9.0f32.to_be_bytes().to_vec());
+        assert!(sess.drain_pending_backend_play_packets().is_empty());
+
+        // >=1.20.2 clients handle batching natively and must not synthesize ACKs.
+        let mut sess_765 = ViaSession::new(ProtocolVersion::V1_20_3, ProtocolVersion::V26_4_1);
+        assert_eq!(sess_765.translate_clientbound(Phase::Play, fin_779, &fin_body).unwrap().len(), 1);
+        assert!(sess_765.drain_pending_backend_play_packets().is_empty());
+    }
+
+    #[test]
+    fn creative_set_slot_synthesizes_echo_for_pre_1_21_2_creative_only() {
+        let maps = require_via_mappings!();
+        let c2s_765 = maps
+            .play_c2s(ProtocolVersion::V1_20_3, PlayServerbound::SetCreativeModeSlot)
+            .expect("1.20.4 SetCreativeModeSlot id");
+        let s2c_ss_765 = maps
+            .play_s2c(ProtocolVersion::V1_20_3, PlayClientbound::ContainerSetSlot)
+            .expect("1.20.4 ContainerSetSlot id");
+        let stone_765 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_20_3, "minecraft:stone")
+            .expect("1.20.4 stone id");
+
+        let mut pkt = Vec::new();
+        36i16.encode(&mut pkt);
+        write_bool(&mut pkt, true);
+        write_varint(&mut pkt, stone_765);
+        1i8.encode(&mut pkt);
+        pkt.push(0); // TAG_End (no NBT)
+
+        // Survival mode must not echo.
+        let mut surv = ViaSession::new(ProtocolVersion::V1_20_3, ProtocolVersion::V26_4_1);
+        surv.play.gamemode = 0;
+        let _ = surv.translate_serverbound(Phase::Play, c2s_765, &pkt).unwrap();
+        assert!(surv.drain_pending_client_play_packets().is_empty());
+
+        // Creative mode echoes ContainerSetSlot(window=0, state=7, slot=36, client_slot_bytes).
+        let mut cr = ViaSession::new(ProtocolVersion::V1_20_3, ProtocolVersion::V26_4_1);
+        cr.play.gamemode = 1;
+        cr.play.last_window0_state_id = 7;
+        assert_eq!(cr.translate_serverbound(Phase::Play, c2s_765, &pkt).unwrap().len(), 1);
+        let echoes = cr.drain_pending_client_play_packets();
+        assert_eq!(echoes.len(), 1);
+        assert_eq!(echoes[0].0, s2c_ss_765);
+        let mut er = echoes[0].1.as_slice();
+        assert_eq!(read_i8(&mut er).unwrap(), 0);
+        assert_eq!(read_varint(&mut er).unwrap(), 7);
+        assert_eq!(read_i16(&mut er).unwrap(), 36);
+        assert_eq!(er, &pkt[2..]);
+
+        // Slot -1 (drop) must not echo.
+        let mut drop_pkt = pkt.clone();
+        drop_pkt[..2].copy_from_slice(&(-1i16).to_be_bytes());
+        let _ = cr.translate_serverbound(Phase::Play, c2s_765, &drop_pkt).unwrap();
+        assert!(cr.drain_pending_client_play_packets().is_empty());
+
+        // >=1.21.4 predicts locally and must not echo.
+        let c2s_769 = maps
+            .play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::SetCreativeModeSlot)
+            .expect("1.21.4 SetCreativeModeSlot id");
+        let stone_769 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V1_21_4, "minecraft:stone")
+            .expect("1.21.4 stone id");
+        let mut pkt_769 = Vec::new();
+        36i16.encode(&mut pkt_769);
+        write_varint(&mut pkt_769, 1);
+        write_varint(&mut pkt_769, stone_769);
+        write_varint(&mut pkt_769, 0);
+        write_varint(&mut pkt_769, 0);
+        let mut cr_769 = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_4_1);
+        cr_769.play.gamemode = 1;
+        let _ = cr_769.translate_serverbound(Phase::Play, c2s_769, &pkt_769).unwrap();
+        assert!(cr_769.drain_pending_client_play_packets().is_empty());
+    }
+
+    #[test]
+    fn creative_slot_c2s_unmaps_dynamic_enchantments_roundtrip() {
+        let maps = require_via_mappings!();
+        let mut sess = ViaSession::new(ProtocolVersion::V1_21_4, ProtocolVersion::V26_4_1);
+        sess.config =
+            config_phase::build_config_state_between(ProtocolVersion::V26_4_1, ProtocolVersion::V1_21_4);
+
+        let ench_comp_779 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V26_4_1, "minecraft:enchantments")
+            .expect("779 enchantments component");
+        let ench_comp_769 = maps
+            .registry_id_by_name(RegistryKind::DataComponentType, ProtocolVersion::V1_21_4, "minecraft:enchantments")
+            .expect("769 enchantments component");
+        let stone_779 = maps
+            .registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4_1, "minecraft:stone")
+            .expect("779 stone id");
+        let ss_779 = maps
+            .play_s2c(ProtocolVersion::V26_4_1, PlayClientbound::ContainerSetSlot)
+            .expect("779 ContainerSetSlot id");
+        let cr_769 = maps
+            .play_c2s(ProtocolVersion::V1_21_4, PlayServerbound::SetCreativeModeSlot)
+            .expect("769 SetCreativeModeSlot id");
+
+        let spec_779 = maps.synced_registry(ProtocolVersion::V26_4_1, "minecraft:enchantment").unwrap();
+        let idx_of = |name: &str| {
+            spec_779.entries.iter().position(|(k, _)| k == name).expect(name) as i32
+        };
+        let want = [
+            (idx_of("minecraft:sharpness"), 5),
+            (idx_of("minecraft:efficiency"), 3),
+            (idx_of("minecraft:unbreaking"), 2),
+            (idx_of("minecraft:mending"), 1),
+        ];
+
+        // S2C 779 -> 769 ContainerSetSlot(window=0, state=1, slot=36, enchanted stone; S2C is non-delimited)
+        let mut s2c_779 = Vec::new();
+        write_varint(&mut s2c_779, 0);
+        write_varint(&mut s2c_779, 1);
+        36i16.encode(&mut s2c_779);
+        write_varint(&mut s2c_779, 1);
+        write_varint(&mut s2c_779, stone_779);
+        write_varint(&mut s2c_779, 1); // 1 added component
+        write_varint(&mut s2c_779, 0); // 0 removed
+        write_varint(&mut s2c_779, ench_comp_779);
+        write_varint(&mut s2c_779, want.len() as i32);
+        for (id, lvl) in want {
+            write_varint(&mut s2c_779, id);
+            write_varint(&mut s2c_779, lvl);
+        }
+
+        let down = sess.translate_clientbound(Phase::Play, ss_779, &s2c_779).unwrap();
+        assert_eq!(down.len(), 1);
+        let mut dr = down[0].1.as_slice();
+        assert_eq!(read_i8(&mut dr).unwrap(), 0);
+        assert_eq!(read_varint(&mut dr).unwrap(), 1);
+        let slot_769_bytes = &dr[2..]; // skip slot i16
+
+        // C2S 769 -> 779 SetCreativeModeSlot carrying the client's exact slot bytes
+        let mut c2s_769 = Vec::new();
+        36i16.encode(&mut c2s_769);
+        c2s_769.extend_from_slice(slot_769_bytes);
+        let up = sess.translate_serverbound(Phase::Play, cr_769, &c2s_769).unwrap();
+        assert_eq!(up.len(), 1);
+
+        let mut ur = up[0].1.as_slice();
+        assert_eq!(read_i16(&mut ur).unwrap(), 36);
+        assert_eq!(read_varint(&mut ur).unwrap(), 1);
+        assert_eq!(read_varint(&mut ur).unwrap(), stone_779);
+        assert_eq!(read_varint(&mut ur).unwrap(), 1);
+        assert_eq!(read_varint(&mut ur).unwrap(), 0);
+        let got_comp = read_varint(&mut ur).unwrap();
+        assert_eq!(got_comp, ench_comp_779);
+        let plen = read_varint(&mut ur).unwrap() as usize;
+        let mut pr = &ur[..plen];
+        let count = read_varint(&mut pr).unwrap();
+        assert_eq!(count, want.len() as i32);
+        for (exp_id, exp_lvl) in want {
+            assert_eq!((read_varint(&mut pr).unwrap(), read_varint(&mut pr).unwrap()), (exp_id, exp_lvl));
+        }
+        assert!(pr.is_empty());
+        assert_ne!(ench_comp_769, -1);
+    }
+
+    #[test]
+    fn update_tags_synthesizes_four_legacy_tags() {
+        let maps = require_via_mappings!();
+        let mut body = Vec::new();
+        write_varint(&mut body, 2); // block + item
+        write_str(&mut body, "minecraft:block");
+        write_varint(&mut body, 2);
+        write_str(&mut body, "minecraft:supports_bamboo");
+        let grass_779 = maps.registry_id_by_name(RegistryKind::Block, ProtocolVersion::V26_4_1, "minecraft:grass_block").unwrap();
+        write_varint(&mut body, 1);
+        write_varint(&mut body, grass_779);
+        write_str(&mut body, "minecraft:overrides_mushroom_light_requirement");
+        let myc_779 = maps.registry_id_by_name(RegistryKind::Block, ProtocolVersion::V26_4_1, "minecraft:mycelium").unwrap();
+        write_varint(&mut body, 1);
+        write_varint(&mut body, myc_779);
+
+        write_str(&mut body, "minecraft:item");
+        write_varint(&mut body, 1);
+        write_str(&mut body, "minecraft:creeper_drop_music_discs");
+        let d13_779 = maps.registry_id_by_name(RegistryKind::Item, ProtocolVersion::V26_4_1, "minecraft:music_disc_13").unwrap();
+        write_varint(&mut body, 1);
+        write_varint(&mut body, d13_779);
+
+        let parse_tags = |ver: ProtocolVersion| -> std::collections::HashMap<(String, String), Vec<i32>> {
+            let cfg = config_phase::build_config_state_between(ProtocolVersion::V26_4_1, ver);
+            let mut out = Vec::new();
+            config_phase::translate_update_tags(&mut body.as_slice(), &mut out, ProtocolVersion::V26_4_1, ver, &cfg).unwrap();
+            let mut r = out.as_slice();
+            let mut map = std::collections::HashMap::new();
+            let nr = read_varint(&mut r).unwrap();
+            for _ in 0..nr {
+                let reg = read_str(&mut r).unwrap();
+                let nt = read_varint(&mut r).unwrap();
+                for _ in 0..nt {
+                    let tag = read_str(&mut r).unwrap();
+                    let ni = read_varint(&mut r).unwrap();
+                    let mut ids = Vec::new();
+                    for _ in 0..ni {
+                        ids.push(read_varint(&mut r).unwrap());
+                    }
+                    map.insert((reg.clone(), tag), ids);
+                }
+            }
+            map
+        };
+
+        let t763 = parse_tags(ProtocolVersion::V1_20);
+        assert!(t763.contains_key(&("minecraft:item".into(), "minecraft:music_discs".into())));
+        assert!(t763.contains_key(&("minecraft:item".into(), "minecraft:tall_flowers".into())));
+        assert!(t763.contains_key(&("minecraft:block".into(), "minecraft:bamboo_plantable_on".into())));
+        assert!(t763.contains_key(&("minecraft:block".into(), "minecraft:mushroom_grow_block".into())));
+        let bamboo_763 = maps.registry_id_by_name(RegistryKind::Block, ProtocolVersion::V1_20, "minecraft:bamboo").unwrap();
+        assert!(t763[&("minecraft:block".into(), "minecraft:bamboo_plantable_on".into())].contains(&bamboo_763));
+
+        let t767 = parse_tags(ProtocolVersion::V1_21);
+        assert!(!t767.contains_key(&("minecraft:item".into(), "minecraft:music_discs".into())));
+        assert!(t767.contains_key(&("minecraft:item".into(), "minecraft:tall_flowers".into())));
+
+        let t774 = parse_tags(ProtocolVersion::V1_21_11);
+        assert!(!t774.contains_key(&("minecraft:item".into(), "minecraft:tall_flowers".into())));
+        assert!(t774.contains_key(&("minecraft:block".into(), "minecraft:bamboo_plantable_on".into())));
+        assert!(t774.contains_key(&("minecraft:block".into(), "minecraft:mushroom_grow_block".into())));
+
+        let t775 = parse_tags(ProtocolVersion::V26_1);
+        assert!(!t775.contains_key(&("minecraft:block".into(), "minecraft:bamboo_plantable_on".into())));
+        assert!(!t775.contains_key(&("minecraft:block".into(), "minecraft:mushroom_grow_block".into())));
+    }
+
+    #[test]
+    fn profile_roundtrip_preserves_complete_kind_on_1_21_9_plus() {
+        let u = uuid::Uuid::parse_str("069a79f4-44e9-4726-a5be-fca90e38aaf5").unwrap();
+        let mut complete_769 = Vec::new();
+        write_bool(&mut complete_769, true);
+        write_str(&mut complete_769, "Notch");
+        write_bool(&mut complete_769, true);
+        u.encode(&mut complete_769);
+        write_varint(&mut complete_769, 0);
+
+        let mut out_779 = Vec::new();
+        items::translate_resolvable_profile(
+            &mut complete_769.as_slice(),
+            &mut out_779,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        )
+        .unwrap();
+        let mut r = out_779.as_slice();
+        assert_eq!(read_varint(&mut r).unwrap(), 1, "name+uuid must encode as complete (1)");
+        assert_eq!(read_uuid(&mut r).unwrap(), u);
+        assert_eq!(read_str(&mut r).unwrap(), "Notch");
+
+        let mut partial_769 = Vec::new();
+        write_bool(&mut partial_769, true);
+        write_str(&mut partial_769, "Notch");
+        write_bool(&mut partial_769, false);
+        write_varint(&mut partial_769, 0);
+
+        let mut out_partial = Vec::new();
+        items::translate_resolvable_profile(
+            &mut partial_769.as_slice(),
+            &mut out_partial,
+            ProtocolVersion::V1_21_4,
+            ProtocolVersion::V26_4_1,
+        )
+        .unwrap();
+        let mut rp = out_partial.as_slice();
+        assert_eq!(read_varint(&mut rp).unwrap(), 0, "name-only must remain partial (0)");
     }
 }

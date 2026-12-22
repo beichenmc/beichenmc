@@ -29,6 +29,9 @@ pub struct ConfigState {
     /// Strict `backend_id -> client_id` maps where entries absent in `client_ver` stay `-1`
     /// so `UpdateTags` and item enchantment lists cleanly omit removed entries instead of injecting fallback IDs.
     pub tag_dynamic_maps: FxHashMap<String, Vec<i32>>,
+    /// Inverse `client_id -> backend_id` maps derived from strict `tag_dynamic_maps` so serverbound
+    /// slots (`SetCreativeModeSlot`, `ContainerClick`) map client-synced registry IDs back cleanly.
+    pub inverse_dynamic_maps: FxHashMap<String, Vec<i32>>,
     /// Backend `dimension_type` registry ID -> block height (e.g. 384 for overworld, 256 for nether/end).
     pub dimension_heights: FxHashMap<i32, usize>,
     /// Backend `dimension_type` registry ID -> minimum Y coordinate (e.g. -64 for overworld, 0 for nether/end).
@@ -54,6 +57,7 @@ impl ConfigState {
         self.backend_core_packs.clear();
         self.dynamic_maps.clear();
         self.tag_dynamic_maps.clear();
+        self.inverse_dynamic_maps.clear();
         self.dimension_heights.clear();
         self.dimension_min_ys.clear();
         self.dimension_id_to_name.clear();
@@ -126,6 +130,50 @@ impl ConfigState {
         (mapped >= 0).then_some(mapped)
     }
 
+    /// Record a strict `backend_id -> client_id` dynamic registry map and precompute its exact
+    /// inverse (`client_id -> backend_id`, skipping `-1` unmapped entries) for C2S slot translation.
+    pub fn record_tag_dynamic_map(&mut self, reg_name: String, id_map: Vec<i32>) {
+        let max_cid = id_map.iter().copied().filter(|&c| c >= 0).max();
+        let mut inv = match max_cid {
+            Some(m) if (m as usize) < 1_048_576 => vec![-1i32; m as usize + 1],
+            _ => Vec::new(),
+        };
+        for (bid, &cid) in id_map.iter().enumerate() {
+            if cid >= 0 && (cid as usize) < inv.len() && inv[cid as usize] < 0 {
+                inv[cid as usize] = bid as i32;
+            }
+        }
+        self.inverse_dynamic_maps.insert(reg_name.clone(), inv);
+        self.tag_dynamic_maps.insert(reg_name, id_map);
+    }
+
+    /// Strict inverse dynamic mapping (`client_id -> backend_id`), returning `None` if the client ID
+    /// is unmapped or out of range, or `Some(client_id)` if the registry was not remapped.
+    pub fn unmap_dynamic_strict(&self, reg_name: &str, client_id: i32) -> Option<i32> {
+        if client_id < 0 {
+            return None;
+        }
+        let Some(v) = self.inverse_dynamic_maps.get(reg_name) else {
+            return Some(client_id);
+        };
+        let mapped = *v.get(client_id as usize)?;
+        (mapped >= 0).then_some(mapped)
+    }
+
+    /// Inverse dynamic mapping (`client_id -> backend_id`), clamping unmapped entries to `0`.
+    pub fn unmap_dynamic(&self, reg_name: &str, client_id: i32) -> i32 {
+        if client_id < 0 {
+            return 0;
+        }
+        let Some(v) = self.inverse_dynamic_maps.get(reg_name) else {
+            return client_id;
+        };
+        v.get(client_id as usize)
+            .copied()
+            .map(|m| m.max(0))
+            .unwrap_or(0)
+    }
+
     pub fn map_dynamic(&self, reg_name: &str, backend_id: i32) -> i32 {
         if backend_id < 0 {
             return 0;
@@ -157,6 +205,48 @@ impl ConfigState {
                     0
                 }
             })
+    }
+}
+
+/// Zero-allocation directional view over [`ConfigState`] dynamic registry maps.
+#[derive(Clone, Copy)]
+pub struct DynamicMapView<'a> {
+    cfg: &'a ConfigState,
+    reverse: bool,
+}
+
+impl<'a> DynamicMapView<'a> {
+    #[inline]
+    pub fn forward(cfg: &'a ConfigState) -> Self {
+        Self { cfg, reverse: false }
+    }
+
+    #[inline]
+    pub fn reverse(cfg: &'a ConfigState) -> Self {
+        Self { cfg, reverse: true }
+    }
+
+    #[inline]
+    pub fn raw(self) -> &'a ConfigState {
+        self.cfg
+    }
+
+    #[inline]
+    pub fn map_dynamic(self, reg_name: &str, id: i32) -> i32 {
+        if self.reverse {
+            self.cfg.unmap_dynamic(reg_name, id)
+        } else {
+            self.cfg.map_dynamic(reg_name, id)
+        }
+    }
+
+    #[inline]
+    pub fn map_dynamic_strict(self, reg_name: &str, id: i32) -> Option<i32> {
+        if self.reverse {
+            self.cfg.unmap_dynamic_strict(reg_name, id)
+        } else {
+            self.cfg.map_dynamic_strict(reg_name, id)
+        }
     }
 }
 
@@ -339,7 +429,7 @@ pub fn ingest_legacy_registry_codec(
                 }
             }
         }
-        state.tag_dynamic_maps.insert(reg_name.clone(), id_map.clone());
+        state.record_tag_dynamic_map(reg_name.clone(), id_map.clone());
         let fallback = client_idx_by_key
             .get("minecraft:plains")
             .or_else(|| client_idx_by_key.get("minecraft:generic"))
@@ -622,7 +712,7 @@ pub fn translate_s2c_registry_data(
             .iter()
             .map(|(k, _)| client_idx_by_key.get(k.as_str()).copied().unwrap_or(-1))
             .collect();
-        state.tag_dynamic_maps.insert(reg_name.clone(), id_map.clone());
+        state.record_tag_dynamic_map(reg_name.clone(), id_map.clone());
         let fallback = client_idx_by_key
             .get("minecraft:plains")
             .or_else(|| client_idx_by_key.get("minecraft:generic"))
@@ -758,7 +848,7 @@ pub fn translate_s2c_registry_data(
     }
 
     // Preserve strict `-1` map for `UpdateTags` and item enchantments before applying fallbacks
-    state.tag_dynamic_maps.insert(reg_name.clone(), id_map.clone());
+    state.record_tag_dynamic_map(reg_name.clone(), id_map.clone());
 
     // Resolve any `-1` entries to their semantic fallback for Play packets (chunks, damage events)
     let dripstone_cid = key_to_client_idx
@@ -900,7 +990,7 @@ pub fn build_config_state_between(
             .iter()
             .map(|(k, _)| dst_index.get(k.as_str()).copied().unwrap_or(-1))
             .collect();
-        state.tag_dynamic_maps.insert(spec_src.name.clone(), map.clone());
+        state.record_tag_dynamic_map(spec_src.name.clone(), map.clone());
         state.dynamic_maps.insert(spec_src.name.clone(), map);
     }
 
@@ -1206,8 +1296,135 @@ fn synthesize_legacy_tags(
                     &["minecraft:blaze_powder"],
                 );
                 ensure_legacy_tag(tags, "minecraft:brewing_fuel", fuel_ids);
+
+                // `1.21` (`767`) removed `#minecraft:music_discs`.
+                if client_ver <= ProtocolVersion::V1_20_5 {
+                    let mut disc_ids = tags
+                        .iter()
+                        .find(|(n, _)| canonical_reg_name(n) == "minecraft:creeper_drop_music_discs")
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_else(|| {
+                            resolve_static_tag_ids(
+                                maps,
+                                RegistryKind::Item,
+                                client_ver,
+                                &[
+                                    "minecraft:music_disc_13",
+                                    "minecraft:music_disc_cat",
+                                    "minecraft:music_disc_blocks",
+                                    "minecraft:music_disc_chirp",
+                                    "minecraft:music_disc_far",
+                                    "minecraft:music_disc_mall",
+                                    "minecraft:music_disc_mellohi",
+                                    "minecraft:music_disc_stal",
+                                    "minecraft:music_disc_strad",
+                                    "minecraft:music_disc_ward",
+                                    "minecraft:music_disc_11",
+                                    "minecraft:music_disc_wait",
+                                ],
+                            )
+                        });
+                    for extra in resolve_static_tag_ids(
+                        maps,
+                        RegistryKind::Item,
+                        client_ver,
+                        &[
+                            "minecraft:music_disc_otherside",
+                            "minecraft:music_disc_5",
+                            "minecraft:music_disc_pigstep",
+                            "minecraft:music_disc_relic",
+                        ],
+                    ) {
+                        if !disc_ids.contains(&extra) {
+                            disc_ids.push(extra);
+                        }
+                    }
+                    ensure_legacy_tag(tags, "minecraft:music_discs", disc_ids);
+                }
+
+                // `1.21.4` (`769`) removed `#minecraft:tall_flowers`.
+                if client_ver <= ProtocolVersion::V1_21_2 {
+                    let tall_flower_ids = resolve_static_tag_ids(
+                        maps,
+                        RegistryKind::Item,
+                        client_ver,
+                        &[
+                            "minecraft:sunflower",
+                            "minecraft:lilac",
+                            "minecraft:peony",
+                            "minecraft:rose_bush",
+                            "minecraft:pitcher_plant",
+                        ],
+                    );
+                    ensure_legacy_tag(tags, "minecraft:tall_flowers", tall_flower_ids);
+                }
             }
             "minecraft:block" => {
+                // `26.1` (`775`) renamed `#minecraft:bamboo_plantable_on` -> `#minecraft:supports_bamboo`
+                // and `#minecraft:mushroom_grow_block` -> `#minecraft:overrides_mushroom_light_requirement`.
+                if client_ver <= ProtocolVersion::V1_21_11 {
+                    let mut bamboo_ids = tags
+                        .iter()
+                        .find(|(n, _)| canonical_reg_name(n) == "minecraft:supports_bamboo")
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_else(|| {
+                            resolve_static_tag_ids(
+                                maps,
+                                RegistryKind::Block,
+                                client_ver,
+                                &[
+                                    "minecraft:sand",
+                                    "minecraft:red_sand",
+                                    "minecraft:dirt",
+                                    "minecraft:coarse_dirt",
+                                    "minecraft:podzol",
+                                    "minecraft:rooted_dirt",
+                                    "minecraft:grass_block",
+                                    "minecraft:mycelium",
+                                    "minecraft:mud",
+                                    "minecraft:moss_block",
+                                    "minecraft:pale_moss_block",
+                                    "minecraft:gravel",
+                                    "minecraft:suspicious_sand",
+                                    "minecraft:suspicious_gravel",
+                                    "minecraft:muddy_mangrove_roots",
+                                ],
+                            )
+                        });
+                    for extra in resolve_static_tag_ids(
+                        maps,
+                        RegistryKind::Block,
+                        client_ver,
+                        &["minecraft:bamboo", "minecraft:bamboo_sapling"],
+                    ) {
+                        if !bamboo_ids.contains(&extra) {
+                            bamboo_ids.push(extra);
+                        }
+                    }
+                    ensure_legacy_tag(tags, "minecraft:bamboo_plantable_on", bamboo_ids);
+
+                    let mushroom_ids = tags
+                        .iter()
+                        .find(|(n, _)| {
+                            canonical_reg_name(n) == "minecraft:overrides_mushroom_light_requirement"
+                        })
+                        .map(|(_, ids)| ids.clone())
+                        .unwrap_or_else(|| {
+                            resolve_static_tag_ids(
+                                maps,
+                                RegistryKind::Block,
+                                client_ver,
+                                &[
+                                    "minecraft:mycelium",
+                                    "minecraft:podzol",
+                                    "minecraft:crimson_nylium",
+                                    "minecraft:warped_nylium",
+                                ],
+                            )
+                        });
+                    ensure_legacy_tag(tags, "minecraft:mushroom_grow_block", mushroom_ids);
+                }
+
                 // `1.21.5` renamed `#minecraft:dead_bush_may_place_on` -> `#minecraft:dry_vegetation_may_place_on`.
                 if client_ver <= ProtocolVersion::V1_21_4 {
                     let dead_bush_ids = tags
@@ -1610,14 +1827,25 @@ pub fn translate_config_serverbound(
     backend_ver: ProtocolVersion,
     state: &mut ConfigState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    let maps = ViaMappings::global();
     if matches!(
         (client_ver, backend_ver),
         (ProtocolVersion::V26_4, ProtocolVersion::V26_4_1)
             | (ProtocolVersion::V26_4_1, ProtocolVersion::V26_4)
     ) {
+        if client_ver < backend_ver
+            && maps.raw_to_canonical(
+                crate::Phase::Configuration,
+                crate::Direction::Serverbound,
+                client_ver,
+                raw_id,
+            ) == Some(ConfigServerbound::CustomPayload as u16)
+            && crate::play::mod_list_exceeds_779_caps(body)
+        {
+            return Ok(Vec::new());
+        }
         return Ok(vec![(raw_id, body.to_vec())]);
     }
-    let maps = ViaMappings::global();
     let Some(canon_u16) = maps.raw_to_canonical(
         crate::Phase::Configuration,
         crate::Direction::Serverbound,
@@ -1659,6 +1887,15 @@ pub fn translate_config_serverbound(
             }
             write_varint(&mut out, status);
             Ok(vec![(dst_id, out)])
+        }
+        ConfigServerbound::CustomPayload => {
+            if client_ver < ProtocolVersion::V26_4_1
+                && backend_ver >= ProtocolVersion::V26_4_1
+                && crate::play::mod_list_exceeds_779_caps(body)
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![(dst_id, body.to_vec())])
         }
         _ => Ok(vec![(dst_id, body.to_vec())]),
     }

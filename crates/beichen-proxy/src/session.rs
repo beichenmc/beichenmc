@@ -3249,6 +3249,10 @@ async fn bridge_play(
                                     );
                                 }
                                 client.enqueue_packets_batch(&translated);
+                                let pending_backend = via.drain_pending_backend_play_packets();
+                                if !pending_backend.is_empty() {
+                                    backend.enqueue_packets_batch(&pending_backend);
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(
@@ -3631,6 +3635,15 @@ async fn bridge_play(
                     match via.translate_serverbound(Phase::Play, pkt.id, &pkt.body) {
                         Ok(translated) => {
                             backend.enqueue_packets_batch(&translated);
+                            for (cid, cbody) in via.drain_pending_client_play_packets() {
+                                enqueue_proxy_s2c_bundle_safe(
+                                    client,
+                                    &mut deferred_bundle_s2c,
+                                    in_s2c_bundle,
+                                    cid,
+                                    cbody,
+                                );
+                            }
                         }
                         Err(e) => {
                             tracing::warn!(

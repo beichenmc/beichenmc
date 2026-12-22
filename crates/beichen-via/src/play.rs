@@ -20,9 +20,9 @@ use crate::generated::{
 };
 use crate::items::{
     translate_hashed_slot, translate_hashed_to_slot, translate_item_template_or_slot_with_cfg,
-    translate_merchant_offers_with_cfg, translate_recipe_display_with_cfg, translate_slot,
+    translate_merchant_offers_with_cfg, translate_recipe_display_with_cfg,
     translate_slot_display_with_cfg, translate_slot_to_hashed, translate_slot_with_cfg,
-    translate_untrusted_slot, SlotForm,
+    translate_slot_with_view, translate_untrusted_slot_with_view, SlotForm,
 };
 use crate::mappings::{Direction, Phase, ViaMappings};
 use crate::metadata::translate_set_entity_data_with_cfg;
@@ -114,6 +114,20 @@ pub struct PlayState {
     /// tracked from `Login`, `Respawn`, and `GameEvent(CHANGE_GAME_MODE = 3)` so `<=1.21.11`
     /// spectator left-clicks (`Interact(mode=1)`) route to `SpectatorAction` / `SpectateEntity`.
     pub gamemode: u8,
+    /// True after a `>=1.21.4` backend sends `Login`/`Respawn` to a `<=1.21.3`
+    /// client that never sends `ServerboundPlayerLoadedPacket`. Cleared once a
+    /// synthetic `PlayerLoaded` is prepended on the client's first post-spawn
+    /// teleport ack, movement, or world-interaction packet.
+    pub needs_synthetic_player_loaded: bool,
+    /// Latest `state_id` seen on `window_id = 0` (`ContainerSetSlot` / `ContainerSetContent`),
+    /// echoed back on synthetic creative `ContainerSetSlot` ACKs for `<=1.21.1` clients.
+    pub last_window0_state_id: i32,
+    /// Synthetic serverbound Play packets queued for the backend (e.g. `ChunkBatchReceived`
+    /// ACKs for `<1.20.2` clients).
+    pub pending_backend_packets: Vec<(i32, Vec<u8>)>,
+    /// Synthetic clientbound Play packets queued for the client (e.g. creative `ContainerSetSlot`
+    /// echoes for `<=1.21.1` clients).
+    pub pending_client_packets: Vec<(i32, Vec<u8>)>,
 }
 
 impl PlayState {
@@ -134,6 +148,10 @@ impl PlayState {
         self.is_mining = false;
         self.last_chat_timestamp_ms = 0;
         self.gamemode = 0;
+        self.needs_synthetic_player_loaded = false;
+        self.last_window0_state_id = 0;
+        self.pending_backend_packets.clear();
+        self.pending_client_packets.clear();
     }
 
     pub fn sections(&self) -> usize {
@@ -246,10 +264,59 @@ const GAME_RULES_26_4_1: &[&str] = &[
     "water_source_conversion",
 ];
 
+/// Maximum entries in one `26.4.1 (779)` `ServerboundSetGameRulePacket` (`ByteBufCodecs.list(256)`).
+const MAX_GAME_RULES_26_4_1: usize = 256;
+/// Maximum UTF-16 code units in one `26.4.1 (779)` game-rule value string.
+const MAX_GAME_RULE_VALUE_LEN_26_4_1: usize = 64;
+/// Maximum UTF-16 code units in a `26.4.1 (779)` `minecraft:mod_list` mod identifier.
+const MAX_MOD_LIST_MOD_ID_26_4_1: usize = 256;
+/// Maximum UTF-16 code units in a `26.4.1 (779)` `minecraft:mod_list` property identifier.
+const MAX_MOD_LIST_PROP_ID_26_4_1: usize = 64;
+
+/// Returns `true` when `body` is a `minecraft:mod_list` custom payload (`minecraft:mod_list`,
+/// `:mod_list`, or `mod_list`) whose mod identifier exceeds 256 UTF-16 code units or property
+/// identifier exceeds 64 UTF-16 code units — limits tightened in Minecraft `26.4.1 (779)` where
+/// an overlong identifier causes the server to fail decode and close the connection.
+pub(crate) fn mod_list_exceeds_779_caps(body: &[u8]) -> bool {
+    let mut r = body;
+    let Ok(channel) = read_str(&mut r) else {
+        return false;
+    };
+    if !matches!(channel.as_str(), "minecraft:mod_list" | ":mod_list" | "mod_list") {
+        return false;
+    }
+    let Ok(mod_count) = read_count(&mut r, 8192) else {
+        return false;
+    };
+    for _ in 0..mod_count {
+        let Ok(mod_id) = read_str(&mut r) else {
+            return false;
+        };
+        if mod_id.encode_utf16().count() > MAX_MOD_LIST_MOD_ID_26_4_1 {
+            return true;
+        }
+        let Ok(prop_count) = read_count(&mut r, 32) else {
+            return false;
+        };
+        for _ in 0..prop_count {
+            let Ok(prop_id) = read_str(&mut r) else {
+                return false;
+            };
+            if prop_id.encode_utf16().count() > MAX_MOD_LIST_PROP_ID_26_4_1 {
+                return true;
+            }
+            if read_str(&mut r).is_err() {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 fn translate_set_game_rule_26_4_patch(
     body: &[u8],
     src: ProtocolVersion,
-) -> WireResult<Vec<u8>> {
+) -> WireResult<Vec<Vec<u8>>> {
     let mut r = body;
     let count = read_varint(&mut r)?;
     if count < 0 || (count as usize) > r.len() {
@@ -257,10 +324,9 @@ fn translate_set_game_rule_26_4_patch(
             "invalid SetGameRule entry count: {count}"
         )));
     }
-    let mut entries: Vec<(Option<usize>, String)> = Vec::with_capacity((count as usize).min(128));
-    let mut keys: Vec<(&'static str, String)> = Vec::with_capacity((count as usize).min(128));
     if src == ProtocolVersion::V26_4_1 {
         // 26.4.1 (VarInt id, String value) -> 26.4 (String key, String value)
+        let mut keys: Vec<(&'static str, String)> = Vec::with_capacity((count as usize).min(128));
         for _ in 0..count {
             let id = read_varint(&mut r)?;
             let value = read_str(&mut r)?;
@@ -269,6 +335,9 @@ fn translate_set_game_rule_26_4_patch(
             {
                 keys.push((key, value));
             }
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
         let mut out = Vec::with_capacity(body.len() + keys.len() * 24);
         write_varint(&mut out, keys.len() as i32);
@@ -279,27 +348,40 @@ fn translate_set_game_rule_26_4_patch(
             write_str(&mut out, &full);
             write_str(&mut out, &value);
         }
-        Ok(out)
+        Ok(vec![out])
     } else {
-        // 26.4 (String key, String value) -> 26.4.1 (VarInt id, String value)
+        // <=26.4 (String key, String value) -> 26.4.1 (VarInt id, String value),
+        // dropping unknown keys and values >64 UTF-16 units and splitting past 256 entries.
+        let mut mapped: Vec<(usize, String)> = Vec::with_capacity((count as usize).min(128));
         for _ in 0..count {
             let raw_key = read_str(&mut r)?;
             let value = read_str(&mut r)?;
-            let bare = raw_key.strip_prefix("minecraft:").unwrap_or(&raw_key);
-            let id = GAME_RULES_26_4_1.iter().position(|&k| k == bare);
-            entries.push((id, value));
+            let bare = match raw_key.split_once(':') {
+                Some(("" | "minecraft", path)) => path,
+                Some(_) => continue,
+                None => raw_key.as_str(),
+            };
+            if value.encode_utf16().count() > MAX_GAME_RULE_VALUE_LEN_26_4_1 {
+                continue;
+            }
+            if let Some(id) = GAME_RULES_26_4_1.iter().position(|&k| k == bare) {
+                mapped.push((id, value));
+            }
         }
-        let mapped: Vec<(usize, String)> = entries
-            .into_iter()
-            .filter_map(|(id, v)| id.map(|i| (i, v)))
-            .collect();
-        let mut out = Vec::with_capacity(body.len());
-        write_varint(&mut out, mapped.len() as i32);
-        for (id, value) in mapped {
-            write_varint(&mut out, id as i32);
-            write_str(&mut out, &value);
+        if mapped.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        let mut packets = Vec::with_capacity(mapped.len().div_ceil(MAX_GAME_RULES_26_4_1));
+        for chunk in mapped.chunks(MAX_GAME_RULES_26_4_1) {
+            let mut out = Vec::with_capacity(16 + chunk.len() * 8);
+            write_varint(&mut out, chunk.len() as i32);
+            for (id, value) in chunk {
+                write_varint(&mut out, *id as i32);
+                write_str(&mut out, value);
+            }
+            packets.push(out);
+        }
+        Ok(packets)
     }
 }
 
@@ -472,6 +554,22 @@ pub fn translate_play_clientbound(
     let Some(canon) = PlayClientbound::from_u16(canon_u16) else {
         return Ok(Vec::new());
     };
+
+    // `<1.20.2` (`763`) clients predate chunk batching (`ChunkBatchStart`/`ChunkBatchFinished`).
+    // Drop both and synthesize `ChunkBatchReceived(9.0f32)` back to `>=1.20.2` backends so
+    // `ChunkSender` never stalls for `ACK_STALL_RECOVERY_TICKS` (10 s) on every batch.
+    if src >= ProtocolVersion::V1_20_2 && dst < ProtocolVersion::V1_20_2 {
+        if canon == PlayClientbound::ChunkBatchStart {
+            return Ok(Vec::new());
+        }
+        if canon == PlayClientbound::ChunkBatchFinished {
+            if let Some(ack_id) = maps.play_c2s(src, PlayServerbound::ChunkBatchReceived) {
+                play.pending_backend_packets
+                    .push((ack_id, 9.0f32.to_be_bytes().to_vec()));
+            }
+            return Ok(Vec::new());
+        }
+    }
 
     // Special cross-named packets before checking target ID!
     match canon {
@@ -908,6 +1006,8 @@ pub fn translate_play_clientbound(
             play.suppress_next_main_swing = false;
             play.forward_next_main_swing = false;
             play.is_mining = false;
+            play.needs_synthetic_player_loaded =
+                src >= ProtocolVersion::V1_21_4 && dst < ProtocolVersion::V1_21_4;
 
             // Decode source Login across 763 / 764..=765 / 766..=767 / 768..=775 / 776..=777
             let hardcore = read_bool(&mut r)?;
@@ -1086,6 +1186,8 @@ pub fn translate_play_clientbound(
             play.suppress_next_main_swing = false;
             play.forward_next_main_swing = false;
             play.is_mining = false;
+            play.needs_synthetic_player_loaded =
+                src >= ProtocolVersion::V1_21_4 && dst < ProtocolVersion::V1_21_4;
             let (spawn, data_to_keep) = if src == ProtocolVersion::V1_20 {
                 let dim_type_name = read_str(&mut r)?;
                 let dim_name = read_str(&mut r)?;
@@ -2397,7 +2499,11 @@ pub fn translate_play_clientbound(
         PlayClientbound::ContainerSetSlot => {
             let cid = read_container_id(&mut r, src)?;
             write_container_id(&mut out, dst, cid);
-            write_varint(&mut out, read_varint(&mut r)?); // state_id
+            let state_id = read_varint(&mut r)?;
+            if cid == 0 {
+                play.last_window0_state_id = state_id;
+            }
+            write_varint(&mut out, state_id);
             copy_bytes(&mut r, &mut out, 2)?; // slot i16
             translate_slot_with_cfg(&mut r, &mut out, src, dst, Some(cfg))?;
             Ok(vec![(dst_id, out)])
@@ -2406,7 +2512,11 @@ pub fn translate_play_clientbound(
         PlayClientbound::ContainerSetContent => {
             let cid = read_container_id_u8(&mut r, src)?;
             write_container_id_u8(&mut out, dst, cid);
-            write_varint(&mut out, read_varint(&mut r)?); // state_id
+            let state_id = read_varint(&mut r)?;
+            if cid == 0 {
+                play.last_window0_state_id = state_id;
+            }
+            write_varint(&mut out, state_id);
             let n = read_count(&mut r, 4096)?;
             write_varint(&mut out, n as i32);
             for _ in 0..n {
@@ -3236,8 +3346,21 @@ pub fn translate_play_serverbound(
     dst: ProtocolVersion,
     play: &mut PlayState,
 ) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    let empty_cfg = ConfigState::default();
+    translate_play_serverbound_with_cfg(raw_id, body, src, dst, &empty_cfg, play)
+}
+
+/// Translate one Play-phase serverbound packet (`client -> backend`) with access to the session's
+/// synced `ConfigState` for inverse dynamic registry remapping on C2S slots.
+pub fn translate_play_serverbound_with_cfg(
+    raw_id: i32,
+    body: &[u8],
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: &ConfigState,
+    play: &mut PlayState,
+) -> WireResult<Vec<(i32, Vec<u8>)>> {
     let maps = ViaMappings::global();
-    let teleport_echo = play.teleport_echo.take();
     let Some(canon_u16) = maps.raw_to_canonical(Phase::Play, Direction::Serverbound, src, raw_id)
     else {
         return Ok(Vec::new());
@@ -3248,11 +3371,66 @@ pub fn translate_play_serverbound(
 
     if is_26_4_patch_pair(src, dst) {
         if canon == PlayServerbound::SetGameRule {
-            let rewritten = translate_set_game_rule_26_4_patch(body, src)?;
-            return Ok(vec![(raw_id, rewritten)]);
+            return Ok(translate_set_game_rule_26_4_patch(body, src)?
+                .into_iter()
+                .map(|b| (raw_id, b))
+                .collect());
+        }
+        if src < dst && canon == PlayServerbound::CustomPayload && mod_list_exceeds_779_caps(body) {
+            return Ok(Vec::new());
         }
         return Ok(vec![(raw_id, body.to_vec())]);
     }
+
+    // `1.21.4 (769)+` servers ignore `PlayerAction` (dig, drop, swap-offhand,
+    // release-use, stab) for up to 60 ticks after `Login`/`Respawn` until
+    // `ServerboundPlayerLoadedPacket` arrives. Synthesize one ahead of the
+    // first post-spawn world packet from `<=1.21.3` clients.
+    let prepend_player_loaded = play.needs_synthetic_player_loaded
+        && src < ProtocolVersion::V1_21_4
+        && dst >= ProtocolVersion::V1_21_4
+        && matches!(
+            canon,
+            PlayServerbound::AcceptTeleportation
+                | PlayServerbound::MovePlayerPos
+                | PlayServerbound::MovePlayerPosRot
+                | PlayServerbound::MovePlayerRot
+                | PlayServerbound::MovePlayerStatusOnly
+                | PlayServerbound::PlayerAction
+                | PlayServerbound::UseItem
+                | PlayServerbound::UseItemOn
+                | PlayServerbound::Attack
+                | PlayServerbound::Interact
+                | PlayServerbound::ContainerClick
+        );
+    let synthetic_pl = if prepend_player_loaded {
+        play.needs_synthetic_player_loaded = false;
+        maps.play_c2s(dst, PlayServerbound::PlayerLoaded)
+    } else {
+        None
+    };
+
+    let translated = translate_play_serverbound_inner(maps, canon, body, src, dst, cfg, play)?;
+    if let Some(pl_id) = synthetic_pl {
+        let mut out = Vec::with_capacity(translated.len() + 1);
+        out.push((pl_id, Vec::new()));
+        out.extend(translated);
+        Ok(out)
+    } else {
+        Ok(translated)
+    }
+}
+
+fn translate_play_serverbound_inner(
+    maps: &ViaMappings,
+    canon: PlayServerbound,
+    body: &[u8],
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: &ConfigState,
+    play: &mut PlayState,
+) -> WireResult<Vec<(i32, Vec<u8>)>> {
+    let teleport_echo = play.teleport_echo.take();
 
     let mut r = body;
     let mut out = Vec::with_capacity(body.len() + 32);
@@ -3748,8 +3926,10 @@ pub fn translate_play_serverbound(
             if (src >= ProtocolVersion::V26_4_1) == (dst >= ProtocolVersion::V26_4_1) {
                 return Ok(vec![(dst_id, body.to_vec())]);
             }
-            let rewritten = translate_set_game_rule_26_4_patch(body, src)?;
-            Ok(vec![(dst_id, rewritten)])
+            Ok(translate_set_game_rule_26_4_patch(body, src)?
+                .into_iter()
+                .map(|b| (dst_id, b))
+                .collect())
         }
 
         PlayServerbound::SetJigsawBlock => {
@@ -3949,17 +4129,18 @@ pub fn translate_play_serverbound(
             write_varint(&mut out, n as i32);
             let src_hashed = src >= ProtocolVersion::V1_21_5;
             let dst_hashed = dst >= ProtocolVersion::V1_21_5;
+            let rev_cfg = crate::config_phase::DynamicMapView::reverse(cfg);
             for _ in 0..n {
                 copy_bytes(&mut r, &mut out, 2)?; // slot i16
                 match (src_hashed, dst_hashed) {
-                    (false, false) => translate_slot(&mut r, &mut out, src, dst)?,
+                    (false, false) => translate_slot_with_view(&mut r, &mut out, src, dst, Some(rev_cfg))?,
                     (true, true) => translate_hashed_slot(&mut r, &mut out, src, dst)?,
                     (false, true) => translate_slot_to_hashed(&mut r, &mut out, src, dst)?,
                     (true, false) => translate_hashed_to_slot(&mut r, &mut out, src, dst)?,
                 }
             }
             match (src_hashed, dst_hashed) {
-                (false, false) => translate_slot(&mut r, &mut out, src, dst)?,
+                (false, false) => translate_slot_with_view(&mut r, &mut out, src, dst, Some(rev_cfg))?,
                 (true, true) => translate_hashed_slot(&mut r, &mut out, src, dst)?,
                 (false, true) => translate_slot_to_hashed(&mut r, &mut out, src, dst)?,
                 (true, false) => translate_hashed_to_slot(&mut r, &mut out, src, dst)?,
@@ -3968,13 +4149,31 @@ pub fn translate_play_serverbound(
         }
 
         PlayServerbound::SetCreativeModeSlot => {
-            copy_bytes(&mut r, &mut out, 2)?; // slot i16
-            translate_untrusted_slot(&mut r, &mut out, src, dst)?;
+            let slot_num = read_i16(&mut r)?;
+            let client_slot_bytes = r;
+            slot_num.encode(&mut out);
+            let rev_cfg = crate::config_phase::DynamicMapView::reverse(cfg);
+            translate_untrusted_slot_with_view(&mut r, &mut out, src, dst, Some(rev_cfg))?;
             if !r.is_empty() {
                 return Err(DecodeError::Other(format!(
                     "beichen-via: trailing {} bytes in SetCreativeModeSlot",
                     r.len()
                 )));
+            }
+            // Vanilla `<=1.21.1` expects a `ContainerSetSlot` echo for creative writes to
+            // inventory slots `1..=45`; `>=1.21.2` servers suppress the echo via `force_remote`.
+            if src < ProtocolVersion::V1_21_2
+                && dst >= ProtocolVersion::V1_21_2
+                && play.gamemode == 1
+                && (1..=45).contains(&slot_num)
+                && let Some(ss_id) = maps.play_s2c(src, PlayClientbound::ContainerSetSlot)
+            {
+                let mut echo = Vec::with_capacity(client_slot_bytes.len() + 8);
+                write_container_id(&mut echo, src, 0);
+                write_varint(&mut echo, play.last_window0_state_id);
+                slot_num.encode(&mut echo);
+                echo.extend_from_slice(client_slot_bytes);
+                play.pending_client_packets.push((ss_id, echo));
             }
             Ok(vec![(dst_id, out)])
         }
@@ -4099,6 +4298,16 @@ pub fn translate_play_serverbound(
             }
             write_varint(&mut out, act);
             Ok(vec![(dst_id, out)])
+        }
+
+        PlayServerbound::CustomPayload => {
+            if src < ProtocolVersion::V26_4_1
+                && dst >= ProtocolVersion::V26_4_1
+                && mod_list_exceeds_779_caps(body)
+            {
+                return Ok(Vec::new());
+            }
+            Ok(vec![(dst_id, body.to_vec())])
         }
 
         // Everything else has identical wire body across 763..=777: zero-decode packet-ID remap!
@@ -4763,23 +4972,38 @@ fn translate_update_advancements(
             }
         }
 
-        // Requirements + sends_telemetry (1.20.2+)
+        // Legacy 1.20.1 (763) carries a `criteria` map (string keys, empty values on the wire)
+        // between `displayData` and `requirements`.
+        if src == ProtocolVersion::V1_20 {
+            let n_crit = read_count(r, 4096)?;
+            for _ in 0..n_crit {
+                let _ = read_str(r)?;
+            }
+        }
+
+        // Requirements + sends_telemetry (1.20 / 763+)
         let mut req_buf = Vec::new();
         let nr = read_count(r, 4096)?;
+        let mut criteria: Vec<String> = Vec::new();
+        let mut seen_criteria = rustc_hash::FxHashSet::default();
         write_varint(&mut req_buf, nr as i32);
         for _ in 0..nr {
             let nc = read_count(r, 4096)?;
             write_varint(&mut req_buf, nc as i32);
             for _ in 0..nc {
-                copy_str(r, &mut req_buf)?;
+                let crit = read_str(r)?;
+                if dst == ProtocolVersion::V1_20 && seen_criteria.insert(crit.clone()) {
+                    criteria.push(crit.clone());
+                }
+                write_str(&mut req_buf, &crit);
             }
         }
-        let sends_telemetry = if src >= ProtocolVersion::V1_20_2 {
+        let sends_telemetry = if src >= ProtocolVersion::V1_20 {
             read_bool(r)?
         } else {
             false
         };
-        if dst >= ProtocolVersion::V1_20_2 {
+        if dst >= ProtocolVersion::V1_20 {
             write_bool(&mut req_buf, sends_telemetry);
         }
 
@@ -4793,6 +5017,12 @@ fn translate_update_advancements(
             if dst < ProtocolVersion::V26_3 {
                 disp_xy.0.encode(out);
                 disp_xy.1.encode(out);
+            }
+        }
+        if dst == ProtocolVersion::V1_20 {
+            write_varint(out, criteria.len() as i32);
+            for crit in &criteria {
+                write_str(out, crit);
             }
         }
         out.extend_from_slice(&req_buf);

@@ -784,6 +784,10 @@ impl Server {
         };
         let snapshot_cache_dir = config.world_dir.join(".beichen-snapshot-cache");
         let tick_profile = crate::profile::Profile::new(knobs.beichen.profiler.slow_tick_ms);
+        let (init_rain, init_thunder) = levels
+            .first()
+            .map(|l| (l.world.weather.raining, l.world.weather.thundering))
+            .unwrap_or((false, false));
         let mut server = Self(beichen_state::ServerState {
             core: crate::domains::ServerCore {
                 config,
@@ -800,8 +804,8 @@ impl Server {
                 stats: TickStats::default(),
                 millis_base,
                 gamerules: crate::world::gamerules::defaults(),
-                weather_rain: false,
-                weather_thunder: false,
+                weather_rain: init_rain,
+                weather_thunder: init_thunder,
                 rng_seed,
                 rng_base,
                 rng_counter: std::cell::Cell::new(0),
@@ -5523,6 +5527,10 @@ impl Server {
         // caller sampled before the advance, so the next tick re-rolls it
         // (`CustomWeatherScen`).
         let (raining, thundering) = self.weather_change_vetoes(raining, thundering, before_raining, before_thundering);
+        // Compare against the last broadcast flag so command-driven flips
+        // (`/weather rain|clear|thunder`, which mutate `weather.raining` before
+        // `weather_tick` runs) still emit `START_RAINING`/`STOP_RAINING`.
+        let prev_sent_raining = self.0.core.weather_rain;
         self.0.core.weather_rain = raining;
         self.0.core.weather_thunder = thundering;
         if o_rain != rain {
@@ -5531,8 +5539,8 @@ impl Server {
         if o_thunder != thunder {
             crate::gameplay::sleep::broadcast_game_event(self, 8, thunder);
         }
-        if before_raining != raining {
-            crate::gameplay::sleep::broadcast_game_event(self, if before_raining { 2 } else { 1 }, 0.0);
+        if prev_sent_raining != raining {
+            crate::gameplay::sleep::broadcast_game_event(self, if prev_sent_raining { 2 } else { 1 }, 0.0);
             crate::gameplay::sleep::broadcast_game_event(self, 7, rain);
             crate::gameplay::sleep::broadcast_game_event(self, 8, thunder);
         }
@@ -8778,7 +8786,9 @@ impl Server {
         ];
         for li in 0..self.0.worlds.levels.len() {
             let lid = self.0.worlds.levels[li].id;
-            if self.0.worlds.levels[li].block_updates.is_empty() {
+            if self.0.worlds.levels[li].block_updates.is_empty()
+                && self.0.worlds.levels[li].pending_block_entities.is_empty()
+            {
                 continue;
             }
             let updates = std::mem::take(&mut self.0.worlds.levels[li].block_updates);
@@ -8873,6 +8883,15 @@ impl Server {
                             p.conn.send_shared(wp::SectionBlocksUpdate::ID, bytes.clone());
                         }
                     }
+                }
+            }
+            // Flush queued block-entity updates strictly AFTER `block_updates`
+            // so clients never receive `tile_entity_data` while the target cell
+            // is still the previous block (e.g. `air` on `/setblock ... sign{...}`).
+            if !self.0.worlds.levels[li].pending_block_entities.is_empty() {
+                let pending = std::mem::take(&mut self.0.worlds.levels[li].pending_block_entities);
+                for (pos, tag) in pending {
+                    crate::gameplay::blocks::broadcast_block_entity(&self.0, lid, pos, tag);
                 }
             }
         }

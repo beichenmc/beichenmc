@@ -295,7 +295,7 @@ pub fn run_reboot_suite(cfg: &SuiteConfig) -> Result<SuiteReport> {
             &mut notes,
         );
         check_plugin_traps(&mut srv, &staged.loaded, sc.tick, &mut violations);
-        check_player_state_sanity(&srv, sc.tick, &mut violations);
+        check_player_state_sanity(&mut srv, sc.tick, &mut violations);
 
         // Capture final pre-reboot entity counts before clean shutdown
         pre_reboot_entities = count_entities_by_kind(&srv);
@@ -511,7 +511,7 @@ pub fn run_reboot_suite(cfg: &SuiteConfig) -> Result<SuiteReport> {
 
     // Final health & chat sanity
     let plugin_health = check_plugin_traps(&mut srv2, &staged.loaded, sc.tick, &mut violations);
-    check_player_state_sanity(&srv2, sc.tick, &mut violations);
+    check_player_state_sanity(&mut srv2, sc.tick, &mut violations);
     for (name, c) in [
         ("sim_admin", &admin),
         ("sim_alice", &alice),

@@ -91,6 +91,10 @@ pub struct Level {
     pub player_order: indexmap::IndexSet<i32>,
     /// Pending client `block_update` broadcasts (position-level batching).
     pub block_updates: Vec<BlockPos>,
+    /// Pending client `block_entity_data` broadcasts flushed immediately after
+    /// `block_updates` so clients never see block-entity NBT before the block
+    /// state change at the same position.
+    pub pending_block_entities: Vec<(BlockPos, mc_nbt::Compound)>,
     /// `CollectingNeighborUpdater` queue of this level (`LevelAccess::neighbor_queue`).
     pub neighbor_queue: beichen_world::neighbor::NeighborQueue,
     /// `ServerLevel.sleepStatus` (`ServerLevel`) — this level's sleeper
@@ -248,6 +252,7 @@ impl Level {
             ear_wakeup: Default::default(),
             player_order: Default::default(),
             block_updates: Vec::new(),
+            pending_block_entities: Vec::new(),
             neighbor_queue: Default::default(),
             sleep_status: Default::default(),
             acting: None,
@@ -296,6 +301,7 @@ impl Level {
             ear_wakeup: Default::default(),
             player_order: Default::default(),
             block_updates: Vec::new(),
+            pending_block_entities: Vec::new(),
             neighbor_queue: Default::default(),
             sleep_status: Default::default(),
             acting: None,

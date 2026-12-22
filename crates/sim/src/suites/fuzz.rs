@@ -375,7 +375,7 @@ pub fn run_fuzz_suite(cfg: &SuiteConfig) -> Result<SuiteReport> {
             });
         }
 
-        check_player_state_sanity(&srv, sc.tick, &mut violations);
+        check_player_state_sanity(&mut srv, sc.tick, &mut violations);
         check_chat_index_sanity("sim_admin", &admin, sc.tick, &mut violations);
         check_chat_index_sanity("sim_alice", &alice, sc.tick, &mut violations);
 

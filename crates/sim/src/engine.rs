@@ -529,7 +529,7 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport> {
     if !loaded_names.is_empty() {
         check_plugin_traps(&mut srv, &loaded_names, sc.tick, &mut violations);
     }
-    check_player_state_sanity(&srv, sc.tick, &mut violations);
+    check_player_state_sanity(&mut srv, sc.tick, &mut violations);
 
     // --- Phase C: Seeded Multi-Bot Chaos Fuzz Loop ---
     let chaos_commands = build_command_pool(&loaded_names);
@@ -664,7 +664,7 @@ pub fn run_simulation(cfg: &SimConfig) -> Result<SimReport> {
             if region_protected {
                 check_sentinel_block(&srv, sentinel_pos, "minecraft:stone", "regions_chaos", sc.tick, &mut violations);
             }
-            check_player_state_sanity(&srv, sc.tick, &mut violations);
+            check_player_state_sanity(&mut srv, sc.tick, &mut violations);
             if !loaded_names.is_empty() {
                 check_plugin_traps(&mut srv, &loaded_names, sc.tick, &mut violations);
             }

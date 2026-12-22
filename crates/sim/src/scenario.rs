@@ -13,14 +13,18 @@ use anyhow::{Context, Result};
 use beichen_plugin_bridge::api::clock as virtual_clock;
 use beichen_testkit::{FakeClient, TestServer, stage_empty_world, stage_world_copy};
 use mc_data::math::{BlockPos, Vec3};
-use mc_protocol::packets::{play_clientbound_ui as cb, play_serverbound as sb};
+use mc_protocol::packets::{
+    play_clientbound_ui as cb, play_clientbound_world as wp, play_serverbound as sb,
+};
+use mc_protocol::text::Text;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::Deserialize;
 
 use crate::oracles::{
     Violation, chat_since, check_chat_index_sanity, check_player_state_sanity, check_plugin_traps,
-    check_sentinel_block, check_vanish_hidden, count_entities_by_kind,
+    check_sentinel_block, check_vanish_hidden, count_entities_by_kind, inventory_sync_mismatch,
+    player_has_effect, player_item_count,
 };
 use crate::stacks::stage_stack_with_overrides;
 use crate::suites::{
@@ -316,7 +320,29 @@ pub enum StepSpec {
         #[serde(default)]
         max_hp_eq: Option<f64>,
         #[serde(default)]
+        max_hp_min: Option<f64>,
+        #[serde(default)]
+        max_hp_max: Option<f64>,
+        #[serde(default)]
+        scale_min: Option<f64>,
+        #[serde(default)]
+        scale_max: Option<f64>,
+        #[serde(default)]
         has_effect: Option<String>,
+        #[serde(default)]
+        forbid_effect: Option<String>,
+        #[serde(default)]
+        world_eq: Option<String>,
+        #[serde(default)]
+        world_ne: Option<String>,
+        #[serde(default)]
+        has_item: Option<String>,
+        #[serde(default)]
+        forbid_item: Option<String>,
+        #[serde(default)]
+        skin_hidden: Option<bool>,
+        #[serde(default)]
+        skin_mask_bypass: Option<bool>,
         #[serde(default)]
         gamemode: Option<i32>,
         #[serde(default)]
@@ -326,6 +352,120 @@ pub enum StepSpec {
         #[serde(default)]
         alive: Option<bool>,
         #[serde(default = "default_player_label")]
+        label: String,
+    },
+    CheckDamage {
+        attacker: usize,
+        target: usize,
+        #[serde(default = "default_one_u32")]
+        hits: u32,
+        /// `"zero"` (must deal no damage), `"positive"` (must deal > 0 damage), or `"any"`.
+        #[serde(default = "default_any_str")]
+        expect: String,
+        #[serde(default = "default_damage_label")]
+        label: String,
+    },
+    CheckSkinWire {
+        viewer: usize,
+        target: usize,
+        expect_masked: bool,
+        #[serde(default = "default_skin_label")]
+        label: String,
+    },
+    CheckChatHover {
+        sender: usize,
+        message: String,
+        marker: String,
+        #[serde(default)]
+        expect_hover_bots: Vec<usize>,
+        #[serde(default)]
+        forbid_hover_bots: Vec<usize>,
+        /// Bots whose received line containing `marker` must NOT contain `forbid_text`.
+        #[serde(default)]
+        forbid_text_bots: Vec<usize>,
+        #[serde(default)]
+        forbid_text: Option<String>,
+        #[serde(default = "default_wait")]
+        wait_ticks: u32,
+        #[serde(default = "default_chat_hover_label")]
+        label: String,
+    },
+    CheckDrop {
+        item: String,
+        x: i32,
+        y: i32,
+        z: i32,
+        #[serde(default = "default_drop_radius")]
+        radius: f64,
+        #[serde(default = "default_true")]
+        expect_present: bool,
+        #[serde(default)]
+        forbid_item: Option<String>,
+        #[serde(default = "default_drop_label")]
+        label: String,
+    },
+    CheckInventorySync {
+        #[serde(default)]
+        bots: Vec<usize>,
+        #[serde(default = "default_inv_label")]
+        label: String,
+    },
+    SwapOffhand {
+        bot: usize,
+        #[serde(default = "default_wait")]
+        wait_ticks: u32,
+    },
+    DropItem {
+        bot: usize,
+        #[serde(default)]
+        all: bool,
+        #[serde(default = "default_wait")]
+        wait_ticks: u32,
+    },
+    InteractEntity {
+        bot: usize,
+        target_bot: usize,
+        #[serde(default)]
+        sneak: bool,
+        #[serde(default = "default_wait")]
+        wait_ticks: u32,
+    },
+    GiveSafe {
+        bot: usize,
+        item: String,
+        #[serde(default = "default_one")]
+        count: i32,
+        #[serde(default = "default_wait")]
+        wait_ticks: u32,
+    },
+    Chaos {
+        #[serde(default = "default_chaos_ticks")]
+        ticks: u32,
+        #[serde(default)]
+        seed_salt: u64,
+        #[serde(default = "default_chaos_check_every")]
+        check_every: u32,
+        #[serde(default = "default_chaos_radius")]
+        arena_radius: f64,
+        #[serde(default = "default_chaos_y")]
+        arena_y: f64,
+        #[serde(default)]
+        cmds: Vec<String>,
+        #[serde(default)]
+        banned_items: Vec<String>,
+        #[serde(default)]
+        forbid_spec_effects: Vec<String>,
+        #[serde(default)]
+        allow_kill: bool,
+        #[serde(default = "default_true")]
+        allow_quit_reconnect: bool,
+        #[serde(default = "default_true")]
+        allow_dig: bool,
+        #[serde(default)]
+        allow_mobs: bool,
+        #[serde(default = "default_true")]
+        allow_clock_advance: bool,
+        #[serde(default = "default_chaos_label")]
         label: String,
     },
     CheckEntityCount {
@@ -356,6 +496,57 @@ fn default_player_label() -> String {
 }
 fn default_entity_label() -> String {
     "entity".into()
+}
+fn default_any_str() -> String {
+    "any".into()
+}
+fn default_damage_label() -> String {
+    "damage".into()
+}
+fn default_skin_label() -> String {
+    "skin".into()
+}
+fn default_chat_hover_label() -> String {
+    "chat_hover".into()
+}
+fn default_drop_label() -> String {
+    "drop".into()
+}
+fn default_drop_radius() -> f64 {
+    6.0
+}
+fn default_inv_label() -> String {
+    "inv_sync".into()
+}
+fn default_chaos_ticks() -> u32 {
+    400
+}
+fn default_chaos_check_every() -> u32 {
+    25
+}
+fn default_chaos_radius() -> f64 {
+    8.0
+}
+fn default_chaos_y() -> f64 {
+    201.0
+}
+fn default_chaos_label() -> String {
+    "chaos".into()
+}
+
+fn text_has_hover(t: &Text) -> bool {
+    if t.style.hover_event.is_some() {
+        return true;
+    }
+    t.extra.iter().any(text_has_hover)
+}
+
+fn canonical_id(name: &str) -> String {
+    if name.contains(':') {
+        name.to_string()
+    } else {
+        format!("minecraft:{name}")
+    }
 }
 
 fn default_wait() -> u32 {
@@ -492,6 +683,8 @@ fn execute_steps(
     sc: &mut SuiteClock,
     bots: &mut [ScenarioBot],
     steps: &[StepSpec],
+    loaded_plugins: &[String],
+    base_seed: u64,
     checks_passed: &mut Vec<String>,
     violations: &mut Vec<Violation>,
     notes: &mut Vec<String>,
@@ -1137,7 +1330,18 @@ fn execute_steps(
                 hp_min,
                 hp_max,
                 max_hp_eq,
+                max_hp_min,
+                max_hp_max,
+                scale_min,
+                scale_max,
                 has_effect,
+                forbid_effect,
+                world_eq,
+                world_ne,
+                has_item,
+                forbid_item,
+                skin_hidden,
+                skin_mask_bypass,
                 gamemode,
                 y_min,
                 y_max,
@@ -1153,105 +1357,249 @@ fn execute_steps(
                         });
                         continue;
                     };
-                    let Some(p) = srv.server.players.players.get_mut(&eid) else {
-                        continue;
+                    let (
+                        health,
+                        max_hp,
+                        scale,
+                        gm_actual,
+                        pos,
+                        dead,
+                        eff_keys,
+                        level_id,
+                        actual_skin_hidden,
+                        actual_skin_bypass,
+                    ) = {
+                        let Some(p) = srv.server.players.players.get_mut(&eid) else {
+                            continue;
+                        };
+                        (
+                            p.health,
+                            p.attributes.value("max_health"),
+                            p.attributes.value("scale"),
+                            p.gamemode,
+                            p.pos,
+                            p.dead,
+                            p.effects.keys().copied().collect::<Vec<_>>(),
+                            p.level,
+                            p.skin_hidden,
+                            p.skin_mask_bypass,
+                        )
                     };
+                    let dim_name = srv.server.level(level_id).dimension_name.clone();
                     let mut ok = true;
                     if let Some(min) = *hp_min
-                        && p.health < min
+                        && health < min
                     {
                         ok = false;
                         violations.push(Violation {
                             tick: sc.tick,
                             oracle: "scenario_player_check".into(),
-                            detail: format!("{label}: {} hp={:.2} < min {:.2}", b.name, p.health, min),
+                            detail: format!("{label}: {} hp={health:.2} < min {min:.2}", b.name),
                         });
                     }
                     if let Some(max) = *hp_max
-                        && p.health > max
+                        && health > max
                     {
                         ok = false;
                         violations.push(Violation {
                             tick: sc.tick,
                             oracle: "scenario_player_check".into(),
-                            detail: format!("{label}: {} hp={:.2} > max {:.2}", b.name, p.health, max),
+                            detail: format!("{label}: {} hp={health:.2} > max {max:.2}", b.name),
                         });
                     }
-                    if let Some(expected_max) = *max_hp_eq {
-                        let actual = p.attributes.value("max_health");
-                        if (actual - expected_max).abs() > 0.05 {
-                            ok = false;
-                            violations.push(Violation {
-                                tick: sc.tick,
-                                oracle: "scenario_player_check".into(),
-                                detail: format!(
-                                    "{label}: {} max_health={actual:.2}, expected {expected_max:.2}",
-                                    b.name
-                                ),
-                            });
-                        }
+                    if let Some(expected_max) = *max_hp_eq
+                        && (max_hp - expected_max).abs() > 0.05
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_player_check".into(),
+                            detail: format!(
+                                "{label}: {} max_health={max_hp:.2}, expected {expected_max:.2}",
+                                b.name
+                            ),
+                        });
+                    }
+                    if let Some(mmin) = *max_hp_min
+                        && max_hp < mmin - 0.05
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_player_check".into(),
+                            detail: format!("{label}: {} max_health={max_hp:.2} < min {mmin:.2}", b.name),
+                        });
+                    }
+                    if let Some(mmax) = *max_hp_max
+                        && max_hp > mmax + 0.05
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_player_check".into(),
+                            detail: format!("{label}: {} max_health={max_hp:.2} > max {mmax:.2}", b.name),
+                        });
+                    }
+                    if let Some(smin) = *scale_min
+                        && scale < smin - 0.01
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_player_check".into(),
+                            detail: format!("{label}: {} scale={scale:.3} < min {smin:.3}", b.name),
+                        });
+                    }
+                    if let Some(smax) = *scale_max
+                        && scale > smax + 0.01
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_player_check".into(),
+                            detail: format!("{label}: {} scale={scale:.3} > max {smax:.3}", b.name),
+                        });
                     }
                     if let Some(eff_name) = has_effect {
-                        let canonical = if eff_name.contains(':') {
-                            eff_name.clone()
-                        } else {
-                            format!("minecraft:{eff_name}")
-                        };
+                        let canonical = canonical_id(eff_name);
                         let present = mc_data::registry::protocol_id("minecraft:mob_effect", &canonical)
-                            .is_some_and(|id| p.effects.contains_key(&(id as u16)));
+                            .is_some_and(|id| eff_keys.contains(&(id as u16)));
                         if !present {
                             ok = false;
                             violations.push(Violation {
                                 tick: sc.tick,
                                 oracle: "scenario_player_check".into(),
                                 detail: format!(
-                                    "{label}: {} missing effect '{canonical}' (active ids: {:?})",
-                                    b.name,
-                                    p.effects.keys().collect::<Vec<_>>()
+                                    "{label}: {} missing effect '{canonical}' (active ids: {eff_keys:?})",
+                                    b.name
                                 ),
                             });
                         }
                     }
+                    if let Some(eff_name) = forbid_effect {
+                        let canonical = canonical_id(eff_name);
+                        let present = mc_data::registry::protocol_id("minecraft:mob_effect", &canonical)
+                            .is_some_and(|id| eff_keys.contains(&(id as u16)));
+                        if present {
+                            ok = false;
+                            violations.push(Violation {
+                                tick: sc.tick,
+                                oracle: "forbidden_effect_leak".into(),
+                                detail: format!(
+                                    "{label}: {} has forbidden effect '{canonical}' (dim={dim_name}, gm={gm_actual})",
+                                    b.name
+                                ),
+                            });
+                        }
+                    }
+                    if let Some(weq) = world_eq
+                        && !dim_name.contains(weq.as_str())
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_world_check".into(),
+                            detail: format!("{label}: {} dim='{dim_name}', expected to contain '{weq}'", b.name),
+                        });
+                    }
+                    if let Some(wne) = world_ne
+                        && dim_name.contains(wne.as_str())
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "scenario_world_check".into(),
+                            detail: format!("{label}: {} dim='{dim_name}', expected NOT to contain '{wne}'", b.name),
+                        });
+                    }
+                    if let Some(item) = has_item {
+                        let cnt = player_item_count(srv, &b.name, item);
+                        if cnt <= 0 {
+                            ok = false;
+                            violations.push(Violation {
+                                tick: sc.tick,
+                                oracle: "scenario_item_check".into(),
+                                detail: format!("{label}: {} missing required item '{item}'", b.name),
+                            });
+                        }
+                    }
+                    if let Some(item) = forbid_item {
+                        let cnt = player_item_count(srv, &b.name, item);
+                        if cnt > 0 {
+                            ok = false;
+                            violations.push(Violation {
+                                tick: sc.tick,
+                                oracle: "banned_item_survival".into(),
+                                detail: format!("{label}: {} still holds forbidden item '{item}' x{cnt}", b.name),
+                            });
+                        }
+                    }
+                    if let Some(want_hidden) = *skin_hidden
+                        && actual_skin_hidden != want_hidden
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "skin_mask_state".into(),
+                            detail: format!(
+                                "{label}: {} skin_hidden={actual_skin_hidden}, expected {want_hidden}",
+                                b.name
+                            ),
+                        });
+                    }
+                    if let Some(want_bypass) = *skin_mask_bypass
+                        && actual_skin_bypass != want_bypass
+                    {
+                        ok = false;
+                        violations.push(Violation {
+                            tick: sc.tick,
+                            oracle: "skin_mask_bypass_state".into(),
+                            detail: format!(
+                                "{label}: {} skin_mask_bypass={actual_skin_bypass}, expected {want_bypass}",
+                                b.name
+                            ),
+                        });
+                    }
                     if let Some(gm) = *gamemode
-                        && p.gamemode != gm
+                        && gm_actual != gm
                     {
                         ok = false;
                         violations.push(Violation {
                             tick: sc.tick,
                             oracle: "scenario_player_check".into(),
-                            detail: format!("{label}: {} gamemode={}, expected {gm}", b.name, p.gamemode),
+                            detail: format!("{label}: {} gamemode={gm_actual}, expected {gm}", b.name),
                         });
                     }
                     if let Some(ymin) = *y_min
-                        && p.pos.y < ymin
+                        && pos.y < ymin
                     {
                         ok = false;
                         violations.push(Violation {
                             tick: sc.tick,
                             oracle: "scenario_player_check".into(),
-                            detail: format!("{label}: {} y={:.2} < min {ymin:.2}", b.name, p.pos.y),
+                            detail: format!("{label}: {} y={:.2} < min {ymin:.2}", b.name, pos.y),
                         });
                     }
                     if let Some(ymax) = *y_max
-                        && p.pos.y > ymax
+                        && pos.y > ymax
                     {
                         ok = false;
                         violations.push(Violation {
                             tick: sc.tick,
                             oracle: "scenario_player_check".into(),
-                            detail: format!("{label}: {} y={:.2} > max {ymax:.2}", b.name, p.pos.y),
+                            detail: format!("{label}: {} y={:.2} > max {ymax:.2}", b.name, pos.y),
                         });
                     }
                     if let Some(want_alive) = *alive {
-                        let is_alive = !p.dead && p.health > 0.0;
+                        let is_alive = !dead && health > 0.0;
                         if is_alive != want_alive {
                             ok = false;
                             violations.push(Violation {
                                 tick: sc.tick,
                                 oracle: "scenario_player_check".into(),
                                 detail: format!(
-                                    "{label}: {} alive={is_alive} (hp={:.2}, dead={}), expected {want_alive}",
-                                    b.name, p.health, p.dead
+                                    "{label}: {} alive={is_alive} (hp={health:.2}, dead={dead}), expected {want_alive}",
+                                    b.name
                                 ),
                             });
                         }
@@ -1259,6 +1607,639 @@ fn execute_steps(
                     if ok {
                         checks_passed.push(format!("player_ok:{label}"));
                     }
+                }
+            }
+            StepSpec::CheckDamage {
+                attacker,
+                target,
+                hits,
+                expect,
+                label,
+            } => {
+                if *attacker < bots.len() && *target < bots.len() && *attacker != *target {
+                    let tname = bots[*target].name.clone();
+                    let aname = bots[*attacker].name.clone();
+                    let before = srv
+                        .server
+                        .find_player(&tname)
+                        .and_then(|eid| srv.server.players.players.get(&eid))
+                        .map(|p| (p.health, p.absorption));
+                    if let (Some(target_eid), Some((bh, ba))) =
+                        (srv.server.find_player(&tname), before)
+                    {
+                        for _ in 0..(*hits) {
+                            bots[*attacker].client.attack_from_here(srv, target_eid);
+                            sc.step(srv, 12);
+                            bots[*attacker].client.pump(srv);
+                            bots[*target].client.pump(srv);
+                        }
+                        let after = srv
+                            .server
+                            .find_player(&tname)
+                            .and_then(|eid| srv.server.players.players.get(&eid))
+                            .map(|p| (p.health, p.absorption))
+                            .unwrap_or((0.0, 0.0));
+                        let drop = (bh + ba) - (after.0 + after.1);
+                        let ok = match expect.as_str() {
+                            "zero" => drop <= 0.01,
+                            "positive" => drop > 0.01,
+                            _ => true,
+                        };
+                        if ok {
+                            checks_passed.push(format!("damage_ok:{label}(drop={drop:.2})"));
+                        } else {
+                            violations.push(Violation {
+                                tick: sc.tick,
+                                oracle: "scenario_damage_invariant".into(),
+                                detail: format!(
+                                    "{label}: {aname} -> {tname} ({hits} hit(s)) dealt drop={drop:.2} ({bh:.2}+{ba:.2} -> {:.2}+{:.2}), expected '{expect}'",
+                                    after.0, after.1
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+            StepSpec::CheckSkinWire {
+                viewer,
+                target,
+                expect_masked,
+                label,
+            } => {
+                if let (Some(vb), Some(tb)) = (bots.get(*viewer), bots.get(*target)) {
+                    let target_uuid = srv
+                        .server
+                        .find_player(&tb.name)
+                        .and_then(|eid| srv.server.players.players.get(&eid))
+                        .map(|p| p.identity.uuid);
+                    if let Some(tid) = target_uuid {
+                        let mut last_has_textures: Option<bool> = None;
+                        for pkt in vb.client.all::<wp::PlayerInfoUpdate>() {
+                            if !pkt.actions.contains(&wp::PlayerInfoAction::AddPlayer) {
+                                continue;
+                            }
+                            for entry in pkt.entries {
+                                if entry.profile_id == tid
+                                    && let Some(prof) = entry.profile
+                                {
+                                    last_has_textures = Some(
+                                        prof.properties.iter().any(|pr| pr.name == "textures"),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(has_tex) = last_has_textures {
+                            let is_masked = !has_tex;
+                            if is_masked == *expect_masked {
+                                checks_passed.push(format!("skin_wire_ok:{label}"));
+                            } else {
+                                violations.push(Violation {
+                                    tick: sc.tick,
+                                    oracle: "skin_wire_leak".into(),
+                                    detail: format!(
+                                        "{label}: viewer '{}' saw '{}' masked={is_masked} (has_textures={has_tex}), expected masked={expect_masked}",
+                                        vb.name, tb.name
+                                    ),
+                                });
+                            }
+                        } else {
+                            notes.push(format!("{label}: no AddPlayer packet seen by '{}' for '{}'", vb.name, tb.name));
+                        }
+                    }
+                }
+            }
+            StepSpec::CheckChatHover {
+                sender,
+                message,
+                marker,
+                expect_hover_bots,
+                forbid_hover_bots,
+                forbid_text_bots,
+                forbid_text,
+                wait_ticks,
+                label,
+            } => {
+                if *sender < bots.len() {
+                    let before_counts: Vec<usize> = bots
+                        .iter()
+                        .map(|b| b.client.all::<cb::SystemChat>().len())
+                        .collect();
+                    let rendered = message.clone();
+                    bots[*sender].client.chat_send(srv, &rendered);
+                    sc.step(srv, (*wait_ticks).max(2));
+                    for b in bots.iter_mut() {
+                        b.client.pump(srv);
+                    }
+                    let mut ok = true;
+                    for &idx in expect_hover_bots {
+                        if let Some(rb) = bots.get(idx) {
+                            let msgs = rb.client.all::<cb::SystemChat>();
+                            let matches: Vec<&cb::SystemChat> = msgs
+                                .iter()
+                                .skip(before_counts[idx])
+                                .filter(|m| m.content.to_plain().contains(marker.as_str()))
+                                .collect();
+                            if matches.is_empty() || !matches.iter().any(|m| text_has_hover(&m.content)) {
+                                ok = false;
+                                violations.push(Violation {
+                                    tick: sc.tick,
+                                    oracle: "chat_hover_missing".into(),
+                                    detail: format!(
+                                        "{label}: '{}' did not receive hover_event on marker '{marker}' (matched={})",
+                                        rb.name,
+                                        matches.len()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    for &idx in forbid_hover_bots {
+                        if let Some(rb) = bots.get(idx) {
+                            let msgs = rb.client.all::<cb::SystemChat>();
+                            let leaked = msgs
+                                .iter()
+                                .skip(before_counts[idx])
+                                .filter(|m| m.content.to_plain().contains(marker.as_str()))
+                                .any(|m| text_has_hover(&m.content));
+                            if leaked {
+                                ok = false;
+                                violations.push(Violation {
+                                    tick: sc.tick,
+                                    oracle: "chat_hover_leak".into(),
+                                    detail: format!(
+                                        "{label}: '{}' received forbidden hover_event on marker '{marker}'",
+                                        rb.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if let Some(bad) = forbid_text {
+                        for &idx in forbid_text_bots {
+                            if let Some(rb) = bots.get(idx) {
+                                let msgs = rb.client.all::<cb::SystemChat>();
+                                for m in msgs.iter().skip(before_counts[idx]) {
+                                    let plain = m.content.to_plain();
+                                    if plain.contains(marker.as_str()) && plain.contains(bad.as_str()) {
+                                        ok = false;
+                                        violations.push(Violation {
+                                            tick: sc.tick,
+                                            oracle: "chat_identity_leak".into(),
+                                            detail: format!(
+                                                "{label}: '{}' saw forbidden text '{bad}' on marker '{marker}': {plain}",
+                                                rb.name
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        checks_passed.push(format!("chat_hover_ok:{label}"));
+                    }
+                }
+            }
+            StepSpec::CheckDrop {
+                item,
+                x,
+                y,
+                z,
+                radius,
+                expect_present,
+                forbid_item,
+                label,
+            } => {
+                let want = canonical_id(item);
+                let forbid = forbid_item.as_deref().map(canonical_id);
+                let mut found_want = false;
+                let mut found_forbid: Option<String> = None;
+                let r2 = radius * radius;
+                for lvl in &srv.server.worlds.levels {
+                    for e in lvl.entities.iter() {
+                        if e.removed {
+                            continue;
+                        }
+                        let dx = e.pos.x - (*x as f64 + 0.5);
+                        let dy = e.pos.y - (*y as f64 + 0.5);
+                        let dz = e.pos.z - (*z as f64 + 0.5);
+                        if dx * dx + dy * dy + dz * dz > r2 {
+                            continue;
+                        }
+                        if let beichen_player::entity::store::EntData::Item { stack, .. } = &e.data {
+                            let name = stack.item.name();
+                            if name == want {
+                                found_want = true;
+                            }
+                            if let Some(ref fb) = forbid
+                                && name == fb.as_str()
+                            {
+                                found_forbid = Some(format!("{name} x{}", stack.count));
+                            }
+                        }
+                    }
+                }
+                let mut ok = true;
+                if found_want != *expect_present {
+                    ok = false;
+                    violations.push(Violation {
+                        tick: sc.tick,
+                        oracle: "scenario_drop_invariant".into(),
+                        detail: format!(
+                            "{label}: drop '{want}' near ({x},{y},{z}) r={radius} present={found_want}, expected {expect_present}"
+                        ),
+                    });
+                }
+                if let Some(bad) = found_forbid {
+                    ok = false;
+                    violations.push(Violation {
+                        tick: sc.tick,
+                        oracle: "scenario_drop_forbidden".into(),
+                        detail: format!("{label}: forbidden drop {bad} found near ({x},{y},{z})"),
+                    });
+                }
+                if ok {
+                    checks_passed.push(format!("drop_ok:{label}"));
+                }
+            }
+            StepSpec::CheckInventorySync { bots: who, label } => {
+                let idxs: Vec<usize> = if who.is_empty() {
+                    (0..bots.len()).collect()
+                } else {
+                    who.clone()
+                };
+                let mut ok = true;
+                for idx in idxs {
+                    if let Some(b) = bots.get_mut(idx) {
+                        b.client.pump(srv);
+                        if let Some(first) = inventory_sync_mismatch(&b.client, srv) {
+                            sc.step(srv, 2);
+                            b.client.pump(srv);
+                            if let Some(second) = inventory_sync_mismatch(&b.client, srv) {
+                                ok = false;
+                                violations.push(Violation {
+                                    tick: sc.tick,
+                                    oracle: "inventory_mirror_desync".into(),
+                                    detail: format!(
+                                        "{label}: '{}' persisted inv desync (first='{first}', after_2t='{second}')",
+                                        b.name
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    checks_passed.push(format!("inv_sync_ok:{label}"));
+                }
+            }
+            StepSpec::SwapOffhand { bot, wait_ticks } => {
+                if let Some(b) = bots.get_mut(*bot) {
+                    b.client.swap_offhand(srv);
+                    sc.step(srv, (*wait_ticks).max(1));
+                    b.client.pump(srv);
+                }
+            }
+            StepSpec::DropItem {
+                bot,
+                all,
+                wait_ticks,
+            } => {
+                if let Some(b) = bots.get_mut(*bot) {
+                    b.client.drop_item_action(srv, *all);
+                    sc.step(srv, (*wait_ticks).max(1));
+                    b.client.pump(srv);
+                }
+            }
+            StepSpec::InteractEntity {
+                bot,
+                target_bot,
+                sneak,
+                wait_ticks,
+            } => {
+                if *bot < bots.len() && *target_bot < bots.len() && *bot != *target_bot {
+                    let tname = bots[*target_bot].name.clone();
+                    if let Some(teid) = srv.server.find_player(&tname) {
+                        if *sneak {
+                            bots[*bot].client.interact_entity_sneak_from_here(srv, teid, 0);
+                        } else {
+                            bots[*bot].client.interact_entity_from_here(srv, teid, 0);
+                        }
+                        sc.step(srv, (*wait_ticks).max(1));
+                        bots[*bot].client.pump(srv);
+                    }
+                }
+            }
+            StepSpec::GiveSafe {
+                bot,
+                item,
+                count,
+                wait_ticks,
+            } => {
+                if let Some(b) = bots.get_mut(*bot) {
+                    srv.give(&b.name, item, *count);
+                    sc.step(srv, (*wait_ticks).max(1));
+                    b.client.pump(srv);
+                }
+            }
+            StepSpec::Chaos {
+                ticks,
+                seed_salt,
+                check_every,
+                arena_radius,
+                arena_y,
+                cmds,
+                banned_items,
+                forbid_spec_effects,
+                allow_kill,
+                allow_quit_reconnect,
+                allow_dig,
+                allow_mobs,
+                allow_clock_advance,
+                label,
+            } => {
+                let mut rng = StdRng::seed_from_u64(base_seed ^ *seed_salt ^ 0xC4A0_5B07_1234_5678);
+                let mut ring: std::collections::VecDeque<String> =
+                    std::collections::VecDeque::with_capacity(24);
+                let mut push_act = |tick: u32, msg: String| {
+                    if ring.len() == 24 {
+                        ring.pop_front();
+                    }
+                    ring.push_back(format!("[t={tick}] {msg}"));
+                };
+                let interval = (*check_every).max(5);
+                let viol_before = violations.len();
+                let mut actions = 0usize;
+                let mut inv_mismatches = 0usize;
+                let mut last_spec_hp: BTreeMap<String, f32> = BTreeMap::new();
+                let chat_pool = [
+                    "gg",
+                    "<rainbow>chaos</rainbow>",
+                    "&c&ltest",
+                    "@team push!",
+                    "hello world 123",
+                ];
+                let dig_blocks = [
+                    "minecraft:iron_ore",
+                    "minecraft:gold_ore",
+                    "minecraft:diamond_ore",
+                    "minecraft:stone",
+                    "minecraft:oak_leaves",
+                ];
+                let mobs = ["zombie", "skeleton", "creeper", "villager", "tnt"];
+
+                for step_i in 0..(*ticks) {
+                    sc.step(srv, 1);
+                    if step_i % 3 == 0 && !bots.is_empty() {
+                        let idx = rng.random_range(0..bots.len());
+                        let bname = bots[idx].name.clone();
+                        let online = srv.server.find_player(&bname);
+                        let is_dead = online
+                            .and_then(|eid| srv.server.players.players.get(&eid))
+                            .is_some_and(|p| p.dead || p.health <= 0.0);
+                        if online.is_none() {
+                            let mut fresh = FakeClient::connect(srv, &bname);
+                            if bots[idx].is_op {
+                                srv.cmd(&format!("op {bname}"));
+                            }
+                            fresh.pump(srv);
+                            bots[idx].client = fresh;
+                            push_act(sc.tick, format!("reconnect {bname}"));
+                            actions += 1;
+                        } else if is_dead {
+                            bots[idx].client.respawn(srv);
+                            bots[idx].client.pump(srv);
+                            push_act(sc.tick, format!("respawn {bname}"));
+                            actions += 1;
+                        } else {
+                            let roll: u32 = rng.random_range(0..100);
+                            if roll < 18 {
+                                let nx = rng.random_range(-*arena_radius..*arena_radius);
+                                let nz = rng.random_range(-*arena_radius..*arena_radius);
+                                bots[idx].client.move_to(srv, nx, *arena_y, nz, true);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("move {bname} ({nx:.1},{arena_y:.1},{nz:.1})"));
+                            } else if roll < 34 {
+                                let other = rng.random_range(0..bots.len());
+                                if other != idx {
+                                    let oname = bots[other].name.clone();
+                                    if let Some(oeid) = srv.server.find_player(&oname) {
+                                        let o_is_spec = srv
+                                            .server
+                                            .players
+                                            .players
+                                            .get(&oeid)
+                                            .is_some_and(|p| p.gamemode == 3);
+                                        let hp_before = srv
+                                            .server
+                                            .players
+                                            .players
+                                            .get(&oeid)
+                                            .map(|p| p.health)
+                                            .unwrap_or(0.0);
+                                        bots[idx].client.attack_from_here(srv, oeid);
+                                        bots[idx].client.pump(srv);
+                                        bots[other].client.pump(srv);
+                                        if o_is_spec
+                                            && let Some(hp_after) = srv
+                                                .server
+                                                .players
+                                                .players
+                                                .get(&oeid)
+                                                .map(|p| p.health)
+                                            && hp_after + 0.01 < hp_before
+                                        {
+                                            violations.push(Violation {
+                                                tick: sc.tick,
+                                                oracle: "spectator_took_damage".into(),
+                                                detail: format!(
+                                                    "{label}: spectator '{oname}' lost HP {hp_before:.2} -> {hp_after:.2} when attacked by '{bname}'"
+                                                ),
+                                            });
+                                        }
+                                        push_act(sc.tick, format!("attack {bname}->{oname}"));
+                                    }
+                                }
+                            } else if roll < 44 {
+                                let hand = if rng.random_bool(0.5) { 0 } else { 1 };
+                                bots[idx].client.use_item(srv, hand);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("use_item {bname} hand={hand}"));
+                            } else if roll < 51 {
+                                bots[idx].client.swap_offhand(srv);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("swap_offhand {bname}"));
+                            } else if roll < 57 {
+                                let all = rng.random_bool(0.3);
+                                bots[idx].client.drop_item_action(srv, all);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("drop {bname} all={all}"));
+                            } else if roll < 64 && *allow_dig {
+                                if let Some(eid) = online
+                                    && let Some(p) = srv.server.players.players.get(&eid)
+                                {
+                                    let bx = p.pos.x.floor() as i32 + 1;
+                                    let by = p.pos.y.floor() as i32;
+                                    let bz = p.pos.z.floor() as i32;
+                                    let blk = dig_blocks[rng.random_range(0..dig_blocks.len())];
+                                    srv.cmd(&format!("setblock {bx} {} {bz} minecraft:stone", by - 1));
+                                    srv.cmd(&format!("setblock {bx} {by} {bz} {blk}"));
+                                    bots[idx].client.dig_ticks(srv, BlockPos::new(bx, by, bz), 1, 4);
+                                    bots[idx].client.pump(srv);
+                                    push_act(sc.tick, format!("dig {bname} {blk}"));
+                                }
+                            } else if roll < 76 && !cmds.is_empty() {
+                                let cmd = cmds[rng.random_range(0..cmds.len())].clone();
+                                let _ = run_player_cmd_capture(srv, sc, &mut bots[idx].client, &cmd, 1);
+                                push_act(sc.tick, format!("cmd {bname} /{cmd}"));
+                            } else if roll < 83 {
+                                let msg = chat_pool[rng.random_range(0..chat_pool.len())].to_string();
+                                bots[idx].client.chat_send(srv, &msg);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("chat {bname}: {msg}"));
+                            } else if roll < 87 && *allow_mobs {
+                                let mob = mobs[rng.random_range(0..mobs.len())];
+                                let mx = rng.random_range(-*arena_radius..*arena_radius);
+                                let mz = rng.random_range(-*arena_radius..*arena_radius);
+                                srv.cmd(&format!("summon minecraft:{mob} {mx:.1} {arena_y:.1} {mz:.1}"));
+                                push_act(sc.tick, format!("summon {mob}"));
+                            } else if roll < 91 && *allow_quit_reconnect {
+                                bots[idx].client.quit(srv);
+                                sc.step(srv, 2);
+                                let mut fresh = FakeClient::connect(srv, &bname);
+                                if bots[idx].is_op {
+                                    srv.cmd(&format!("op {bname}"));
+                                }
+                                fresh.pump(srv);
+                                if srv.server.find_player(&bname).is_some()
+                                    && srv.health(&bname) <= 0.0
+                                {
+                                    fresh.respawn(srv);
+                                    fresh.pump(srv);
+                                }
+                                bots[idx].client = fresh;
+                                push_act(sc.tick, format!("quit_reconnect {bname}"));
+                            } else if roll < 95 && *allow_kill {
+                                srv.cmd(&format!("kill {bname}"));
+                                sc.step(srv, 2);
+                                bots[idx].client.pump(srv);
+                                if srv.server.find_player(&bname).is_some()
+                                    && srv.health(&bname) <= 0.0
+                                {
+                                    bots[idx].client.respawn(srv);
+                                    bots[idx].client.pump(srv);
+                                }
+                                push_act(sc.tick, format!("kill_respawn {bname}"));
+                            } else if roll < 98 && *allow_clock_advance {
+                                virtual_clock::advance_virtual_millis(5_000);
+                                push_act(sc.tick, "clock +5000ms".into());
+                            } else {
+                                let sneak = rng.random_bool(0.5);
+                                let jump = rng.random_bool(0.5);
+                                let sprint = rng.random_bool(0.5);
+                                bots[idx]
+                                    .client
+                                    .input_move(srv, true, false, false, false, jump, sneak, sprint);
+                                bots[idx].client.pump(srv);
+                                push_act(sc.tick, format!("input {bname} s={sneak} j={jump} sp={sprint}"));
+                            }
+                            actions += 1;
+                        }
+                    }
+
+                    if step_i % interval == interval - 1 || step_i + 1 == *ticks {
+                        for b in bots.iter_mut() {
+                            b.client.pump(srv);
+                        }
+                        if !loaded_plugins.is_empty() {
+                            check_plugin_traps(srv, loaded_plugins, sc.tick, violations);
+                        }
+                        check_player_state_sanity(srv, sc.tick, violations);
+                        for b in bots.iter() {
+                            check_chat_index_sanity(&b.name, &b.client, sc.tick, violations);
+                        }
+                        // Non-panicking inventory mirror sync (allow 2 ticks to settle)
+                        for b in bots.iter_mut() {
+                            if let Some(first) = inventory_sync_mismatch(&b.client, srv) {
+                                sc.step(srv, 2);
+                                b.client.pump(srv);
+                                if let Some(second) = inventory_sync_mismatch(&b.client, srv) {
+                                    inv_mismatches += 1;
+                                    if inv_mismatches <= 3 {
+                                        violations.push(Violation {
+                                            tick: sc.tick,
+                                            oracle: "chaos_inventory_desync".into(),
+                                            detail: format!(
+                                                "{label}: '{}' inv desync (first='{first}', after_2t='{second}')",
+                                                b.name
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        // Banned items & spectator isolation
+                        for b in bots.iter() {
+                            let Some(eid) = srv.server.find_player(&b.name) else {
+                                continue;
+                            };
+                            let (gm, hp) = match srv.server.players.players.get(&eid) {
+                                Some(p) => (p.gamemode, p.health),
+                                None => continue,
+                            };
+                            if gm != 1 {
+                                for item in banned_items {
+                                    let cnt = player_item_count(srv, &b.name, item);
+                                    if cnt > 0 {
+                                        violations.push(Violation {
+                                            tick: sc.tick,
+                                            oracle: "chaos_banned_item_survival".into(),
+                                            detail: format!(
+                                                "{label}: '{}' (gm={gm}) holds banned '{item}' x{cnt}",
+                                                b.name
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                            if gm == 3 {
+                                if let Some(prev) = last_spec_hp.get(&b.name)
+                                    && hp + 0.01 < *prev
+                                {
+                                    violations.push(Violation {
+                                        tick: sc.tick,
+                                        oracle: "spectator_hp_dropped".into(),
+                                        detail: format!(
+                                            "{label}: spectator '{}' HP dropped {prev:.2} -> {hp:.2}",
+                                            b.name
+                                        ),
+                                    });
+                                }
+                                last_spec_hp.insert(b.name.clone(), hp);
+                                for eff in forbid_spec_effects {
+                                    if player_has_effect(srv, &b.name, eff) {
+                                        violations.push(Violation {
+                                            tick: sc.tick,
+                                            oracle: "spectator_effect_leak".into(),
+                                            detail: format!(
+                                                "{label}: spectator '{}' has forbidden effect '{eff}'",
+                                                b.name
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let new_viols = violations.len() - viol_before;
+                if new_viols == 0 {
+                    checks_passed.push(format!("chaos_ok:{label}({actions}acts)"));
+                } else {
+                    notes.push(format!(
+                        "{label} last actions on violation: {}",
+                        ring.into_iter().rev().take(12).rev().collect::<Vec<_>>().join(" | ")
+                    ));
                 }
             }
             StepSpec::CheckEntityCount {
@@ -1422,13 +2403,15 @@ fn run_scenario_main(spec: &ScenarioSpec, cfg: &SuiteConfig) -> Result<SuiteRepo
             &mut sc,
             &mut bots,
             &spec.steps,
+            &staged.loaded,
+            cfg.seed,
             &mut checks_passed,
             &mut violations,
             &mut notes,
         );
 
         final_health = check_plugin_traps(&mut srv, &staged.loaded, sc.tick, &mut violations);
-        check_player_state_sanity(&srv, sc.tick, &mut violations);
+        check_player_state_sanity(&mut srv, sc.tick, &mut violations);
         for b in &bots {
             check_chat_index_sanity(&b.name, &b.client, sc.tick, &mut violations);
         }
@@ -1497,13 +2480,15 @@ fn run_scenario_main(spec: &ScenarioSpec, cfg: &SuiteConfig) -> Result<SuiteRepo
             &mut sc,
             &mut bots2,
             &spec.reboot.verify_steps,
+            &staged.loaded,
+            cfg.seed ^ 0xBEEF,
             &mut checks_passed,
             &mut violations,
             &mut notes,
         );
 
         final_health = check_plugin_traps(&mut srv2, &staged.loaded, sc.tick, &mut violations);
-        check_player_state_sanity(&srv2, sc.tick, &mut violations);
+        check_player_state_sanity(&mut srv2, sc.tick, &mut violations);
         for b in &bots2 {
             check_chat_index_sanity(&b.name, &b.client, sc.tick, &mut violations);
         }
@@ -1635,6 +2620,8 @@ fn run_scenario_scale(spec: &ScenarioSpec, cfg: &SuiteConfig) -> Result<SuiteRep
             &mut warmup,
             &mut bots,
             &spec.scale.setup_steps,
+            &staged.loaded,
+            cfg.seed,
             &mut checks_passed,
             &mut violations,
             &mut notes,
@@ -1843,7 +2830,7 @@ fn run_scenario_scale(spec: &ScenarioSpec, cfg: &SuiteConfig) -> Result<SuiteRep
     }
 
     let plugin_health = check_plugin_traps(&mut srv, &staged.loaded, sc.tick, &mut violations);
-    check_player_state_sanity(&srv, sc.tick, &mut violations);
+    check_player_state_sanity(&mut srv, sc.tick, &mut violations);
     for b in &bots {
         check_chat_index_sanity(&b.name, &b.client, sc.tick, &mut violations);
     }

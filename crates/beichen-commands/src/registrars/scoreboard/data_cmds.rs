@@ -762,8 +762,13 @@ pub(crate) fn store_block_entity(server: &mut dyn crate::host::CommandHost, leve
             }
         }
     }
-    server.broadcast_block_entity(level, pos, update);
-    server.level_mut(level).block_updates.push(pos);
+    let lvl = server.level_mut(level);
+    lvl.block_updates.push(pos);
+    if let Some((_, existing)) = lvl.pending_block_entities.iter_mut().find(|(p, _)| *p == pos) {
+        *existing = update;
+    } else {
+        lvl.pending_block_entities.push((pos, update));
+    }
 }
 
 // ---------------------------------------------------------------------------

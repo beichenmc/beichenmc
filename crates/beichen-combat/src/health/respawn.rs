@@ -206,8 +206,10 @@ pub(super) fn default_respawn_transition(server: &ServerState) -> RespawnTransit
     // `top_solid` reads a non-resident column as the build ceiling (y=320 → 321 mid-air, a fatal fall). Vanilla
     // loads the chunk, so a column that is still cold (the respawn wait timed out) keeps the spawn's own Y, as
     // the first join does (`Server::join_player`, bug sheet row 4).
+    // `top_solid_opt` returns `MOTION_BLOCKING_NO_LEAVES` `getFirstAvailable`
+    // (already the first air block above the solid surface — matching `Server::join_player`).
     let y = match server.level(level).world.top_solid_opt(spawn.x.floor() as i32, spawn.z.floor() as i32) {
-        Some(surface) => surface + 1,
+        Some(first_air) => first_air,
         None => spawn.y as i32,
     };
     RespawnTransition {

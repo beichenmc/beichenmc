@@ -256,6 +256,20 @@ pub fn stage_stack_with_overrides(
         loaded.push(stem.clone());
     }
 
+    // If any precompiled `.cwasm` was staged, copy `manifest.txt` alongside it so
+    // `beichen-plugin-host` can verify artifact digests without manual `[copy_files]`.
+    let src_manifest_txt = wasm_dir.join("manifest.txt");
+    if src_manifest_txt.is_file() {
+        let dst_manifest_txt = dir.join("manifest.txt");
+        std::fs::copy(&src_manifest_txt, &dst_manifest_txt).with_context(|| {
+            format!(
+                "copy manifest.txt {} -> {}",
+                src_manifest_txt.display(),
+                dst_manifest_txt.display()
+            )
+        })?;
+    }
+
     Ok(StagedPlugins {
         dir,
         loaded,

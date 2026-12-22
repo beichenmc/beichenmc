@@ -4,7 +4,7 @@
 use mc_protocol::{DecodeError, Encode};
 use uuid::Uuid;
 
-use crate::config_phase::ConfigState;
+use crate::config_phase::{ConfigState, DynamicMapView};
 use crate::generated::{ProtocolVersion, RegistryKind};
 use crate::legacy_items;
 use crate::mappings::ViaMappings;
@@ -77,7 +77,17 @@ pub(crate) fn translate_single_component_pub(
     depth: usize,
     cfg: Option<&ConfigState>,
 ) -> WireResult<bool> {
-    translate_single_component(short, r, out, src, dst, emit, untrusted, depth, cfg)
+    translate_single_component(
+        short,
+        r,
+        out,
+        src,
+        dst,
+        emit,
+        untrusted,
+        depth,
+        cfg.map(DynamicMapView::forward),
+    )
 }
 
 fn validate_untrusted_item_id(
@@ -120,6 +130,17 @@ pub fn translate_slot_with_cfg(
     dst: ProtocolVersion,
     cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
+    translate_slot_inner(r, out, src, dst, false, 0, cfg.map(DynamicMapView::forward))
+}
+
+/// Translate a `Slot` using an explicit directional [`DynamicMapView`] (forward for S2C, reverse for C2S).
+pub(crate) fn translate_slot_with_view(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<DynamicMapView<'_>>,
+) -> WireResult<()> {
     translate_slot_inner(r, out, src, dst, false, 0, cfg)
 }
 
@@ -130,7 +151,7 @@ fn translate_slot_inner(
     dst: ProtocolVersion,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     match (src.has_data_components(), dst.has_data_components()) {
@@ -145,7 +166,7 @@ fn translate_slot_inner(
                 false,
                 untrusted,
                 next,
-                cfg,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, false) => {
@@ -158,7 +179,7 @@ fn translate_slot_inner(
                 false,
                 untrusted,
                 next,
-                cfg,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, true) => {}
@@ -204,6 +225,18 @@ pub fn translate_untrusted_slot(
     src: ProtocolVersion,
     dst: ProtocolVersion,
 ) -> WireResult<()> {
+    translate_untrusted_slot_with_view(r, out, src, dst, None)
+}
+
+/// Translate an untrusted creative `Slot` using an explicit directional [`DynamicMapView`]
+/// (pass `DynamicMapView::reverse(cfg)` for client -> backend creative slots).
+pub(crate) fn translate_untrusted_slot_with_view(
+    r: &mut &[u8],
+    out: &mut Vec<u8>,
+    src: ProtocolVersion,
+    dst: ProtocolVersion,
+    cfg: Option<DynamicMapView<'_>>,
+) -> WireResult<()> {
     let src_delimited = src >= ProtocolVersion::V1_21_5;
     let dst_delimited = dst >= ProtocolVersion::V1_21_5;
     match (src.has_data_components(), dst.has_data_components()) {
@@ -218,7 +251,7 @@ pub fn translate_untrusted_slot(
                 dst_delimited,
                 true,
                 0,
-                None,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, false) => {
@@ -231,7 +264,7 @@ pub fn translate_untrusted_slot(
                 src_delimited,
                 true,
                 0,
-                None,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, true) => {}
@@ -255,7 +288,7 @@ pub fn translate_untrusted_slot(
     write_varint(out, dst_item);
     let src_delimited = src >= ProtocolVersion::V1_21_5;
     let dst_delimited = dst >= ProtocolVersion::V1_21_5;
-    translate_component_patch_inner(r, out, src, dst, src_delimited, dst_delimited, true, 0, None)
+    translate_component_patch_inner(r, out, src, dst, src_delimited, dst_delimited, true, 0, cfg)
 }
 
 /// Translate between `Slot` and `ItemStackTemplate` (handles both directions cleanly).
@@ -280,7 +313,17 @@ pub fn translate_item_template_or_slot_with_cfg(
     dst_form: SlotForm,
     cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
-    translate_item_template_or_slot_inner(r, out, src, dst, src_form, dst_form, false, 0, cfg)
+    translate_item_template_or_slot_inner(
+        r,
+        out,
+        src,
+        dst,
+        src_form,
+        dst_form,
+        false,
+        0,
+        cfg.map(DynamicMapView::forward),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,7 +336,7 @@ fn translate_item_template_or_slot_inner(
     dst_form: SlotForm,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     match (src.has_data_components(), dst.has_data_components()) {
@@ -308,7 +351,7 @@ fn translate_item_template_or_slot_inner(
                 false,
                 untrusted,
                 next,
-                cfg,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, false) => {
@@ -321,7 +364,7 @@ fn translate_item_template_or_slot_inner(
                 false,
                 untrusted,
                 next,
-                cfg,
+                cfg.map(DynamicMapView::raw),
             );
         }
         (true, true) => {}
@@ -405,7 +448,7 @@ fn translate_opt_template_or_slot_inner(
     dst: ProtocolVersion,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     let src_tmpl = src >= ProtocolVersion::V26_1;
@@ -481,7 +524,7 @@ fn translate_opt_template_or_slot_inner(
                     false,
                     untrusted,
                     next,
-                    cfg,
+                    cfg.map(DynamicMapView::raw),
                 );
             }
             let count = read_varint(r)?;
@@ -705,7 +748,17 @@ pub fn translate_component_patch_with_cfg(
     dst: ProtocolVersion,
     cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
-    translate_component_patch_inner(r, out, src, dst, false, false, false, 0, cfg)
+    translate_component_patch_inner(
+        r,
+        out,
+        src,
+        dst,
+        false,
+        false,
+        false,
+        0,
+        cfg.map(DynamicMapView::forward),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -718,7 +771,7 @@ fn translate_component_patch_inner(
     dst_delimited: bool,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     let maps = ViaMappings::global();
@@ -978,7 +1031,7 @@ fn translate_exact_component_matcher_inner(
     dst: ProtocolVersion,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     let maps = ViaMappings::global();
@@ -1027,7 +1080,7 @@ fn translate_single_component(
     emit: bool,
     untrusted: bool,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<bool> {
     let next = check_depth(depth)?;
     if untrusted && is_non_network_synced_component(short) {
@@ -1283,8 +1336,8 @@ fn translate_single_component(
                 let eid = read_varint(r)?;
                 let lvl = read_varint(r)?;
                 let mapped = if cross_static_dynamic {
-                    legacy_items::resolve_enchantment_name(maps, src, eid, cfg)
-                        .and_then(|nm| legacy_items::resolve_enchantment_id(maps, dst, &nm, cfg))
+                    legacy_items::resolve_enchantment_name(maps, src, eid, cfg.map(DynamicMapView::raw))
+                        .and_then(|nm| legacy_items::resolve_enchantment_id(maps, dst, &nm, cfg.map(DynamicMapView::raw)))
                 } else if src <= ProtocolVersion::V1_20_5 {
                     maps.map_registry(RegistryKind::Enchantment, src, dst, eid)
                 } else {
@@ -2648,7 +2701,7 @@ fn translate_dynamic_id_set(
     r: &mut &[u8],
     w: &mut Vec<u8>,
     reg_name: &str,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let tag_or_len = read_varint(r)?;
     if tag_or_len == 0 {
@@ -2677,7 +2730,7 @@ fn translate_tag_or_holder_set(
     dst: ProtocolVersion,
     reg_name: &str,
     fallback_tag: &str,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let src_hs = src >= ProtocolVersion::V26_1;
     let dst_hs = dst >= ProtocolVersion::V26_1;
@@ -2735,7 +2788,7 @@ fn translate_jukebox_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
     let mapped_h = if h > 0 {
@@ -2758,7 +2811,7 @@ fn translate_trim_material_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
     let mapped_h = if h > 0 {
@@ -2828,7 +2881,7 @@ fn translate_trim_pattern_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
     let mapped_h = if h > 0 {
@@ -2861,7 +2914,7 @@ fn translate_instrument_holder(
     w: &mut Vec<u8>,
     src: ProtocolVersion,
     dst: ProtocolVersion,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let h = read_varint(r)?;
     let mapped_h = if h > 0 {
@@ -3043,14 +3096,23 @@ pub fn translate_resolvable_profile(
         let u = if read_bool(r)? { Some(read_uuid(r)?) } else { None };
         let ps = read_profile_props(r)?;
         if dst >= ProtocolVersion::V1_21_9 {
-            write_varint(w, 0);
-            write_bool(w, nm.is_some());
-            if let Some(s) = &nm {
-                write_str(w, s);
-            }
-            write_bool(w, u.is_some());
-            if let Some(id) = &u {
+            if let (Some(s), Some(id)) = (&nm, &u)
+                && !s.is_empty()
+                && s.chars().count() <= 16
+            {
+                write_varint(w, 1); // complete (GameProfile: uuid, name, properties)
                 id.encode(w);
+                write_str(w, s);
+            } else {
+                write_varint(w, 0);
+                write_bool(w, nm.is_some());
+                if let Some(s) = &nm {
+                    write_str(w, s);
+                }
+                write_bool(w, u.is_some());
+                if let Some(id) = &u {
+                    id.encode(w);
+                }
             }
             write_profile_props(w, &ps);
             write_bool(w, false);
@@ -3114,7 +3176,7 @@ pub fn translate_slot_display_with_cfg(
     dst: ProtocolVersion,
     cfg: Option<&ConfigState>,
 ) -> WireResult<()> {
-    translate_slot_display_inner(r, out, src, dst, 0, cfg)
+    translate_slot_display_inner(r, out, src, dst, 0, cfg.map(DynamicMapView::forward))
 }
 
 fn translate_slot_display_inner(
@@ -3123,7 +3185,7 @@ fn translate_slot_display_inner(
     src: ProtocolVersion,
     dst: ProtocolVersion,
     depth: usize,
-    cfg: Option<&ConfigState>,
+    cfg: Option<DynamicMapView<'_>>,
 ) -> WireResult<()> {
     let next = check_depth(depth)?;
     let maps = ViaMappings::global();
@@ -3441,7 +3503,15 @@ fn translate_item_cost(
     let count = read_varint(r)?;
     write_varint(out, mapped);
     write_varint(out, count);
-    translate_exact_component_matcher_inner(r, out, src, dst, false, 0, cfg)
+    translate_exact_component_matcher_inner(
+        r,
+        out,
+        src,
+        dst,
+        false,
+        0,
+        cfg.map(DynamicMapView::forward),
+    )
 }
 
 #[cfg(test)]

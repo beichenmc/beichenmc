@@ -1819,6 +1819,28 @@ fn write_profile_for(
     props: &[(String, String, Option<String>)],
 ) {
     if ver >= ProtocolVersion::V1_21_9 {
+        if let (Some(nm), Some(u)) = (name, uuid)
+            && !nm.is_empty()
+            && nm.chars().count() <= 16
+        {
+            write_varint(w, 1); // complete (GameProfile: uuid, name, properties)
+            u.encode(w);
+            write_str(w, nm);
+            write_varint(w, props.len() as i32);
+            for (k, v, sig) in props {
+                write_str(w, k);
+                write_str(w, v);
+                write_bool(w, sig.is_some());
+                if let Some(s) = sig {
+                    write_str(w, s);
+                }
+            }
+            write_bool(w, false);
+            write_bool(w, false);
+            write_bool(w, false);
+            write_bool(w, false);
+            return;
+        }
         write_varint(w, 0); // partial
     }
     write_bool(w, name.is_some());
