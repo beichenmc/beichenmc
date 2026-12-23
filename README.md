@@ -5,7 +5,7 @@
 <h1 align="center">BeichenMC <span lang="zh-Hans">北辰</span></h1>
 
 <p align="center">
-  A fast, MIT-licensed Minecraft: Java Edition 26.4 server built from scratch in Rust.
+  A fast, MIT-licensed Minecraft: Java Edition 26.4 server — rewritten in Rust, now being re-rewritten in Blood.
 </p>
 
 <p align="center">
@@ -22,6 +22,8 @@
     <img src="docs/assets/world-preview.jpg" alt="Minecraft 26.4 gameplay running on BeichenMC" width="100%">
   </a>
 </p>
+
+> **WIP — Blood Rewrite in Progress:** The current release on `main` is the Rust engine. BeichenMC is actively being **re-rewritten from scratch in Blood** — replacing the Rust server, edge proxy, Paper JVM bridge host, and all 27 WebAssembly plugins with a pure-Blood engine and zero-WASM, capability-isolated hot-reloadable native plugins. Once parity and benchmarks overtake the Rust engine, the Blood rewrite will replace `main` as BeichenMC v2.
 
 BeichenMC runs without a JVM by default. On an [Intel Xeon Platinum 8268](#benchmarks-at-a-glance), it generated **98,596 post-processed Overworld chunks in 9 min 16 s** with **630.8 MiB peak memory**, and delivered **100% 100-player scatter coverage in 29.6 s** with **0.32 ms median client RTT**, **36.87 ms overall mean MSPT**, and **2,006.1 MiB peak memory**. It supports **native datapacks**, **27 free WebAssembly plugins**, an optional JVM bridge for **Paper plugins**, and a companion proxy for older Java clients.
 
