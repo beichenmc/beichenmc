@@ -31,6 +31,7 @@ export BLOOD_DB=/tmp/blood-db-dev
 Run all five checks locally before opening a pull request:
 
 ```bash
+blood pkg fetch
 blood check --all-errors
 ./tools/check-arch.sh
 ./tools/check-eula.sh

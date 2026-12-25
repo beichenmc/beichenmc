@@ -98,6 +98,7 @@ blood --version
 
 ```bash
 export BLOOD_DB=/tmp/blood-db-xbeichen
+blood pkg fetch
 blood check --all-errors
 ./tools/check-arch.sh
 ./tools/check-eula.sh
